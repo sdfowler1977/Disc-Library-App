@@ -8,7 +8,9 @@
 //! `audio.sample_rate_hz`, `audio.bit_depth`, and `nle.*` color/aspect atoms)
 //! directly to real container writers:
 //!
-//! - `mp4`: standard ISO Base Media File Format (`ftyp` + `moov` + `mdat`)
+//! - `mp4`: crash-safe fragmented MP4 during recording (`ftyp` + `moov`/`mvex` +
+//!   durable `moof`/`mdat` fragments) finalized atomically to a standard
+//!   faststart ISO Base Media File Format (`ftyp` + `moov` + `mdat`) on clean stop
 //! - `hybrid_mp4`: crash-safe fragmented MP4 written through `crate::crash_safe_mp4`
 //!   during recording (`ftyp` + `moov`/`mvex` + durable `moof`/`mdat` fragments)
 //!   and atomically finalized to a faststart standard MP4 on clean stop
@@ -36,7 +38,8 @@ use crate::media_pipeline::{
     ffv1::Ffv1Encoder,
     h264::{
         analyze_frame_pass1, EncoderPreference as H264Pref, EnhancementMode, H264EncoderConfig,
-        Pass1FrameStat, RateControlMode, RealH264Encoder, TextureCleanup, TwoPassTelemetry,
+        MultipassMode, MultipassStats, Pass1Analyzer, Pass1FrameStat, RateControlMode,
+        RealH264Encoder, TextureCleanup, TwoPassTelemetry,
     },
     mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
     prores::{ProResColorInfo, ProResEncoder, ProResProfile},
@@ -44,6 +47,7 @@ use crate::media_pipeline::{
     vorbis::VorbisStreamEncoder,
     vp8::Vp8Encoder,
 };
+use disc_library::mezzanine_codecs::{Ffv1Encoder as Ffv1IntraEncoder, ProRes422Encoder, ProResProfile as Profile422};
 
 type R<T> = Result<T, String>;
 
@@ -182,6 +186,8 @@ pub enum RecordingVideoCodec {
     ProRes422,
     /// Edit-ready 10-bit 4:2:2 high-precision intraframe mezzanine (`apch`, SMPTE RDD 36).
     ProRes422Hq,
+    /// Resolution-independent VC-3 HQ, 8-bit 4:2:2 (CID 1272, `AVdh`).
+    DnxHrHq,
     /// SMPTE RDD 36 ProRes 4444 (`ap4h`) in QuickTime `.mov` / `.mkv`.
     ProRes4444,
     /// SMPTE RDD 36 ProRes 4444 XQ (`ap4x`) in QuickTime `.mov` / `.mkv`.
@@ -192,12 +198,44 @@ pub enum RecordingVideoCodec {
     Ffv1,
     /// Edit-ready ISO/IEC 10918-1 Baseline DCT Motion JPEG intraframe mezzanine (`jpeg`).
     Mjpeg,
+    Vp8,
 }
 
 impl RecordingVideoCodec {
     /// Alias for `ProRes422Hq` (`apch`).
     #[allow(non_upper_case_globals)]
     pub const ProResHq: Self = Self::ProRes422Hq;
+
+    pub fn prores_profile(self) -> Option<Profile422> {
+        match self {
+            Self::ProResProxy => Some(Profile422::Proxy),
+            Self::ProResLt => Some(Profile422::Lt),
+            Self::ProRes422 => Some(Profile422::Standard),
+            Self::ProResHq => Some(Profile422::Hq),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::H264Intra => "h264_intra",
+            Self::Hevc => "hevc",
+            Self::Av1 => "av1",
+            Self::ProResProxy => Profile422::Proxy.key(),
+            Self::ProResLt => Profile422::Lt.key(),
+            Self::ProRes422 => Profile422::Standard.key(),
+            Self::ProResHq => Profile422::Hq.key(),
+            Self::DnxHrHq => "dnxhr_hq",
+            Self::ProRes4444 => Profile422::Yuv4444.key(),
+            Self::ProRes4444Xq => Profile422::Yuv4444Xq.key(),
+            Self::Dnx(profile) => profile.label(),
+            Self::Ffv1 => "ffv1",
+            Self::AvcIntra => "avc_intra",
+            Self::Mjpeg => "mjpeg",
+            Self::Vp8 => "vp8",
+        }
+    }
 
     pub fn parse(raw: &str) -> R<Self> {
         use disc_library::mezzanine_codecs::DnxProfile;
@@ -207,8 +245,13 @@ impl RecordingVideoCodec {
             "avc_intra" | "avc-intra" | "avcintra" | "avci" => Ok(Self::AvcIntra),
             "hevc" | "h265" | "hvc1" => Ok(Self::Hevc),
             "av1" | "av01" => Ok(Self::Av1),
-            "prores_proxy" | "prores-proxy" | "apco" => Ok(Self::ProResProxy),
-            "prores_lt" | "prores-lt" | "apcs" => Ok(Self::ProResLt),
+            "vp8" | "vp08" => Ok(Self::Vp8),
+            "prores_proxy" | "prores-proxy" | "prores_422_proxy" | "prores422proxy" | "apco" => {
+                Ok(Self::ProResProxy)
+            }
+            "prores_lt" | "prores-lt" | "prores_422_lt" | "prores422lt" | "apcs" => {
+                Ok(Self::ProResLt)
+            }
             "prores" | "prores_422" | "prores-422" | "prores422" | "prores_standard" | "apcn" => {
                 Ok(Self::ProRes422)
             }
@@ -217,6 +260,7 @@ impl RecordingVideoCodec {
             }
             "prores_4444" | "ap4h" => Ok(Self::ProRes4444),
             "prores_4444_xq" | "ap4x" => Ok(Self::ProRes4444Xq),
+            "avdh" | "vc3" => Ok(Self::DnxHrHq),
             "dnxhr_lb" => Ok(Self::Dnx(DnxProfile::DnxhrLb)),
             "dnxhr_sq" => Ok(Self::Dnx(DnxProfile::DnxhrSq)),
             "dnxhr" | "dnxhr_hq" | "avdn" => Ok(Self::Dnx(DnxProfile::DnxhrHq)),
@@ -227,8 +271,52 @@ impl RecordingVideoCodec {
             "ffv1" | "v_ffv1" => Ok(Self::Ffv1),
             "mjpeg" | "jpeg" | "mjpg" => Ok(Self::Mjpeg),
             other => Err(format!(
-                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, prores_proxy, prores_lt, prores, prores_422, prores_hq, ffv1, or mjpeg)"
+                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, vp8, prores_proxy, prores_lt, prores, prores_422, prores_hq, prores_4444, prores_4444_xq, dnxhr_hq, ffv1, or mjpeg)"
             )),
+        }
+    }
+
+    /// Validate that this video codec can be truthfully carried in `container`
+    /// without silent codec substitution.
+    pub fn validate_for_container(self, container: RecordingContainer) -> R<()> {
+        match (container, self) {
+            (RecordingContainer::WebM, Self::Vp8 | Self::Av1) => Ok(()),
+            (RecordingContainer::WebM, other) => Err(format!(
+                "WebM container supports VP8 and AV1 video only; requested codec '{}' is incompatible with WebM (select vp8/av1 or switch container to mkv/mp4/mov)",
+                other.key()
+            )),
+            (RecordingContainer::MpegTs, Self::H264 | Self::H264Intra | Self::AvcIntra | Self::Hevc | Self::Av1) => Ok(()),
+            (RecordingContainer::MpegTs, other) => Err(format!(
+                "MPEG-TS container supports H.264, HEVC and AV1 video only; requested codec '{}' is incompatible with MPEG-TS",
+                other.key()
+            )),
+            (RecordingContainer::Flv, Self::H264 | Self::H264Intra | Self::AvcIntra | Self::Hevc | Self::Av1) => {
+                Ok(())
+            }
+            (RecordingContainer::Flv, other) => Err(format!(
+                "FLV container supports H.264, HEVC, and AV1 video only; requested codec '{}' is incompatible with FLV",
+                other.key()
+            )),
+            (
+                RecordingContainer::Mp4
+                | RecordingContainer::HybridMp4
+                | RecordingContainer::FragmentedMp4
+                | RecordingContainer::QuickTime,
+                Self::Vp8,
+            ) => Err(format!(
+                "{} container does not carry VP8 video; use WebM or Matroska (MKV) for VP8",
+                container.label()
+            )),
+            (RecordingContainer::QuickTime, Self::DnxHrHq) => Ok(()),
+            (_, Self::DnxHrHq) => Err("DNxHR HQ requires QuickTime MOV".into()),
+            (
+                RecordingContainer::Mp4
+                | RecordingContainer::HybridMp4
+                | RecordingContainer::FragmentedMp4
+                | RecordingContainer::QuickTime
+                | RecordingContainer::Matroska,
+                _,
+            ) => Ok(()),
         }
     }
 
@@ -244,6 +332,7 @@ impl RecordingVideoCodec {
                 | Self::ProResLt
                 | Self::ProRes422
                 | Self::ProRes422Hq
+                | Self::DnxHrHq
                 | Self::ProRes4444
                 | Self::ProRes4444Xq
                 | Self::Dnx(_)
@@ -256,6 +345,34 @@ impl RecordingVideoCodec {
     pub fn is_mezzanine_intra(self) -> bool {
         self.is_all_intra()
     }
+}
+
+/// Truthful summary returned by [`ContainerMediaSink::finish_with_report`].
+#[derive(Clone, Debug)]
+pub struct ContainerEncodeReport {
+    pub container: String,
+    pub video_codec: String,
+    pub rate_control: String,
+    pub profile: String,
+    pub profile_idc: Option<u8>,
+    pub preset: String,
+    pub sample_bit_depth: u8,
+    pub high_depth_preserved: bool,
+    pub multipass: String,
+    pub passes_executed: u8,
+    pub pass1_width: Option<usize>,
+    pub pass1_height: Option<usize>,
+    pub pass1_frames: u64,
+    pub pass2_frames: u64,
+    pub frames_encoded: u64,
+    pub target_bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub achieved_bitrate_kbps: u32,
+    pub qp_crf: u8,
+    pub cfr: bool,
+    pub fps: (u32, u32),
+    pub keyframe_interval_frames: u32,
+    pub video_bytes: u64,
 }
 
 /// Detailed two-pass report, sharing the measured summary type.
@@ -318,6 +435,25 @@ pub struct PassthroughSubtitleConfig {
     pub cues: Vec<SubtitleCue>,
 }
 
+/// User selection between hardware acceleration and pure-Rust software encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContainerEncoderPreference {
+    #[default]
+    Auto,
+    Software,
+    Hardware,
+}
+
+impl ContainerEncoderPreference {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "software" => Self::Software,
+            "hardware" => Self::Hardware,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Runtime encoding options resolved from `EngineSettings` and `SettingsRegistry`.
 #[derive(Clone, Debug)]
 pub struct ContainerEncodeOptions {
@@ -361,6 +497,8 @@ pub struct ContainerEncodeOptions {
     pub split_mode: String,
     pub split_minutes: u32,
     pub split_megabytes: u32,
+    pub fragment_frames: u64,
+    pub fragment_bytes: u64,
     pub write_colr_nclx: bool,
     pub write_clean_aperture: bool,
     pub field_order: String,
@@ -373,6 +511,7 @@ pub struct ContainerEncodeOptions {
     pub full_range: bool,
     pub par: (u32, u32),
     pub memory_budget_mb: u64,
+    pub encoder_preference: ContainerEncoderPreference,
 }
 
 impl ContainerEncodeOptions {
@@ -385,9 +524,14 @@ impl ContainerEncodeOptions {
         audio_format: Option<(u32, usize)>,
     ) -> Self {
         let rounded_fps = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1.max(1))).max(1) as u32;
+        let default_video_codec = if container == RecordingContainer::WebM {
+            RecordingVideoCodec::Vp8
+        } else {
+            RecordingVideoCodec::H264
+        };
         Self {
             container,
-            video_codec: RecordingVideoCodec::H264,
+            video_codec: default_video_codec,
             width,
             height,
             fps: (fps.0.max(1), fps.1.max(1)),
@@ -423,6 +567,8 @@ impl ContainerEncodeOptions {
             split_mode: "none".into(),
             split_minutes: 0,
             split_megabytes: 0,
+            fragment_frames: disc_library::settings_registry::CAPTURE_FRAGMENT_FRAMES as u64,
+            fragment_bytes: disc_library::settings_registry::CAPTURE_FRAGMENT_BYTES as u64,
             write_colr_nclx: true,
             write_clean_aperture: false,
             field_order: "progressive".into(),
@@ -435,6 +581,7 @@ impl ContainerEncodeOptions {
             full_range: false,
             par: (1, 1),
             memory_budget_mb: 0,
+            encoder_preference: ContainerEncoderPreference::Auto,
         }
     }
 
@@ -446,24 +593,16 @@ impl ContainerEncodeOptions {
         rc: &crate::hw_encoder_tuning::RateControlSettings,
     ) {
         use crate::hw_encoder_tuning::RateControlMode as HwRc;
-        self.video_bitrate_kbps = rc.target_bitrate_kbps.max(64);
-        if rc.max_bitrate_kbps > 0 {
-            self.max_bitrate_kbps = Some(rc.max_bitrate_kbps.max(self.video_bitrate_kbps));
-        }
+        self.video_bitrate_kbps = rc.target_bitrate_kbps;
+        self.max_bitrate_kbps = (rc.max_bitrate_kbps > 0).then_some(rc.max_bitrate_kbps);
         self.qp_crf = rc.quantizer.min(51);
-        self.two_pass = rc.two_pass;
+        self.two_pass = rc.mode == HwRc::VariableBitrateTwoPass
+            || (rc.two_pass && rc.mode == HwRc::VariableBitrate);
         self.rate_control = match rc.mode {
             HwRc::ConstantBitrate => "cbr".into(),
             HwRc::VariableBitrate => "vbr_1pass".into(),
             HwRc::VariableBitrateTwoPass => "vbr_2pass".into(),
-            HwRc::ConstantRateFactor => "crf".into(),
-            HwRc::ConstantQuality => {
-                if rc.two_pass {
-                    "vbr_2pass".into()
-                } else {
-                    "crf".into()
-                }
-            }
+            HwRc::ConstantRateFactor | HwRc::ConstantQuality => "crf".into(),
             HwRc::ConstantQuantizer => "cqp".into(),
         };
         if self.two_pass && self.multipass == "single" {
@@ -473,16 +612,20 @@ impl ContainerEncodeOptions {
 
     /// True when real two-pass VBR analysis + global allocation + pass-2 encode is active.
     pub fn is_two_pass(&self) -> bool {
-        let rc = self.rate_control.trim().to_ascii_lowercase();
-        let mp = self.multipass.trim().to_ascii_lowercase();
+        Self::requests_two_pass(&self.rate_control, &self.multipass, self.two_pass)
+    }
+
+    pub(crate) fn requests_two_pass(rate_control: &str, multipass: &str, explicit: bool) -> bool {
+        let rc = rate_control.trim().to_ascii_lowercase();
+        let mp = multipass.trim().to_ascii_lowercase();
         let rc_allows_two_pass = matches!(
             rc.as_str(),
             "vbr" | "vbr_1pass" | "vbr_2pass" | "2pass" | "two_pass" | "abr" | ""
         );
         rc_allows_two_pass
-            && (self.two_pass
+            && (explicit
                 || matches!(rc.as_str(), "vbr_2pass" | "2pass" | "two_pass")
-                || matches!(mp.as_str(), "two_pass" | "full_res" | "quarter_res"))
+                || matches!(mp.as_str(), "two_pass" | "2pass" | "full_res" | "quarter_res"))
     }
 
     /// True when Pass-1 complexity analysis uses quarter-resolution subsampling.
@@ -536,9 +679,12 @@ impl ContainerEncodeOptions {
             }
         }
 
-        if let Ok(c) = reg.get_text("output.container") {
-            if let Some(parsed) = RecordingContainer::parse(&c) {
-                self.container = parsed;
+        // A caller can already have selected a crash-safe container. Loading
+        // unrelated encoder settings must not replace it with the registry default.
+        if let Ok((SettingValue::Text(c), origin)) = reg.get_with_origin("output.container") {
+            if !matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) {
+                self.container = RecordingContainer::parse(&c)
+                    .ok_or_else(|| format!("Unknown recording container {c:?}"))?;
             }
         }
         if is_explicit("video.fps_num")
@@ -584,7 +730,29 @@ impl ContainerEncodeOptions {
         }
         if let Ok(vc) = reg.get_text("output.video_encoder") {
             if is_explicit("output.video_encoder") || !is_explicit("nle.delivery_preset") {
-                self.video_codec = RecordingVideoCodec::parse(&vc)?;
+                let trimmed = vc.trim();
+                self.video_codec = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    if self.container == RecordingContainer::WebM {
+                        RecordingVideoCodec::Vp8
+                    } else {
+                        RecordingVideoCodec::H264
+                    }
+                } else {
+                    RecordingVideoCodec::parse(trimmed)?
+                };
+            }
+        }
+        if is_explicit("enc.force_software") && reg.get_bool("enc.force_software").unwrap_or(false) {
+            self.encoder_preference = ContainerEncoderPreference::Software;
+        } else if is_explicit("cap.pro.encoder") {
+            if let Ok(pref) = reg.get_text("cap.pro.encoder") {
+                self.encoder_preference = ContainerEncoderPreference::parse(&pref);
+            }
+        } else if is_explicit("enc.device") {
+            if let Ok(dev) = reg.get_text("enc.device") {
+                if dev.trim().eq_ignore_ascii_case("cpu") {
+                    self.encoder_preference = ContainerEncoderPreference::Software;
+                }
             }
         }
         if let Ok(rc) = reg.get_text("output.rate_control") {
@@ -608,19 +776,9 @@ impl ContainerEncodeOptions {
         }
         if let Ok(mp) = reg.get_text("output.multipass") {
             self.multipass = mp;
-            if matches!(
-                self.multipass.to_ascii_lowercase().as_str(),
-                "two_pass" | "full_res" | "quarter_res"
-            ) {
-                self.two_pass = true;
-            }
         }
-        if matches!(
-            self.rate_control.to_ascii_lowercase().as_str(),
-            "vbr_2pass" | "2pass" | "two_pass"
-        ) {
-            self.two_pass = true;
-        }
+        // A new registry snapshot supersedes any prior two-pass selection.
+        self.two_pass = Self::requests_two_pass(&self.rate_control, &self.multipass, false);
         if let Ok(sm) = reg.get_text("output.split_mode") {
             self.split_mode = sm;
         }
@@ -630,6 +788,8 @@ impl ContainerEncodeOptions {
         if let Ok(smb) = reg.get_int("output.split_megabytes") {
             self.split_megabytes = smb.max(0) as u32;
         }
+        self.fragment_frames = reg.get_int("output.fragment_frames").map_err(|e| e.to_string())? as u64;
+        self.fragment_bytes = reg.get_int("output.fragment_bytes").map_err(|e| e.to_string())? as u64;
         if let Ok(kf_sec) = reg.get_int("output.keyframe_interval_sec") {
             let rounded_fps =
                 ((u64::from(self.fps.0) + u64::from(self.fps.1) / 2) / u64::from(self.fps.1.max(1)))
@@ -3171,6 +3331,940 @@ impl MjpegIntraEncoder {
 // Real 2-Pass VBR Analysis, Global Rate Allocation & Pass-2 Spool
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Platform AV1 Encoder Wrapper (Windows Media Foundation / Linux NVENC & VA-API)
+// ---------------------------------------------------------------------------
+//
+// Windows Media Foundation COM objects and Linux CUDA/NVENC contexts are
+// thread-bound, while `ContainerMediaSink` is moved into capture worker
+// threads (`Send`). Running the platform encoder on a dedicated single OS
+// thread guarantees COM apartment / CUDA context affinity with zero `unsafe`.
+
+#[cfg(any(windows, target_os = "linux"))]
+enum Av1WorkerCmd {
+    Encode {
+        nv12: Vec<u8>,
+        pts_us: u64,
+        dur_us: u64,
+        force_keyframe: bool,
+        reply: std::sync::mpsc::SyncSender<R<Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>>>,
+    },
+    Flush {
+        reply: std::sync::mpsc::SyncSender<R<Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>>>,
+    },
+}
+
+#[cfg(windows)]
+enum PlatformAv1Backend {
+    Mf(disc_os_ffi::media_mf::MfLiveVideoEncoder),
+}
+
+#[cfg(target_os = "linux")]
+enum PlatformAv1Backend {
+    Nvenc(disc_os_ffi::media_linux::NvencLiveVideoEncoder),
+    Vaapi(disc_os_ffi::media_linux::VaapiLiveVideoEncoder),
+}
+
+struct ContainerAv1Encoder {
+    #[cfg(any(windows, target_os = "linux"))]
+    cmd_tx: Option<std::sync::mpsc::SyncSender<Av1WorkerCmd>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    worker: Option<std::thread::JoinHandle<()>>,
+    width: usize,
+    height: usize,
+    fps: u32,
+    av1c: Vec<u8>,
+    last_sample: Option<Vec<u8>>,
+    pending_timing: std::collections::VecDeque<(u64, u32)>,
+}
+
+impl Drop for ContainerAv1Encoder {
+    fn drop(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.cmd_tx.take();
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl ContainerAv1Encoder {
+    fn open(
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+    ) -> R<Self> {
+        let f = fps.max(1);
+        let gop = gop_frames.max(1);
+        let seq_obu = disc_os_ffi::h264_annexb::build_vaapi_av1_seq_header_obu(
+            false,
+            width as u32,
+            height as u32,
+            f,
+        );
+        let mut packer = disc_os_ffi::h264_annexb::Av1ObuPacker::new();
+        let _ = packer.pack_obu_stream(&seq_obu);
+        let mut initial_av1c = packer.av1c_record().unwrap_or_else(|| {
+            let mut rec = vec![0x81, 0x08, 0x0C, 0x00];
+            rec.extend_from_slice(&seq_obu);
+            rec
+        });
+
+        #[cfg(any(windows, target_os = "linux"))]
+        let (cmd_tx, worker) = {
+            let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<R<Option<Vec<u8>>>>(1);
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<Av1WorkerCmd>(1);
+            let w_u32 = width as u32;
+            let h_u32 = height as u32;
+            let br = bitrate_kbps.max(128);
+            let worker = std::thread::Builder::new()
+                .name("dl-av1-encoder".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let opened: R<(PlatformAv1Backend, Option<Vec<u8>>)> = (|| {
+                        use disc_os_ffi::media_mf::{MfLiveVideoEncoder, PixelFormat, VideoCodec};
+                        let enc = MfLiveVideoEncoder::open_codec(
+                            VideoCodec::Av1,
+                            PixelFormat::Nv12,
+                            w_u32,
+                            h_u32,
+                            f,
+                            br,
+                            gop,
+                            false,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "No AV1 encoder is available on this machine ({e}); select H.264, HEVC, ProRes 422, or FFV1"
+                            )
+                        })?;
+                        let cfg = enc.config_record();
+                        Ok((PlatformAv1Backend::Mf(enc), cfg))
+                    })();
+
+                    #[cfg(target_os = "linux")]
+                    let opened: R<(PlatformAv1Backend, Option<Vec<u8>>)> = (|| {
+                        use disc_os_ffi::media_linux::{
+                            NvencLiveVideoEncoder, PixelFormat, VaapiLiveVideoEncoder, VideoCodec,
+                        };
+                        if let Ok(enc) = NvencLiveVideoEncoder::open_codec(
+                            VideoCodec::Av1,
+                            PixelFormat::Nv12,
+                            w_u32,
+                            h_u32,
+                            f,
+                            br,
+                            gop,
+                        ) {
+                            let cfg = enc.config_record();
+                            Ok((PlatformAv1Backend::Nvenc(enc), cfg))
+                        } else if let Ok(enc) = VaapiLiveVideoEncoder::open_codec(
+                            VideoCodec::Av1,
+                            PixelFormat::Nv12,
+                            w_u32,
+                            h_u32,
+                            f,
+                            br,
+                            gop,
+                        ) {
+                            Ok((PlatformAv1Backend::Vaapi(enc), None))
+                        } else {
+                            Err(
+                                "No hardware AV1 encoder (NVENC or VA-API) is available on this machine; select H.264, HEVC, ProRes 422, or FFV1"
+                                    .into(),
+                            )
+                        }
+                    })();
+
+                    let mut backend = match opened {
+                        Ok((b, cfg)) => {
+                            let _ = init_tx.send(Ok(cfg));
+                            b
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            Av1WorkerCmd::Encode {
+                                nv12,
+                                pts_us,
+                                dur_us,
+                                force_keyframe,
+                                reply,
+                            } => {
+                                #[cfg(windows)]
+                                let res = match &mut backend {
+                                    PlatformAv1Backend::Mf(enc) => enc.encode_frame(
+                                        &nv12,
+                                        (pts_us as i64).saturating_mul(10),
+                                        (dur_us as i64).saturating_mul(10),
+                                        force_keyframe,
+                                    ),
+                                };
+                                #[cfg(target_os = "linux")]
+                                let res = match &mut backend {
+                                    PlatformAv1Backend::Nvenc(enc) => {
+                                        enc.encode_frame(&nv12, pts_us, dur_us, force_keyframe)
+                                    }
+                                    PlatformAv1Backend::Vaapi(enc) => {
+                                        enc.encode_frame(&nv12, pts_us, dur_us, force_keyframe)
+                                    }
+                                };
+                                let _ = reply.send(res);
+                            }
+                            Av1WorkerCmd::Flush { reply } => {
+                                #[cfg(windows)]
+                                let res = match &mut backend {
+                                    PlatformAv1Backend::Mf(enc) => enc.flush_frames(),
+                                };
+                                #[cfg(target_os = "linux")]
+                                let res = match &mut backend {
+                                    PlatformAv1Backend::Nvenc(enc) => enc.flush_frames(),
+                                    PlatformAv1Backend::Vaapi(enc) => enc.flush_frames(),
+                                };
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn AV1 encoder thread: {e}"))?;
+
+            match init_rx.recv() {
+                Ok(Ok(Some(cfg))) => {
+                    initial_av1c = cfg;
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    let _ = worker.join();
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = worker.join();
+                    return Err("AV1 encoder worker terminated during initialization".into());
+                }
+            }
+            (cmd_tx, worker)
+        };
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (bitrate_kbps, gop, &mut initial_av1c);
+            return Err(
+                "No AV1 encoder is available on this platform; select H.264, HEVC, ProRes 422, or FFV1"
+                    .into(),
+            );
+        }
+
+        #[cfg(any(windows, target_os = "linux"))]
+        Ok(Self {
+            cmd_tx: Some(cmd_tx),
+            worker: Some(worker),
+            width,
+            height,
+            fps: f,
+            av1c: initial_av1c,
+            last_sample: None,
+            pending_timing: std::collections::VecDeque::new(),
+        })
+    }
+
+    fn encode_yuv420p(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        duration_ticks: u32,
+        force_keyframe: bool,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        let y_len = self.width * self.height;
+        let uv_len = (self.width / 2) * (self.height / 2);
+        let mut nv12 = Vec::with_capacity(y_len + uv_len * 2);
+        nv12.extend_from_slice(&y[..y_len]);
+        for i in 0..uv_len {
+            nv12.push(u[i]);
+            nv12.push(v[i]);
+        }
+        self.pending_timing.push_back((pts_us, duration_ticks));
+        let dur_us = 1_000_000u64 / u64::from(self.fps.max(1));
+
+        #[cfg(any(windows, target_os = "linux"))]
+        let raw_frames = {
+            let tx = self
+                .cmd_tx
+                .as_ref()
+                .ok_or_else(|| "AV1 encoder channel closed".to_string())?;
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(Av1WorkerCmd::Encode {
+                nv12,
+                pts_us,
+                dur_us,
+                force_keyframe,
+                reply: reply_tx,
+            })
+            .map_err(|_| "AV1 encoder thread stopped unexpectedly".to_string())?;
+            reply_rx
+                .recv()
+                .map_err(|_| "AV1 encoder thread dropped reply".to_string())??
+        };
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let raw_frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame> = {
+            let _ = (nv12, dur_us, force_keyframe);
+            Vec::new()
+        };
+
+        Ok(self.collect_emitted(raw_frames, pts_us, duration_ticks))
+    }
+
+    fn flush(&mut self, fallback_duration: u32) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        #[cfg(any(windows, target_os = "linux"))]
+        let raw_frames = {
+            let tx = self
+                .cmd_tx
+                .as_ref()
+                .ok_or_else(|| "AV1 encoder channel closed".to_string())?;
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(Av1WorkerCmd::Flush { reply: reply_tx })
+                .map_err(|_| "AV1 encoder thread stopped unexpectedly".to_string())?;
+            reply_rx
+                .recv()
+                .map_err(|_| "AV1 encoder thread dropped reply".to_string())??
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let raw_frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame> = Vec::new();
+
+        Ok(self.collect_emitted(raw_frames, 0, fallback_duration))
+    }
+
+    fn collect_emitted(
+        &mut self,
+        frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
+        fallback_pts: u64,
+        fallback_dur: u32,
+    ) -> Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)> {
+        let mut out = Vec::with_capacity(frames.len());
+        for f in frames {
+            let updated_cfg = if let Some(cfg) = f.config_record {
+                self.av1c = cfg.clone();
+                Some(cfg)
+            } else {
+                None
+            };
+            self.last_sample = Some(f.sample.clone());
+            let (pts, dur) = self
+                .pending_timing
+                .pop_front()
+                .unwrap_or((fallback_pts, fallback_dur));
+            out.push((f.sample, f.keyframe, updated_cfg, pts, dur));
+        }
+        out
+    }
+}
+
+fn parse_avcc_sps_pps(avcc: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut sps = Vec::new();
+    let mut pps = Vec::new();
+    if avcc.len() < 7 {
+        return (sps, pps);
+    }
+    let num_sps = usize::from(avcc[5] & 0x1F);
+    let mut pos = 6usize;
+    for _ in 0..num_sps {
+        if pos + 2 > avcc.len() {
+            return (sps, pps);
+        }
+        let len = usize::from(u16::from_be_bytes([avcc[pos], avcc[pos + 1]]));
+        pos += 2;
+        if pos + len > avcc.len() {
+            return (sps, pps);
+        }
+        if sps.is_empty() {
+            sps.extend_from_slice(&avcc[pos..pos + len]);
+        }
+        pos += len;
+    }
+    if pos >= avcc.len() {
+        return (sps, pps);
+    }
+    let num_pps = usize::from(avcc[pos]);
+    pos += 1;
+    for _ in 0..num_pps {
+        if pos + 2 > avcc.len() {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([avcc[pos], avcc[pos + 1]]));
+        pos += 2;
+        if pos + len > avcc.len() {
+            break;
+        }
+        if pps.is_empty() {
+            pps.extend_from_slice(&avcc[pos..pos + len]);
+        }
+        pos += len;
+    }
+    (sps, pps)
+}
+
+#[cfg(windows)]
+enum PlatformH264Backend {
+    Mf(disc_os_ffi::media_mf::MfLiveVideoEncoder),
+}
+
+#[cfg(target_os = "linux")]
+enum PlatformH264Backend {
+    Nvenc(disc_os_ffi::media_linux::NvencLiveVideoEncoder),
+    Vulkan(disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder),
+    Vaapi(disc_os_ffi::media_linux::VaapiLiveVideoEncoder),
+}
+
+struct ContainerPlatformH264Encoder {
+    #[cfg(any(windows, target_os = "linux"))]
+    cmd_tx: Option<std::sync::mpsc::SyncSender<Av1WorkerCmd>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    worker: Option<std::thread::JoinHandle<()>>,
+    width: usize,
+    height: usize,
+    fps: u32,
+    avcc: Vec<u8>,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    hardware: bool,
+    backend_name: String,
+    last_nv12: Option<Vec<u8>>,
+    pending_timing: std::collections::VecDeque<(u64, u32)>,
+}
+
+impl Drop for ContainerPlatformH264Encoder {
+    fn drop(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.cmd_tx.take();
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl ContainerPlatformH264Encoder {
+    fn open(
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+        hardware_only: bool,
+    ) -> R<Self> {
+        let f = fps.max(1);
+        let gop = gop_frames.max(1);
+
+        #[cfg(any(windows, target_os = "linux"))]
+        let (cmd_tx, worker, avcc, hardware, backend_name) = {
+            let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<R<(Vec<u8>, bool, String)>>(1);
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<Av1WorkerCmd>(1);
+            let w_u32 = width as u32;
+            let h_u32 = height as u32;
+            let br = bitrate_kbps.max(128);
+            let worker = std::thread::Builder::new()
+                .name("dl-h264-hw-encoder".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let opened: R<(PlatformH264Backend, Vec<u8>, bool, String)> = (|| {
+                        use disc_os_ffi::media_mf::{MfLiveVideoEncoder, PixelFormat, VideoCodec};
+                        let open_one = || {
+                            MfLiveVideoEncoder::open_codec(
+                                VideoCodec::H264,
+                                PixelFormat::Nv12,
+                                w_u32,
+                                h_u32,
+                                f,
+                                br,
+                                gop,
+                                hardware_only,
+                            )
+                        };
+                        let mut enc = open_one()?;
+                        if hardware_only && !enc.is_hardware() {
+                            return Err("No hardware H.264 Media Foundation MFT available".into());
+                        }
+                        let is_hw = enc.is_hardware();
+                        let name = enc.friendly_name().to_owned();
+                        let avcc = if let Some(cfg) = enc.avcc_record().filter(|c| c.len() >= 11) {
+                            cfg
+                        } else {
+                            // Some hardware drivers defer SPS/PPS until the first IDR frame.
+                            // Probe on the initial instance to capture the exact real avcC,
+                            // then reopen a clean encoder so zero probe frames remain queued.
+                            let y_len = (w_u32 as usize) * (h_u32 as usize);
+                            let mut probe_nv12 = vec![16u8; y_len + y_len / 2];
+                            probe_nv12[y_len..].fill(128);
+                            let dur_hns = (10_000_000i64 / i64::from(f)).max(1);
+                            let mut found = None;
+                            for i in 0..4i64 {
+                                if let Ok(frames) =
+                                    enc.encode_frame(&probe_nv12, i * dur_hns, dur_hns, i == 0)
+                                {
+                                    if let Some(cfg) = frames
+                                        .into_iter()
+                                        .find_map(|fr| fr.config_record)
+                                        .or_else(|| enc.avcc_record())
+                                        .filter(|c| c.len() >= 11)
+                                    {
+                                        found = Some(cfg);
+                                        break;
+                                    }
+                                }
+                            }
+                            if found.is_none() {
+                                if let Ok(frames) = enc.flush_frames() {
+                                    found = frames
+                                        .into_iter()
+                                        .find_map(|fr| fr.config_record)
+                                        .or_else(|| enc.avcc_record())
+                                        .filter(|c| c.len() >= 11);
+                                }
+                            }
+                            let cfg = found.ok_or_else(|| {
+                                "Hardware H.264 encoder did not emit an avcC header".to_string()
+                            })?;
+                            drop(enc);
+                            enc = open_one()?;
+                            cfg
+                        };
+                        Ok((PlatformH264Backend::Mf(enc), avcc, is_hw, name))
+                    })();
+
+                    #[cfg(target_os = "linux")]
+                    let opened: R<(PlatformH264Backend, Vec<u8>, bool, String)> = (|| {
+                        use disc_os_ffi::media_linux::{
+                            NvencLiveVideoEncoder, PixelFormat, VaapiLiveVideoEncoder, VideoCodec,
+                        };
+                        fn probe_cfg<E>(
+                            enc: &mut E,
+                            w_u32: u32,
+                            h_u32: u32,
+                            f: u32,
+                            initial: Option<Vec<u8>>,
+                            encode_fn: impl Fn(
+                                &mut E,
+                                &[u8],
+                                u64,
+                                u64,
+                                bool,
+                            ) -> R<
+                                Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
+                            >,
+                            flush_fn: impl Fn(
+                                &mut E,
+                            ) -> R<
+                                Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
+                            >,
+                        ) -> Option<Vec<u8>> {
+                            if let Some(cfg) = initial.filter(|c| c.len() >= 11) {
+                                return Some(cfg);
+                            }
+                            let y_len = (w_u32 as usize) * (h_u32 as usize);
+                            let mut probe_nv12 = vec![16u8; y_len + y_len / 2];
+                            probe_nv12[y_len..].fill(128);
+                            let dur_us = (1_000_000u64 / u64::from(f)).max(1);
+                            for i in 0..4u64 {
+                                if let Ok(frames) =
+                                    encode_fn(enc, &probe_nv12, i * dur_us, dur_us, i == 0)
+                                {
+                                    if let Some(cfg) = frames
+                                        .into_iter()
+                                        .find_map(|fr| fr.config_record)
+                                        .filter(|c| c.len() >= 11)
+                                    {
+                                        return Some(cfg);
+                                    }
+                                }
+                            }
+                            flush_fn(enc)
+                                .ok()
+                                .and_then(|frames| {
+                                    frames
+                                        .into_iter()
+                                        .find_map(|fr| fr.config_record)
+                                        .filter(|c| c.len() >= 11)
+                                })
+                        }
+                        if let Ok(mut enc) = NvencLiveVideoEncoder::open_codec(
+                            VideoCodec::H264,
+                            PixelFormat::Nv12,
+                            w_u32,
+                            h_u32,
+                            f,
+                            br,
+                            gop,
+                        ) {
+                            let initial = enc.config_record();
+                            if let Some(cfg) = probe_cfg(
+                                &mut enc,
+                                w_u32,
+                                h_u32,
+                                f,
+                                initial,
+                                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                                |e| e.flush_frames(),
+                            ) {
+                                drop(enc);
+                                if let Ok(fresh) = NvencLiveVideoEncoder::open_codec(
+                                    VideoCodec::H264,
+                                    PixelFormat::Nv12,
+                                    w_u32,
+                                    h_u32,
+                                    f,
+                                    br,
+                                    gop,
+                                ) {
+                                    return Ok((
+                                        PlatformH264Backend::Nvenc(fresh),
+                                        cfg,
+                                        true,
+                                        "NVENC H.264".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Ok(mut enc) =
+                            disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                                VideoCodec::H264,
+                                PixelFormat::Nv12,
+                                w_u32,
+                                h_u32,
+                                f,
+                                br,
+                                gop,
+                            )
+                        {
+                            if let Some(cfg) = probe_cfg(
+                                &mut enc,
+                                w_u32,
+                                h_u32,
+                                f,
+                                None,
+                                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                                |e| e.flush_frames(),
+                            ) {
+                                drop(enc);
+                                if let Ok(fresh) =
+                                    disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                                        VideoCodec::H264,
+                                        PixelFormat::Nv12,
+                                        w_u32,
+                                        h_u32,
+                                        f,
+                                        br,
+                                        gop,
+                                    )
+                                {
+                                    return Ok((
+                                        PlatformH264Backend::Vulkan(fresh),
+                                        cfg,
+                                        true,
+                                        "Vulkan Video H.264".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Ok(mut enc) = VaapiLiveVideoEncoder::open_codec(
+                            VideoCodec::H264,
+                            PixelFormat::Nv12,
+                            w_u32,
+                            h_u32,
+                            f,
+                            br,
+                            gop,
+                        ) {
+                            if let Some(cfg) = probe_cfg(
+                                &mut enc,
+                                w_u32,
+                                h_u32,
+                                f,
+                                None,
+                                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                                |e| e.flush_frames(),
+                            ) {
+                                drop(enc);
+                                if let Ok(fresh) = VaapiLiveVideoEncoder::open_codec(
+                                    VideoCodec::H264,
+                                    PixelFormat::Nv12,
+                                    w_u32,
+                                    h_u32,
+                                    f,
+                                    br,
+                                    gop,
+                                ) {
+                                    return Ok((
+                                        PlatformH264Backend::Vaapi(fresh),
+                                        cfg,
+                                        true,
+                                        "VA-API H.264".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        let _ = hardware_only;
+                        Err("No hardware H.264 encoder available on Linux".into())
+                    })();
+
+                    let mut backend = match opened {
+                        Ok((b, avcc, is_hw, name)) => {
+                            let _ = init_tx.send(Ok((avcc, is_hw, name)));
+                            b
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            Av1WorkerCmd::Encode {
+                                nv12,
+                                pts_us,
+                                dur_us,
+                                force_keyframe,
+                                reply,
+                            } => {
+                                #[cfg(windows)]
+                                let res = match &mut backend {
+                                    PlatformH264Backend::Mf(enc) => enc.encode_frame(
+                                        &nv12,
+                                        (pts_us as i64).saturating_mul(10),
+                                        (dur_us as i64).saturating_mul(10),
+                                        force_keyframe,
+                                    ),
+                                };
+                                #[cfg(target_os = "linux")]
+                                let res = match &mut backend {
+                                    PlatformH264Backend::Nvenc(enc) => {
+                                        enc.encode_frame(&nv12, pts_us, dur_us, force_keyframe)
+                                    }
+                                    PlatformH264Backend::Vulkan(enc) => {
+                                        enc.encode_frame(&nv12, pts_us, dur_us, force_keyframe)
+                                    }
+                                    PlatformH264Backend::Vaapi(enc) => {
+                                        enc.encode_frame(&nv12, pts_us, dur_us, force_keyframe)
+                                    }
+                                };
+                                let _ = reply.send(res);
+                            }
+                            Av1WorkerCmd::Flush { reply } => {
+                                #[cfg(windows)]
+                                let res = match &mut backend {
+                                    PlatformH264Backend::Mf(enc) => enc.flush_frames(),
+                                };
+                                #[cfg(target_os = "linux")]
+                                let res = match &mut backend {
+                                    PlatformH264Backend::Nvenc(enc) => enc.flush_frames(),
+                                    PlatformH264Backend::Vulkan(enc) => enc.flush_frames(),
+                                    PlatformH264Backend::Vaapi(enc) => enc.flush_frames(),
+                                };
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn hardware H.264 encoder thread: {e}"))?;
+
+            let (avcc, hardware, backend_name) = match init_rx.recv() {
+                Ok(Ok(info)) => info,
+                Ok(Err(e)) => {
+                    let _ = worker.join();
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = worker.join();
+                    return Err("Hardware H.264 encoder worker terminated during initialization".into());
+                }
+            };
+            (cmd_tx, worker, avcc, hardware, backend_name)
+        };
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (bitrate_kbps, gop, hardware_only, f);
+            return Err("No platform hardware H.264 encoder is available on this target".into());
+        }
+
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let (sps, pps) = parse_avcc_sps_pps(&avcc);
+            Ok(Self {
+                cmd_tx: Some(cmd_tx),
+                worker: Some(worker),
+                width,
+                height,
+                fps: f,
+                avcc,
+                sps,
+                pps,
+                hardware,
+                backend_name,
+                last_nv12: None,
+                pending_timing: std::collections::VecDeque::new(),
+            })
+        }
+    }
+
+    fn avcc_record(&self) -> Vec<u8> {
+        self.avcc.clone()
+    }
+
+    fn sps_nal(&self) -> &[u8] {
+        &self.sps
+    }
+
+    fn pps_nal(&self) -> &[u8] {
+        &self.pps
+    }
+
+    fn is_hardware(&self) -> bool {
+        self.hardware
+    }
+
+    fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    fn encode_nv12(
+        &mut self,
+        nv12: Vec<u8>,
+        pts_us: u64,
+        duration_ticks: u32,
+        force_keyframe: bool,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        self.last_nv12 = Some(nv12.clone());
+        self.pending_timing.push_back((pts_us, duration_ticks));
+        let dur_us = (1_000_000u64 / u64::from(self.fps.max(1))).max(1);
+
+        #[cfg(any(windows, target_os = "linux"))]
+        let raw_frames = {
+            let tx = self
+                .cmd_tx
+                .as_ref()
+                .ok_or_else(|| "Hardware H.264 encoder channel closed".to_string())?;
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(Av1WorkerCmd::Encode {
+                nv12,
+                pts_us,
+                dur_us,
+                force_keyframe,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Hardware H.264 encoder thread stopped unexpectedly".to_string())?;
+            reply_rx
+                .recv()
+                .map_err(|_| "Hardware H.264 encoder thread dropped reply".to_string())??
+        };
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let raw_frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame> = {
+            let _ = (nv12, dur_us, force_keyframe);
+            Vec::new()
+        };
+
+        Ok(self.collect_emitted(raw_frames, pts_us, duration_ticks))
+    }
+
+    fn encode_yuv420p(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        duration_ticks: u32,
+        force_keyframe: bool,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        let y_len = self.width * self.height;
+        let uv_len = (self.width / 2) * (self.height / 2);
+        let mut nv12 = Vec::with_capacity(y_len + uv_len * 2);
+        nv12.extend_from_slice(&y[..y_len]);
+        for i in 0..uv_len {
+            nv12.push(u[i]);
+            nv12.push(v[i]);
+        }
+        self.encode_nv12(nv12, pts_us, duration_ticks, force_keyframe)
+    }
+
+    fn encode_duplicate(
+        &mut self,
+        pts_us: u64,
+        duration_ticks: u32,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        let nv12 = self
+            .last_nv12
+            .clone()
+            .ok_or_else(|| "No reference picture available to hold".to_string())?;
+        self.encode_nv12(nv12, pts_us, duration_ticks, false)
+    }
+
+    fn flush(
+        &mut self,
+        fallback_duration: u32,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        #[cfg(any(windows, target_os = "linux"))]
+        let raw_frames = {
+            let tx = self
+                .cmd_tx
+                .as_ref()
+                .ok_or_else(|| "Hardware H.264 encoder channel closed".to_string())?;
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(Av1WorkerCmd::Flush { reply: reply_tx })
+                .map_err(|_| "Hardware H.264 encoder thread stopped unexpectedly".to_string())?;
+            reply_rx
+                .recv()
+                .map_err(|_| "Hardware H.264 encoder thread dropped reply".to_string())??
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let raw_frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame> = Vec::new();
+
+        Ok(self.collect_emitted(raw_frames, 0, fallback_duration))
+    }
+
+    fn collect_emitted(
+        &mut self,
+        frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
+        fallback_pts: u64,
+        fallback_dur: u32,
+    ) -> Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)> {
+        let mut out = Vec::with_capacity(frames.len());
+        for f in frames {
+            let updated_cfg = if let Some(cfg) = f.config_record.filter(|c| c.len() >= 11) {
+                let (sps, pps) = parse_avcc_sps_pps(&cfg);
+                if !sps.is_empty() {
+                    self.sps = sps;
+                }
+                if !pps.is_empty() {
+                    self.pps = pps;
+                }
+                self.avcc = cfg.clone();
+                Some(cfg)
+            } else {
+                None
+            };
+            let (pts, dur) = self
+                .pending_timing
+                .pop_front()
+                .unwrap_or((fallback_pts, fallback_dur));
+            out.push((f.sample, f.keyframe, updated_cfg, pts, dur));
+        }
+        out
+    }
+}
+
 static TWO_PASS_SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Summary produced when `ContainerMediaSink` completes a genuine two-pass VBR encode.
@@ -3218,10 +4312,14 @@ struct TwoPassAudioPacket {
     sample_frames: u32,
 }
 
-struct TwoPassVbrState {
+/// Stage each picture once. Keep the in-memory prefix within the active
+/// resource policy and spill the remainder to an exclusively created file.
+struct MultipassStaging {
     mode: String,
     quarter_res: bool,
     pass2_config: H264EncoderConfig,
+    analyzer: Pass1Analyzer,
+    ram_budget: Option<u64>,
     spool: TwoPassSpool,
     stats: Vec<TwoPassFrameStat>,
     buffered_audio: Vec<TwoPassAudioPacket>,
@@ -3229,29 +4327,66 @@ struct TwoPassVbrState {
     last_yuv: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
 }
 
-impl TwoPassVbrState {
-    fn create(mode: String, quarter_res: bool, pass2_config: H264EncoderConfig, output_path: &Path, width: usize, height: usize) -> R<Self> {
-        let shared_mem = crate::memory_budget::shared_system_policy();
-        let ram_limit = if shared_mem.mode == crate::memory_budget::ResourceMode::Yolo {
-            usize::MAX
-        } else {
-            usize::try_from(shared_mem.system_ceiling() / 8).unwrap_or(usize::MAX)
-        };
-        let spool = TwoPassSpool::new(output_path, &mode, width, height, ram_limit, quarter_res);
-        Ok(Self {
+impl MultipassStaging {
+    fn new(
+        pass2_config: H264EncoderConfig,
+        ram_budget: Option<u64>,
+        mode: String,
+        output_path: &Path,
+    ) -> Self {
+        let analysis = pass2_config.multipass;
+        let quarter_res = analysis == MultipassMode::QuarterRes;
+        let ram_limit = ram_budget
+            .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+            .unwrap_or(usize::MAX);
+        let spool = TwoPassSpool::new(
+            output_path,
+            &mode,
+            pass2_config.width,
+            pass2_config.height,
+            ram_limit,
+            quarter_res,
+        );
+        Self {
             mode,
             quarter_res,
+            analyzer: Pass1Analyzer::new(pass2_config.width, pass2_config.height, analysis),
             pass2_config,
+            ram_budget,
             spool,
             stats: Vec::new(),
             buffered_audio: Vec::new(),
             prev_qres_y: Vec::new(),
             last_yuv: None,
-        })
+        }
     }
 
-    fn spool_frame(&mut self, output_path: &Path, width: usize, height: usize, keyframe_interval: u32, y: &[u8], u: &[u8], v: &[u8], pts_us: u64, duration_ticks: u32, force_idr: bool) -> R<()> {
-        self.spool.push_frame(output_path, width, height, keyframe_interval, y, u, v, pts_us, duration_ticks, force_idr)
+    #[allow(clippy::too_many_arguments)]
+    fn spool_frame(
+        &mut self,
+        output_path: &Path,
+        width: usize,
+        height: usize,
+        keyframe_interval: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        duration_ticks: u32,
+        force_idr: bool,
+    ) -> R<()> {
+        self.spool.push_frame(
+            output_path,
+            width,
+            height,
+            keyframe_interval,
+            y,
+            u,
+            v,
+            pts_us,
+            duration_ticks,
+            force_idr,
+        )
     }
 
     fn analyze_quarter_res(&mut self, y: &[u8], w: usize, h: usize, force_idr: bool) -> (bool, u64, u8, f64) {
@@ -3299,7 +4434,7 @@ impl TwoPassVbrState {
 
         let spatial_avg = (spatial_diff as f64) / (2.0 * (qw * qh).max(1) as f64);
         let base_qp = self.pass2_config.qp_min.max(22).min(self.pass2_config.qp_max);
-        let target_frame_bits = (f64::from(self.pass2_config.bitrate_kbps.max(64)) * 1000.0)
+        let target_frame_bits = (f64::from(self.pass2_config.bitrate_kbps) * 1000.0)
             / f64::from(self.pass2_config.fps.max(1));
         let complexity = ((spatial_avg * 1.4 + temp_mad * 2.2 + 2.0) * if is_idr { 1.6 } else { 1.0 })
             .max(1.0);
@@ -3322,7 +4457,7 @@ impl TwoPassVbrState {
         }
         let fps_f = f64::from(fps.max(1));
         let duration_sec = (n as f64) / fps_f;
-        let total_budget_bits = f64::from(target_bitrate_kbps.max(64)) * 1000.0 * duration_sec;
+        let total_budget_bits = f64::from(target_bitrate_kbps) * 1000.0 * duration_sec;
 
         // Curve compression (qcomp = 0.60) with keyframe allocation boost.
         let weights: Vec<f64> = stats
@@ -3391,6 +4526,7 @@ impl TwoPassVbrState {
         (qps, target_bits)
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // RFC 9639 Lossless FLAC Encoder (constant and verbatim subframes + CRC-8 / CRC-16)
@@ -3602,10 +4738,16 @@ fn flac_crc16(data: &[u8]) -> u16 {
 // ---------------------------------------------------------------------------
 
 enum VideoCoder {
+    AudioOnly,
     H264(RealH264Encoder),
+    PlatformH264(Box<ContainerPlatformH264Encoder>),
     Hevc(disc_library::media_pipeline::hevc::HevcPrecisionIntraEncoder),
     Av1(Av1IntraEncoder),
+    PlatformAv1(Box<ContainerAv1Encoder>),
+    ProRes422(Box<ProRes422Encoder>),
+    Ffv1Intra(Box<Ffv1IntraEncoder>),
     ProRes(ProResEncoder),
+    Vc3(crate::media_pipeline::vc3::Encoder),
     ProRes4444 {
         profile: disc_library::mezzanine_codecs::ProResProfile,
         last_sample: Option<Vec<u8>>,
@@ -4114,6 +5256,9 @@ enum MuxBackend {
     Flv(FlvWriter),
 }
 
+/// Receives a new output path on rotation and None on a clean stop.
+type SegmentObserver = Box<dyn FnMut(Option<&Path>) + Send + Sync>;
+
 /// Incremental standalone FLAC on an already reserved output handle. Only the
 /// 34-byte STREAMINFO payload is rewritten after the last block has been emitted.
 pub(crate) struct FlacFile {
@@ -4211,6 +5356,8 @@ impl FlacFile {
 }
 
 pub struct ContainerMediaSink {
+    segment_observer: Option<SegmentObserver>,
+    segment_submitted_frames: u64,
     base_path: PathBuf,
     segment_index: u32,
     segment_frames: u64,
@@ -4239,7 +5386,9 @@ pub struct ContainerMediaSink {
     last_hevc_sample: Option<Vec<u8>>,
     last_bgra: Option<Vec<u8>>,
     force_keyframe_next: bool,
-    two_pass: Option<TwoPassVbrState>,
+    multipass_staging: Option<MultipassStaging>,
+    pass_stats: MultipassStats,
+    pass_report: Option<TwoPassVbrReport>,
     /// The live chapter marker session of this recording, when one is attached.
     markers: Option<crate::live_chapter_markers::SharedMarkers>,
     /// Where the segment being written begins on the whole-recording timeline.
@@ -4353,13 +5502,76 @@ fn open_exclusive_new_file(path: &Path) -> R<File> {
 
 impl ContainerMediaSink {
     pub fn create(path: &Path, options: ContainerEncodeOptions) -> R<Self> {
-        if options.width < 16 || options.height < 16 || options.width % 2 != 0 || options.height % 2 != 0 {
-            return Err("Video capture requires even dimensions of at least 16x16".into());
+        Self::create_inner(path, None, options, false)
+    }
+
+    pub fn create_with_file(path: &Path, file: File, options: ContainerEncodeOptions) -> R<Self> {
+        Self::create_inner(path, Some(file), options, false)
+    }
+
+    pub fn create_audio_only(path: &Path, mut options: ContainerEncodeOptions) -> R<Self> {
+        if options.audio_format.is_none() {
+            return Err("Audio-only container requires an audio format".into());
         }
-        if options.fps.0 == 0 || options.fps.1 == 0 || options.video_bitrate_kbps == 0 {
-            return Err("Invalid frame rate or video bitrate".into());
+        if !matches!(
+            options.container,
+            RecordingContainer::Mp4
+                | RecordingContainer::QuickTime
+                | RecordingContainer::Matroska
+        ) {
+            return Err("Audio-only profile output requires MP4, MOV, or MKV".into());
         }
-        validate_safe_new_output_path(path)?;
+        options.width = 0;
+        options.height = 0;
+        options.two_pass = false;
+        options.multipass = "single".to_owned();
+        Self::create_inner(path, None, options, true)
+    }
+
+    fn create_inner(
+        path: &Path,
+        staged_file: Option<File>,
+        options: ContainerEncodeOptions,
+        audio_only: bool,
+    ) -> R<Self> {
+        if !audio_only {
+            if options.width < 16 || options.height < 16 || options.width % 2 != 0 || options.height % 2 != 0 {
+                return Err("Video capture requires even dimensions of at least 16x16".into());
+            }
+            if options.fps.0 == 0 || options.fps.1 == 0 || options.video_bitrate_kbps == 0 {
+                return Err("Invalid frame rate or video bitrate".into());
+            }
+            // Truthfully validate container/codec compatibility before opening any file.
+            // Never silently rewrite an incompatible user-selected codec (e.g. H.264/HEVC/ProRes/FFV1 in WebM).
+            options.video_codec.validate_for_container(options.container)?;
+        }
+        if options.video_codec.prores_profile().is_some()
+            && !matches!(
+                options.container,
+                RecordingContainer::QuickTime | RecordingContainer::Matroska
+            )
+        {
+            return Err(
+                "ProRes 422 mezzanine encoding requires a QuickTime (.mov) or Matroska (.mkv) container"
+                    .into(),
+            );
+        }
+        let multipass_mode = options.multipass.trim().to_ascii_lowercase();
+        if matches!(multipass_mode.as_str(), "quarter_res" | "full_res")
+            && (options.container == RecordingContainer::WebM
+                || !matches!(
+                    options.video_codec,
+                    RecordingVideoCodec::H264 | RecordingVideoCodec::H264Intra
+                ))
+        {
+            return Err(
+                "Two-pass encoding (quarter_res/full_res) is supported for H.264 encoders; intraframe ProRes/FFV1/HEVC and WebM use single-pass encoding"
+                    .into(),
+            );
+        }
+        if staged_file.is_none() {
+            validate_safe_new_output_path(path)?;
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -4367,16 +5579,20 @@ impl ContainerMediaSink {
         }
         reject_symlink_ancestors(path)?;
 
-        let rounded_fps = ((u64::from(options.fps.0) + u64::from(options.fps.1) / 2)
-            / u64::from(options.fps.1.max(1)))
-        .max(1) as u32;
+        let rounded_fps = if audio_only {
+            1
+        } else {
+            ((u64::from(options.fps.0) + u64::from(options.fps.1) / 2)
+                / u64::from(options.fps.1.max(1)))
+            .max(1) as u32
+        };
 
         let resolved_max_br = options.max_bitrate_kbps.or_else(|| {
             options
                 .buffer_size_kbps
                 .map(|buf| options.video_bitrate_kbps.max(buf))
         });
-        let parsed_rc = match options.rate_control.to_ascii_lowercase().as_str() {
+        let parsed_rc = match options.rate_control.trim().to_ascii_lowercase().as_str() {
             "cbr" => RateControlMode::Cbr,
             "cqp" => RateControlMode::Cqp {
                 qp: options.qp_crf.clamp(0, 51),
@@ -4402,165 +5618,252 @@ impl ContainerMediaSink {
                 }
             }
         };
-        let mut use_two_pass_h264 = false;
-        let mut pass_config = None;
-        let video_coder = if options.container == RecordingContainer::WebM {
-            if parsed_rc == RateControlMode::Lossless {
-                return Err(
-                    "VP8 in WebM does not support lossless rate_control; choose H.264, HEVC, or uncompressed mezzanine output"
-                        .into(),
-                );
-            }
-            let mut vp8 = Vp8Encoder::with_rate_control(
-                options.width,
-                options.height,
-                rounded_fps,
-                options.video_bitrate_kbps,
-                resolved_max_br,
-                parsed_rc,
-            );
-            vp8.set_frame_rate(options.fps.0, options.fps.1);
-            VideoCoder::Vp8(vp8)
+
+        let mut pass2_h264_config = None;
+        let video_coder = if audio_only {
+            VideoCoder::AudioOnly
         } else {
             match options.video_codec {
-                RecordingVideoCodec::H264
-                | RecordingVideoCodec::H264Intra
-                | RecordingVideoCodec::AvcIntra => {
-                    let is_intra = matches!(
-                        options.video_codec,
-                        RecordingVideoCodec::H264Intra | RecordingVideoCodec::AvcIntra
+            RecordingVideoCodec::Vp8 => {
+                if options.container == RecordingContainer::WebM
+                    && parsed_rc == RateControlMode::Lossless
+                {
+                    return Err(
+                        "VP8 in WebM does not support lossless rate_control; choose H.264, HEVC, or uncompressed mezzanine output"
+                            .into(),
                     );
-                    let mut hcfg = H264EncoderConfig::new(
+                }
+                let mut vp8 = Vp8Encoder::with_rate_control(
+                    options.width,
+                    options.height,
+                    rounded_fps,
+                    options.video_bitrate_kbps,
+                    resolved_max_br,
+                    parsed_rc,
+                );
+                vp8.set_frame_rate(options.fps.0, options.fps.1);
+                VideoCoder::Vp8(vp8)
+            }
+            RecordingVideoCodec::H264 | RecordingVideoCodec::H264Intra | RecordingVideoCodec::AvcIntra => {
+                let is_intra = options.video_codec.is_all_intra();
+                let mut hcfg = H264EncoderConfig::new(
+                    options.width,
+                    options.height,
+                    rounded_fps,
+                    options.video_bitrate_kbps,
+                );
+                hcfg.max_bitrate_kbps = resolved_max_br;
+                hcfg.vbv_buffer_size_kbps = options.buffer_size_kbps;
+                let is_lossless = parsed_rc == RateControlMode::Lossless;
+                hcfg.keyframe_interval = if is_intra || is_lossless {
+                    1
+                } else {
+                    options.keyframe_interval_frames.max(1)
+                };
+                hcfg.b_frames = if is_intra || is_lossless { 0 } else { options.bframes };
+                if is_lossless {
+                    hcfg.profile_idc = Some(244);
+                    hcfg.use_cabac = false;
+                } else if is_intra {
+                    hcfg.profile_idc = Some(100);
+                    hcfg.use_cabac = true;
+                } else if options.profile.eq_ignore_ascii_case("baseline") {
+                    hcfg.profile_idc = Some(66);
+                    hcfg.use_cabac = false;
+                } else if options.profile.eq_ignore_ascii_case("main") {
+                    hcfg.profile_idc = Some(77);
+                    hcfg.use_cabac = true;
+                } else {
+                    hcfg.profile_idc = Some(100);
+                    hcfg.use_cabac = true;
+                }
+                let two_pass_req = !is_intra && options.is_two_pass();
+                hcfg.rate_control = match parsed_rc {
+                    RateControlMode::Lossless => {
+                        hcfg.qp_min = 0;
+                        hcfg.use_cabac = false;
+                        hcfg.keyframe_interval = 1;
+                        RateControlMode::Lossless
+                    }
+                    RateControlMode::Cbr => {
+                        hcfg.qp_max = 51;
+                        RateControlMode::Cbr
+                    }
+                    RateControlMode::Cqp { qp } => RateControlMode::Cqp { qp },
+                    RateControlMode::Crf { crf } => {
+                        if hcfg.max_bitrate_kbps.is_some() {
+                            hcfg.qp_max = 51;
+                        }
+                        RateControlMode::Crf { crf }
+                    }
+                    RateControlMode::CrfTenths { crf_tenths } => {
+                        if hcfg.max_bitrate_kbps.is_some() {
+                            hcfg.qp_max = 51;
+                        }
+                        RateControlMode::CrfTenths { crf_tenths }
+                    }
+                    _ if is_intra => {
+                        hcfg.qp_min = 0;
+                        RateControlMode::Cqp { qp: options.qp_crf.min(51) }
+                    }
+                    RateControlMode::Vbr2Pass => {
+                        if hcfg.max_bitrate_kbps.is_some() {
+                            hcfg.qp_max = 51;
+                        }
+                        if two_pass_req {
+                            RateControlMode::Vbr2Pass
+                        } else {
+                            RateControlMode::Vbr
+                        }
+                    }
+                    RateControlMode::Vbr => {
+                        if hcfg.max_bitrate_kbps.is_some() {
+                            hcfg.qp_max = 51;
+                        }
+                        if two_pass_req {
+                            RateControlMode::Vbr2Pass
+                        } else {
+                            RateControlMode::Vbr
+                        }
+                    }
+                };
+                if matches!(
+                    hcfg.rate_control,
+                    RateControlMode::Cqp { .. } | RateControlMode::Crf { .. }
+                ) {
+                    hcfg.qp_min = 0;
+                    hcfg.qp_max = 51;
+                }
+                match options.preset.to_ascii_lowercase().as_str() {
+                    "ultrafast" | "low_latency" => {
+                        hcfg.max_ref_frames = 1;
+                    }
+                    "quality" | "max_quality" => {
+                        hcfg.max_ref_frames = 2;
+                        if options.psycho_visual {
+                            hcfg.texture_cleanup = TextureCleanup::Grain;
+                            hcfg.enhancement_mode = EnhancementMode::Adaptive;
+                        }
+                    }
+                    _ => {
+                        if options.psycho_visual {
+                            hcfg.texture_cleanup = TextureCleanup::Balanced;
+                        }
+                    }
+                }
+                let use_two_pass_h264 =
+                    two_pass_req && hcfg.rate_control == RateControlMode::Vbr2Pass;
+                hcfg.multipass = if !use_two_pass_h264 {
+                    MultipassMode::Single
+                } else {
+                    hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
+                    hcfg.enhancement_mode = EnhancementMode::Adaptive;
+                    if options.is_quarter_res_pass1() {
+                        MultipassMode::QuarterRes
+                    } else {
+                        MultipassMode::FullRes
+                    }
+                };
+                if options.write_colr_nclx {
+                    hcfg.color_primaries = Some(options.color_primaries.min(255) as u8);
+                    hcfg.transfer_characteristics =
+                        Some(options.transfer_characteristics.min(255) as u8);
+                    hcfg.matrix_coefficients =
+                        Some(options.matrix_coefficients.min(255) as u8);
+                    hcfg.full_range = options.full_range;
+                }
+                hcfg.encoder_preference = match options.encoder_preference {
+                    ContainerEncoderPreference::Software => H264Pref::ForceSoftware,
+                    ContainerEncoderPreference::Auto | ContainerEncoderPreference::Hardware => {
+                        H264Pref::PreferHardware
+                    }
+                };
+                if use_two_pass_h264 {
+                    pass2_h264_config = Some(hcfg.clone());
+                    // Measure unconstrained source complexity before applying the
+                    // output budget to pass two.
+                    hcfg.max_bitrate_kbps = None;
+                    hcfg.rate_control = RateControlMode::Vbr;
+                }
+                let standard_sdr_live_h264 = options.video_codec == RecordingVideoCodec::H264
+                    && !is_intra
+                    && !use_two_pass_h264
+                    && options.bframes == 0
+                    && resolved_max_br.is_none()
+                    && options.buffer_size_kbps.is_none()
+                    && !matches!(
+                        parsed_rc,
+                        RateControlMode::Lossless
+                            | RateControlMode::Crf { .. }
+                            | RateControlMode::CrfTenths { .. }
+                            | RateControlMode::Cqp { .. }
+                    )
+                    && options.color_primaries == 1
+                    && options.transfer_characteristics == 1
+                    && options.matrix_coefficients == 1
+                    && !options.full_range;
+                let probe_hw_h264 = standard_sdr_live_h264
+                    && crate::overrides::accelerators_enabled()
+                    && match options.encoder_preference {
+                        ContainerEncoderPreference::Software => false,
+                        ContainerEncoderPreference::Hardware => true,
+                        ContainerEncoderPreference::Auto => {
+                            options.width >= 128 && options.height >= 128
+                        }
+                    };
+                if probe_hw_h264 {
+                    match ContainerPlatformH264Encoder::open(
                         options.width,
                         options.height,
                         rounded_fps,
-                        if is_intra {
-                            options.video_bitrate_kbps.max(25_000)
-                        } else {
-                            options.video_bitrate_kbps
-                        },
-                    );
-                    hcfg.max_bitrate_kbps = resolved_max_br;
-                    hcfg.keyframe_interval = if is_intra {
-                        1
-                    } else {
-                        options.keyframe_interval_frames.max(1)
-                    };
-                    hcfg.b_frames = if is_intra { 0 } else { options.bframes };
-                    hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
-                    hcfg.rate_control = match parsed_rc {
-                        RateControlMode::Cbr => {
-                            hcfg.qp_max = 51;
-                            RateControlMode::Cbr
-                        }
-                        RateControlMode::Cqp { qp } => RateControlMode::Cqp { qp },
-                        RateControlMode::Crf { crf } => {
-                            if hcfg.max_bitrate_kbps.is_some() {
-                                hcfg.qp_max = 51;
-                            }
-                            RateControlMode::Crf { crf }
-                        }
-                        RateControlMode::CrfTenths { crf_tenths } => {
-                            if hcfg.max_bitrate_kbps.is_some() {
-                                hcfg.qp_max = 51;
-                            }
-                            RateControlMode::CrfTenths { crf_tenths }
-                        }
-                        RateControlMode::Lossless => {
-                            hcfg.qp_min = 0;
-                            hcfg.use_cabac = false;
-                            hcfg.keyframe_interval = 1;
-                            RateControlMode::Lossless
-                        }
-                        RateControlMode::Vbr2Pass => {
-                            use_two_pass_h264 = !is_intra;
-                            if hcfg.max_bitrate_kbps.is_some() {
-                                hcfg.qp_max = 51;
-                            }
-                            if use_two_pass_h264 {
-                                RateControlMode::Vbr2Pass
-                            } else {
-                                RateControlMode::Vbr
-                            }
-                        }
-                        RateControlMode::Vbr => {
-                            if hcfg.max_bitrate_kbps.is_some() {
-                                hcfg.qp_max = 51;
-                            }
-                            RateControlMode::Vbr
-                        }
-                    };
-                    match options.preset.to_ascii_lowercase().as_str() {
-                        "ultrafast" | "low_latency" => {
-                            hcfg.max_ref_frames = 1;
-                        }
-                        "quality" | "max_quality" => {
-                            hcfg.max_ref_frames = 2;
-                            if options.psycho_visual {
-                                hcfg.texture_cleanup = TextureCleanup::Grain;
-                                hcfg.enhancement_mode = EnhancementMode::Adaptive;
-                            }
-                        }
-                        _ => {
-                            if options.psycho_visual {
-                                hcfg.texture_cleanup = TextureCleanup::Balanced;
-                            }
+                        options.video_bitrate_kbps,
+                        hcfg.keyframe_interval.max(1),
+                        true,
+                    ) {
+                        Ok(hw) => VideoCoder::PlatformH264(Box::new(hw)),
+                        Err(_) => {
+                            let mut h264 = RealH264Encoder::with_config(hcfg);
+                            h264.set_frame_rate(options.fps.0, options.fps.1);
+                            VideoCoder::H264(h264)
                         }
                     }
-                    if !is_intra
-                        && (use_two_pass_h264
-                            || matches!(
-                                options.multipass.to_ascii_lowercase().as_str(),
-                                "two_pass" | "quarter_res" | "full_res"
-                            ))
-                    {
-                        hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
-                        hcfg.enhancement_mode = EnhancementMode::Adaptive;
-                    }
-                    if options.write_colr_nclx {
-                        hcfg.color_primaries = Some(options.color_primaries.min(255) as u8);
-                        hcfg.transfer_characteristics =
-                            Some(options.transfer_characteristics.min(255) as u8);
-                        hcfg.matrix_coefficients =
-                            Some(options.matrix_coefficients.min(255) as u8);
-                        hcfg.full_range = options.full_range;
-                    }
-                    hcfg.encoder_preference = H264Pref::PreferHardware;
-                    if use_two_pass_h264 { pass_config = Some(hcfg.clone()); }
+                } else {
                     let mut h264 = RealH264Encoder::with_config(hcfg);
                     h264.set_frame_rate(options.fps.0, options.fps.1);
                     VideoCoder::H264(h264)
                 }
-                RecordingVideoCodec::Hevc => {
-                    let color = disc_library::time_remap::ColorMetadata {
-                        primaries: options.color_primaries,
-                        transfer_characteristics: options.transfer_characteristics,
-                        matrix_coefficients: options.matrix_coefficients,
-                        full_range: options.full_range,
-                    };
-                    let hevc_rc = match parsed_rc {
-                        RateControlMode::Cbr => {
-                            disc_library::media_pipeline::h264::RateControlMode::Cbr
+            }
+            RecordingVideoCodec::Hevc => {
+                let color = disc_library::time_remap::ColorMetadata {
+                    primaries: options.color_primaries,
+                    transfer_characteristics: options.transfer_characteristics,
+                    matrix_coefficients: options.matrix_coefficients,
+                    full_range: options.full_range,
+                };
+                let hevc_rc = match parsed_rc {
+                    RateControlMode::Cbr => {
+                        disc_library::media_pipeline::h264::RateControlMode::Cbr
+                    }
+                    RateControlMode::Vbr | RateControlMode::Vbr2Pass => {
+                        disc_library::media_pipeline::h264::RateControlMode::Vbr
+                    }
+                    RateControlMode::Cqp { qp } => {
+                        disc_library::media_pipeline::h264::RateControlMode::Cqp { qp }
+                    }
+                    RateControlMode::Crf { crf } => {
+                        disc_library::media_pipeline::h264::RateControlMode::Crf { crf }
+                    }
+                    RateControlMode::CrfTenths { crf_tenths } => {
+                        disc_library::media_pipeline::h264::RateControlMode::CrfTenths {
+                            crf_tenths,
                         }
-                        RateControlMode::Vbr | RateControlMode::Vbr2Pass => {
-                            disc_library::media_pipeline::h264::RateControlMode::Vbr
-                        }
-                        RateControlMode::Cqp { qp } => {
-                            disc_library::media_pipeline::h264::RateControlMode::Cqp { qp }
-                        }
-                        RateControlMode::Crf { crf } => {
-                            disc_library::media_pipeline::h264::RateControlMode::Crf { crf }
-                        }
-                        RateControlMode::CrfTenths { crf_tenths } => {
-                            disc_library::media_pipeline::h264::RateControlMode::CrfTenths {
-                                crf_tenths,
-                            }
-                        }
-                        RateControlMode::Lossless => {
-                            disc_library::media_pipeline::h264::RateControlMode::Lossless
-                        }
-                    };
-                    let hevc_enc = disc_library::media_pipeline::hevc::HevcPrecisionIntraEncoder::with_rate_control(
+                    }
+                    RateControlMode::Lossless => {
+                        disc_library::media_pipeline::h264::RateControlMode::Lossless
+                    }
+                };
+                let hevc_enc =
+                    disc_library::media_pipeline::hevc::HevcPrecisionIntraEncoder::with_rate_control(
                         options.width,
                         options.height,
                         options.fps,
@@ -4571,24 +5874,55 @@ impl ContainerMediaSink {
                         resolved_max_br,
                         hevc_rc,
                     )?;
-                    VideoCoder::Hevc(hevc_enc)
+                VideoCoder::Hevc(hevc_enc)
+            }
+            RecordingVideoCodec::Av1 => {
+                // A fast live preset can use the OS encoder. The intra path also
+                // handles hosts without hardware and bit-exact recording requests.
+                let platform = if crate::overrides::accelerators_enabled()
+                    && options.encoder_preference != ContainerEncoderPreference::Software
+                    && matches!(options.preset.as_str(), "low_latency" | "ultrafast")
+                    && !options.rate_control.eq_ignore_ascii_case("lossless")
+                    && options.container != RecordingContainer::MpegTs
+                {
+                    ContainerAv1Encoder::open(
+                        options.width, options.height, rounded_fps,
+                        options.video_bitrate_kbps, options.keyframe_interval_frames.max(1),
+                    ).ok()
+                } else {
+                    None
+                };
+                match platform {
+                    Some(encoder) => VideoCoder::PlatformAv1(Box::new(encoder)),
+                    None => VideoCoder::Av1(Av1IntraEncoder::new(&options)?),
                 }
-                RecordingVideoCodec::Av1 => VideoCoder::Av1(Av1IntraEncoder::new(&options)?),
-                RecordingVideoCodec::ProResProxy
-                | RecordingVideoCodec::ProResLt
-                | RecordingVideoCodec::ProRes422
-                | RecordingVideoCodec::ProRes422Hq => {
-                    if matches!(options.container, RecordingContainer::MpegTs | RecordingContainer::Flv) { return Err(format!("ProRes cannot be muxed into {}", options.container.label())); }
+            }
+            RecordingVideoCodec::ProResProxy
+            | RecordingVideoCodec::ProResLt
+            | RecordingVideoCodec::ProRes422
+            | RecordingVideoCodec::ProRes422Hq => {
+                if matches!(options.container, RecordingContainer::MpegTs | RecordingContainer::Flv) {
+                    return Err(format!("ProRes cannot be muxed into {}", options.container.label()));
+                }
+                let interlace_mode = match options.field_order.to_ascii_lowercase().as_str() {
+                    "tff" | "top_first" | "interlaced_tff" => 1,
+                    "bff" | "bottom_first" | "interlaced_bff" => 2,
+                    _ => 0,
+                };
+                if interlace_mode == 0 {
+                    let profile = options.video_codec.prores_profile().ok_or("Missing ProRes profile")?;
+                    VideoCoder::ProRes422(Box::new(ProRes422Encoder::new(
+                        options.width, options.height, options.fps, profile,
+                        options.color_primaries.min(255) as u8,
+                        options.transfer_characteristics.min(255) as u8,
+                        options.matrix_coefficients.min(255) as u8,
+                    )))
+                } else {
                     let profile = match options.video_codec {
                         RecordingVideoCodec::ProResProxy => ProResProfile::Proxy,
                         RecordingVideoCodec::ProResLt => ProResProfile::Lt,
                         RecordingVideoCodec::ProRes422 => ProResProfile::Standard,
                         _ => ProResProfile::Hq,
-                    };
-                    let interlace_mode = match options.field_order.to_ascii_lowercase().as_str() {
-                        "tff" | "top_first" | "interlaced_tff" => 1,
-                        "bff" | "bottom_first" | "interlaced_bff" => 2,
-                        _ => 0,
                     };
                     let color = ProResColorInfo {
                         primaries: options.color_primaries.min(255) as u8,
@@ -4601,70 +5935,72 @@ impl ContainerMediaSink {
                             .with_color(color),
                     )
                 }
-                RecordingVideoCodec::ProRes4444 | RecordingVideoCodec::ProRes4444Xq => {
-                    if matches!(
-                        options.container,
-                        RecordingContainer::MpegTs | RecordingContainer::Flv
-                    ) {
-                        return Err(format!(
-                            "ProRes cannot be muxed into {} (use MOV, MP4, or MKV)",
-                            options.container.label()
-                        ));
-                    }
-                    let profile = match options.video_codec {
-                        RecordingVideoCodec::ProRes4444 => {
-                            disc_library::mezzanine_codecs::ProResProfile::Yuv4444
-                        }
-                        _ => disc_library::mezzanine_codecs::ProResProfile::Yuv4444Xq,
-                    };
-                    VideoCoder::ProRes4444 {
-                        profile,
-                        last_sample: None,
-                    }
-                }
-                RecordingVideoCodec::Dnx(profile) => {
-                    if matches!(
-                        options.container,
-                        RecordingContainer::MpegTs | RecordingContainer::Flv
-                    ) {
-                        return Err(format!(
-                            "DNxHR/DNxHD cannot be muxed into {} (use MOV, MP4, or MKV)",
-                            options.container.label()
-                        ));
-                    }
-                    VideoCoder::Dnx {
-                        profile,
-                        last_sample: None,
-                    }
-                }
-                RecordingVideoCodec::Ffv1 => {
-                    VideoCoder::Ffv1(Ffv1Encoder::new(options.width, options.height))
-                }
-                RecordingVideoCodec::Mjpeg => VideoCoder::Mjpeg(MjpegIntraEncoder::new(
-                    options.width,
-                    options.height,
-                    options.qp_crf,
-                )),
             }
-        };
-        let two_pass = if let Some(mut p2_cfg) = pass_config {
-            p2_cfg.rate_control = RateControlMode::Vbr2Pass;
-            let mp_low = options.multipass.to_ascii_lowercase();
-            let quarter_res = mp_low == "quarter_res";
-            let mode_label = if quarter_res {
-                "quarter_res".to_owned()
-            } else if mp_low == "full_res" {
-                "full_res".to_owned()
-            } else {
-                "vbr_2pass".to_owned()
-            };
-            Some(TwoPassVbrState::create(mode_label, quarter_res, p2_cfg, path, options.width, options.height)?)
-        } else {
-            None
+            RecordingVideoCodec::DnxHrHq => VideoCoder::Vc3(
+                crate::media_pipeline::vc3::Encoder::new(options.width, options.height)?,
+            ),
+            RecordingVideoCodec::ProRes4444 | RecordingVideoCodec::ProRes4444Xq => {
+                if matches!(
+                    options.container,
+                    RecordingContainer::MpegTs | RecordingContainer::Flv
+                ) {
+                    return Err(format!(
+                        "ProRes cannot be muxed into {} (use MOV, MP4, or MKV)",
+                        options.container.label()
+                    ));
+                }
+                let profile = match options.video_codec {
+                    RecordingVideoCodec::ProRes4444 => {
+                        disc_library::mezzanine_codecs::ProResProfile::Yuv4444
+                    }
+                    _ => disc_library::mezzanine_codecs::ProResProfile::Yuv4444Xq,
+                };
+                VideoCoder::ProRes4444 {
+                    profile,
+                    last_sample: None,
+                }
+            }
+            RecordingVideoCodec::Dnx(profile) => {
+                if matches!(
+                    options.container,
+                    RecordingContainer::MpegTs | RecordingContainer::Flv
+                ) {
+                    return Err(format!(
+                        "DNxHR/DNxHD cannot be muxed into {} (use MOV, MP4, or MKV)",
+                        options.container.label()
+                    ));
+                }
+                VideoCoder::Dnx {
+                    profile,
+                    last_sample: None,
+                }
+            }
+            RecordingVideoCodec::Ffv1 if matches!(options.container, RecordingContainer::QuickTime | RecordingContainer::Matroska) => {
+                VideoCoder::Ffv1Intra(Box::new(Ffv1IntraEncoder::new(options.width, options.height)))
+            }
+            RecordingVideoCodec::Ffv1 => {
+                VideoCoder::Ffv1(Ffv1Encoder::new(options.width, options.height))
+            }
+            RecordingVideoCodec::Mjpeg => VideoCoder::Mjpeg(MjpegIntraEncoder::new(
+                options.width,
+                options.height,
+                options.qp_crf,
+            )),
+        }
         };
 
         // Effective audio codec compatibility per container:
-        // MPEG-TS carries AAC or AC-3; FLV carries AAC or 16-bit PCM; StandardMp4 carries AAC or AC-3.
+        // MPEG-TS carries AAC or AC-3; FLV carries AAC or 16-bit PCM;
+        // StandardMp4 carries AAC or AC-3, while PCM/FLAC in MP4 route through
+        // the ISO BMFF writer supporting uncompressed PCM (arbitrary channels).
+        let (input_rate, input_channels) = options.audio_format.unwrap_or((0, 0));
+        let desired_channels = options.target_audio_channels.unwrap_or(input_channels);
+        let aac_channel_supported = |c: usize| matches!(c, 1 | 2 | 3 | 4 | 5 | 6 | 8);
+        let any_aac_unsupported_ch = (desired_channels > 0 && !aac_channel_supported(desired_channels))
+            || options
+                .extra_audio_tracks
+                .iter()
+                .any(|e| e.channels > 0 && !aac_channel_supported(e.channels));
         let effective_audio_codec = match (options.container, options.audio_codec) {
             (RecordingContainer::MpegTs, RecordingAudioCodec::Pcm | RecordingAudioCodec::Flac) => {
                 RecordingAudioCodec::Aac
@@ -4673,14 +6009,15 @@ impl ContainerMediaSink {
                 RecordingAudioCodec::Aac
             }
             (
-                RecordingContainer::Mp4 | RecordingContainer::HybridMp4 | RecordingContainer::FragmentedMp4,
+                RecordingContainer::HybridMp4 | RecordingContainer::FragmentedMp4,
                 RecordingAudioCodec::Pcm,
             ) => RecordingAudioCodec::Aac,
+            (RecordingContainer::Mp4, RecordingAudioCodec::Aac) if any_aac_unsupported_ch => {
+                RecordingAudioCodec::Pcm
+            }
             (_, chosen) => chosen,
         };
 
-        let (input_rate, input_channels) = options.audio_format.unwrap_or((0, 0));
-        let desired_channels = options.target_audio_channels.unwrap_or(input_channels);
         let audio_channels = if input_channels == 0 {
             0
         } else if options.container == RecordingContainer::WebM {
@@ -4688,12 +6025,19 @@ impl ContainerMediaSink {
         } else {
             match effective_audio_codec {
                 RecordingAudioCodec::Ac3 => desired_channels.clamp(1, 6),
-                RecordingAudioCodec::Aac => desired_channels.clamp(1, 6),
-                RecordingAudioCodec::Pcm | RecordingAudioCodec::Flac => {
+                RecordingAudioCodec::Aac => {
+                    if aac_channel_supported(desired_channels) {
+                        desired_channels
+                    } else {
+                        desired_channels.clamp(1, 8)
+                    }
+                }
+                RecordingAudioCodec::Flac => desired_channels.clamp(1, 8),
+                RecordingAudioCodec::Pcm => {
                     if options.container == RecordingContainer::Flv {
                         desired_channels.clamp(1, 2)
                     } else {
-                        desired_channels.clamp(1, 8)
+                        desired_channels.clamp(1, usize::from(u16::MAX))
                     }
                 }
             }
@@ -4708,6 +6052,8 @@ impl ContainerMediaSink {
                 }
             } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
                 ac3::resolve_sample_rate(requested_rate)
+            } else if effective_audio_codec == RecordingAudioCodec::Pcm {
+                requested_rate.max(1)
             } else if matches!(
                 requested_rate,
                 8_000 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -4739,18 +6085,21 @@ impl ContainerMediaSink {
                 Some(AudioCoder::Vorbis(VorbisStreamEncoder::new(
                     output_rate,
                     audio_channels,
-                    options.audio_bitrate_kbps.max(64),
+                    options.audio_bitrate_kbps.max(1),
                 )))
             } else {
-                let ch = audio_channels.clamp(1, 6);
                 Some(match effective_audio_codec {
                     RecordingAudioCodec::Aac => {
-                        let enc = AacEncoder::new(output_rate, ch as u16, options.audio_bitrate_kbps.max(64));
+                        let enc = AacEncoder::new(
+                            output_rate,
+                            audio_channels as u16,
+                            options.audio_bitrate_kbps.max(1),
+                        );
                         let asc = enc.audio_specific_config();
                         AudioCoder::Aac {
                             stream: AacPcmStream::new(enc),
                             asc,
-                            bitrate_bps: options.audio_bitrate_kbps.max(64) * 1_000,
+                            bitrate_bps: options.audio_bitrate_kbps.max(1).saturating_mul(1_000),
                         }
                     }
                     RecordingAudioCodec::Pcm => AudioCoder::Pcm {
@@ -4765,11 +6114,15 @@ impl ContainerMediaSink {
                         block_frames: 1024,
                     },
                     RecordingAudioCodec::Flac => {
-                        AudioCoder::Flac(FlacStreamEncoder::new(output_rate, ch, options.audio_bit_depth))
+                        AudioCoder::Flac(FlacStreamEncoder::new(
+                            output_rate,
+                            audio_channels.clamp(1, 8),
+                            options.audio_bit_depth,
+                        ))
                     }
                     RecordingAudioCodec::Ac3 => AudioCoder::Ac3(ac3::Ac3StreamEncoder::new(
                         output_rate,
-                        ch,
+                        audio_channels,
                         options.audio_bitrate_kbps,
                     )?),
                 })
@@ -4789,10 +6142,15 @@ impl ContainerMediaSink {
                 } else {
                     match effective_audio_codec {
                         RecordingAudioCodec::Ac3 => extra.channels.clamp(1, 6),
-                        RecordingAudioCodec::Aac => extra.channels.clamp(1, 6),
-                        RecordingAudioCodec::Pcm | RecordingAudioCodec::Flac => {
-                            extra.channels.clamp(1, 8)
+                        RecordingAudioCodec::Aac => {
+                            if aac_channel_supported(extra.channels) {
+                                extra.channels
+                            } else {
+                                extra.channels.clamp(1, 8)
+                            }
                         }
+                        RecordingAudioCodec::Flac => extra.channels.clamp(1, 8),
+                        RecordingAudioCodec::Pcm => extra.channels.clamp(1, usize::from(u16::MAX)),
                     }
                 };
                 let ex_rate = if options.container == RecordingContainer::WebM {
@@ -4803,6 +6161,8 @@ impl ContainerMediaSink {
                     }
                 } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
                     ac3::resolve_sample_rate(extra.sample_rate)
+                } else if effective_audio_codec == RecordingAudioCodec::Pcm {
+                    extra.sample_rate.max(1)
                 } else if matches!(
                     extra.sample_rate,
                     8_000 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -4815,22 +6175,21 @@ impl ContainerMediaSink {
                     AudioCoder::Vorbis(VorbisStreamEncoder::new(
                         ex_rate,
                         ex_channels,
-                        options.audio_bitrate_kbps.max(64),
+                        options.audio_bitrate_kbps.max(1),
                     ))
                 } else {
-                    let ch = ex_channels.clamp(1, 6);
                     match effective_audio_codec {
                         RecordingAudioCodec::Aac => {
                             let enc = AacEncoder::new(
                                 ex_rate,
-                                ch as u16,
-                                options.audio_bitrate_kbps.max(64),
+                                ex_channels as u16,
+                                options.audio_bitrate_kbps.max(1),
                             );
                             let asc = enc.audio_specific_config();
                             AudioCoder::Aac {
                                 stream: AacPcmStream::new(enc),
                                 asc,
-                                bitrate_bps: options.audio_bitrate_kbps.max(64) * 1_000,
+                                bitrate_bps: options.audio_bitrate_kbps.max(1).saturating_mul(1_000),
                             }
                         }
                         RecordingAudioCodec::Pcm => AudioCoder::Pcm {
@@ -4840,12 +6199,12 @@ impl ContainerMediaSink {
                         },
                         RecordingAudioCodec::Flac => AudioCoder::Flac(FlacStreamEncoder::new(
                             ex_rate,
-                            ch,
+                            ex_channels.clamp(1, 8),
                             options.audio_bit_depth,
                         )),
                         RecordingAudioCodec::Ac3 => AudioCoder::Ac3(ac3::Ac3StreamEncoder::new(
                             ex_rate,
-                            ch,
+                            ex_channels,
                             options.audio_bitrate_kbps,
                         )?),
                     }
@@ -4876,28 +6235,36 @@ impl ContainerMediaSink {
             }
         }
 
-        let backend = Self::open_backend(
-            path,
-            &options,
-            rounded_fps,
-            &video_coder,
-            audio_coder.as_ref(),
-            &extra_audio,
-            output_rate,
-            audio_channels,
-        )?;
+        let backend = if let Some(file) = staged_file {
+            Self::open_backend_with_file(
+                path,
+                file,
+                &options,
+                rounded_fps,
+                &video_coder,
+                audio_coder.as_ref(),
+                &extra_audio,
+                output_rate,
+                audio_channels,
+            )?
+        } else {
+            Self::open_backend(
+                path,
+                &options,
+                rounded_fps,
+                &video_coder,
+                audio_coder.as_ref(),
+                &extra_audio,
+                output_rate,
+                audio_channels,
+            )?
+        };
 
         let shared_mem = crate::memory_budget::shared_system_policy();
         let mem_policy = match shared_mem.mode {
             crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
             crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-            crate::memory_budget::ResourceMode::Standard => {
-                if options.memory_budget_mb >= 4096 {
-                    MemoryPolicy::Performance
-                } else {
-                    MemoryPolicy::Standard
-                }
-            }
+            crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
         };
         let accelerators_enabled = crate::overrides::accelerators_enabled();
         let ceiling_override = if mem_policy == MemoryPolicy::Yolo {
@@ -4912,6 +6279,21 @@ impl ContainerMediaSink {
             accelerators_enabled,
         );
 
+        let multipass_staging = pass2_h264_config.map(|cfg| {
+            let ram_budget = if mem_policy == MemoryPolicy::Yolo {
+                None
+            } else {
+                let requested = options.memory_budget_mb.saturating_mul(1 << 20);
+                let available = shared_mem.system_ceiling();
+                Some(if requested == 0 { available / 8 } else { requested.min(available) })
+            };
+            let mode = match cfg.multipass {
+                MultipassMode::QuarterRes => "quarter_res",
+                _ if options.multipass.eq_ignore_ascii_case("full_res") => "full_res",
+                _ => "vbr_2pass",
+            };
+            MultipassStaging::new(cfg, ram_budget, mode.to_owned(), path)
+        });
         let audio_resync = LiveAudioResync::new(
             input_rate.max(1),
             output_rate.max(1),
@@ -4919,6 +6301,8 @@ impl ContainerMediaSink {
             options.audio_sync_offset_ms,
         );
         Ok(Self {
+            segment_observer: None,
+            segment_submitted_frames: 0,
             base_path: path.to_path_buf(),
             segment_index: 1,
             segment_frames: 0,
@@ -4947,7 +6331,9 @@ impl ContainerMediaSink {
             last_hevc_sample: None,
             last_bgra: None,
             force_keyframe_next: false,
-            two_pass,
+            multipass_staging,
+            pass_stats: MultipassStats::default(),
+            pass_report: None,
             markers: None,
             segment_base_ms: 0,
             segment_video_ms: 0,
@@ -4970,12 +6356,18 @@ impl ContainerMediaSink {
             VideoCoder::H264(enc) => enc.set_next_qp_override(qp),
             VideoCoder::Hevc(enc) => enc.set_next_qp_override(qp),
             VideoCoder::Vp8(enc) => enc.set_next_qp_override(qp),
-            VideoCoder::ProRes(_)
+            VideoCoder::AudioOnly
+            | VideoCoder::ProRes(_)
+            | VideoCoder::ProRes422(_)
+            | VideoCoder::Vc3(_)
             | VideoCoder::ProRes4444 { .. }
             | VideoCoder::Dnx { .. }
             | VideoCoder::Ffv1(_)
+            | VideoCoder::Ffv1Intra(_)
             | VideoCoder::Mjpeg(_)
-            | VideoCoder::Av1(_) => {}
+            | VideoCoder::Av1(_)
+            | VideoCoder::PlatformAv1(_)
+            | VideoCoder::PlatformH264(_) => {}
         }
     }
 
@@ -5012,15 +6404,18 @@ impl ContainerMediaSink {
     /// Number of chapter markers carried by this container.
     pub fn chapters_carried(&self) -> usize {
         match self.options.container {
-            RecordingContainer::Mp4
-            | RecordingContainer::QuickTime
-            | RecordingContainer::Matroska
-            | RecordingContainer::WebM => self
+            RecordingContainer::Mp4 | RecordingContainer::QuickTime => self
                 .options
                 .chapters
                 .iter()
                 .filter(|m| m.kind == MarkerKind::Chapter)
                 .take(255)
+                .count(),
+            RecordingContainer::Matroska | RecordingContainer::WebM => self
+                .options
+                .chapters
+                .iter()
+                .filter(|m| m.kind == MarkerKind::Chapter)
                 .count(),
             _ => 0,
         }
@@ -5034,6 +6429,92 @@ impl ContainerMediaSink {
     /// Total encoded media payload bytes written to the current segment so far.
     pub fn segment_bytes_written(&self) -> u64 {
         self.segment_bytes
+    }
+
+    /// Configured hardware/software encoder preference carried by this sink.
+    pub fn encoder_preference(&self) -> ContainerEncoderPreference {
+        self.options.encoder_preference
+    }
+
+    /// Resolved H.264 encoder preference for the active H.264 coder.
+    pub fn h264_encoder_preference(&self) -> Option<H264Pref> {
+        match &self.video_coder {
+            VideoCoder::H264(enc) => Some(enc.config.encoder_preference),
+            VideoCoder::PlatformH264(_) => Some(H264Pref::PreferHardware),
+            _ => None,
+        }
+    }
+
+    /// True when a platform hardware video encoder is actively encoding frames.
+    pub fn video_encoder_is_hardware(&self) -> bool {
+        match &self.video_coder {
+            VideoCoder::PlatformH264(enc) => enc.is_hardware(),
+            VideoCoder::PlatformAv1(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Truthful human-readable label for the active video encoder backend.
+    pub fn video_encoder_label(&self) -> String {
+        match &self.video_coder {
+            VideoCoder::AudioOnly => "Audio only".into(),
+            VideoCoder::PlatformH264(enc) => format!("Hardware H.264 ({})", enc.backend_name()),
+            VideoCoder::H264(_) => "Software H.264 (CPU)".into(),
+            VideoCoder::Hevc(_) => "Software HEVC (CPU)".into(),
+            VideoCoder::PlatformAv1(_) => "Hardware AV1".into(),
+            VideoCoder::Av1(_) => "Software AV1 (CPU)".into(),
+            VideoCoder::ProRes422(_) | VideoCoder::ProRes(_) | VideoCoder::ProRes4444 { .. } => {
+                "ProRes".into()
+            }
+            VideoCoder::Vc3(_) => "DNxHR HQ (VC-3)".into(),
+            VideoCoder::Dnx { .. } => "DNx".into(),
+            VideoCoder::Ffv1Intra(_) | VideoCoder::Ffv1(_) => "FFV1".into(),
+            VideoCoder::Mjpeg(_) => "MJPEG".into(),
+            VideoCoder::Vp8(_) => "VP8".into(),
+        }
+    }
+
+    pub fn multipass_stats(&self) -> Option<MultipassStats> {
+        match &self.video_coder {
+            VideoCoder::H264(_) if self.pass_stats.pass2_frames > 0 => Some(self.pass_stats.clone()),
+            VideoCoder::H264(enc) => Some(enc.multipass_stats().clone()),
+            _ => None,
+        }
+    }
+
+    fn execute_two_pass(&mut self) -> R<()> {
+        if let Some(tp) = self.multipass_staging.take() {
+            self.pass_report = Some(self.execute_two_pass_pass2(tp, None)?);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn flush_multipass_window(&mut self) -> R<()> {
+        self.execute_two_pass()
+    }
+
+    /// Drain any pipelined frames from platform hardware/OS video encoders.
+    fn flush_av1_encoder(&mut self) -> R<()> {
+        let fallback_dur = self.options.fps.1.max(1);
+        let (flushed, cfg_tag) = match &mut self.video_coder {
+            VideoCoder::PlatformAv1(enc) => (enc.flush(fallback_dur)?, *b"av1C"),
+            VideoCoder::PlatformH264(enc) => (enc.flush(fallback_dur)?, *b"avcC"),
+            _ => return Ok(()),
+        };
+        for (sample_bytes, keyframe, updated_cfg, pts_us, dur_ticks) in flushed {
+            if let Some(cfg) = updated_cfg {
+                if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                    qt.update_video_config(&cfg_tag, &cfg);
+                }
+            }
+            self.write_video_sample_to_backend(&sample_bytes, keyframe, pts_us, dur_ticks)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe_segments(&mut self, observer: SegmentObserver) {
+        self.segment_observer = Some(observer);
     }
 
     /// Attach the live chapter marker session of this recording: the session
@@ -5165,10 +6646,16 @@ impl ContainerMediaSink {
         audio_channels: usize,
     ) -> R<MuxBackend> {
         let (v_fourcc, v_config) = match video_coder {
+            VideoCoder::AudioOnly => (*b"\0\0\0\0", Vec::new()),
             VideoCoder::H264(enc) => (*b"avc1", enc.avcc_record()),
+            VideoCoder::PlatformH264(enc) => (*b"avc1", enc.avcc_record()),
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc()),
+            VideoCoder::PlatformAv1(enc) => (*b"av01", enc.av1c.clone()),
+            VideoCoder::ProRes422(enc) => (enc.fourcc(), Vec::new()),
+            VideoCoder::Ffv1Intra(enc) => (*b"FFV1", enc.config_record().to_vec()),
             VideoCoder::Av1(enc) => (*b"av01", enc.av1c.clone()),
             VideoCoder::ProRes(enc) => (enc.fourcc(), Vec::new()),
+            VideoCoder::Vc3(_) => (*b"AVdh", Vec::new()),
             VideoCoder::ProRes4444 { profile, .. } => (profile.fourcc(), Vec::new()),
             VideoCoder::Dnx { .. } => (*b"AVdn", Vec::new()),
             VideoCoder::Ffv1(enc) => (*b"FFV1", enc.codec_private.clone()),
@@ -5178,36 +6665,49 @@ impl ContainerMediaSink {
 
         match options.container {
             RecordingContainer::Mp4
-                if matches!(video_coder, VideoCoder::H264(_))
-                    && !matches!(audio_coder, Some(AudioCoder::Flac(_)))
-                    && !options.write_clean_aperture
-                    && options.par == (1, 1)
-                    && options.field_order == "progressive"
-                    && !matches!(options.transfer_characteristics, 16 | 18) =>
+                if (matches!(video_coder, VideoCoder::AudioOnly)
+                    || !options.subtitles.is_empty()
+                    || !options.chapters.is_empty())
+                    && matches!(
+                        video_coder,
+                        VideoCoder::H264(_) | VideoCoder::PlatformH264(_) | VideoCoder::AudioOnly
+                    )
+                    && !matches!(audio_coder, Some(AudioCoder::Flac(_) | AudioCoder::Pcm { .. }))
+                    && !extra_audio
+                        .iter()
+                        .any(|ex| matches!(ex.coder, AudioCoder::Flac(_) | AudioCoder::Pcm { .. }))
+                    && (matches!(video_coder, VideoCoder::AudioOnly)
+                        || (!options.write_clean_aperture
+                            && options.par == (1, 1)
+                            && options.field_order == "progressive"
+                            && !matches!(options.transfer_characteristics, 16 | 18))) =>
             {
+                let is_audio_only = matches!(video_coder, VideoCoder::AudioOnly);
                 let mut writer = Mp4Writer::create_with_file(
                     path,
                     file,
-                    options.width as u32,
-                    options.height as u32,
+                    if is_audio_only { 0 } else { options.width as u32 },
+                    if is_audio_only { 0 } else { options.height as u32 },
                     rounded_fps,
                     &MediaTags::default(),
                     &options.chapters,
                 )?;
-                if options.cfr {
-                    writer.set_picture_rate(options.fps.0, options.fps.1)?;
-                } else {
-                    writer.set_picture_rate(90_000, 1)?;
+                if !is_audio_only {
+                    if options.cfr {
+                        writer.set_picture_rate(options.fps.0, options.fps.1)?;
+                    } else {
+                        writer.set_picture_rate(90_000, 1)?;
+                    }
+                    if options.write_colr_nclx {
+                        writer.set_color_info(
+                            options.color_primaries,
+                            options.transfer_characteristics,
+                            options.matrix_coefficients,
+                            options.full_range,
+                        );
+                    }
+                    writer.set_video_config(v_config);
                 }
-                if options.write_colr_nclx {
-                    writer.set_color_info(
-                        options.color_primaries,
-                        options.transfer_characteristics,
-                        options.matrix_coefficients,
-                        options.full_range,
-                    );
-                }
-                writer.set_video_config(v_config);
                 let primary_name = if options.primary_audio_name.trim().is_empty() {
                     "Sound"
                 } else {
@@ -5277,8 +6777,20 @@ impl ContainerMediaSink {
                     extra_specs,
                 ))
             }
-            RecordingContainer::Mp4 => {
-                // Standard MP4 carrying HEVC (`hvc1`), HDR PQ/HLG, or FLAC (`fLaC`): write ISO BMFF `isom` via QuickTime/ISO writer.
+            RecordingContainer::Mp4
+                if !options.subtitles.is_empty()
+                    || !options.chapters.is_empty()
+                    || matches!(
+                        video_coder,
+                        VideoCoder::PlatformAv1(_) | VideoCoder::AudioOnly
+                    )
+                    || matches!(audio_coder, Some(AudioCoder::Pcm { .. }))
+                    || extra_audio
+                        .iter()
+                        .any(|ex| matches!(ex.coder, AudioCoder::Pcm { .. })) =>
+            {
+                // Standard MP4 carrying static subtitles/chapters or dynamically updated
+                // Platform AV1 config: write ISO BMFF `isom` via QuickTime/ISO writer.
                 Ok(MuxBackend::QuickTime(QuickTimeWriter::create(
                     file,
                     false,
@@ -5291,10 +6803,12 @@ impl ContainerMediaSink {
                     audio_channels as u16,
                 )?))
             }
-            RecordingContainer::HybridMp4 | RecordingContainer::FragmentedMp4 => {
+            RecordingContainer::Mp4
+            | RecordingContainer::HybridMp4
+            | RecordingContainer::FragmentedMp4 => {
                 let mut tracks = Vec::with_capacity(2 + extra_audio.len());
                 let v_timescale = if options.cfr { options.fps.0 } else { 90_000 };
-                let v_track = if v_fourcc == *b"avc1" {
+                let mut v_track = if v_fourcc == *b"avc1" {
                     FragTrack::picture(
                         options.width as u32,
                         options.height as u32,
@@ -5307,6 +6821,8 @@ impl ContainerMediaSink {
                         Some(b"hvcC")
                     } else if v_fourcc == *b"av01" {
                         Some(b"av1C")
+                    } else if v_fourcc == *b"FFV1" {
+                        Some(b"glbl")
                     } else {
                         None
                     };
@@ -5320,11 +6836,47 @@ impl ContainerMediaSink {
                         &v_config,
                     )
                 };
+                if options.write_colr_nclx {
+                    v_track.sample_entry.extend_from_slice(&build_colr_nclx_box(
+                        options.color_primaries,
+                        options.transfer_characteristics,
+                        options.matrix_coefficients,
+                        options.full_range,
+                    ));
+                }
+                if options.write_clean_aperture {
+                    v_track.sample_entry.extend_from_slice(&build_clap_box(
+                        options.width as u32,
+                        options.height as u32,
+                    ));
+                }
+                if let Some(fiel) = build_fiel_box(&options.field_order) {
+                    v_track.sample_entry.extend_from_slice(&fiel);
+                }
+                if options.hdr_metadata_passthrough
+                    && matches!(options.transfer_characteristics, 16 | 18)
+                {
+                    v_track.sample_entry.extend_from_slice(&build_clli_box(
+                        options.hdr_nominal_peak_nits,
+                        options.sdr_white_nits,
+                    ));
+                }
+                if options.par != (1, 1) {
+                    v_track
+                        .sample_entry
+                        .extend_from_slice(&build_pasp_box(options.par.0, options.par.1));
+                }
                 tracks.push(v_track);
+                let primary_name = if options.primary_audio_name.trim().is_empty() {
+                    "Sound"
+                } else {
+                    options.primary_audio_name.as_str()
+                };
                 let mut has_audio = false;
                 if let Some(ac) = audio_coder {
                     if let Some(mut frag_a) = build_frag_audio_track(
                         ac,
+                        primary_name,
                         output_rate,
                         audio_channels as u16,
                         options.primary_audio_language,
@@ -5338,6 +6890,7 @@ impl ContainerMediaSink {
                 for ex in extra_audio {
                     if let Some(mut frag_a) = build_frag_audio_track(
                         &ex.coder,
+                        &ex.name,
                         ex.output_rate,
                         ex.audio_channels as u16,
                         ex.language,
@@ -5351,7 +6904,10 @@ impl ContainerMediaSink {
                 debug_assert!(recorder.track_count() >= 1);
                 Ok(MuxBackend::CrashSafeMp4 {
                     recorder,
-                    finalize_to_mp4: options.container == RecordingContainer::HybridMp4,
+                    finalize_to_mp4: matches!(
+                        options.container,
+                        RecordingContainer::Mp4 | RecordingContainer::HybridMp4
+                    ),
                     has_audio,
                     extra_audio_track_indices,
                 })
@@ -5412,12 +6968,37 @@ impl ContainerMediaSink {
         if y.len() < pixels || u.len() < chroma || v.len() < chroma {
             return Err("Planar YUV420p picture does not hold the planes it needs".into());
         }
-        let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+        let (seg_pts_us, force_idr) = self.begin_planar_picture()?;
+        self.encode_planar(y, u, v, seg_pts_us, force_idr)
+    }
+
+    /// Preserve all three source planes when converting between ProRes profiles.
+    pub(crate) fn push_prores_422(&mut self, y: &[u16], cb: &[u16], cr: &[u16]) -> R<()> {
+        let pixels = self
+            .options
+            .width
+            .checked_mul(self.options.height)
+            .ok_or("Picture size overflow")?;
+        if y.len() != pixels || cb.len() != pixels / 2 || cr.len() != pixels / 2 {
+            return Err("Incomplete 10-bit 4:2:2 picture".into());
+        }
+        let (pts, _) = self.begin_planar_picture()?;
+        self.segment_submitted_frames += 1;
+        let sample = match &mut self.video_coder {
+            VideoCoder::ProRes(enc) => enc.encode_and_retain_422(y, cb, cr)?,
+            VideoCoder::ProRes422(enc) => enc.encode_and_retain_422(y, cb, cr)?,
+            _ => return Err("10-bit planar input needs a ProRes output".into()),
+        };
+        self.write_video_sample_to_backend(&sample, true, pts, self.options.fps.1)
+    }
+
+    fn begin_planar_picture(&mut self) -> R<(u64, bool)> {
+        let pts_us = (u128::from(self.segment_submitted_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
         let pts_ms = pts_us / 1_000;
 
         // Automatic or manual segment splitting (`output.split_mode` = `manual`, `time`, or `size`).
-        let split_due = self.segment_frames > 0
+        let split_due = self.segment_submitted_frames > 0
             && (self.split_requested()
                 || match self.options.split_mode.as_str() {
                     "time" if self.options.split_minutes > 0 => {
@@ -5432,28 +7013,87 @@ impl ContainerMediaSink {
             self.rotate_segment()?;
         }
 
-        let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+        let seg_pts_us = (u128::from(self.segment_submitted_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
-        let force_idr = self.segment_frames == 0 || self.force_keyframe_next;
+        let force_idr = self.segment_submitted_frames == 0 || self.force_keyframe_next;
         self.force_keyframe_next = false;
+        Ok((seg_pts_us, force_idr))
+    }
 
-        if self.two_pass.is_some() {
+    fn encode_planar(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        seg_pts_us: u64,
+        force_idr: bool,
+    ) -> R<()> {
+        self.segment_submitted_frames += 1;
+        if self.multipass_staging.is_some() {
             return self.push_two_pass_pass1_frame(y, u, v, seg_pts_us, self.options.fps.1, force_idr);
         }
 
+        if let VideoCoder::PlatformH264(enc) = &mut self.video_coder {
+            let emitted = enc.encode_yuv420p(
+                y,
+                u,
+                v,
+                seg_pts_us,
+                self.options.fps.1,
+                force_idr,
+            )?;
+            for (sample_bytes, keyframe, updated_cfg, pts, dur) in emitted {
+                if let Some(cfg) = updated_cfg {
+                    if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                        qt.update_video_config(b"avcC", &cfg);
+                    }
+                }
+                self.write_video_sample_to_backend(&sample_bytes, keyframe, pts, dur)?;
+            }
+            return Ok(());
+        }
+
+        if let VideoCoder::PlatformAv1(enc) = &mut self.video_coder {
+            let emitted = enc.encode_yuv420p(
+                y,
+                u,
+                v,
+                seg_pts_us,
+                self.options.fps.1,
+                force_idr,
+            )?;
+            for (sample_bytes, keyframe, updated_cfg, pts, dur) in emitted {
+                if let Some(cfg) = updated_cfg {
+                    if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                        qt.update_video_config(b"av1C", &cfg);
+                    }
+                }
+                self.write_video_sample_to_backend(&sample_bytes, keyframe, pts, dur)?;
+            }
+            return Ok(());
+        }
+
         let (sample_bytes, keyframe) = match &mut self.video_coder {
+            VideoCoder::AudioOnly => {
+                return Err("Cannot push video pictures to an audio-only container".into());
+            }
             VideoCoder::H264(enc) => {
                 let (sample, _) =
                     enc.encode_yuv420p_checked(&self.topology, y, u, v, seg_pts_us, force_idr)?;
                 (sample.avcc_sample, sample.keyframe)
             }
+            VideoCoder::PlatformH264(_) => unreachable!(),
             VideoCoder::Hevc(enc) => {
                 let (idr, _) = enc.encode_yuv420p8_hvcc(y, u, v)?;
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::ProRes422(enc) => (enc.encode_yuv420p(y, u, v)?, true),
+            VideoCoder::Ffv1Intra(enc) => (enc.encode_yuv420p(y, u, v)?, true),
+            VideoCoder::PlatformAv1(_) => unreachable!(),
             VideoCoder::Av1(enc) => (enc.encode_keyframe(y, u, v, force_idr), true),
             VideoCoder::ProRes(enc) => (enc.encode_yuv420p(y, u, v), true),
+            VideoCoder::Vc3(enc) => (enc.encode(&self.topology, y, u, v)?, true),
             VideoCoder::ProRes4444 { profile, last_sample } => {
                 let pkt = disc_library::mezzanine_codecs::encode_prores_yuv420p(
                     y,
@@ -5507,12 +7147,22 @@ impl ContainerMediaSink {
         let y_slice = &y[..pixels];
         let u_slice = &u[..chroma];
         let v_slice = &v[..chroma];
-        let mut tp = self.two_pass.take().ok_or("Two-pass state missing")?;
+        let tp = self.multipass_staging.as_mut().ok_or("Two-pass state missing")?;
         tp.spool_frame(
-            &self.base_path, w, h, self.options.keyframe_interval_frames.max(1),
-            y_slice, u_slice, v_slice, seg_pts_us, duration_ticks, force_idr,
+            &self.base_path,
+            w,
+            h,
+            self.options.keyframe_interval_frames.max(1),
+            y_slice,
+            u_slice,
+            v_slice,
+            seg_pts_us,
+            duration_ticks,
+            force_idr,
         )?;
         tp.last_yuv = Some((y_slice.to_vec(), u_slice.to_vec(), v_slice.to_vec()));
+        tp.analyzer.push_luma(y_slice, seg_pts_us, force_idr);
+        let force_idr = force_idr || tp.analyzer.last_is_keyframe();
         let (is_idr, pass1_bits, pass1_qp, complexity) = if tp.quarter_res {
             tp.analyze_quarter_res(y_slice, w, h, force_idr)
         } else {
@@ -5543,13 +7193,16 @@ impl ContainerMediaSink {
             pass1_qp,
             complexity,
         });
-        self.two_pass = Some(tp);
         self.frame_index += 1;
         self.segment_frames += 1;
         self.segment_video_ms = self
             .segment_base_ms
             .saturating_add(seg_pts_us / 1_000)
-            .saturating_add(u64::from(duration_ticks) / 90);
+            .saturating_add(if self.options.cfr {
+                u64::from(duration_ticks) * 1000 / u64::from(self.options.fps.0)
+            } else {
+                u64::from(duration_ticks) / 90
+            });
         Ok(())
     }
 
@@ -5594,16 +7247,168 @@ impl ContainerMediaSink {
         self.push_yuv420p(&y, &u, &v)
     }
 
+    /// Encode and mux one top-down 16-bit RGBA frame (`width * height` pixels),
+    /// preserving full 10-bit precision when targeting ProRes.
+    pub fn push_rgba16(&mut self, rgba16: &[[u16; 4]]) -> R<()> {
+        let pixels = self
+            .options
+            .width
+            .checked_mul(self.options.height)
+            .ok_or("Picture dimensions overflow")?;
+        if rgba16.len() != pixels {
+            return Err(format!(
+                "Picture has invalid RGBA16 pixel length {} (expected {})",
+                rgba16.len(),
+                pixels
+            ));
+        }
+        if matches!(
+            self.video_coder,
+            VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) | VideoCoder::ProRes4444 { .. }
+        ) {
+            let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+                / u128::from(self.options.fps.0)) as u64;
+            let pts_ms = pts_us / 1_000;
+            let split_due = self.segment_frames > 0
+                && (self.split_requested()
+                    || match self.options.split_mode.as_str() {
+                        "time" if self.options.split_minutes > 0 => {
+                            pts_ms >= u64::from(self.options.split_minutes) * 60_000
+                        }
+                        "size" if self.options.split_megabytes > 0 => {
+                            self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                        }
+                        _ => false,
+                    });
+            if split_due {
+                self.rotate_segment()?;
+            }
+            let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+                / u128::from(self.options.fps.0)) as u64;
+            self.force_keyframe_next = false;
+            let sample_bytes = match &mut self.video_coder {
+                VideoCoder::ProRes(enc) => enc.encode_rgba16(rgba16)?,
+                VideoCoder::ProRes422(enc) => enc.encode_rgba16(rgba16)?,
+                VideoCoder::ProRes4444 { profile, last_sample } => {
+                    let mut flat = Vec::with_capacity(pixels * 4);
+                    for &[r, g, b, a] in rgba16 {
+                        flat.extend_from_slice(&[r, g, b, a]);
+                    }
+                    let pkt = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                        &flat,
+                        self.options.width,
+                        self.options.height,
+                        true,
+                        *profile,
+                        self.options.color_primaries.min(255) as u8,
+                        self.options.transfer_characteristics.min(255) as u8,
+                        self.options.matrix_coefficients.min(255) as u8,
+                    )?;
+                    *last_sample = Some(pkt.clone());
+                    pkt
+                }
+                _ => unreachable!(),
+            };
+            return self.write_video_sample_to_backend(&sample_bytes, true, seg_pts_us, self.options.fps.1);
+        }
+        let mut bgra = Vec::with_capacity(pixels * 4);
+        for &[r, g, b, a] in rgba16 {
+            bgra.push(((u32::from(b) * 255 + 32768) / 65535) as u8);
+            bgra.push(((u32::from(g) * 255 + 32768) / 65535) as u8);
+            bgra.push(((u32::from(r) * 255 + 32768) / 65535) as u8);
+            bgra.push(((u32::from(a) * 255 + 32768) / 65535) as u8);
+        }
+        self.push_bgra(&bgra)
+    }
+
+    /// Encode and mux one top-down 16-bit RGBA frame with explicit VFR timing.
+    pub fn push_rgba16_vfr(&mut self, rgba16: &[[u16; 4]], pts_us: u64, duration_us: u64) -> R<()> {
+        let pixels = self
+            .options
+            .width
+            .checked_mul(self.options.height)
+            .ok_or("Picture dimensions overflow")?;
+        if rgba16.len() != pixels {
+            return Err(format!(
+                "Picture has invalid RGBA16 pixel length {} (expected {})",
+                rgba16.len(),
+                pixels
+            ));
+        }
+        if matches!(
+            self.video_coder,
+            VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) | VideoCoder::ProRes4444 { .. }
+        ) {
+            let split_due = self.segment_frames > 0
+                && (self.split_requested()
+                    || match self.options.split_mode.as_str() {
+                        "time" if self.options.split_minutes > 0 => {
+                            self.vfr_total_us / 1_000 >= u64::from(self.options.split_minutes) * 60_000
+                        }
+                        "size" if self.options.split_megabytes > 0 => {
+                            self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                        }
+                        _ => false,
+                    });
+            if split_due {
+                self.rotate_segment()?;
+            }
+            let clamped_dur_us = duration_us.max(1_000);
+            let seg_pts_us = if self.segment_index == 1 {
+                pts_us
+            } else {
+                self.vfr_total_us
+            };
+            let duration_90k = ((u128::from(clamped_dur_us) * 90_000 + 500_000) / 1_000_000)
+                .clamp(1, u128::from(u32::MAX)) as u32;
+            self.force_keyframe_next = false;
+            let sample_bytes = match &mut self.video_coder {
+                VideoCoder::ProRes(enc) => enc.encode_rgba16(rgba16)?,
+                VideoCoder::ProRes422(enc) => enc.encode_rgba16(rgba16)?,
+                VideoCoder::ProRes4444 { profile, last_sample } => {
+                    let mut flat = Vec::with_capacity(pixels * 4);
+                    for &[r, g, b, a] in rgba16 {
+                        flat.extend_from_slice(&[r, g, b, a]);
+                    }
+                    let pkt = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                        &flat,
+                        self.options.width,
+                        self.options.height,
+                        true,
+                        *profile,
+                        self.options.color_primaries.min(255) as u8,
+                        self.options.transfer_characteristics.min(255) as u8,
+                        self.options.matrix_coefficients.min(255) as u8,
+                    )?;
+                    *last_sample = Some(pkt.clone());
+                    pkt
+                }
+                _ => unreachable!(),
+            };
+            self.vfr_durations.push(duration_90k);
+            self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
+            return self.write_video_sample_to_backend(&sample_bytes, true, seg_pts_us, duration_90k);
+        }
+        let mut bgra = Vec::with_capacity(pixels * 4);
+        for &[r, g, b, a] in rgba16 {
+            bgra.push(((u32::from(b) * 255 + 32768) / 65535) as u8);
+            bgra.push(((u32::from(g) * 255 + 32768) / 65535) as u8);
+            bgra.push(((u32::from(r) * 255 + 32768) / 65535) as u8);
+            bgra.push(((u32::from(a) * 255 + 32768) / 65535) as u8);
+        }
+        self.push_bgra_vfr(&bgra, pts_us, duration_us)
+    }
+
     /// Repeat the most recently encoded video picture for one CFR frame slot
     /// without re-running color conversion or motion estimation.
     pub fn push_duplicate_frame(&mut self) -> R<()> {
-        if self.frame_index == 0 {
+        if self.frame_index == 0 && self.segment_submitted_frames == 0 {
             return Err("Cannot duplicate a video frame before any frame has been written".into());
         }
-        let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+        let pts_us = (u128::from(self.segment_submitted_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
         let pts_ms = pts_us / 1_000;
-        let split_due = self.segment_frames > 0
+        let split_due = self.segment_submitted_frames > 0
             && (self.split_requested()
                 || match self.options.split_mode.as_str() {
                     "time" if self.options.split_minutes > 0 => {
@@ -5618,32 +7423,76 @@ impl ContainerMediaSink {
             self.rotate_segment()?;
         }
 
-        if self.segment_frames == 0 {
+        if self.segment_submitted_frames == 0 {
             if let Some(bgra) = self.last_bgra.clone() {
                 return self.push_bgra(&bgra);
             }
         }
 
-        if let Some((ly, lu, lv)) = self.two_pass.as_ref().and_then(|tp| tp.last_yuv.clone()) {
-            let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
-                / u128::from(self.options.fps.0)) as u64;
+        let seg_pts_us = (u128::from(self.segment_submitted_frames) * 1_000_000 * u128::from(self.options.fps.1)
+            / u128::from(self.options.fps.0)) as u64;
+        self.segment_submitted_frames += 1;
+        if let Some((ly, lu, lv)) = self.multipass_staging.as_ref().and_then(|tp| tp.last_yuv.clone()) {
             return self.push_two_pass_pass1_frame(&ly, &lu, &lv, seg_pts_us, self.options.fps.1, false);
         }
 
-        let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
-            / u128::from(self.options.fps.0)) as u64;
+        if let VideoCoder::PlatformH264(enc) = &mut self.video_coder {
+            let emitted = enc.encode_duplicate(seg_pts_us, self.options.fps.1)?;
+            for (sample_bytes, keyframe, updated_cfg, pts, dur) in emitted {
+                if let Some(cfg) = updated_cfg {
+                    if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                        qt.update_video_config(b"avcC", &cfg);
+                    }
+                }
+                self.write_video_sample_to_backend(&sample_bytes, keyframe, pts, dur)?;
+            }
+            return Ok(());
+        }
+
         let (sample_bytes, keyframe) = match &mut self.video_coder {
+            VideoCoder::AudioOnly => {
+                return Err("Cannot duplicate video frames in an audio-only container".into());
+            }
+            VideoCoder::H264(enc) if enc.config.rate_control == RateControlMode::Lossless => {
+                let (ry, ru, rv) = enc.recon_planes();
+                let (ry, ru, rv) = (ry.to_vec(), ru.to_vec(), rv.to_vec());
+                let (sample, _) =
+                    enc.try_encode_yuv420p(&self.topology, &ry, &ru, &rv, seg_pts_us, true)?;
+                (sample.avcc_sample, sample.keyframe)
+            }
             VideoCoder::H264(enc) => {
                 let sample = enc
                     .try_encode_duplicate_frame(seg_pts_us)?
                     .ok_or("No reference picture available to hold")?;
                 (sample.avcc_sample, sample.keyframe)
             }
+            VideoCoder::PlatformH264(_) => unreachable!(),
             VideoCoder::Hevc(_) => {
                 let sample = self
                     .last_hevc_sample
                     .clone()
                     .ok_or("No encoded HEVC picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::PlatformAv1(enc) => {
+                let sample = enc
+                    .last_sample
+                    .clone()
+                    .ok_or("No encoded AV1 picture available to hold")?;
+                (sample, false)
+            }
+            VideoCoder::ProRes422(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded ProRes picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Ffv1Intra(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded FFV1 picture available to hold")?;
                 (sample, true)
             }
             VideoCoder::Av1(enc) => {
@@ -5660,6 +7509,12 @@ impl ContainerMediaSink {
                     .ok_or("No encoded ProRes picture available to hold")?;
                 (sample, true)
             }
+            VideoCoder::Vc3(enc) => (
+                enc.last_frame()
+                    .ok_or("No DNxHR picture to hold")?
+                    .to_vec(),
+                true,
+            ),
             VideoCoder::ProRes4444 { last_sample, .. } => {
                 let sample = last_sample
                     .clone()
@@ -5751,7 +7606,7 @@ impl ContainerMediaSink {
             return Err("Planar YUV420p picture does not hold the planes it needs".into());
         }
 
-        let split_due = self.segment_frames > 0
+        let split_due = self.segment_submitted_frames > 0
             && (self.split_requested()
                 || match self.options.split_mode.as_str() {
                     "time" if self.options.split_minutes > 0 => {
@@ -5776,28 +7631,67 @@ impl ContainerMediaSink {
         let end_90k = (u128::from(seg_pts_us.saturating_add(clamped_dur_us)) * 90_000 + 500_000) / 1_000_000;
         let duration_90k = end_90k.saturating_sub(start_90k)
             .clamp(1, u128::from(u32::MAX)) as u32;
-        let force_idr = self.segment_frames == 0 || self.force_keyframe_next;
+        let force_idr = self.segment_submitted_frames == 0 || self.force_keyframe_next;
         self.force_keyframe_next = false;
 
-        if self.two_pass.is_some() {
+        self.segment_submitted_frames += 1;
+        if self.multipass_staging.is_some() {
             self.vfr_durations.push(duration_90k);
             self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
             return self.push_two_pass_pass1_frame(&y, &u, &v, seg_pts_us, duration_90k, force_idr);
         }
 
+        if let VideoCoder::PlatformH264(enc) = &mut self.video_coder {
+            let emitted = enc.encode_yuv420p(&y, &u, &v, seg_pts_us, duration_90k, force_idr)?;
+            self.vfr_durations.push(duration_90k);
+            self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
+            for (sample_bytes, keyframe, updated_cfg, pts, dur) in emitted {
+                if let Some(cfg) = updated_cfg {
+                    if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                        qt.update_video_config(b"avcC", &cfg);
+                    }
+                }
+                self.write_video_sample_to_backend(&sample_bytes, keyframe, pts, dur)?;
+            }
+            return Ok(());
+        }
+
+        if let VideoCoder::PlatformAv1(enc) = &mut self.video_coder {
+            let emitted = enc.encode_yuv420p(&y, &u, &v, seg_pts_us, duration_90k, force_idr)?;
+            self.vfr_durations.push(duration_90k);
+            self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
+            for (sample_bytes, keyframe, updated_cfg, pts, dur) in emitted {
+                if let Some(cfg) = updated_cfg {
+                    if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                        qt.update_video_config(b"av1C", &cfg);
+                    }
+                }
+                self.write_video_sample_to_backend(&sample_bytes, keyframe, pts, dur)?;
+            }
+            return Ok(());
+        }
+
         let (sample_bytes, keyframe) = match &mut self.video_coder {
+            VideoCoder::AudioOnly => {
+                return Err("Cannot push VFR video frames to an audio-only container".into());
+            }
             VideoCoder::H264(enc) => {
                 let (sample, _) =
                     enc.try_encode_yuv420p(&self.topology, &y, &u, &v, seg_pts_us, force_idr)?;
                 (sample.avcc_sample, sample.keyframe)
             }
+            VideoCoder::PlatformH264(_) => unreachable!(),
             VideoCoder::Hevc(enc) => {
                 let (idr, _) = enc.encode_yuv420p8_hvcc(&y, &u, &v)?;
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::ProRes422(enc) => (enc.encode_yuv420p(&y, &u, &v)?, true),
+            VideoCoder::Ffv1Intra(enc) => (enc.encode_yuv420p(&y, &u, &v)?, true),
+            VideoCoder::PlatformAv1(_) => unreachable!(),
             VideoCoder::Av1(enc) => (enc.encode_keyframe(&y, &u, &v, force_idr), true),
             VideoCoder::ProRes(enc) => (enc.encode_yuv420p(&y, &u, &v), true),
+            VideoCoder::Vc3(enc) => (enc.encode(&self.topology, &y, &u, &v)?, true),
             VideoCoder::ProRes4444 { profile, last_sample } => {
                 let pkt = disc_library::mezzanine_codecs::encode_prores_yuv420p(
                     &y,
@@ -5853,14 +7747,8 @@ impl ContainerMediaSink {
                 writer.write_video_sample(sample_bytes, keyframe)?;
             }
             MuxBackend::CrashSafeMp4 { recorder, .. } => {
-                // Flush any completed fragment right before a new keyframe (after frame 0)
-                // or every 6 frames / 256 KiB so crash recovery always preserves sub-second
-                // GOP-aligned fragments on disk while recording!
-                if self.segment_frames > 0
-                    && (keyframe
-                        || recorder.pending_samples(0) >= 6
-                        || recorder.pending_bytes() >= 256 * 1024)
-                {
+                // Close the previous group before its successor's keyframe.
+                if keyframe && recorder.pending_samples(0) > 0 {
                     recorder.flush_fragment()?;
                 }
                 recorder.add_sample(
@@ -5872,7 +7760,9 @@ impl ContainerMediaSink {
                         composition_offset: 0,
                     },
                 )?;
-                if recorder.pending_samples(0) >= 6 {
+                if recorder.pending_samples(0) as u64 >= self.options.fragment_frames
+                    || recorder.pending_bytes() as u64 >= self.options.fragment_bytes
+                {
                     recorder.flush_fragment()?;
                 }
             }
@@ -5900,6 +7790,16 @@ impl ContainerMediaSink {
     }
 
     fn rotate_segment(&mut self) -> R<()> {
+        self.flush_av1_encoder()?;
+        let next_pass = self.multipass_staging.as_ref().map(|tp| {
+            MultipassStaging::new(
+                tp.pass2_config.clone(),
+                tp.ram_budget,
+                tp.mode.clone(),
+                &self.base_path,
+            )
+        });
+        self.execute_two_pass()?;
         let seg_video_ms = if !self.options.cfr && self.vfr_total_us > 0 {
             (self.vfr_total_us as f64) / 1_000.0
         } else {
@@ -5926,6 +7826,14 @@ impl ContainerMediaSink {
         self.segment_video_ms = self.segment_base_ms;
         self.segment_index += 1;
         self.segment_frames = 0;
+        self.segment_submitted_frames = 0;
+        if let Some(tp) = next_pass {
+            let mut config = tp.pass2_config.clone();
+            config.max_bitrate_kbps = None;
+            config.rate_control = RateControlMode::Vbr;
+            self.video_coder = VideoCoder::H264(RealH264Encoder::with_config(config));
+            self.multipass_staging = Some(tp);
+        }
         self.segment_bytes = 0;
         self.primary_audio_frames_pushed = 0;
         self.audio_samples_emitted = 0;
@@ -5961,6 +7869,9 @@ impl ContainerMediaSink {
             self.audio_channels,
         )?);
         self.segment_path = next_path;
+        if let Some(observer) = &mut self.segment_observer {
+            observer(Some(&self.segment_path));
+        }
         if let Some(session) = &self.markers {
             let mut held =
                 session.lock().map_err(|_| "The marker session is busy".to_string())?;
@@ -6001,6 +7912,12 @@ impl ContainerMediaSink {
     /// live capture video reference timestamp (microseconds).
     pub fn push_audio_with_video_pts(&mut self, samples: &[f32], reference_video_us: u64) -> R<()> {
         self.push_audio_internal(samples, (reference_video_us > 0).then_some(reference_video_us))
+    }
+
+    /// Encode and mux pre-aligned offline interleaved `f32` audio samples without
+    /// live capture drift resync warping.
+    pub fn push_audio_exact(&mut self, samples: &[f32]) -> R<()> {
+        self.push_audio_internal(samples, None)
     }
 
     fn push_audio_internal(&mut self, samples: &[f32], video_pts_us: Option<u64>) -> R<()> {
@@ -6060,6 +7977,8 @@ impl ContainerMediaSink {
             }
             remapped
         };
+
+        self.input_frames += (slice.len() / self.input_channels) as u64;
 
         // Apply positive `audio.sync_offset_ms` by prepending exact silence frames once
         // and accounting for them in the continuous drift controller's output frame count.
@@ -6157,6 +8076,12 @@ impl ContainerMediaSink {
     pub fn push_extra_audio(&mut self, extra_index: usize, samples: &[f32]) -> R<()> {
         let v_us = self.current_video_pts_us();
         self.push_extra_audio_internal(extra_index, samples, (v_us > 0).then_some(v_us))
+    }
+
+    /// Encode and mux pre-aligned offline interleaved `f32` audio samples on a
+    /// secondary track without live capture drift resync warping.
+    pub fn push_extra_audio_exact(&mut self, extra_index: usize, samples: &[f32]) -> R<()> {
+        self.push_extra_audio_internal(extra_index, samples, None)
     }
 
     fn push_extra_audio_internal(
@@ -6302,7 +8227,7 @@ impl ContainerMediaSink {
                 .get(extra_index)
                 .map_or(48_000, |t| t.output_rate.max(1)),
         );
-        if let Some(tp) = self.two_pass.as_mut() {
+        if let Some(tp) = self.multipass_staging.as_mut() {
             for (data, sample_frames) in packets {
                 let emitted = &mut self.extra_audio[extra_index].samples_emitted;
                 let pts_us = emitted.saturating_mul(1_000_000) / sr;
@@ -6378,7 +8303,7 @@ impl ContainerMediaSink {
             return Ok(());
         }
         let sr = u64::from(self.output_rate.max(1));
-        if let Some(tp) = self.two_pass.as_mut() {
+        if let Some(tp) = self.multipass_staging.as_mut() {
             for (data, sample_frames) in packets {
                 let pts_us = self.audio_samples_emitted.saturating_mul(1_000_000) / sr;
                 self.audio_samples_emitted += u64::from(sample_frames);
@@ -6450,6 +8375,76 @@ impl ContainerMediaSink {
         self.finish_internal().map(|_| ())
     }
 
+    /// Finalize the recording and return truthful encoding and multipass telemetry.
+    pub fn finish_with_report(self) -> R<ContainerEncodeReport> {
+        let container = self.options.container.key().to_owned();
+        let video_codec = self.options.video_codec.key().to_owned();
+        let rate_control = self.options.rate_control.clone();
+        let profile = self.options.profile.clone();
+        let profile_idc = match &self.video_coder {
+            VideoCoder::H264(enc) => Some(enc.config.resolved_profile_idc()),
+            _ => None,
+        };
+        let preset = self.options.preset.clone();
+        let sample_bit_depth = match &self.video_coder {
+            VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) => 10,
+            VideoCoder::ProRes4444 { profile, .. } => profile.bit_depth(),
+            _ => 8,
+        };
+        let high_depth_preserved = sample_bit_depth > 8;
+        let multipass = self.options.multipass.clone();
+        let pass1_dims = if multipass.eq_ignore_ascii_case("quarter_res") {
+            Some(((self.options.width / 2).max(16) & !1, (self.options.height / 2).max(16) & !1))
+        } else if self.multipass_staging.is_some() {
+            Some((self.options.width, self.options.height))
+        } else {
+            None
+        };
+        let qp_crf = self.options.qp_crf;
+        let cfr = self.options.cfr;
+        let fps = self.options.fps;
+        let keyframe_interval_frames = if self.options.video_codec.is_all_intra()
+            || self.options.rate_control.eq_ignore_ascii_case("lossless")
+        {
+            1
+        } else {
+            self.options.keyframe_interval_frames
+        };
+        let frames_encoded = self.frame_index;
+        let video_bytes_before = self.segment_bytes;
+        let (telemetry, two_pass_report, _) = self.finish_internal()?;
+        let (pass1_frames, pass2_frames) = if let Some(ref rep) = two_pass_report {
+            (rep.pass1_frames, rep.pass2_frames)
+        } else {
+            (0, frames_encoded)
+        };
+        Ok(ContainerEncodeReport {
+            container,
+            video_codec,
+            rate_control,
+            profile,
+            profile_idc,
+            preset,
+            sample_bit_depth,
+            high_depth_preserved,
+            multipass,
+            passes_executed: telemetry.passes_executed,
+            pass1_width: pass1_dims.map(|(w, _)| w),
+            pass1_height: pass1_dims.map(|(_, h)| h),
+            pass1_frames,
+            pass2_frames,
+            frames_encoded,
+            target_bitrate_kbps: telemetry.target_bitrate_kbps,
+            max_bitrate_kbps: telemetry.max_bitrate_kbps,
+            achieved_bitrate_kbps: telemetry.achieved_bitrate_kbps,
+            qp_crf,
+            cfr,
+            fps,
+            keyframe_interval_frames,
+            video_bytes: video_bytes_before,
+        })
+    }
+
     /// Finalize the recording, executing Pass 2 when two-pass VBR is active,
     /// and returning the measured two-pass rate-control summary when applicable.
     pub fn finish_with_two_pass_report(self) -> R<Option<TwoPassReport>> {
@@ -6463,6 +8458,15 @@ impl ContainerMediaSink {
         self.finish_internal().map(|(telemetry, _, _)| telemetry)
     }
 
+    /// A file source can supply matching audio as each pass-two picture is muxed.
+    pub(crate) fn finish_interleaved(
+        self,
+        mut after_picture: impl FnMut(&mut Self, u64) -> R<()>,
+    ) -> R<TwoPassTelemetry> {
+        self.finish_internal_with_callback(Some(&mut after_picture))
+            .map(|(telemetry, _, _)| telemetry)
+    }
+
     /// Finalize the container and, when content-based waveform auto-sync is enabled
     /// with a reference soundtrack (`audio_auto_sync` + `audio_sync_reference`),
     /// run GCC-PHAT cross-correlation against the reference and apply lossless
@@ -6474,18 +8478,36 @@ impl ContainerMediaSink {
     }
 
     fn finish_internal(
-        mut self,
+        self,
     ) -> R<(
         TwoPassTelemetry,
         Option<TwoPassVbrReport>,
         Option<disc_library::media_pipeline::audio_sync::AutoSyncEstimate>,
     )> {
-        if self.frame_index == 0 {
+        self.finish_internal_with_callback(None)
+    }
+
+    fn finish_internal_with_callback(
+        mut self,
+        mut after_picture: Option<&mut dyn FnMut(&mut Self, u64) -> R<()>>,
+    ) -> R<(
+        TwoPassTelemetry,
+        Option<TwoPassVbrReport>,
+        Option<disc_library::media_pipeline::audio_sync::AutoSyncEstimate>,
+    )> {
+        self.flush_av1_encoder()?;
+        if !matches!(self.video_coder, VideoCoder::AudioOnly) && self.frame_index == 0 {
             return Err("The movie contains no pictures".into());
+        }
+
+        if after_picture.is_some() && self.multipass_staging.is_some() {
+            let tp = self.multipass_staging.take().unwrap();
+            self.pass_report = Some(self.execute_two_pass_pass2(tp, after_picture.take())?);
         }
 
         if self.audio_coder.is_some()
             && self.audio_samples_emitted == 0
+            && self.input_frames == 0
             && self.input_channels > 0
         {
             let rate = u128::from(self.input_rate.max(48_000));
@@ -6522,13 +8544,28 @@ impl ContainerMediaSink {
             self.write_encoded_extra_audio_packets(idx, tail)?;
         }
 
-        let two_pass_report = if let Some(tp) = self.two_pass.take() {
-            Some(self.execute_two_pass_pass2(tp)?)
-        } else {
-            None
-        };
+        self.execute_two_pass()?;
+        let two_pass_report = self.pass_report.take();
 
-        let total_video_ms = if !self.options.cfr && self.vfr_total_us > 0 {
+        let total_video_ms = if matches!(self.video_coder, VideoCoder::AudioOnly) {
+            let primary_ms = if self.output_rate > 0 {
+                (self.primary_audio_frames_pushed as f64 * 1_000.0) / f64::from(self.output_rate)
+            } else {
+                0.0
+            };
+            let extra_ms = self
+                .extra_audio
+                .iter()
+                .map(|t| {
+                    if t.output_rate > 0 {
+                        (t.samples_pushed as f64 * 1_000.0) / f64::from(t.output_rate)
+                    } else {
+                        0.0
+                    }
+                })
+                .fold(0.0f64, f64::max);
+            primary_ms.max(extra_ms).max(1.0)
+        } else if !self.options.cfr && self.vfr_total_us > 0 {
             (self.vfr_total_us as f64) / 1_000.0
         } else {
             (u128::from(self.segment_frames)
@@ -6616,18 +8653,26 @@ impl ContainerMediaSink {
                 sync_estimate = Some(estimate);
             }
         }
+        if let Some(observer) = &mut self.segment_observer {
+            observer(None);
+        }
         Ok((telemetry, two_pass_report, sync_estimate))
     }
 
-    fn execute_two_pass_pass2(&mut self, mut tp: TwoPassVbrState) -> R<TwoPassVbrReport> {
+    fn execute_two_pass_pass2(
+        &mut self,
+        mut tp: MultipassStaging,
+        mut after_picture: Option<&mut dyn FnMut(&mut Self, u64) -> R<()>>,
+    ) -> R<TwoPassVbrReport> {
         let total_frames = tp.stats.len();
         if total_frames == 0 {
             return Err("Two-pass VBR received no pictures in pass 1".into());
         }
         let fps = tp.pass2_config.fps.max(1);
-        let target_kbps = tp.pass2_config.bitrate_kbps.max(64);
+        let target_kbps = tp.pass2_config.max_bitrate_kbps.filter(|&m| m > 0)
+            .map_or(tp.pass2_config.bitrate_kbps, |m| m.min(tp.pass2_config.bitrate_kbps));
         let max_kbps = tp.pass2_config.max_bitrate_kbps;
-        let (planned_qps, planned_bits) = TwoPassVbrState::solve_pass2_schedule(
+        let (planned_qps, planned_bits) = MultipassStaging::solve_pass2_schedule(
             &tp.stats,
             target_kbps,
             max_kbps,
@@ -6656,7 +8701,7 @@ impl ContainerMediaSink {
         raw_buf.try_reserve_exact(pixels + 2 * chroma).map_err(|e| e.to_string())?;
 
         // Reset counters before muxing Pass-2 video + interleaved audio into the container backend.
-        self.frame_index = 0;
+        self.frame_index = self.frame_index.saturating_sub(total_frames as u64);
         self.segment_frames = 0;
         self.segment_bytes = 0;
         self.primary_audio_frames_pushed = 0;
@@ -6724,6 +8769,7 @@ impl ContainerMediaSink {
             planned_cum_bits += planned_bits[i];
             qp_min_used = qp_min_used.min(sample.qp_used);
             qp_max_used = qp_max_used.max(sample.qp_used);
+            self.pass_stats.frame_qps.push(sample.qp_used);
 
             win_bits.push_back(frame_bits);
             win_sum = win_sum.saturating_add(frame_bits);
@@ -6742,6 +8788,9 @@ impl ContainerMediaSink {
                 stat.pts_us,
                 stat.duration_ticks,
             )?;
+            if let Some(cb) = after_picture.as_deref_mut() {
+                cb(self, i as u64)?;
+            }
 
             while audio_cursor < buffered_audio.len() && buffered_audio[audio_cursor].pts_us <= stat.pts_us
             {
@@ -6772,6 +8821,17 @@ impl ContainerMediaSink {
             }
         }
 
+        self.pass_stats.mode = tp.pass2_config.multipass;
+        (self.pass_stats.pass1_width, self.pass_stats.pass1_height) = tp.analyzer.pass1_dimensions();
+        self.pass_stats.pass1_frames += total_frames as u64;
+        self.pass_stats.pass2_frames += total_frames as u64;
+        self.pass_stats.total_pass1_complexity += tp.analyzer.total_complexity();
+        self.pass_stats.pass2_target_bits += planned_bits.iter().sum::<f64>().round() as u64;
+        self.pass_stats.pass2_actual_bits += pass2_total_bits;
+        self.pass_stats.max_bitrate_clamps += pass2_enc.multipass_stats().max_bitrate_clamps;
+        self.pass_stats.cap_exceeded_frames += pass2_enc.multipass_stats().cap_exceeded_frames;
+        self.pass_stats.peak_window_bitrate_kbps = self.pass_stats.peak_window_bitrate_kbps
+            .max((peak_1s_bits / 1000) as u32);
         self.video_coder = VideoCoder::H264(pass2_enc);
         let pass2_avg_bitrate_kbps =
             ((pass2_total_bits.saturating_mul(u64::from(fps))) / (total_frames as u64) / 1000)
@@ -6961,44 +9021,31 @@ fn encode_audio_coder_packets(
 
 fn build_frag_audio_track(
     ac: &AudioCoder,
+    name: &str,
     output_rate: u32,
     audio_channels: u16,
     language: [u8; 3],
 ) -> Option<FragTrack> {
-    match ac {
+    let mut track = match ac {
         AudioCoder::Aac { asc, bitrate_bps, .. } => {
             let esds = build_esds_box(asc, *bitrate_bps);
-            Some(FragTrack::sound(
-                *b"mp4a",
-                output_rate,
-                audio_channels,
-                language,
-                &esds,
-            ))
+            FragTrack::sound(*b"mp4a", output_rate, audio_channels, language, &esds)
         }
         AudioCoder::Flac(flac) => {
             let dfla = flac.mp4_dfla_box();
-            Some(FragTrack::sound(
-                *b"fLaC",
-                output_rate,
-                audio_channels,
-                language,
-                &dfla,
-            ))
+            FragTrack::sound(*b"fLaC", output_rate, audio_channels, language, &dfla)
         }
         AudioCoder::Ac3(ac3_enc) => {
             let sample_ac3 = ac3_enc.header_syncframe();
             let dac3 = build_dac3_box(&sample_ac3);
-            Some(FragTrack::sound(
-                *b"ac-3",
-                output_rate,
-                audio_channels,
-                language,
-                &dac3,
-            ))
+            FragTrack::sound(*b"ac-3", output_rate, audio_channels, language, &dac3)
         }
-        AudioCoder::Pcm { .. } | AudioCoder::Vorbis(_) => None,
+        AudioCoder::Pcm { .. } | AudioCoder::Vorbis(_) => return None,
+    };
+    if !name.trim().is_empty() {
+        track.name = name.to_owned();
     }
+    Some(track)
 }
 
 fn bgra_to_yuv420p_with_color(
@@ -7289,6 +9336,7 @@ struct QuickTimeWriter {
     video_timescale: u32,
     v_fourcc: [u8; 4],
     v_entry: Vec<u8>,
+    v_config_range: Option<(usize, usize)>,
     v_samples: Vec<QtSample>,
     a_name: String,
     a_fourcc: Option<[u8; 4]>,
@@ -7443,14 +9491,34 @@ impl QuickTimeWriter {
         v_entry.extend_from_slice(&0x0048_0000u32.to_be_bytes());
         v_entry.extend_from_slice(&0u32.to_be_bytes());
         v_entry.extend_from_slice(&1u16.to_be_bytes());
-        v_entry.extend_from_slice(&[0u8; 32]);
+        let mut comp_name = [0u8; 32];
+        let label = match &v_fourcc {
+            b"apco" => Some(Profile422::Proxy.compressor_name()),
+            b"apcs" => Some(Profile422::Lt.compressor_name()),
+            b"apcn" => Some(Profile422::Standard.compressor_name()),
+            b"apch" => Some(Profile422::Hq.compressor_name()),
+            _ => None,
+        };
+        if let Some(name) = label {
+            let nb = name.as_bytes();
+            let n = nb.len().min(31);
+            comp_name[0] = n as u8;
+            comp_name[1..1 + n].copy_from_slice(&nb[..n]);
+        }
+        v_entry.extend_from_slice(&comp_name);
         v_entry.extend_from_slice(&0x0018u16.to_be_bytes());
         v_entry.extend_from_slice(&(-1i16).to_be_bytes());
-        if let Some(tag) = cfg_box_tag {
+        let v_config_range = if let Some(tag) = cfg_box_tag {
             if !v_config.is_empty() {
+                let start = v_entry.len();
                 v_entry.extend_from_slice(&mp4_box(tag, v_config));
+                Some((start, v_entry.len()))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         if options.write_colr_nclx {
             v_entry.extend_from_slice(&build_colr_nclx_box(
                 options.color_primaries,
@@ -7464,6 +9532,9 @@ impl QuickTimeWriter {
         }
         if let Some(fiel) = build_fiel_box(&options.field_order) {
             v_entry.extend_from_slice(&fiel);
+        } else if quicktime_brand && matches!(&v_fourcc, b"apco" | b"apcs" | b"apcn" | b"apch") {
+            // QuickTime ProRes progressive tracks carry `fiel(1, 0)` for ingest clarity.
+            v_entry.extend_from_slice(&mp4_box(b"fiel", &[1, 0]));
         }
         if options.hdr_metadata_passthrough && matches!(options.transfer_characteristics, 16 | 18) {
             v_entry.extend_from_slice(&build_clli_box(
@@ -7591,6 +9662,7 @@ impl QuickTimeWriter {
             video_timescale: if options.cfr { options.fps.0.max(1) } else { 90_000 },
             v_fourcc,
             v_entry,
+            v_config_range,
             v_samples: Vec::new(),
             a_name: options.primary_audio_name.clone(),
             a_fourcc,
@@ -7621,6 +9693,20 @@ impl QuickTimeWriter {
             keyframe: true,
         });
         Ok(())
+    }
+
+    fn update_video_config(&mut self, cfg_box_tag: &[u8; 4], new_config: &[u8]) {
+        if new_config.is_empty() {
+            return;
+        }
+        let replacement = mp4_box(cfg_box_tag, new_config);
+        if let Some((start, end)) = self.v_config_range {
+            if end <= self.v_entry.len() {
+                let new_end = start + replacement.len();
+                self.v_entry.splice(start..end, replacement);
+                self.v_config_range = Some((start, new_end));
+            }
+        }
     }
 
     fn write_video(&mut self, data: &[u8], duration: u32, keyframe: bool) -> R<()> {
@@ -7662,15 +9748,28 @@ impl QuickTimeWriter {
             .map_err(|e| e.to_string())?;
         self.file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
 
+        let has_video = !self.v_samples.is_empty();
         let v_ticks: u64 = self.v_samples.iter().map(|s| u64::from(s.duration)).sum();
-        let v_ms = ((v_ticks.saturating_mul(1000)) / u64::from(self.video_timescale.max(1))) as u32;
+        let v_ms = if has_video {
+            ((v_ticks.saturating_mul(1000)) / u64::from(self.video_timescale.max(1))) as u32
+        } else {
+            0
+        };
         let a_ticks: u64 = self.a_samples.iter().map(|s| u64::from(s.duration)).sum();
         let a_ms = if self.a_fourcc.is_some() {
             ((a_ticks.saturating_mul(1000)) / u64::from(self.a_timescale.max(1))) as u32
         } else {
             0
         };
-        let movie_ms = v_ms.max(a_ms);
+        let mut movie_ms = v_ms.max(a_ms);
+        for ex in &self.extra_audio {
+            if !ex.samples.is_empty() {
+                let ex_ticks: u64 = ex.samples.iter().map(|s| u64::from(s.duration)).sum();
+                let ex_ms =
+                    ((ex_ticks.saturating_mul(1000)) / u64::from(ex.timescale.max(1))) as u32;
+                movie_ms = movie_ms.max(ex_ms);
+            }
+        }
 
         let mut moov_body = Vec::new();
         let mut mvhd = Vec::with_capacity(96);
@@ -7683,7 +9782,7 @@ impl QuickTimeWriter {
         mvhd.extend_from_slice(&[0u8; 10]);
         mvhd.extend_from_slice(&qt_identity_matrix());
         mvhd.extend_from_slice(&[0u8; 24]);
-        let mut next_track_id = 2u32;
+        let mut next_track_id = if has_video { 2u32 } else { 1u32 };
         if self.a_fourcc.is_some() && !self.a_samples.is_empty() {
             next_track_id += 1;
         }
@@ -7700,22 +9799,24 @@ impl QuickTimeWriter {
         mvhd.extend_from_slice(&next_track_id.to_be_bytes());
         moov_body.extend_from_slice(&mp4_full_box(b"mvhd", 0, 0, &mvhd));
 
-        moov_body.extend_from_slice(&build_qt_trak(
-            1,
-            self.quicktime_brand,
-            *b"vide",
-            "VideoHandler",
-            self.width,
-            self.height,
-            self.video_timescale,
-            v_ms,
-            self.v_fourcc,
-            &self.v_entry,
-            &self.v_samples,
-            None,
-        ));
+        if has_video {
+            moov_body.extend_from_slice(&build_qt_trak(
+                1,
+                self.quicktime_brand,
+                *b"vide",
+                "VideoHandler",
+                self.width,
+                self.height,
+                self.video_timescale,
+                v_ms,
+                self.v_fourcc,
+                &self.v_entry,
+                &self.v_samples,
+                None,
+            ));
+        }
 
-        let mut track_id = 2u32;
+        let mut track_id = if has_video { 2u32 } else { 1u32 };
         if let Some(afourcc) = self.a_fourcc {
             if !self.a_samples.is_empty() {
                 moov_body.extend_from_slice(&build_qt_trak(
@@ -8053,6 +10154,7 @@ struct MatroskaWriter {
     segment_data_start: u64,
     duration_float_pos: u64,
     has_audio: bool,
+    primary_audio_track_num: usize,
     extra_audio_track_numbers: Vec<usize>,
     subtitle_blocks: Vec<(usize, u64, Vec<u8>)>,
     chapters: Vec<MarkerSpan>,
@@ -8174,102 +10276,107 @@ impl MatroskaWriter {
 
         // 4. Tracks (0x1654AE6B)
         let mut tracks_body = Vec::new();
-        // Track 1: Video
-        let mut v_track = Vec::new();
-        ebml_push_uint(&mut v_track, 0xD7, 1); // TrackNumber = 1
-        ebml_push_uint(&mut v_track, 0x73C5, 1); // TrackUID = 1
-        ebml_push_uint(&mut v_track, 0x83, 1); // TrackType = 1 (video)
-        let default_dur_ns =
-            (1_000_000_000u64 * u64::from(options.fps.1.max(1))) / u64::from(options.fps.0.max(1));
-        ebml_push_uint(&mut v_track, 0x23E383, default_dur_ns);
-        let is_uncompressed = matches!(
-            &v_fourcc,
-            b"b64a" | b"v210" | b"P016" | b"Y216" | b"Y416"
-        );
-        let (codec_id, mkv_private): (&[u8], Vec<u8>) = if v_fourcc == *b"vp08" {
-            (b"V_VP8", v_config.to_vec())
-        } else if v_fourcc == *b"av01" {
-            (b"V_AV1", v_config.to_vec())
-        } else if v_fourcc == *b"hvc1" {
-            (b"V_MPEGH/ISO/HEVC", v_config.to_vec())
-        } else if is_uncompressed {
-            (b"V_UNCOMPRESSED", v_config.to_vec())
-        } else if v_fourcc == *b"FFV1" {
-            (b"V_FFV1", v_config.to_vec())
-        } else if v_fourcc == *b"jpeg" {
-            (b"V_MJPEG", Vec::new())
-        } else if matches!(&v_fourcc, b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x") {
-            // Standard 86-byte QuickTime ImageDescription for Matroska `V_QUICKTIME` ProRes.
-            let mut img_desc = Vec::with_capacity(86);
-            img_desc.extend_from_slice(&86u32.to_be_bytes());
-            img_desc.extend_from_slice(&v_fourcc);
-            img_desc.extend_from_slice(&[0u8; 6]);
-            img_desc.extend_from_slice(&1u16.to_be_bytes());
-            img_desc.extend_from_slice(&0u16.to_be_bytes());
-            img_desc.extend_from_slice(&0u16.to_be_bytes());
-            img_desc.extend_from_slice(&[0u8; 4]); // unspecified QuickTime vendor (no provenance)
-            img_desc.extend_from_slice(&0u32.to_be_bytes());
-            img_desc.extend_from_slice(&0x0000_0200u32.to_be_bytes());
-            img_desc.extend_from_slice(&(options.width as u16).to_be_bytes());
-            img_desc.extend_from_slice(&(options.height as u16).to_be_bytes());
-            img_desc.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-            img_desc.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-            img_desc.extend_from_slice(&0u32.to_be_bytes());
-            img_desc.extend_from_slice(&1u16.to_be_bytes());
-            let mut name = [0u8; 32];
-            let label = match &v_fourcc {
-                b"apco" => b"ProRes 422 Proxy".as_slice(),
-                b"apcs" => b"ProRes 422 LT".as_slice(),
-                b"apch" => b"ProRes 422 HQ".as_slice(),
-                b"ap4h" => b"ProRes 4444".as_slice(),
-                b"ap4x" => b"ProRes 4444 XQ".as_slice(),
-                _ => b"ProRes 422".as_slice(),
+        let has_video = options.width > 0 && options.height > 0;
+        let mut next_track_num = 1usize;
+        if has_video {
+            // Track 1: Video
+            let mut v_track = Vec::new();
+            ebml_push_uint(&mut v_track, 0xD7, 1); // TrackNumber = 1
+            ebml_push_uint(&mut v_track, 0x73C5, 1); // TrackUID = 1
+            ebml_push_uint(&mut v_track, 0x83, 1); // TrackType = 1 (video)
+            let default_dur_ns =
+                (1_000_000_000u64 * u64::from(options.fps.1.max(1))) / u64::from(options.fps.0.max(1));
+            ebml_push_uint(&mut v_track, 0x23E383, default_dur_ns);
+            let is_uncompressed = matches!(
+                &v_fourcc,
+                b"b64a" | b"v210" | b"P016" | b"Y216" | b"Y416"
+            );
+            let (codec_id, mkv_private): (&[u8], Vec<u8>) = if v_fourcc == *b"vp08" {
+                (b"V_VP8", v_config.to_vec())
+            } else if v_fourcc == *b"av01" {
+                (b"V_AV1", v_config.to_vec())
+            } else if v_fourcc == *b"hvc1" {
+                (b"V_MPEGH/ISO/HEVC", v_config.to_vec())
+            } else if is_uncompressed {
+                (b"V_UNCOMPRESSED", v_config.to_vec())
+            } else if v_fourcc == *b"FFV1" {
+                (b"V_FFV1", v_config.to_vec())
+            } else if v_fourcc == *b"jpeg" {
+                (b"V_MJPEG", Vec::new())
+            } else if matches!(&v_fourcc, b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x") {
+                // Standard 86-byte QuickTime ImageDescription for Matroska `V_QUICKTIME` ProRes.
+                let mut img_desc = Vec::with_capacity(86);
+                img_desc.extend_from_slice(&86u32.to_be_bytes());
+                img_desc.extend_from_slice(&v_fourcc);
+                img_desc.extend_from_slice(&[0u8; 6]);
+                img_desc.extend_from_slice(&1u16.to_be_bytes());
+                img_desc.extend_from_slice(&0u16.to_be_bytes());
+                img_desc.extend_from_slice(&0u16.to_be_bytes());
+                img_desc.extend_from_slice(&[0u8; 4]); // unspecified QuickTime vendor (no provenance)
+                img_desc.extend_from_slice(&0u32.to_be_bytes());
+                img_desc.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+                img_desc.extend_from_slice(&(options.width as u16).to_be_bytes());
+                img_desc.extend_from_slice(&(options.height as u16).to_be_bytes());
+                img_desc.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+                img_desc.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+                img_desc.extend_from_slice(&0u32.to_be_bytes());
+                img_desc.extend_from_slice(&1u16.to_be_bytes());
+                let mut name = [0u8; 32];
+                let label = match &v_fourcc {
+                    b"apco" => b"ProRes 422 Proxy".as_slice(),
+                    b"apcs" => b"ProRes 422 LT".as_slice(),
+                    b"apch" => b"ProRes 422 HQ".as_slice(),
+                    b"ap4h" => b"ProRes 4444".as_slice(),
+                    b"ap4x" => b"ProRes 4444 XQ".as_slice(),
+                    _ => b"ProRes 422".as_slice(),
+                };
+                name[0] = label.len() as u8;
+                name[1..1 + label.len()].copy_from_slice(label);
+                img_desc.extend_from_slice(&name);
+                img_desc.extend_from_slice(&0x0018u16.to_be_bytes());
+                img_desc.extend_from_slice(&(-1i16).to_be_bytes());
+                (b"V_QUICKTIME", img_desc)
+            } else if v_fourcc == *b"AVdn" {
+                let mut bih = vec![0u8; 40];
+                bih[0..4].copy_from_slice(&40u32.to_le_bytes());
+                bih[4..8].copy_from_slice(&(options.width as i32).to_le_bytes());
+                bih[8..12].copy_from_slice(&(options.height as i32).to_le_bytes());
+                bih[12..14].copy_from_slice(&1u16.to_le_bytes());
+                bih[14..16].copy_from_slice(&24u16.to_le_bytes());
+                bih[16..20].copy_from_slice(&v_fourcc);
+                (b"V_MS/VFW/FOURCC", bih)
+            } else {
+                (b"V_MPEG4/ISO/AVC", v_config.to_vec())
             };
-            name[0] = label.len() as u8;
-            name[1..1 + label.len()].copy_from_slice(label);
-            img_desc.extend_from_slice(&name);
-            img_desc.extend_from_slice(&0x0018u16.to_be_bytes());
-            img_desc.extend_from_slice(&(-1i16).to_be_bytes());
-            (b"V_QUICKTIME", img_desc)
-        } else if v_fourcc == *b"AVdn" {
-            let mut bih = vec![0u8; 40];
-            bih[0..4].copy_from_slice(&40u32.to_le_bytes());
-            bih[4..8].copy_from_slice(&(options.width as i32).to_le_bytes());
-            bih[8..12].copy_from_slice(&(options.height as i32).to_le_bytes());
-            bih[12..14].copy_from_slice(&1u16.to_le_bytes());
-            bih[14..16].copy_from_slice(&24u16.to_le_bytes());
-            bih[16..20].copy_from_slice(&v_fourcc);
-            (b"V_MS/VFW/FOURCC", bih)
-        } else {
-            (b"V_MPEG4/ISO/AVC", v_config.to_vec())
-        };
-        ebml_push_bytes(&mut v_track, 0x86, codec_id);
-        if !mkv_private.is_empty() {
-            ebml_push_bytes(&mut v_track, 0x63A2, &mkv_private); // CodecPrivate
-        }
-        let mut v_settings = Vec::new();
-        ebml_push_uint(&mut v_settings, 0xB0, options.width as u64); // PixelWidth
-        ebml_push_uint(&mut v_settings, 0xBA, options.height as u64); // PixelHeight
-        if is_uncompressed {
-            ebml_push_bytes(&mut v_settings, 0x2EB524, &v_fourcc); // UncompressedFourCC
-        }
-        if options.write_colr_nclx {
-            let mut colour = Vec::new();
-            ebml_push_uint(&mut colour, 0x55B1, u64::from(options.matrix_coefficients));
-            if options.video_bit_depth > 8 {
-                ebml_push_uint(&mut colour, 0x55B2, u64::from(options.video_bit_depth));
+            ebml_push_bytes(&mut v_track, 0x86, codec_id);
+            if !mkv_private.is_empty() {
+                ebml_push_bytes(&mut v_track, 0x63A2, &mkv_private); // CodecPrivate
             }
-            ebml_push_uint(&mut colour, 0x55B9, if options.full_range { 2 } else { 1 });
-            ebml_push_uint(&mut colour, 0x55BA, u64::from(options.transfer_characteristics));
-            ebml_push_uint(&mut colour, 0x55BB, u64::from(options.color_primaries));
-            v_settings.extend_from_slice(&ebml_elem(0x55B0, &colour));
+            let mut v_settings = Vec::new();
+            ebml_push_uint(&mut v_settings, 0xB0, options.width as u64); // PixelWidth
+            ebml_push_uint(&mut v_settings, 0xBA, options.height as u64); // PixelHeight
+            if is_uncompressed {
+                ebml_push_bytes(&mut v_settings, 0x2EB524, &v_fourcc); // UncompressedFourCC
+            }
+            if options.write_colr_nclx {
+                let mut colour = Vec::new();
+                ebml_push_uint(&mut colour, 0x55B1, u64::from(options.matrix_coefficients));
+                if options.video_bit_depth > 8 {
+                    ebml_push_uint(&mut colour, 0x55B2, u64::from(options.video_bit_depth));
+                }
+                ebml_push_uint(&mut colour, 0x55B9, if options.full_range { 2 } else { 1 });
+                ebml_push_uint(&mut colour, 0x55BA, u64::from(options.transfer_characteristics));
+                ebml_push_uint(&mut colour, 0x55BB, u64::from(options.color_primaries));
+                v_settings.extend_from_slice(&ebml_elem(0x55B0, &colour));
+            }
+            v_track.extend_from_slice(&ebml_elem(0xE0, &v_settings));
+            tracks_body.extend_from_slice(&ebml_elem(0xAE, &v_track));
+            next_track_num = 2;
         }
-        v_track.extend_from_slice(&ebml_elem(0xE0, &v_settings));
-        tracks_body.extend_from_slice(&ebml_elem(0xAE, &v_track));
 
-        // Track 2: Primary Audio (optional)
+        // Primary Audio (Track 2 with video, or Track 1 for audio-only)
         let mut has_audio = false;
-        let mut next_track_num = 2usize;
+        let primary_audio_track_num = next_track_num;
         if let Some(ac) = audio_coder {
             push_ebml_audio_track(
                 &mut tracks_body,
@@ -8350,6 +10457,7 @@ impl MatroskaWriter {
             segment_data_start,
             duration_float_pos,
             has_audio,
+            primary_audio_track_num,
             extra_audio_track_numbers,
             subtitle_blocks,
             chapters: options.chapters.clone(),
@@ -8423,7 +10531,7 @@ impl MatroskaWriter {
             return Ok(());
         }
         self.ensure_cluster(pts_ms, false)?;
-        self.write_simple_block(2, pts_ms, true, sample);
+        self.write_simple_block(self.primary_audio_track_num, pts_ms, true, sample);
         Ok(())
     }
 
@@ -8482,7 +10590,6 @@ impl MatroskaWriter {
             .chapters
             .iter()
             .filter(|m| m.kind == MarkerKind::Chapter)
-            .take(255)
             .collect();
         if !chapter_list.is_empty() {
             let mut edition = Vec::new();
@@ -8680,18 +10787,19 @@ impl MpegTsWriter {
         audio_language: [u8; 3],
     ) -> R<Self> {
         let video_stream_type = match video_coder {
-            VideoCoder::H264(_) => 0x1B, // AVC
+            VideoCoder::H264(_) | VideoCoder::PlatformH264(_) => 0x1B, // AVC
             VideoCoder::Hevc(_) => 0x24, // HEVC
-            VideoCoder::ProRes(_) | VideoCoder::ProRes4444 { .. } => {
+            VideoCoder::Av1(_) | VideoCoder::PlatformAv1(_) => 0x06,  // Private data / AV1-in-MPEG-TS descriptor
+            VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) | VideoCoder::ProRes4444 { .. } => {
                 return Err("MPEG-TS does not carry ProRes video; use MOV or MKV".into())
             }
-            VideoCoder::Ffv1(_) => {
+            VideoCoder::Ffv1(_) | VideoCoder::Ffv1Intra(_) => {
                 return Err("MPEG-TS does not carry FFV1 video; use MKV or MOV".into())
             }
             VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
             VideoCoder::Dnx { .. } => return Err("MPEG-TS does not carry DNxHR/DNxHD video".into()),
-            VideoCoder::Av1(_) => 0x06,  // Private data / AV1-in-MPEG-TS descriptor
-            VideoCoder::Mjpeg(_) => {
+            VideoCoder::Vc3(_) => return Err("DNxHR HQ requires QuickTime MOV".into()),
+            VideoCoder::Mjpeg(_) | VideoCoder::AudioOnly => {
                 return Err("MPEG-TS carries H.264, HEVC, or AV1; use MOV, MP4, or MKV for mezzanine codecs".into());
             }
         };
@@ -8831,6 +10939,19 @@ impl MpegTsWriter {
                     annex_b.extend_from_slice(enc.pps_nal());
                 }
             }
+            VideoCoder::PlatformH264(enc) => {
+                annex_b.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xF0]);
+                if keyframe {
+                    if !enc.sps_nal().is_empty() {
+                        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                        annex_b.extend_from_slice(enc.sps_nal());
+                    }
+                    if !enc.pps_nal().is_empty() {
+                        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                        annex_b.extend_from_slice(enc.pps_nal());
+                    }
+                }
+            }
             VideoCoder::Hevc(enc) => {
                 // HEVC AUD (NAL type 35) + VPS/SPS/PPS on keyframes
                 annex_b.extend_from_slice(&[0, 0, 0, 1, 35 << 1, 1, 0x80]);
@@ -8841,20 +10962,21 @@ impl MpegTsWriter {
                     }
                 }
             }
-            VideoCoder::Av1(_) => {
+            VideoCoder::Av1(_) | VideoCoder::PlatformAv1(_) => {
                 let pts_90k = (pts_us.saturating_mul(90)) / 1_000;
                 let pes = build_pes_packet(0xE0, pts_90k, length_prefixed_sample, true);
                 return self.packetize_pes(TS_PID_VIDEO, true, keyframe, Some(pts_90k), &pes);
             }
-            VideoCoder::ProRes(_) | VideoCoder::ProRes4444 { .. } => {
+            VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) | VideoCoder::ProRes4444 { .. } => {
                 return Err("MPEG-TS does not carry ProRes video; use MOV or MKV".into());
             }
-            VideoCoder::Ffv1(_) => {
+            VideoCoder::Ffv1(_) | VideoCoder::Ffv1Intra(_) => {
                 return Err("MPEG-TS does not carry FFV1 video; use MKV or MOV".into());
             }
             VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
             VideoCoder::Dnx { .. } => return Err("MPEG-TS does not carry DNxHR/DNxHD video".into()),
-            VideoCoder::Mjpeg(_) => {
+            VideoCoder::Vc3(_) => return Err("DNxHR HQ requires QuickTime MOV".into()),
+            VideoCoder::Mjpeg(_) | VideoCoder::AudioOnly => {
                 return Err("MPEG-TS does not carry this video codec".into());
             }
         }
@@ -9082,6 +11204,7 @@ fn mpeg2_crc32(data: &[u8]) -> u32 {
 // ---------------------------------------------------------------------------
 
 struct FlvWriter {
+    video_codec: RecordingVideoCodec,
     file: File,
     duration_double_pos: u64,
     audio_is_aac: Option<bool>,
@@ -9161,8 +11284,8 @@ impl FlvWriter {
             }
         }
 
-        let _ = options.video_codec;
         Ok(Self {
+            video_codec: options.video_codec,
             file,
             duration_double_pos,
             audio_is_aac,
@@ -9171,11 +11294,27 @@ impl FlvWriter {
     }
 
     fn write_video(&mut self, sample: &[u8], pts_ms: u32, keyframe: bool) -> R<()> {
-        let mut body = Vec::with_capacity(5 + sample.len());
-        body.push(if keyframe { 0x17 } else { 0x27 });
-        body.push(0x01); // AVC NALU
-        body.extend_from_slice(&[0x00, 0x00, 0x00]); // CTS = 0
-        body.extend_from_slice(sample);
+        let mut body = Vec::with_capacity(8 + sample.len());
+        match self.video_codec {
+            RecordingVideoCodec::Hevc => {
+                // Enhanced FLV PacketTypeCodedFramesX (3): IsExHeader(1) | FrameType(1/2) | 3
+                body.push(if keyframe { 0x93 } else { 0xA3 });
+                body.extend_from_slice(b"hvc1");
+                body.extend_from_slice(sample);
+            }
+            RecordingVideoCodec::Av1 => {
+                // Enhanced FLV AV1 PacketTypeCodedFrames (1): IsExHeader(1) | FrameType(1/2) | 1
+                body.push(if keyframe { 0x91 } else { 0xA1 });
+                body.extend_from_slice(b"av01");
+                body.extend_from_slice(sample);
+            }
+            _ => {
+                body.push(if keyframe { 0x17 } else { 0x27 });
+                body.push(0x01); // AVC NALU
+                body.extend_from_slice(&[0x00, 0x00, 0x00]); // CTS = 0
+                body.extend_from_slice(sample);
+            }
+        }
         flv_write_tag(&mut self.file, 0x09, pts_ms, &body)
     }
 
@@ -9847,28 +11986,31 @@ mod tests {
             }
         }
 
-        // Simulate abrupt kill mid-recording on Hybrid MP4 (drop sink WITHOUT calling finish())!
-        let killed_path = dir.join("killed_mid_recording.mp4");
-        {
-            let opts = ContainerEncodeOptions::basic_default(
-                RecordingContainer::HybridMp4,
-                64,
-                48,
-                (30, 1),
-                800,
-                Some((48_000, 2)),
-            );
-            let mut sink = ContainerMediaSink::create(&killed_path, opts).unwrap();
-            let audio = test_tone_f32(1600, 2);
-            for f in 0..10 {
-                sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
-                sink.push_audio(&audio).unwrap();
+        // Simulate abrupt kill mid-recording on both default Standard MP4 and Hybrid MP4 (drop sink WITHOUT calling finish())!
+        for container in [RecordingContainer::Mp4, RecordingContainer::HybridMp4] {
+            let killed_path = dir.join(format!("killed_mid_recording_{}.mp4", container.key()));
+            {
+                let opts = ContainerEncodeOptions::basic_default(
+                    container,
+                    64,
+                    48,
+                    (30, 1),
+                    800,
+                    Some((48_000, 2)),
+                );
+                let mut sink = ContainerMediaSink::create(&killed_path, opts).unwrap();
+                let audio = test_tone_f32(1600, 2);
+                for f in 0..10 {
+                    sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+                    sink.push_audio(&audio).unwrap();
+                }
+                // Abrupt drop without finish()!
             }
-            // Abrupt drop without finish()!
+            let partial = inspect_or_recover_hybrid_mp4(&killed_path, false).unwrap();
+            assert!(partial.fragments >= 1, "killed {container:?} must retain durable fragments");
+            assert!(partial.tracks[0].samples >= 6, "killed {container:?} must retain flushed video frames");
+            assert!(partial.tracks.get(1).is_some_and(|t| t.samples > 0), "killed {container:?} must retain flushed audio samples");
         }
-        let partial = inspect_or_recover_hybrid_mp4(&killed_path, false).unwrap();
-        assert!(partial.fragments >= 1, "killed Hybrid MP4 must retain durable fragments");
-        assert!(partial.tracks[0].samples >= 6, "killed Hybrid MP4 must retain flushed frames");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10741,6 +12883,775 @@ mod tests {
             }
         }
         (w, h, out_y)
+    }
+
+    /// Minimal ISO BMFF / QuickTime box finder for test sample extraction.
+    fn find_child_box<'a>(mut data: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
+        while data.len() >= 8 {
+            let sz32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+            let tag = &data[4..8];
+            let (hdr, total) = if sz32 == 1 {
+                if data.len() < 16 {
+                    break;
+                }
+                let sz64 = u64::from_be_bytes(data[8..16].try_into().ok()?) as usize;
+                (16usize, sz64)
+            } else if sz32 == 0 {
+                (8usize, data.len())
+            } else {
+                (8usize, sz32)
+            };
+            if total < hdr || total > data.len() {
+                break;
+            }
+            if tag == want {
+                return Some(&data[hdr..total]);
+            }
+            data = &data[total..];
+        }
+        None
+    }
+
+    /// Extract (sample_entry_fourcc, optional_config_payload, samples) from the
+    /// first track of a standard MP4/MOV file written by `ContainerMediaSink`.
+    fn extract_first_track_samples(bytes: &[u8]) -> ([u8; 4], Vec<u8>, Vec<Vec<u8>>) {
+        let moov = find_child_box(bytes, b"moov").expect("moov box");
+        let trak = find_child_box(moov, b"trak").expect("trak box");
+        let mdia = find_child_box(trak, b"mdia").expect("mdia box");
+        let minf = find_child_box(mdia, b"minf").expect("minf box");
+        let stbl = find_child_box(minf, b"stbl").expect("stbl box");
+
+        let stsd = find_child_box(stbl, b"stsd").expect("stsd box");
+        assert!(stsd.len() >= 16);
+        let entry_sz = u32::from_be_bytes(stsd[8..12].try_into().unwrap()) as usize;
+        let fourcc: [u8; 4] = stsd[12..16].try_into().unwrap();
+        let entry_body = &stsd[16..(8 + entry_sz).min(stsd.len())];
+        let cfg = if entry_body.len() > 78 {
+            entry_body[78..].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let stsz = find_child_box(stbl, b"stsz").expect("stsz box");
+        let uniform = u32::from_be_bytes(stsz[4..8].try_into().unwrap());
+        let count = u32::from_be_bytes(stsz[8..12].try_into().unwrap()) as usize;
+        let mut sizes = Vec::with_capacity(count);
+        if uniform > 0 {
+            sizes.resize(count, uniform as usize);
+        } else {
+            for i in 0..count {
+                let off = 12 + i * 4;
+                sizes.push(u32::from_be_bytes(stsz[off..off + 4].try_into().unwrap()) as usize);
+            }
+        }
+
+        let mut chunk_offsets: Vec<u64> = Vec::new();
+        if let Some(stco) = find_child_box(stbl, b"stco") {
+            let n = u32::from_be_bytes(stco[4..8].try_into().unwrap()) as usize;
+            for i in 0..n {
+                let off = 8 + i * 4;
+                chunk_offsets.push(u32::from_be_bytes(stco[off..off + 4].try_into().unwrap()) as u64);
+            }
+        } else if let Some(co64) = find_child_box(stbl, b"co64") {
+            let n = u32::from_be_bytes(co64[4..8].try_into().unwrap()) as usize;
+            for i in 0..n {
+                let off = 8 + i * 8;
+                chunk_offsets.push(u64::from_be_bytes(co64[off..off + 8].try_into().unwrap()));
+            }
+        }
+        assert!(!chunk_offsets.is_empty(), "track must have chunk offsets");
+
+        let mut samples = Vec::with_capacity(sizes.len());
+        if chunk_offsets.len() == sizes.len() {
+            for (co, sz) in chunk_offsets.iter().zip(sizes.iter()) {
+                let start = *co as usize;
+                samples.push(bytes[start..start + *sz].to_vec());
+            }
+        } else {
+            // Single chunk containing all samples sequentially.
+            let mut pos = chunk_offsets[0] as usize;
+            for sz in sizes {
+                samples.push(bytes[pos..pos + sz].to_vec());
+                pos += sz;
+            }
+        }
+        (fourcc, cfg, samples)
+    }
+
+    #[test]
+    fn lossless_h264_container_recording_decodes_bit_exact() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-lossless-h264-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (64usize, 48usize);
+        let out = dir.join("lossless.mp4");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            w,
+            h,
+            (30, 1),
+            4_000,
+            None,
+        );
+        opts.rate_control = "lossless".to_owned();
+        let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+
+        let mut expected_yuv = Vec::new();
+        for f in 0..5 {
+            let y: Vec<u8> = (0..w * h)
+                .map(|i| ((i * 29 + f * 41 + (i / w) * 11) & 0xFF) as u8)
+                .collect();
+            let u: Vec<u8> = (0..(w / 2) * (h / 2))
+                .map(|i| ((i * 13 + f * 19) & 0xFF) as u8)
+                .collect();
+            let v: Vec<u8> = (0..(w / 2) * (h / 2))
+                .map(|i| (255u8).wrapping_sub(((i * 17 + f * 7) & 0xFF) as u8))
+                .collect();
+            sink.push_yuv420p(&y, &u, &v).unwrap();
+            expected_yuv.push((y, u, v));
+        }
+        sink.finish().unwrap();
+
+        let bytes = std::fs::read(&out).unwrap();
+        let (fourcc, cfg_boxes, samples) = extract_first_track_samples(&bytes);
+        assert_eq!(&fourcc, b"avc1");
+        assert_eq!(samples.len(), 5);
+        let avcc = find_child_box(&cfg_boxes, b"avcC").expect("avcC box");
+        let mut dec = disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(avcc)
+            .unwrap();
+        for (idx, (sample, (ey, eu, ev))) in samples.iter().zip(expected_yuv.iter()).enumerate() {
+            let dec_f = dec.decode_avcc_sample(sample).unwrap();
+            assert_eq!(dec_f.y, *ey, "lossless H.264 Y mismatch on frame {idx}");
+            assert_eq!(dec_f.u, *eu, "lossless H.264 U mismatch on frame {idx}");
+            assert_eq!(dec_f.v, *ev, "lossless H.264 V mismatch on frame {idx}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipass_vbr_quarter_res_and_full_res_container_recording_execute_two_passes() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-multipass-vbr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (64usize, 48usize);
+        for (mode, exp_p1_w, exp_p1_h) in [("quarter_res", w / 2, h / 2), ("full_res", w, h)] {
+            let out = dir.join(format!("vbr_{mode}.mp4"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                w,
+                h,
+                (30, 1),
+                1_200,
+                None,
+            );
+            opts.rate_control = "vbr".to_owned();
+            opts.max_bitrate_kbps = Some(2_400);
+            opts.multipass = mode.to_owned();
+            opts.keyframe_interval_frames = 16;
+            let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+
+            // 8 flat frames followed by 8 textured high-contrast frames to exercise scene cut + bit allocation.
+            let flat = vec![128u8; w * h * 4];
+            for f in 0..16 {
+                if f < 8 {
+                    sink.push_bgra(&flat).unwrap();
+                } else {
+                    sink.push_bgra(&test_frame_bgra(w, h, f * 5)).unwrap();
+                }
+            }
+            // Flush pass-1 + pass-2 explicitly and inspect multipass telemetry before finish consumes sink.
+            sink.flush_multipass_window().unwrap();
+            let stats = sink.multipass_stats().expect("H.264 multipass stats");
+            assert_eq!(stats.pass1_frames, 16, "{mode}: pass1 must analyze all 16 frames");
+            assert_eq!(stats.pass2_frames, 16, "{mode}: pass2 must encode all 16 frames");
+            assert_eq!(stats.pass1_width, exp_p1_w, "{mode}: pass1 width mismatch");
+            assert_eq!(stats.pass1_height, exp_p1_h, "{mode}: pass1 height mismatch");
+            assert!(stats.total_pass1_complexity > 0.0, "{mode}: pass1 must compute complexity");
+            assert!(stats.pass2_actual_bits > 0, "{mode}: pass2 must emit bits");
+            assert!(stats.pass2_target_bits > 0, "{mode}: pass2 must budget bits");
+            sink.finish().unwrap();
+
+            let bytes = std::fs::read(&out).unwrap();
+            let (fourcc, cfg_boxes, samples) = extract_first_track_samples(&bytes);
+            assert_eq!(&fourcc, b"avc1");
+            assert_eq!(samples.len(), 16, "{mode}: MP4 must contain all 16 encoded samples");
+            let avcc = find_child_box(&cfg_boxes, b"avcC").expect("avcC box");
+            let mut dec = disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(avcc)
+                .unwrap();
+            for s in &samples {
+                let d = dec.decode_avcc_sample(s).unwrap();
+                assert_eq!((d.width, d.height), (w, h));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mezzanine_prores_422_and_ffv1_container_recordings_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-mezzanine-rec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (64usize, 48usize);
+        let mut expected_yuv = Vec::new();
+        for f in 0..4 {
+            let y: Vec<u8> = (0..w * h)
+                .map(|i| {
+                    let x = i % w;
+                    let row = i / w;
+                    (32 + ((x * 2 + row * 2 + f * 17) % 190)) as u8
+                })
+                .collect();
+            let u: Vec<u8> = (0..(w / 2) * (h / 2))
+                .map(|i| (96 + ((i * 3 + f * 11) % 64)) as u8)
+                .collect();
+            let v: Vec<u8> = (0..(w / 2) * (h / 2))
+                .map(|i| (160 - ((i * 5 + f * 9) % 64)) as u8)
+                .collect();
+            expected_yuv.push((y, u, v));
+        }
+
+        // 1. ProRes 422 Standard (`apcn`) and ProRes 422 HQ (`apch`) in `.mov`
+        for (enc_name, expected_fourcc) in [("prores", *b"apcn"), ("prores_hq", *b"apch")] {
+            let out = dir.join(format!("mezz_{enc_name}.mov"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::QuickTime,
+                w,
+                h,
+                (30, 1),
+                10_000,
+                Some((48_000, 2)),
+            );
+            opts.video_codec = RecordingVideoCodec::parse(enc_name).unwrap();
+            opts.audio_codec = RecordingAudioCodec::Pcm;
+            let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+            let audio = test_tone_f32(1600, 2);
+            for (y, u, v) in &expected_yuv {
+                sink.push_yuv420p(y, u, v).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            sink.finish().unwrap();
+
+            let bytes = std::fs::read(&out).unwrap();
+            let (fourcc, _, samples) = extract_first_track_samples(&bytes);
+            assert_eq!(fourcc, expected_fourcc);
+            assert_eq!(samples.len(), 4);
+            for (idx, (sample, (ey, _, _))) in samples.iter().zip(expected_yuv.iter()).enumerate() {
+                assert_eq!(&sample[4..8], b"icpf", "ProRes frame {idx} missing icpf atom");
+                let dec = disc_library::mezzanine_codecs::decode_prores422_frame(sample).unwrap();
+                assert_eq!((dec.width, dec.height), (w, h));
+                let mse: f64 = dec
+                    .y
+                    .iter()
+                    .zip(ey.iter())
+                    .map(|(&a, &b)| {
+                        let d = a as f64 - b as f64;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / (ey.len() as f64);
+                let psnr = if mse < 1e-9 {
+                    99.0
+                } else {
+                    10.0 * (255.0_f64 * 255.0 / mse).log10()
+                };
+                assert!(psnr >= 30.0, "{enc_name} frame {idx} PSNR too low: {psnr:.2} dB");
+            }
+        }
+
+        // 2. FFV1 lossless intraframe in `.mov` (bit-exact round-trip) and `.mkv`
+        let ffv1_mov = dir.join("mezz_ffv1.mov");
+        let mut mov_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::QuickTime,
+            w,
+            h,
+            (30, 1),
+            10_000,
+            None,
+        );
+        mov_opts.video_codec = RecordingVideoCodec::parse("ffv1").unwrap();
+        let mut sink = ContainerMediaSink::create(&ffv1_mov, mov_opts).unwrap();
+        for (y, u, v) in &expected_yuv {
+            sink.push_yuv420p(y, u, v).unwrap();
+        }
+        sink.finish().unwrap();
+
+        let bytes = std::fs::read(&ffv1_mov).unwrap();
+        let (fourcc, cfg_boxes, samples) = extract_first_track_samples(&bytes);
+        assert_eq!(&fourcc, b"FFV1");
+        let glbl = find_child_box(&cfg_boxes, b"glbl").expect("FFV1 glbl config box");
+        let ffv1_cfg = disc_library::mezzanine_codecs::validate_ffv1_config_record(glbl).unwrap();
+        assert_eq!(ffv1_cfg.version, 3);
+        assert_eq!(ffv1_cfg.micro_version, 4);
+        assert_eq!(samples.len(), 4);
+        for (idx, (sample, (ey, eu, ev))) in samples.iter().zip(expected_yuv.iter()).enumerate() {
+            let dec = disc_library::mezzanine_codecs::decode_ffv1_frame(&ffv1_cfg, sample, w, h)
+                .unwrap();
+            assert_eq!(dec.y, *ey, "FFV1 MOV Y mismatch on frame {idx}");
+            assert_eq!(dec.u, *eu, "FFV1 MOV U mismatch on frame {idx}");
+            assert_eq!(dec.v, *ev, "FFV1 MOV V mismatch on frame {idx}");
+        }
+
+        let ffv1_mkv = dir.join("mezz_ffv1.mkv");
+        let mut mkv_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            w,
+            h,
+            (30, 1),
+            10_000,
+            Some((48_000, 2)),
+        );
+        mkv_opts.video_codec = RecordingVideoCodec::parse("ffv1").unwrap();
+        mkv_opts.audio_codec = RecordingAudioCodec::Flac;
+        let mut mkv_sink = ContainerMediaSink::create(&ffv1_mkv, mkv_opts).unwrap();
+        let audio = test_tone_f32(1600, 2);
+        for (y, u, v) in &expected_yuv {
+            mkv_sink.push_yuv420p(y, u, v).unwrap();
+            mkv_sink.push_audio(&audio).unwrap();
+        }
+        mkv_sink.finish().unwrap();
+        let mkv_bytes = std::fs::read(&ffv1_mkv).unwrap();
+        // RFC 9043 §4.3.3.4: Matroska MUST use CodecID `V_FFV1` and CodecPrivate
+        // MUST contain ONLY the exact RFC 9043 ConfigurationRecord (no V_MS/VFW/FOURCC).
+        assert!(mkv_bytes.windows(6).any(|win| win == b"V_FFV1"));
+        assert!(!mkv_bytes.windows(15).any(|win| win == b"V_MS/VFW/FOURCC"));
+        // Verify exact CodecPrivate element (0x63 0xA2) carries the valid RFC 9043 config record.
+        let cp_pos = mkv_bytes
+            .windows(2)
+            .position(|win| win == [0x63, 0xA2])
+            .expect("MKV CodecPrivate element for V_FFV1");
+        let cp_size = (mkv_bytes[cp_pos + 2] & 0x7F) as usize;
+        let cp_bytes = &mkv_bytes[cp_pos + 3..cp_pos + 3 + cp_size];
+        assert_eq!(
+            disc_library::mezzanine_codecs::rfc9043_crc32(cp_bytes),
+            0,
+            "MKV V_FFV1 CodecPrivate must be exact RFC 9043 ConfigurationRecord"
+        );
+        let mkv_cfg =
+            disc_library::mezzanine_codecs::validate_ffv1_config_record(cp_bytes).unwrap();
+        assert_eq!(mkv_cfg.version, 3);
+        assert_eq!(mkv_cfg.coder_type, 1);
+
+        // Verify WebM truthfully rejects incompatible codecs (never silently substituting VP8).
+        for bad_codec in ["h264", "hevc", "prores", "prores_hq", "ffv1"] {
+            let mut bad_opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::WebM,
+                w,
+                h,
+                (30, 1),
+                1_500,
+                None,
+            );
+            bad_opts.video_codec = RecordingVideoCodec::parse(bad_codec).unwrap();
+            let err = ContainerMediaSink::create(&dir.join(format!("bad_{bad_codec}.webm")), bad_opts)
+                .err()
+                .unwrap_or_else(|| panic!("WebM must refuse incompatible codec {bad_codec}"));
+            assert!(
+                err.to_ascii_lowercase().contains("webm"),
+                "WebM refusal for {bad_codec} must explain WebM incompatibility: {err}"
+            );
+        }
+
+        // Verify full-source two-pass VBR runs across > 30 frames (42 frames) without rolling window splits.
+        let long_mp4 = dir.join("full_source_2pass.mp4");
+        let mut lp_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            w,
+            h,
+            (30, 1),
+            1_000,
+            None,
+        );
+        lp_opts.rate_control = "vbr".to_owned();
+        lp_opts.max_bitrate_kbps = Some(1_500);
+        lp_opts.multipass = "full_res".to_owned();
+        lp_opts.keyframe_interval_frames = 12;
+        let mut lp_sink = ContainerMediaSink::create(&long_mp4, lp_opts).unwrap();
+        for f in 0..42usize {
+            lp_sink.push_bgra(&test_frame_bgra(w, h, f * 3)).unwrap();
+        }
+        // Before finish/execute_two_pass, zero frames have been Pass-2-encoded yet because
+        // Pass 1 spans the entire source (NOT flushed at a 4..=30-frame rolling window).
+        assert_eq!(
+            lp_sink.multipass_stats().unwrap().pass2_frames,
+            0,
+            "two-pass VBR must analyze the entire source before starting Pass 2"
+        );
+        lp_sink.execute_two_pass().unwrap();
+        let lp_stats = lp_sink.multipass_stats().unwrap();
+        assert_eq!(lp_stats.pass1_frames, 42);
+        assert_eq!(lp_stats.pass2_frames, 42);
+        lp_sink.finish().unwrap();
+
+        // Also confirm an impossible H.264 peak cap fails truthfully instead of
+        // silently publishing an over-cap sample into an MP4 container.
+        let impossible_mp4 = dir.join("impossible_cap.mp4");
+        let mut bad_cap_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            w,
+            h,
+            (30, 1),
+            1,
+            None,
+        );
+        bad_cap_opts.rate_control = "vbr".to_owned();
+        bad_cap_opts.max_bitrate_kbps = Some(1);
+        let mut bad_sink = ContainerMediaSink::create(&impossible_mp4, bad_cap_opts).unwrap();
+        let cap_err = bad_sink
+            .push_bgra(&test_frame_bgra(w, h, 7))
+            .expect_err("impossible 1 kbps H.264 peak cap must fail push_bgra truthfully");
+        assert!(cap_err.contains("max_bitrate_kbps=1"), "{cap_err}");
+        drop(bad_sink);
+
+        // Verify CRF container recording uses RateControlMode::Crf distinctly from CQP.
+        let crf_mp4 = dir.join("crf_mode.mp4");
+        let mut crf_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            w,
+            h,
+            (30, 1),
+            2_000,
+            None,
+        );
+        crf_opts.rate_control = "crf".to_owned();
+        crf_opts.qp_crf = 22;
+        let mut crf_sink = ContainerMediaSink::create(&crf_mp4, crf_opts).unwrap();
+        for f in 0..8usize {
+            crf_sink.push_bgra(&test_frame_bgra(w, h, f * 7)).unwrap();
+        }
+        crf_sink.finish().unwrap();
+        let (_, _, crf_samples) = extract_first_track_samples(&std::fs::read(&crf_mp4).unwrap());
+        assert_eq!(crf_samples.len(), 8);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn av1_container_recording_and_hybrid_crash_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-av1-rec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (320usize, 180usize);
+        let mut ts_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::MpegTs,
+            w,
+            h,
+            (30, 1),
+            1_500,
+            None,
+        );
+        ts_opts.video_codec = RecordingVideoCodec::parse("av1").unwrap();
+        let ts_path = dir.join("av1.ts");
+        let mut ts = ContainerMediaSink::create(&ts_path, ts_opts.clone()).unwrap();
+        ts.push_bgra(&test_frame_bgra(w, h, 0)).unwrap();
+        ts.finish().unwrap();
+        let transport = std::fs::read(ts_path).unwrap();
+        assert!(transport.len() >= 3 * 188);
+        assert!(transport.chunks_exact(188).all(|packet| packet[0] == 0x47));
+        ts_opts.video_codec = RecordingVideoCodec::Vp8;
+        assert!(ContainerMediaSink::create(&dir.join("refused.ts"), ts_opts).is_err());
+
+        let mp4_path = dir.join("av1_std.mp4");
+        let mut mp4_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            w,
+            h,
+            (30, 1),
+            1_500,
+            Some((48_000, 2)),
+        );
+        mp4_opts.video_codec = RecordingVideoCodec::parse("av1").unwrap();
+        let mut sink = ContainerMediaSink::create(&mp4_path, mp4_opts).unwrap();
+        let audio = test_tone_f32(1600, 2);
+        for f in 0..12 {
+            sink.push_bgra(&test_frame_bgra(w, h, f)).unwrap();
+            sink.push_audio(&audio).unwrap();
+        }
+        sink.finish().unwrap();
+
+        let mp4_bytes = std::fs::read(&mp4_path).unwrap();
+        let (fourcc, cfg_boxes, samples) = extract_first_track_samples(&mp4_bytes);
+        assert_eq!(&fourcc, b"av01", "AV1 MP4 must carry av01 sample entry");
+        let av1c = find_child_box(&cfg_boxes, b"av1C").expect("AV1 MP4 must carry av1C box");
+        assert!(av1c.len() >= 4 && av1c[0] == 0x81, "av1C marker/version must be 0x81");
+        assert!(
+            !samples.is_empty() && samples.iter().all(|s| !s.is_empty()),
+            "AV1 MP4 must carry non-empty OBU video samples"
+        );
+
+        // Hybrid MP4 AV1 recording + simulated crash recovery without finish()
+        let hybrid_path = dir.join("av1_hybrid.mp4");
+        let mut hyb_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::HybridMp4,
+            w,
+            h,
+            (30, 1),
+            1_500,
+            Some((48_000, 2)),
+        );
+        hyb_opts.video_codec = RecordingVideoCodec::parse("av1").unwrap();
+        let mut hyb_sink = ContainerMediaSink::create(&hybrid_path, hyb_opts).unwrap();
+        for f in 0..16 {
+            hyb_sink.push_bgra(&test_frame_bgra(w, h, f)).unwrap();
+            hyb_sink.push_audio(&audio).unwrap();
+        }
+        // Flush hardware encoder latency, then drop WITHOUT finish() to simulate crash.
+        hyb_sink.flush_av1_encoder().unwrap();
+        assert_eq!(hyb_sink.segment_frames, 16, "AV1 encoder must emit all 16 submitted frames");
+        drop(hyb_sink);
+
+        let before = crate::crash_safe_mp4::inspect(&hybrid_path).unwrap();
+        assert!(
+            before.fragments >= 2,
+            "crashed AV1 Hybrid MP4 must hold >= 2 durable fragments on disk before recovery: {before:?}"
+        );
+        let rec = crate::crash_safe_mp4::recover(&hybrid_path).unwrap();
+        assert_eq!(
+            rec.fragments, 0,
+            "recovered AV1 Hybrid MP4 must be remuxed into a finalized flat MP4: {rec:?}"
+        );
+        assert!(
+            rec.tracks.first().map(|t| t.samples).unwrap_or(0) >= 6,
+            "recovered AV1 Hybrid MP4 must salvage video samples: {rec:?}"
+        );
+        assert!(
+            rec.tracks.get(1).map(|t| t.samples).unwrap_or(0) >= 1,
+            "recovered AV1 Hybrid MP4 must salvage audio samples: {rec:?}"
+        );
+        let rec_bytes = std::fs::read(&hybrid_path).unwrap();
+        let (rec_fourcc, rec_cfg, rec_samples) = extract_first_track_samples(&rec_bytes);
+        assert_eq!(&rec_fourcc, b"av01");
+        assert!(find_child_box(&rec_cfg, b"av1C").is_some());
+        assert!(!rec_samples.is_empty());
+
+        // WebM AV1 recording must declare `V_AV1`
+        let webm_path = dir.join("av1.webm");
+        let mut webm_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::WebM,
+            w,
+            h,
+            (30, 1),
+            1_500,
+            Some((48_000, 2)),
+        );
+        webm_opts.video_codec = RecordingVideoCodec::parse("av1").unwrap();
+        let mut webm_sink = ContainerMediaSink::create(&webm_path, webm_opts).unwrap();
+        for f in 0..8 {
+            webm_sink.push_bgra(&test_frame_bgra(w, h, f)).unwrap();
+            webm_sink.push_audio(&audio).unwrap();
+        }
+        webm_sink.finish().unwrap();
+        let webm_bytes = std::fs::read(&webm_path).unwrap();
+        assert!(
+            webm_bytes.windows(5).any(|win| win == b"V_AV1"),
+            "WebM AV1 container must declare V_AV1 codec ID"
+        );
+
+        // Enhanced FLV AV1 recording must carry `av01` fourcc tag
+        let flv_path = dir.join("av1.flv");
+        let mut flv_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Flv,
+            w,
+            h,
+            (30, 1),
+            1_500,
+            Some((48_000, 2)),
+        );
+        flv_opts.video_codec = RecordingVideoCodec::parse("av1").unwrap();
+        let mut flv_sink = ContainerMediaSink::create(&flv_path, flv_opts).unwrap();
+        for f in 0..8 {
+            flv_sink.push_bgra(&test_frame_bgra(w, h, f)).unwrap();
+            flv_sink.push_audio(&audio).unwrap();
+        }
+        flv_sink.finish().unwrap();
+        let flv_bytes = std::fs::read(&flv_path).unwrap();
+        assert!(flv_bytes.starts_with(b"FLV"));
+        assert!(
+            flv_bytes.windows(4).any(|win| win == b"av01"),
+            "Enhanced FLV AV1 recording must carry av01 fourcc"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crf_cqp_and_cbr_with_multipass_two_pass_run_single_pass_with_immediate_fragment_flushing() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-crf-cqp-cbr-single-pass-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (64usize, 48usize);
+        let frames: Vec<Vec<u8>> = (0..8usize)
+            .map(|i| {
+                if i < 4 {
+                    vec![96u8; w * h * 4]
+                } else {
+                    test_frame_bgra(w, h, i * 11)
+                }
+            })
+            .collect();
+
+        for (rc_name, expected_rc) in [
+            ("crf", RateControlMode::Crf { crf: 26 }),
+            ("cqp", RateControlMode::Cqp { qp: 34 }),
+            ("cbr", RateControlMode::Cbr),
+        ] {
+            // Hold the registry snapshot constant except for the multipass request.
+            let mut baseline_bytes = None;
+            for mp_mode in ["single", "two_pass", "full_res", "quarter_res"] {
+                let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+                reg.set_user(
+                    "output.rate_control",
+                    disc_library::settings_registry::SettingValue::Text(rc_name.to_owned()),
+                )
+                .unwrap();
+                reg.set_user(
+                    "output.multipass",
+                    disc_library::settings_registry::SettingValue::Text(mp_mode.to_owned()),
+                )
+                .unwrap();
+                reg.set_user(
+                    "output.qp_crf",
+                    disc_library::settings_registry::SettingValue::Int(match expected_rc {
+                        RateControlMode::Crf { crf } => i64::from(crf),
+                        RateControlMode::Cqp { qp } => i64::from(qp),
+                        _ => 22,
+                    }),
+                )
+                .unwrap();
+                reg.set_user(
+                    "output.video_bitrate_kbps",
+                    disc_library::settings_registry::SettingValue::Int(12_000),
+                )
+                .unwrap();
+
+                let out_path = dir.join(format!("{rc_name}_{mp_mode}.mp4"));
+                let mut opts = ContainerEncodeOptions::basic_default(
+                    RecordingContainer::HybridMp4,
+                    w,
+                    h,
+                    (30, 1),
+                    12_000,
+                    None,
+                );
+                opts.apply_registry(&reg).unwrap();
+                assert_eq!(opts.container, RecordingContainer::HybridMp4);
+                opts.keyframe_interval_frames = 4;
+
+                assert!(
+                    !opts.is_two_pass(),
+                    "{rc_name} with multipass={mp_mode} must not activate two-pass"
+                );
+                assert!(
+                    !opts.two_pass,
+                    "{rc_name} with multipass={mp_mode} must keep two_pass=false"
+                );
+
+                let mut sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+                assert!(
+                    sink.multipass_staging.is_none(),
+                    "{rc_name} with multipass={mp_mode} must not allocate MultipassStaging"
+                );
+
+                for frame in &frames {
+                    sink.push_bgra(frame).unwrap();
+                }
+
+                // Before finish(): fragments must ALREADY be flushed live to disk
+                // for crash-safe hybrid MP4 durability.
+                assert_eq!(
+                    sink.segment_frames, 8,
+                    "{rc_name}/{mp_mode}: frames must encode live rather than waiting for finish()"
+                );
+                let live_bytes = std::fs::read(&out_path).unwrap();
+                assert!(
+                    live_bytes.windows(4).any(|w| w == b"moof"),
+                    "{rc_name}/{mp_mode}: hybrid MP4 must flush moof fragments before finish()"
+                );
+                assert!(
+                    live_bytes.windows(4).any(|w| w == b"mdat"),
+                    "{rc_name}/{mp_mode}: hybrid MP4 must flush mdat payloads before finish()"
+                );
+
+                // Simulate mid-recording crash by recovering a snapshot taken BEFORE finish().
+                let crash_copy = dir.join(format!("{rc_name}_{mp_mode}_crash.mp4"));
+                std::fs::write(&crash_copy, &live_bytes).unwrap();
+                let flushed = crate::crash_safe_mp4::inspect(&crash_copy).unwrap();
+                assert!(flushed.fragments >= 1 && flushed.tracks[0].samples >= 4, "{flushed:?}");
+                let recovered = crate::crash_safe_mp4::recover(&crash_copy).unwrap();
+                assert_eq!(recovered.fragments, 0, "remux must yield a standard MP4");
+                assert_eq!(recovered.tracks[0].samples, flushed.tracks[0].samples);
+                let tracks = crate::media_pipeline::mp4::read_tracks(&crash_copy).unwrap();
+                let video = tracks.iter().find(|track| track.is_video()).unwrap();
+                assert_eq!(video.sizes.len() as u64, flushed.tracks[0].samples as u64);
+
+                let tel = sink.finish_with_telemetry().unwrap();
+                assert_eq!(
+                    tel.passes_executed, 1,
+                    "{rc_name}/{mp_mode}: must execute single-pass, not 2-pass"
+                );
+                assert_eq!(
+                    tel.pass1_frames_analyzed, 0,
+                    "{rc_name}/{mp_mode}: must not run pass-1 VBR analysis"
+                );
+                assert_eq!(
+                    tel.rate_control, expected_rc,
+                    "{rc_name}/{mp_mode}: rate_control mode must be preserved"
+                );
+
+                let final_bytes = std::fs::read(&out_path).unwrap();
+                if let Some(baseline) = &baseline_bytes {
+                    assert!(
+                        &final_bytes == baseline,
+                        "{rc_name}/{mp_mode}: bitstream differs from single-pass {rc_name}"
+                    );
+                } else {
+                    baseline_bytes = Some(final_bytes);
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11676,8 +14587,8 @@ mod tests {
         }
 
         assert!(
-            cqp_qps.iter().enumerate().all(|(i, &q)| if i % 12 == 0 { q == 20 } else { q == 22 }),
-            "CQP must lock IDR frames to QP 20 and every P-frame to QP 22, got {cqp_qps:?}"
+            cqp_qps.iter().all(|&q| q == 22),
+            "CQP must hold the requested quantizer 22 for every picture, IDR frames included, got {cqp_qps:?}"
         );
         let calm_crf_avg: f64 = crf_qps[1..6].iter().map(|&q| f64::from(q)).sum::<f64>() / 5.0;
         let motion_crf_avg: f64 = crf_qps[7..16].iter().map(|&q| f64::from(q)).sum::<f64>() / 9.0;
@@ -11977,7 +14888,13 @@ mod tests {
         assert_eq!(tel_2p.rate_control, RateControlMode::Vbr2Pass);
         assert_eq!(tel_2p.max_bitrate_kbps, Some(1_800));
         assert!(out_2p.is_file());
+        // Verify no leftover .pass1*.yuv spool file.
         assert!(!dir.join(".vbr_two_pass.mp4.pass1.yuv").exists());
+        assert!(!dir.join(format!(".vbr_two_pass.mp4.{}.pass1.yuv", std::process::id())).exists());
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().contains(".pass1.")));
 
         // 2. True CRF mode wired cleanly (distinct from CQP).
         let out_crf = dir.join("true_crf.mp4");
@@ -12158,6 +15075,87 @@ mod tests {
             "post-sync MP4 must align within +-20 ms of reference (got {:+} ms)",
             post.offset_ms
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoder_preference_propagates_through_registry_and_preserves_crash_safe_mp4() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dl-enc-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Registry `cap.pro.encoder=software` maps to Software + ForceSoftware.
+        let mut reg_sw = SettingsRegistry::new();
+        reg_sw.set_mode(disc_library::settings_registry::Mode::Professional);
+        reg_sw
+            .set_user("cap.pro.encoder", SettingValue::Text("software".into()))
+            .unwrap();
+        let mut opts_sw = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            160,
+            128,
+            (30, 1),
+            1_200,
+            Some((48_000, 2)),
+        );
+        opts_sw.apply_registry(&reg_sw).unwrap();
+        assert_eq!(opts_sw.encoder_preference, ContainerEncoderPreference::Software);
+        let sw_path = dir.join("sw.mp4");
+        let mut sw_sink = ContainerMediaSink::create(&sw_path, opts_sw).unwrap();
+        assert_eq!(sw_sink.encoder_preference(), ContainerEncoderPreference::Software);
+        assert!(!sw_sink.video_encoder_is_hardware());
+        assert_eq!(sw_sink.h264_encoder_preference(), Some(H264Pref::ForceSoftware));
+        for i in 0..8 {
+            sw_sink.push_bgra(&test_frame_bgra(160, 128, i)).unwrap();
+            sw_sink.push_audio(&test_tone_f32(1600, 2)).unwrap();
+        }
+        sw_sink.finish().unwrap();
+        let sw_tracks = disc_library::media_pipeline::mp4::read_tracks(&sw_path).unwrap();
+        assert!(sw_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 8));
+        assert!(sw_tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
+
+        // Registry `cap.pro.encoder=hardware` maps to Hardware + PreferHardware.
+        let mut reg_hw = SettingsRegistry::new();
+        reg_hw.set_mode(disc_library::settings_registry::Mode::Professional);
+        reg_hw
+            .set_user("cap.pro.encoder", SettingValue::Text("hardware".into()))
+            .unwrap();
+        let mut opts_hw = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            160,
+            128,
+            (30, 1),
+            1_200,
+            Some((48_000, 2)),
+        );
+        opts_hw.apply_registry(&reg_hw).unwrap();
+        assert_eq!(opts_hw.encoder_preference, ContainerEncoderPreference::Hardware);
+        let hw_path = dir.join("hw.mp4");
+        let mut hw_sink = ContainerMediaSink::create(&hw_path, opts_hw).unwrap();
+        assert_eq!(hw_sink.encoder_preference(), ContainerEncoderPreference::Hardware);
+        assert_eq!(hw_sink.h264_encoder_preference(), Some(H264Pref::PreferHardware));
+        for i in 0..12 {
+            hw_sink.push_bgra(&test_frame_bgra(160, 128, i)).unwrap();
+            hw_sink.push_audio(&test_tone_f32(1600, 2)).unwrap();
+        }
+        hw_sink.finish().unwrap();
+        let hw_bytes = std::fs::read(&hw_path).unwrap();
+        assert!(
+            !hw_bytes.windows(4).any(|w| w == b"moof"),
+            "cleanly finished MP4 must finalize without moof boxes"
+        );
+        let hw_tracks = disc_library::media_pipeline::mp4::read_tracks(&hw_path).unwrap();
+        assert!(hw_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 12));
+        assert!(hw_tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

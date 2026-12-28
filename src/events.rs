@@ -83,9 +83,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
-                let kind = if operation == "render" { "render_queue" } else { operation };
+                let kind = match operation {
+                    "render" => "render_queue",
+                    "autopilot-plan" => "autopilot",
+                    _ => operation,
+                };
                 if let Some(index) = operation_names().iter().position(|name| *name == kind) {
                     let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    if operation == "autopilot-plan" {
+                        a.operation_action("op:action:plan")?;
+                    }
                     a.operation.choices_page = index / 4;
                 }
             }
@@ -161,8 +168,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    if let Err(error) = a.offer_recording_recovery() {
+        a.status = format!("Recording recovery: {error}");
+    }
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "native_ui",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
     if a.studio_settings
         .get_bool("output.tray_replay_enabled")
         .unwrap_or(true)
@@ -220,11 +235,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true
                     }
                     cursor(ix.is_some());
-                    if msg.id == 0x200 && a.preview_pointer_drag(&c, a.hover.0, a.hover.1) {
+                    if msg.id == 0x200
+                        && (a.preview_pointer_drag(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_drag(&c, a.hover.0, a.hover.1))
+                    {
                         dirty = true;
                     }
                     if msg.id == 0x201 {
-                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1) {
+                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_press(&c, a.hover.0, a.hover.1)
+                        {
                             down = None;
                             dirty = true;
                         } else {
@@ -232,8 +252,21 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                             down_pt = a.hover;
                         }
                     }
+                    if msg.id == 0x200 && down.as_deref() == Some("op:ab:split") {
+                        if let Some(view) = a.operation.ab_view.as_mut() {
+                            let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                            a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            dirty = true;
+                        }
+                    }
                     if msg.id == 0x202 {
-                        if a.preview_pointer_release() {
+                        if a.preview_pointer_release() || a.spectral_pointer_release() {
+                            dirty = true;
+                        } else if down.as_deref() == Some("op:ab:split") {
+                            if let Some(view) = a.operation.ab_view.as_mut() {
+                                let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                                a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            }
                             dirty = true;
                         } else if down.as_deref() == Some("cap_overlay_preview")
                             && ((a.hover.0 - down_pt.0).abs() >= 4

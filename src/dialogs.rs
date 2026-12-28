@@ -638,6 +638,17 @@ impl App {
             self.hk_editing.clear();
             return;
         }
+        if self.page == Page::Operations && self.operation.spectral_open {
+            self.operation.spectral_open = false;
+            return;
+        }
+        if self.midi_open {
+            self.stop_midi_listener();
+            self.midi_open = false;
+            self.midi_catalog_open = false;
+            self.midi_editing.clear();
+            return;
+        }
         self.page = match self.page {
             Page::Preview if self.operation.previewing => { self.operation.previewing = false; Page::Operations },
             Page::Preview => Page::Details,
@@ -1121,7 +1132,12 @@ impl App {
     /// `Space` activates focused buttons while preserving keyboard focus, and
     /// `Arrow` / `Shift+Arrow` moves or resizes the crop overlay on even pixels.
     pub(crate) fn handle_capture_key(&mut self, wp: usize, ctrl: bool, shift: bool) -> bool {
-        if self.page != Page::Capture || self.pb_open || self.hk_open || self.adv_open {
+        if self.page != Page::Capture
+            || self.pb_open
+            || self.hk_open
+            || self.midi_open
+            || self.adv_open
+        {
             return false;
         }
         let focused_action = self.hits.get(self.focus).map(|h| h.action.clone());
@@ -1346,6 +1362,30 @@ impl App {
             }
             return;
         }
+        if self.midi_open {
+            let field = match self.midi_editing.as_str() {
+                "trigger" => Some(&mut self.midi_trigger_buf),
+                "target" => Some(&mut self.midi_target_buf),
+                "profile" => Some(&mut self.midi_profile_buf),
+                "learn_timeout" => Some(&mut self.midi_learn_timeout_buf),
+                "note_hold" => Some(&mut self.midi_note_hold_buf),
+                _ => None,
+            };
+            if let Some(field) = field {
+                if self.all {
+                    field.clear();
+                    self.all = false;
+                }
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        field.pop();
+                    } else if !ch.is_control() {
+                        field.push(ch);
+                    }
+                }
+            }
+            return;
+        }
         if self.page == Page::Library && self.lib.formats_view && self.lib.field == "extensions" {
             if self.all {
                 self.lib.extensions_draft.clear();
@@ -1364,6 +1404,7 @@ impl App {
             let target = match self.lib.field.as_str() {
                 "convert-src" => Some(&mut self.lib.convert_src),
                 "convert-out" => Some(&mut self.lib.convert_out),
+                key if key.starts_with("profile-") => self.lib.profiles.fields.get_mut(key),
                 _ => None,
             };
             if let Some(field) = target {
@@ -1417,7 +1458,15 @@ impl App {
             self.batch_text(s);
             return;
         }
-        if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Operations {
+            if self.operation.kind == "ab_compare"
+                && (self.operation.editing == "source" || self.operation.dynamic_editing == "second") {
+                self.operation.ab_pair = None;
+                crate::comparison::clear_preview();
+            }
+            self.operation.input(s);
+            return
+        }
         if self.page == Page::Restore {self.restore_input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
@@ -1741,8 +1790,13 @@ impl App {
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
-        #[cfg(target_os="linux")]
-        let p = p.canonicalize().msg()?;
+        #[cfg(target_os = "linux")]
+        {
+            let canon = p.canonicalize().msg()?;
+            return disc_os_ffi::wayland_pipewire::open_directory_portal(&canon)
+                .or_else(|_| disc_os_ffi::fs::shell_open_folder(self.win, &canon));
+        }
+        #[cfg(windows)]
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
@@ -1751,6 +1805,12 @@ impl App {
             self.settings_editing = None;
         }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
+        if self.page == Page::Operations && self.operation.ab_open {
+            self.operation.ab_open = false;
+            self.operation.ab_pair = None;
+            self.operation.ab_view = None;
+            crate::comparison::clear_preview();
+        }
         if key == "restore_page" || key.starts_with("restore:") {return self.restore_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
@@ -1777,6 +1837,9 @@ impl App {
         }
         if let Some(action) = key.strip_prefix("hk:") {
             return self.hotkey_action(action);
+        }
+        if let Some(action) = key.strip_prefix("midi:") {
+            return self.midi_action(action);
         }
         let ii = self.index().unwrap_or(0);
         match key {
@@ -2067,6 +2130,14 @@ impl App {
                 self.pb_open = false;
                 self.hk_editing.clear();
             }
+            "cap_midi_open" => {
+                self.refresh_midi_state();
+                self.midi_open = true;
+                self.pb_open = false;
+                self.hk_open = false;
+                self.midi_editing.clear();
+                self.status = "Control surface ready.".into();
+            }
             "cap_macro_prev" => {
                 if !self.hk_profile.macros.is_empty() {
                     self.hk_macro_idx = self
@@ -2107,7 +2178,7 @@ impl App {
                 let _ = self.mcp.studio_set_mode("standard");
                 self.refresh_settings_validation();
                 self.cap_editing.clear();
-                self.status = "Standard Mode active — automated professional disc intake and standard MP4 capture.".into();
+                self.status = "Standard Mode active — automated disc intake, full capture tuning, and standard MP4 defaults.".into();
             }
             "capmode:professional" => {
                 self.edit.extra.capture_mode = "professional".into();

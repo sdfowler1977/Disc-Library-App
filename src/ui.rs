@@ -40,6 +40,18 @@ type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
 /// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
 /// the Professional Mode dock within a second.
 const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Cooperative handle for an active GUI MIDI learn listener thread.
+struct MidiListenSession {
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<R<serde_json::Value>>,
+}
+
+impl Drop for MidiListenSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 struct App {
     lib:Librarian,
     win: H,
@@ -76,6 +88,8 @@ struct App {
     preview_source: Option<PathBuf>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
+    /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
+    spectral_dragging: bool,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -204,6 +218,35 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
+    /// MIDI control surface panel state.
+    midi_open: bool,
+    midi_scroll: usize,
+    midi_catalog_open: bool,
+    midi_catalog_scroll: usize,
+    midi_catalog_actions: Vec<(String, String)>,
+    midi_catalog_triggers: Vec<(String, String)>,
+    midi_catalog_action_idx: usize,
+    midi_catalog_trigger_idx: usize,
+    midi_profile_idx: usize,
+    midi_profiles: Vec<String>,
+    midi_active: String,
+    midi_bindings: Vec<(String, String)>,
+    midi_inputs: Vec<(String, String)>,
+    midi_outputs: Vec<(String, String)>,
+    midi_input_device: String,
+    midi_output_device: String,
+    midi_learning: Option<String>,
+    midi_listener: Option<MidiListenSession>,
+    midi_trigger_buf: String,
+    midi_target_buf: String,
+    midi_profile_buf: String,
+    midi_editing: String,
+    midi_feedback: bool,
+    midi_learn_timeout_ms: u64,
+    midi_learn_timeout_buf: String,
+    midi_note_hold_ms: u64,
+    midi_note_hold_buf: String,
+    midi_note: String,
     audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
@@ -382,6 +425,7 @@ impl App {
             preview_current: None,
             preview_source: None,
             preview_dragging: None,
+            spectral_dragging: false,
             crop: None,
             paused: false,
             ms: 0,
@@ -481,6 +525,34 @@ impl App {
             hk_focus_policy: "always".into(),
             hk_suppress_source: true,
             hk_note: String::new(),
+            midi_open: false,
+            midi_scroll: 0,
+            midi_catalog_open: false,
+            midi_catalog_scroll: 0,
+            midi_catalog_actions: Vec::new(),
+            midi_catalog_triggers: Vec::new(),
+            midi_catalog_action_idx: 0,
+            midi_catalog_trigger_idx: 0,
+            midi_profile_idx: 0,
+            midi_profiles: Vec::new(),
+            midi_active: String::new(),
+            midi_bindings: Vec::new(),
+            midi_inputs: Vec::new(),
+            midi_outputs: Vec::new(),
+            midi_input_device: String::new(),
+            midi_output_device: String::new(),
+            midi_learning: None,
+            midi_listener: None,
+            midi_trigger_buf: "note:36".into(),
+            midi_target_buf: String::new(),
+            midi_profile_buf: String::new(),
+            midi_editing: String::new(),
+            midi_feedback: true,
+            midi_learn_timeout_ms: disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS,
+            midi_learn_timeout_buf: disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS.to_string(),
+            midi_note_hold_ms: disc_library::midi_control::DEFAULT_NOTE_HOLD_MS,
+            midi_note_hold_buf: disc_library::midi_control::DEFAULT_NOTE_HOLD_MS.to_string(),
+            midi_note: String::new(),
             audio_mastering,
             am_source_buf: String::new(),
             am_target_buf: String::new(),
@@ -527,6 +599,7 @@ impl App {
         a.connect();
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
+        a.refresh_midi_state();
         a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
             a.status = error;
@@ -641,6 +714,153 @@ impl App {
             self.hk_macro_idx = 0;
         }
         self.sync_platform_hotkeys();
+    }
+    /// Reads the saved control-surface mapping and enumerates host MIDI ports
+    /// so the panel shows the ports, profiles, bindings, learning state, and
+    /// feedback switch the product holds.
+    fn refresh_midi_state(&mut self) {
+        self.midi_inputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Input)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        self.midi_outputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Output)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        let path = home().join(disc_library::midi_control::STATE_FILE);
+        let saved = disc_library::midi_control::MidiControl::load(&path).unwrap_or_default();
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            self.midi_input_device = settings
+                .get_text("midi.input_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            self.midi_output_device = settings
+                .get_text("midi.output_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let learn_timeout = settings
+                .get_int("midi.learn_timeout_ms")
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS);
+            self.midi_learn_timeout_ms = learn_timeout;
+            if self.midi_editing != "learn_timeout" {
+                self.midi_learn_timeout_buf = learn_timeout.to_string();
+            }
+            let note_hold = match settings.get_with_origin("midi.note_hold_ms") {
+                Ok((val, origin))
+                    if origin != disc_library::settings_registry::Origin::BuiltInDefault =>
+                {
+                    val.as_int()
+                        .and_then(|v| u64::try_from(v).ok())
+                        .unwrap_or(saved.feedback.note_hold_ms)
+                }
+                _ => saved.feedback.note_hold_ms,
+            };
+            self.midi_note_hold_ms = note_hold;
+            if self.midi_editing != "note_hold" {
+                self.midi_note_hold_buf = note_hold.to_string();
+            }
+        } else {
+            self.midi_note_hold_ms = saved.feedback.note_hold_ms;
+            if self.midi_editing != "note_hold" {
+                self.midi_note_hold_buf = saved.feedback.note_hold_ms.to_string();
+            }
+        }
+        self.midi_profiles = saved
+            .profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect();
+        self.midi_active = saved.active.clone();
+        self.midi_feedback = saved.feedback.enabled;
+        self.midi_learning = saved
+            .learning
+            .as_ref()
+            .map(|req| format!("{} -> {}", req.profile, req.action.name()));
+        let active = saved
+            .profiles
+            .iter()
+            .find(|profile| profile.name == saved.active)
+            .or_else(|| saved.profiles.first());
+        self.midi_bindings = active
+            .map(|profile| {
+                profile
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        (binding.trigger.text(), binding.action.name().to_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.midi_profile_idx >= self.midi_profiles.len() {
+            self.midi_profile_idx = 0;
+        }
+        let catalog = self
+            .mcp
+            .run_midi_control(&serde_json::json!({ "action": "actions" }))
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "actions": disc_library::midi_control::action_catalog(),
+                    "triggers": disc_library::midi_control::trigger_catalog(),
+                })
+            });
+        let (actions, triggers) = parse_midi_catalog(&catalog);
+        self.midi_catalog_actions = actions;
+        self.midi_catalog_triggers = triggers;
+        if self.midi_catalog_action_idx >= self.midi_catalog_actions.len() {
+            self.midi_catalog_action_idx = 0;
+        }
+        if self.midi_catalog_trigger_idx >= self.midi_catalog_triggers.len() {
+            self.midi_catalog_trigger_idx = 0;
+        }
+    }
+
+    /// Stops any active background MIDI learn listener cleanly.
+    fn stop_midi_listener(&mut self) {
+        self.midi_listener = None;
+    }
+
+    /// Polls a running GUI MIDI learn listener and applies its result.
+    fn poll_midi_listener(&mut self) -> bool {
+        let outcome = match self.midi_listener.as_ref() {
+            Some(session) => match session.rx.try_recv() {
+                Ok(result) => Some(Ok(result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => return false,
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        self.midi_listener = None;
+        self.refresh_midi_state();
+        match outcome {
+            Ok(Ok(value)) => {
+                if let Some(first) = value["learned"].as_array().and_then(|arr| arr.first()) {
+                    let trigger = first["trigger"].as_str().unwrap_or_default();
+                    let action = first["action"]["kind"].as_str().unwrap_or_default();
+                    if !trigger.is_empty() {
+                        self.midi_trigger_buf = trigger.to_owned();
+                    }
+                    self.midi_note = format!("Learned {trigger} -> {action}.");
+                    self.status = self.midi_note.clone();
+                } else {
+                    self.midi_note =
+                        "MIDI learn listen window closed with no incoming message.".into();
+                }
+            }
+            Ok(Err(error)) => {
+                self.midi_note = format!("MIDI listen failed: {error}");
+            }
+            Err(()) => {}
+        }
+        true
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -813,6 +1033,7 @@ impl App {
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
+        self.sync_ab_compare_bool_defaults();
         self.sync_tray_replay_settings();
     }
 
@@ -1103,6 +1324,7 @@ impl App {
             }
         }
         change |= self.poll_guided();
+        change |= self.poll_midi_listener();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -2011,6 +2233,94 @@ impl App {
         true
     }
 
+    /// Synchronize a spectrogram selection into the Operations panel's typed fields.
+    pub(crate) fn sync_spectral_selection_fields(
+        &mut self,
+        sel: crate::spectral_audio_editor::SpectralSelection,
+    ) {
+        self.operation
+            .fields
+            .insert("start_ms".into(), format!("{:.1}", sel.start_ms));
+        self.operation
+            .fields
+            .insert("end_ms".into(), format!("{:.1}", sel.end_ms));
+        self.operation
+            .fields
+            .insert("low_hz".into(), format!("{:.1}", sel.low_hz));
+        match sel.high_hz {
+            Some(high) => {
+                self.operation
+                    .fields
+                    .insert("high_hz".into(), format!("{:.1}", high));
+            }
+            None => {
+                self.operation.fields.remove("high_hz");
+            }
+        }
+        match sel.channel {
+            Some(ch) => {
+                self.operation
+                    .fields
+                    .insert("channel".into(), ch.to_string());
+            }
+            None => {
+                self.operation.fields.remove("channel");
+            }
+        }
+    }
+
+    /// Forward a pointer press to the interactive spectral audio editor spectrogram.
+    pub(crate) fn spectral_pointer_press(&mut self, _c: &Canvas, x: i32, y: i32) -> bool {
+        if self.page != Page::Operations || self.operation.kind != "spectral_audio_editor" {
+            return false;
+        }
+        if let Some(view) = self.operation.spectral_view.as_mut() {
+            if view.press(x, y) {
+                self.spectral_dragging = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer drag while selecting a time–frequency region on the spectrogram.
+    pub(crate) fn spectral_pointer_drag(&mut self, _c: &Canvas, x: i32, y: i32) -> bool {
+        if !self.spectral_dragging {
+            return false;
+        }
+        if self.page == Page::Operations && self.operation.kind == "spectral_audio_editor" {
+            let sel = self
+                .operation
+                .spectral_view
+                .as_mut()
+                .and_then(|view| view.drag(x, y));
+            if let Some(sel) = sel {
+                self.sync_spectral_selection_fields(sel);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer release to commit the dragged spectrogram time–frequency selection.
+    pub(crate) fn spectral_pointer_release(&mut self) -> bool {
+        if !self.spectral_dragging {
+            return false;
+        }
+        self.spectral_dragging = false;
+        if self.page == Page::Operations && self.operation.kind == "spectral_audio_editor" {
+            let sel = self
+                .operation
+                .spectral_view
+                .as_mut()
+                .and_then(|view| view.release());
+            if let Some(sel) = sel {
+                self.sync_spectral_selection_fields(sel);
+            }
+        }
+        true
+    }
+
     /// Keyboard / button command dispatch for the active `PreviewView` transport.
     fn preview_view_command(&mut self, cmd: &str) -> bool {
         let on_ops = self.page == Page::Operations
@@ -2095,7 +2405,7 @@ impl App {
             || key == "lib:resync"
             || key.starts_with("lib:resync-")
             || (self.lib.convert_view
-                && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
+                && (matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out") || key.starts_with("lib:edit:profile-")))
             || (self.lib.stream_view
                 && matches!(
                     key,
@@ -2962,6 +3272,8 @@ impl App {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
+        } else if self.midi_open {
+            self.draw_midi_panel(c, w, h)
         }
         if self.adv_open {
             self.draw_advanced(c, w, h)
@@ -7207,6 +7519,335 @@ audio_mute track=3 mute=true
     }
 
     #[test]
+    fn midi_panel_lists_ports_preserves_bindings_and_starts_learn_listener() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-panel-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for hit in [
+            "midi:input_prev",
+            "midi:input_next",
+            "midi:output_prev",
+            "midi:output_next",
+            "midi:action:midi_bind",
+            "midi:action:midi_learn",
+            "midi:action:midi_unbind",
+            "midi:action:midi_profile_save",
+            "midi:action:midi_profile_activate",
+            "midi:action:midi_feedback_toggle",
+        ] {
+            assert!(
+                app.hits.iter().any(|r| r.action == hit),
+                "MIDI panel missing hit target {hit}"
+            );
+        }
+
+        // Save profile -> bind -> save profile again: bindings must be preserved.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("create Live");
+        app.midi_trigger_buf = "note:36".into();
+        app.midi_target_buf = "toggle_recording".into();
+        app.midi_action("action:midi_bind").expect("bind note:36");
+        assert_eq!(app.midi_bindings.len(), 1);
+        app.midi_action("action:midi_profile_save").expect("resave Live");
+        assert_eq!(
+            app.midi_bindings.len(),
+            1,
+            "GUI Save profile must preserve existing bindings"
+        );
+
+        // Learn arms state and starts listening (or reports truthful no-input-port note).
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(app.midi_learning.is_some());
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:learn_cancel"),
+            "Cancel learn button must appear while learning is armed"
+        );
+        if !app.midi_inputs.is_empty() {
+            assert!(
+                app.midi_listener.is_some(),
+                "GUI Learn must spawn background MIDI listener when an input port exists"
+            );
+        } else {
+            assert!(
+                app.midi_note.contains("no MIDI input port"),
+                "Unexpected note with no input ports: {}",
+                app.midi_note
+            );
+        }
+
+        // Cancelling learn clears armed state and listener.
+        app.midi_action("learn_cancel").expect("cancel learn");
+        assert!(app.midi_learning.is_none());
+        assert!(app.midi_listener.is_none());
+
+        // Polling a completed listener updates trigger buffer and status note.
+        let (tx, rx) = mpsc::channel();
+        app.midi_listener = Some(MidiListenSession {
+            stop: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+        tx.send(Ok(serde_json::json!({
+            "fired": [],
+            "learned": [{"trigger": "note:48@1", "action": {"kind": "toggle_streaming"}}],
+            "feedback": [],
+        })))
+        .unwrap();
+        assert!(app.poll());
+        assert_eq!(app.midi_trigger_buf, "note:48@1");
+        assert!(app.midi_note.contains("note:48@1"), "{}", app.midi_note);
+    }
+
+    #[test]
+    fn midi_gui_panel_and_operations_tab_expose_and_execute_actions_catalog() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-catalog-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+        assert_eq!(
+            app.midi_catalog_actions.len(),
+            disc_library::midi_control::MidiAction::catalog().len()
+        );
+        assert_eq!(app.midi_catalog_triggers.len(), 6);
+
+        // Verify panel hit layout across both standard and compact sizes,
+        // in Bindings view and Catalog view, with zero overlaps and >= 24px hits.
+        for (width, height) in [(1200, 750), (920, 610)] {
+            let mut canvas = Canvas::new(width, height);
+            for catalog_open in [false, true] {
+                app.midi_catalog_open = catalog_open;
+                app.draw(&mut canvas);
+                for hit in [
+                    "midi:action:midi_actions",
+                    "midi:trigger_prev",
+                    "midi:trigger_next",
+                    "midi:catalog_action_prev",
+                    "midi:catalog_action_next",
+                ] {
+                    assert!(
+                        app.hits.iter().any(|r| r.action == hit),
+                        "MIDI panel ({width}x{height}, catalog={catalog_open}) missing {hit}"
+                    );
+                }
+                for (n, r) in app.hits.iter().enumerate() {
+                    assert!(r.w >= 24 && r.h >= 24, "tiny hit {}: {}x{}", r.action, r.w, r.h);
+                    for s in &app.hits[n + 1..] {
+                        assert!(
+                            r.x + r.w <= s.x
+                                || s.x + s.w <= r.x
+                                || r.y + r.h <= s.y
+                                || s.y + s.h <= r.y,
+                            "overlapping MIDI panel hits ({width}x{height}, catalog={catalog_open}): {} vs {}",
+                            r.action,
+                            s.action
+                        );
+                    }
+                }
+            }
+        }
+        app.midi_catalog_open = false;
+
+        // Verify text-input focus tracking (Wayland text-input / cursor integration).
+        app.action("midi:edit:target").expect("focus target field");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:target"));
+
+        // Stepper buttons cycle catalog triggers and target actions.
+        app.action("midi:trigger_next").expect("next trigger");
+        assert!(!app.midi_trigger_buf.is_empty());
+        app.action("midi:catalog_action_next").expect("next action");
+        assert!(!app.midi_target_buf.is_empty());
+
+        // Toggle Catalog browser via the declared midi_actions command.
+        app.action("midi:action:midi_actions").expect("open catalog");
+        assert!(app.midi_catalog_open);
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:pick_action:0"),
+            "Catalog view must expose clickable action rows"
+        );
+
+        // Pick `library_report` from the catalog and bind it in a saved profile.
+        let lib_report_idx = app
+            .midi_catalog_actions
+            .iter()
+            .position(|(kind, _)| kind == "library_report")
+            .expect("library_report in GUI catalog");
+        app.action(&format!("midi:pick_action:{lib_report_idx}"))
+            .expect("pick library_report");
+        assert!(!app.midi_catalog_open);
+        assert_eq!(app.midi_target_buf, "library_report");
+        app.midi_profile_buf = "GuiCatalog".into();
+        app.action("midi:action:midi_profile_save")
+            .expect("save profile");
+        app.midi_trigger_buf = "note:40@2".into();
+        app.action("midi:action:midi_bind").expect("bind picked action");
+        assert!(
+            app.midi_bindings
+                .iter()
+                .any(|(t, a)| t == "note:40@2" && a == "library_report"),
+            "expected picked catalog action to be bound: {:?}",
+            app.midi_bindings
+        );
+
+        // Close MIDI panel and verify Operations tab exposes and executes midi_control `actions`.
+        app.action("midi:close").expect("close midi panel");
+        assert!(!app.midi_open);
+        app.action("operations_page").expect("open operations page");
+        app.action("op:kind:midi_control").expect("select midi_control");
+        app.action("op:action:actions").expect("select actions");
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "op:action:actions"),
+            "Operations tab must render the midi_control actions button"
+        );
+        app.action("op:execute").expect("execute operations tab actions");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.running {
+            assert!(Instant::now() < deadline, "{}", app.operation.result);
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        let result = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(
+            result["actions"],
+            disc_library::midi_control::action_catalog()
+        );
+        assert_eq!(
+            result["triggers"],
+            disc_library::midi_control::trigger_catalog()
+        );
+    }
+
+    #[test]
+    fn midi_panel_exposes_and_persists_runtime_learn_timeout_and_note_hold() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-timings-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert_eq!(
+            app.midi_learn_timeout_ms,
+            disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS
+        );
+        assert_eq!(
+            app.midi_note_hold_ms,
+            disc_library::midi_control::DEFAULT_NOTE_HOLD_MS
+        );
+
+        // Verify all timing controls render cleanly with zero overlaps and >= 24px hits at standard and compact sizes.
+        for (width, height) in [(1200, 750), (920, 610)] {
+            let mut canvas = Canvas::new(width, height);
+            app.draw(&mut canvas);
+            for hit in [
+                "midi:learn_timeout_dec",
+                "midi:edit:learn_timeout",
+                "midi:learn_timeout_inc",
+                "midi:note_hold_dec",
+                "midi:edit:note_hold",
+                "midi:note_hold_inc",
+                "midi:timings_apply",
+            ] {
+                assert!(
+                    app.hits.iter().any(|r| r.action == hit),
+                    "MIDI panel ({width}x{height}) missing timing hit {hit}"
+                );
+            }
+            for (n, r) in app.hits.iter().enumerate() {
+                assert!(r.w >= 24 && r.h >= 24, "tiny hit {}: {}x{}", r.action, r.w, r.h);
+                for s in &app.hits[n + 1..] {
+                    assert!(
+                        r.x + r.w <= s.x
+                            || s.x + s.w <= r.x
+                            || r.y + r.h <= s.y
+                            || s.y + s.h <= r.y,
+                        "overlapping MIDI panel hits ({width}x{height}): {} vs {}",
+                        r.action,
+                        s.action
+                    );
+                }
+            }
+        }
+
+        // Text-input focus tracking for both timing fields.
+        app.action("midi:edit:learn_timeout").expect("focus learn_timeout");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:learn_timeout"));
+        app.action("midi:edit:note_hold").expect("focus note_hold");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:note_hold"));
+
+        // Stepper buttons persist immediately to settings and saved feedback.
+        app.midi_action("learn_timeout_dec").expect("dec learn timeout");
+        assert_eq!(app.midi_learn_timeout_ms, 25_000);
+        app.midi_action("note_hold_inc").expect("inc note hold");
+        assert_eq!(app.midi_note_hold_ms, 140);
+
+        // Direct text edits + Apply persist both timings to settings and midi-control.json.
+        app.midi_learn_timeout_buf = "4500".into();
+        app.midi_note_hold_buf = "220".into();
+        app.midi_action("timings_apply").expect("apply timings");
+        assert_eq!(app.midi_learn_timeout_ms, 4_500);
+        assert_eq!(app.midi_note_hold_ms, 220);
+        let settings = crate::engine_cli::runtime_settings().expect("runtime settings");
+        assert_eq!(settings.get_int("midi.learn_timeout_ms").unwrap(), 4_500);
+        assert_eq!(settings.get_int("midi.note_hold_ms").unwrap(), 220);
+        let saved = disc_library::midi_control::MidiControl::load(
+            &home().join(disc_library::midi_control::STATE_FILE),
+        )
+        .expect("saved mapping");
+        assert_eq!(saved.feedback.note_hold_ms, 220);
+
+        // Learn uses the configured 4500 ms timeout rather than a hardcoded 30000 ms window.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("save Live");
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(
+            app.midi_note.contains("4500 ms"),
+            "Learn status must reflect configured 4500 ms timeout, got: {}",
+            app.midi_note
+        );
+        app.midi_action("learn_cancel").expect("cancel learn");
+
+        // Zero learn timeout is refused with a truthful error.
+        app.midi_learn_timeout_buf = "0".into();
+        let err = app
+            .midi_action("timings_apply")
+            .expect_err("zero learn timeout must be rejected");
+        assert!(err.contains("greater than zero"), "{err}");
+
+        // Operations tab exposes learn_timeout_ms and note_hold_ms fields for midi_control actions.
+        app.action("midi:close").expect("close midi panel");
+        app.action("operations_page").expect("open operations page");
+        app.action("op:kind:midi_control").expect("select midi_control");
+        app.action("op:action:feedback").expect("select feedback");
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("note_hold_ms:")),
+            "Operations tab midi_control feedback must expose note_hold_ms"
+        );
+        app.action("op:action:learn_start").expect("select learn_start");
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("learn_timeout_ms:")),
+            "Operations tab midi_control learn_start must expose learn_timeout_ms"
+        );
+    }
+
+    #[test]
     fn preview_and_operations_viewport_render_alpha_checkerboard_and_clean_hit_geometry() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("preview-viewport-canvas-pixels");
@@ -7310,4 +7951,5 @@ audio_mute track=3 mute=true
     }
 }
 
+include!("conversion_controls.rs");
 include!("library_ui.rs");
