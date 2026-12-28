@@ -447,6 +447,8 @@ pub struct Job {
     pub donor: Option<PathBuf>,
     pub program: Option<(usize,usize)>,
     pub duplicate_resolution: DuplicateResolution,
+    /// Bonus extras found on the job's disc, waiting for the user's review.
+    pub extras: Vec<crate::bonus_extras::Extra>,
 }
 impl Job {
     pub fn new(p: PathBuf, d: Option<Drive>) -> Self {
@@ -683,13 +685,54 @@ impl Job {
             if let Some(d)=self.drive.clone().filter(|d|crate::playback::bonus_disc(d)) {
                 self.check()?;
                 if !self.manual.load(Ordering::Relaxed) && drives().contains(&d) {
-                    let mut note="Insert the movie disc. This DVD contains special features.";
-                    if cfg.eject {
-                        let result=release_disc(&d);
-                        crate::reliability::step(self,result,"");
-                        if matches!(result,"eject_busy"|"eject_failed"){note="Bonus DVD. Eject it and insert the movie disc.";}
+                    let policy=crate::bonus_extras::configured_policy();
+                    let scan=if policy=="skip" {
+                        None
+                    } else {
+                        Some(crate::bonus_extras::scan_disc(&d.root,Some(&d.label))?)
+                            .filter(|s|!s.extras.is_empty())
+                    };
+                    match scan {
+                        Some(scan) if policy=="auto" => {
+                            self.event(tx,"Bonus extras",0.05,"Saving the bonus extras from this disc");
+                            let scratch=self.local().join("extras");
+                            let options=crate::bonus_extras::ExportOptions{
+                                movie:crate::bonus_extras::movie_name_from_label(&d.label),
+                                folder:crate::bonus_extras::configured_folder(),
+                                name_template:crate::bonus_extras::configured_name_template(),
+                                container:"auto".into(),
+                                height:0,
+                                replace:false,
+                                titles:vec![],
+                            };
+                            let report=crate::bonus_extras::export_disc(&d.root,Path::new(&cfg.dest),&scratch,&scan,&options,|f,stage|{self.event(tx,"Bonus extras",f,stage);Ok(())})?;
+                            let _=fs::remove_dir_all(&scratch);
+                            let mut note=format!("{} bonus extras saved",report.saved.len());
+                            if report.duplicates_skipped>0 {note.push_str(&format!(" · {} duplicate skipped",report.duplicates_skipped));}
+                            if !report.failed.is_empty() {note.push_str(&format!(" · {} failed",report.failed.len()));}
+                            for s in &report.saved {
+                                if let Ok(Some(p))=crate::library::on_save(Path::new(&cfg.dest),&s.path) {
+                                    let _=p;
+                                }
+                            }
+                            self.saved=report.saved.first().map(|s|s.path.clone()).unwrap_or_default();
+                            self.event(tx,"Saved",1.,&note);
+                        }
+                        Some(scan) => {
+                            self.extras=scan.extras;
+                            let n=self.extras.len();
+                            self.event(tx,"Extras review",0.5,&format!("{n} bonus extras found. Review them before saving."));
+                        }
+                        None => {
+                            let mut note="Insert the movie disc. This DVD contains special features.";
+                            if cfg.eject {
+                                let result=release_disc(&d);
+                                crate::reliability::step(self,result,"");
+                                if matches!(result,"eject_busy"|"eject_failed"){note="Bonus DVD. Eject it and insert the movie disc.";}
+                            }
+                            self.event(tx,"Bonus disc",0.,note);
+                        }
                     }
-                    self.event(tx,"Bonus disc",0.,note);
                     return Ok(())
                 }
             }
@@ -1199,6 +1242,55 @@ impl Job {
                 Ok(Some(p))=>self.saved=p,
                 Ok(None)=>(),
                 Err(e)=>{note.push_str(" · Library review needed");crate::reliability::step(self,"organize_pending",&e);}
+            }
+        }
+        // The same disc may carry bonus material. Offer it while the tray is
+        // still open: save it automatically, or hand the decision to the user.
+        if self.trigger!="episode" && self.extras.is_empty() {
+            if let Some(d)=self.drive.clone().filter(|d|d.kind=="DVD") {
+                if let Ok(scan)=crate::bonus_extras::scan_disc(&d.root,Some(&d.label)) {
+                    if !scan.extras.is_empty() {
+                        match crate::bonus_extras::configured_policy().as_str() {
+                            "auto" => {
+                                let movie=if self.name.trim().is_empty() {
+                                    crate::bonus_extras::movie_name_from_label(&self.label)
+                                } else {
+                                    self.name.clone()
+                                };
+                                let output=self.saved.parent().unwrap_or(Path::new(&cfg.dest)).to_path_buf();
+                                let scratch=self.local().join("extras");
+                                let options=crate::bonus_extras::ExportOptions{
+                                    movie,
+                                    folder:crate::bonus_extras::configured_folder(),
+                                    name_template:crate::bonus_extras::configured_name_template(),
+                                    container:"auto".into(),
+                                    height:0,
+                                    replace:false,
+                                    titles:vec![],
+                                };
+                                match crate::bonus_extras::export_disc(&d.root,&output,&scratch,&scan,&options,|_,_|Ok(())) {
+                                    Ok(report)=>{
+                                        for s in &report.saved {
+                                            if let Ok(Some(p))=crate::library::on_save(&output,&s.path) {let _=p;}
+                                        }
+                                        let _=fs::remove_dir_all(&scratch);
+                                        if !report.saved.is_empty() {
+                                            note.push_str(&format!(" · {} bonus extras saved",report.saved.len()));
+                                        }
+                                    }
+                                    Err(e)=>{
+                                        let _=fs::remove_dir_all(&scratch);
+                                        note.push_str(&format!(" · Bonus extras failed: {e}"));
+                                    }
+                                }
+                            }
+                            "review" => {
+                                self.extras=scan.extras;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
         if let Some(d)=self.drive.clone().filter(|_|cfg.eject) {

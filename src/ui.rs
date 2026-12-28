@@ -3693,6 +3693,87 @@ mod ui_tests {
     }
 
     #[test]
+    fn extras_details_dialog_offers_save_and_skip_during_review() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog");
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.display().to_string();
+        app.edit = app.cfg.clone();
+
+        let extra = |title: u16, pgc: usize, label: &str, kind: &str| {
+            crate::bonus_extras::Extra {
+                title,
+                set: 1,
+                pgc,
+                label: label.into(),
+                kind: kind.into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            }
+        };
+
+        // A bonus disc under review offers both saving and skipping its extras.
+        let mut review = Job::new(data.path.join("disc"), None);
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.note = "2 bonus extras found. Save them or skip them.".into();
+        review.extras = vec![
+            extra(1, 1, "MAIN FEATURE", "bonus"),
+            extra(2, 2, "TRAILER", "trailer"),
+        ];
+        app.selected = review.id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        for required in ["extras_save", "extras_skip"] {
+            assert!(
+                keys.contains(&required),
+                "the Extras review dialog must expose '{required}', got {keys:?}"
+            );
+        }
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping Extras dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+
+        // Once saved, the extras can still be saved; skipping is no longer offered.
+        let mut saved = Job::new(data.path.join("disc"), None);
+        saved.name = "SAMPLE MOVIE".into();
+        saved.phase = "Saved".into();
+        saved.note = "1 bonus extra is ready to save beside the movie.".into();
+        saved.extras = vec![extra(3, 3, "TRAILER", "trailer")];
+        app.selected = saved.id.clone();
+        app.title = saved.name.clone();
+        app.jobs.push(saved);
+        app.page = Page::Details;
+
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"extras_save"),
+            "a saved job with extras still offers saving them, got {keys:?}"
+        );
+        assert!(
+            !keys.contains(&"extras_skip"),
+            "a saved job no longer offers skipping, got {keys:?}"
+        );
+    }
+
+    #[test]
     fn settings_tab_hosts_the_live_config_controls() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("settings-tab");
