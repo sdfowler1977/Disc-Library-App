@@ -5837,6 +5837,12 @@ mod tests {
         for &(operation, description, defaults) in crate::settings_registry::OPERATIONS {
             let entry = crate::operation_contract::tool(operation, description, defaults);
             let fields = entry["inputSchema"]["properties"].as_object().unwrap();
+            // Some operations group encoding settings under an `overrides`
+            // object the panel fills, so a declared field is accepted there too.
+            let grouped = fields
+                .get("overrides")
+                .and_then(|o| o.get("properties"))
+                .and_then(|p| p.as_object());
             let control = controls
                 .get(operation)
                 .unwrap_or_else(|| panic!("{operation} carries a .dzv3 control"));
@@ -5859,7 +5865,7 @@ mod tests {
                     other => other,
                 };
                 assert!(
-                    fields.contains_key(wire),
+                    fields.contains_key(wire) || grouped.is_some_and(|p| p.contains_key(wire)),
                     "{operation} declares {key} but the request table rejects it"
                 );
             }

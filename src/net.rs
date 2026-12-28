@@ -901,7 +901,7 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
             let max_ok = match d.get("maximum").and_then(V::as_u64) {
                 Some(max) => {
                     v.as_u64().is_some_and(|n| n <= max)
-                        || v.as_i64().is_some_and(|n| n >= 0 && (n as u64) <= max)
+                        || v.as_i64().is_some_and(|n| (n as i128) <= (max as i128))
                 }
                 None => true,
             };
