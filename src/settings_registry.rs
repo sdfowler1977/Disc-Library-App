@@ -4983,6 +4983,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"fps":25,"denominator":1}"#,
     ),
     (
+        "nested_sequences",
+        "Nested sequences (sequences, root, placements, fps, denominator, reel sources)",
+        r#"{"fps":25,"denominator":1}"#,
+    ),
+    (
         "video_filters",
         "Picture sharpening (amount, radius, threshold)",
         r#"{"amount":1,"radius":1,"threshold":0}"#,
@@ -5032,7 +5037,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "dpx_sequence_export",
-        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start)",
+        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
         "{}",
     ),
     (
@@ -5901,6 +5906,28 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "dpx_sequence_export.resource_mode", "DPX export resource mode (auto follows memory_budget.mode)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "standard", "performance", "yolo"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.workers", "DPX export CPU worker budget (0 = automatic multicore)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.read_cache_frames", "DPX export reader frame cache (0 = automatic for active resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.probe_cache_frames", "DPX export probe frame cache (0 = automatic for active resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.memory_budget_mb", "DPX export resident memory budget ceiling in MiB (0 = follow memory_budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "cineon_sequence_export.bit_depth", "Cineon sequence export bit depth", ValueType::Text, Unit::Choice,
         SettingValue::Text("10".into()), Rule::Choice(&["8", "10", "12", "16"]), BOTH_MODES, 2,
     ));
@@ -6098,6 +6125,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         entries.push(descriptor(
             key, label, ValueType::Int, Unit::Pixels,
             SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
+    for (key, label, value) in [
+        ("nested_sequences.carry_markers", "Carry the notes of a nested sequence", true),
+        ("nested_sequences.carry_effects", "Carry the curves of a nested sequence", true),
+        ("nested_sequences.mix_audio", "Carry the sound of a nested sequence", true),
+        (
+            "nested_sequences.follow_source_length",
+            "Follow the length of the source sequence",
+            true,
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(value), Rule::Boolean, BOTH_MODES, 2,
         ));
     }
     for (key, label, value, rule) in [
@@ -9414,6 +9456,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "photo_slideshow"
         || key == "interchange_atoms"
         || key == "timeline_edl"
+        || key == "nested_sequences"
+        || key.starts_with("nested_sequences.")
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")

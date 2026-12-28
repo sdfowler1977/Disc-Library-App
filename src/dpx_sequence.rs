@@ -2,16 +2,17 @@
 //!
 //! Writes DPX frames from a single source or from a multi-segment timeline
 //! document, with the bit depth, endianness, descriptor, transfer
-//! characteristic, frame range and output naming all chosen at runtime
-//! through the CLI, the RPC surface, saved settings and the GUI.
+//! characteristic, frame range, output naming and runtime resource budget
+//! controls all chosen at runtime through the CLI, the RPC surface, saved
+//! settings and the GUI.
 //!
 //! The header and raster follow SMPTE 268M-2003 (DPX V2.0): a 1664-byte
 //! generic header (file information, image information, and image source
 //! information) whose u32/u16 fields carry the file's endianness behind an
-//! SDPX/XPDS magic, B,G,R,(A) on-disk sample ordering for descriptors 50 and
-//! 51 (and A,B,G,R for descriptor 52), ITU-R BT.709 luma matching
-//! colorimetric code 6, packing 0 for 8- and 16-bit rasters, and packing 1
-//! (Method A, leading padding) for 10- and 12-bit rasters.
+//! SDPX/XPDS magic, R,G,B,(A) component ordering for descriptors 50 and 51
+//! (and A,B,G,R for descriptor 52), ITU-R BT.709 luma matching colorimetric
+//! code 6, packing 0 for 8- and 16-bit rasters, and packing 1 (Method A,
+//! trailing LSB padding) for 10- and 12-bit rasters.
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,8 +22,11 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::footage::{PrecisionFrame, PrecisionVideoReader};
-use disc_library::preview_media_io::{read_source_frame, FrameData, FrameSelector};
+use crate::memory_budget::{
+    self, BudgetConfig, BudgetLease, BudgetPolicy, Ceiling, ResourceMode, UNBOUNDED_CEILING,
+};
 use crate::time_remap::Picture;
+use disc_library::preview_media_io::{read_source_frame, FrameData, FrameSelector};
 
 /// The operation this module implements.
 pub const OPERATION_NAME: &str = "dpx_sequence_export";
@@ -35,6 +39,8 @@ const ENDIANNESSES: [&str; 2] = ["big", "little"];
 const DESCRIPTORS: [&str; 5] = ["auto", "luma", "rgb", "rgba", "abgr"];
 /// The transfer characteristic names the request accepts.
 const TRANSFERS: [&str; 2] = ["linear", "bt709"];
+/// The resource mode names the request accepts.
+const RESOURCE_MODES: [&str; 4] = ["auto", "standard", "performance", "yolo"];
 
 /// The SMPTE 268M-2003 generic DPX header occupies bytes 0 through 1663.
 const HEADER_SIZE: usize = 1664;
@@ -52,10 +58,16 @@ const TRANSFER_LINEAR: u8 = 2;
 const TRANSFER_BT709: u8 = 6;
 /// The colorimetric specification code for BT.709.
 const COLORIMETRIC_BT709: u8 = 6;
-/// The reader cache the exporter gives each source it decodes.
-const READ_CACHE_FRAMES: usize = 4;
-/// The reader cache the probe opens with while it counts frames.
-const PROBE_CACHE_FRAMES: usize = 2;
+/// Default reader frame cache capacities per R16 resource mode.
+const STANDARD_READ_CACHE_FRAMES: usize = 4;
+const PERFORMANCE_READ_CACHE_FRAMES: usize = 8;
+const YOLO_READ_CACHE_FRAMES: usize = 16;
+/// Default probe frame cache capacities per R16 resource mode.
+const STANDARD_PROBE_CACHE_FRAMES: usize = 2;
+const PERFORMANCE_PROBE_CACHE_FRAMES: usize = 4;
+const YOLO_PROBE_CACHE_FRAMES: usize = 8;
+/// Bytes per mebibyte for `memory_budget_mb`.
+const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 /// The byte order the raster samples carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +185,20 @@ pub struct ExportOptions {
     pub name_template: String,
     /// The first sequence number used in file names.
     pub name_start: i64,
+    /// Optional explicit R16 resource mode override (`None` follows process
+    /// `memory_budget::shared_config().mode`).
+    pub resource_mode: Option<ResourceMode>,
+    /// CPU worker budget (`0` = automatic multicore sizing under active
+    /// resource mode; `> 0` = explicit count, bounded to host cores outside
+    /// YOLO mode).
+    pub workers: usize,
+    /// Reader frame-cache capacity (`0` = automatic per active resource mode).
+    pub read_cache_frames: usize,
+    /// Probe frame-cache capacity (`0` = automatic per active resource mode).
+    pub probe_cache_frames: usize,
+    /// Optional explicit resident system-memory ceiling in MiB (`0` = follow
+    /// process `memory_budget::shared_config().ceiling`; ignored in YOLO mode).
+    pub memory_budget_mb: u64,
 }
 
 impl Default for ExportOptions {
@@ -190,7 +216,126 @@ impl Default for ExportOptions {
             transfer: Transfer::Bt709,
             name_template: String::new(),
             name_start: 0,
+            resource_mode: None,
+            workers: 0,
+            read_cache_frames: 0,
+            probe_cache_frames: 0,
+            memory_budget_mb: 0,
         }
+    }
+}
+
+/// Resolved runtime R16 resource settings for one export run.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedResources {
+    mode: ResourceMode,
+    config: BudgetConfig,
+    policy: BudgetPolicy,
+    overrides_shared: bool,
+    total_workers: usize,
+    read_cache_frames: usize,
+    probe_cache_frames: usize,
+    explicit_read_cache: bool,
+}
+
+/// RAII guard that applies a per-request R16 `BudgetConfig` override across
+/// connected decode/probe/encode calls and restores the prior process budget
+/// when the export finishes.
+struct ScopedBudgetGuard {
+    previous: Option<BudgetConfig>,
+}
+
+impl ScopedBudgetGuard {
+    fn enter(resources: &ResolvedResources) -> Self {
+        if !resources.overrides_shared {
+            return Self { previous: None };
+        }
+        let previous = memory_budget::shared_config();
+        if previous == resources.config {
+            return Self { previous: None };
+        }
+        let _ = memory_budget::apply_shared_config(resources.config);
+        Self {
+            previous: Some(previous),
+        }
+    }
+}
+
+impl Drop for ScopedBudgetGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            let _ = memory_budget::apply_shared_config(previous);
+        }
+    }
+}
+
+impl ResolvedResources {
+    fn resolve(options: &ExportOptions) -> Self {
+        let shared = memory_budget::shared_config();
+        let mode = options.resource_mode.unwrap_or(shared.mode);
+        let ceiling = if options.memory_budget_mb > 0 {
+            Ceiling::Bytes(options.memory_budget_mb.saturating_mul(BYTES_PER_MIB))
+        } else {
+            shared.ceiling
+        };
+        let config = BudgetConfig {
+            mode,
+            ceiling,
+            reserve: shared.reserve,
+        };
+        let overrides_shared = options.resource_mode.is_some() || options.memory_budget_mb > 0;
+        // CPU-only measurement of host system RAM; never probes GPUs/NPUs.
+        let policy = config.to_policy(memory_budget::measure_system());
+        let cores = memory_budget::host_cpu_cores();
+        let total_workers = if options.workers > 0 {
+            if mode.is_yolo() {
+                options.workers.max(1)
+            } else {
+                options.workers.min(cores).max(1)
+            }
+        } else {
+            match mode {
+                ResourceMode::Standard => (cores / 2).max(2).min(cores),
+                ResourceMode::Performance => cores.saturating_sub(1).max(1),
+                ResourceMode::Yolo => cores,
+            }
+        };
+        let read_cache_frames = if options.read_cache_frames > 0 {
+            options.read_cache_frames
+        } else {
+            match mode {
+                ResourceMode::Standard => STANDARD_READ_CACHE_FRAMES,
+                ResourceMode::Performance => PERFORMANCE_READ_CACHE_FRAMES,
+                ResourceMode::Yolo => YOLO_READ_CACHE_FRAMES,
+            }
+        };
+        let probe_cache_frames = if options.probe_cache_frames > 0 {
+            options.probe_cache_frames
+        } else {
+            match mode {
+                ResourceMode::Standard => STANDARD_PROBE_CACHE_FRAMES,
+                ResourceMode::Performance => PERFORMANCE_PROBE_CACHE_FRAMES,
+                ResourceMode::Yolo => YOLO_PROBE_CACHE_FRAMES,
+            }
+        };
+        Self {
+            mode,
+            config,
+            policy,
+            overrides_shared,
+            total_workers,
+            read_cache_frames,
+            probe_cache_frames,
+            explicit_read_cache: options.read_cache_frames > 0,
+        }
+    }
+
+    fn system_ceiling(&self) -> u64 {
+        self.policy.system_ceiling()
+    }
+
+    fn is_yolo(&self) -> bool {
+        self.mode.is_yolo()
     }
 }
 
@@ -217,8 +362,8 @@ struct SourceProbe {
 /// selector then separates a still (its decoder ignores the selector, so the
 /// read succeeds) from a stream the generic reader serves (the decoder
 /// refuses the index and names its own range).
-fn probe_source(path: &Path) -> Result<SourceProbe, String> {
-    if let Ok(reader) = PrecisionVideoReader::open(path, PROBE_CACHE_FRAMES) {
+fn probe_source(path: &Path, probe_cache_frames: usize) -> Result<SourceProbe, String> {
+    if let Ok(reader) = PrecisionVideoReader::open(path, probe_cache_frames.max(1)) {
         let header = reader.header().clone();
         if header.frame_count == 0 {
             return Err(format!(
@@ -373,7 +518,7 @@ fn resolve_range(
 }
 
 /// Build the frame plan: every picture the export writes, in output order.
-fn build_plan(options: &ExportOptions) -> Result<Vec<PlannedFrame>, String> {
+fn build_plan(options: &ExportOptions, probe_cache_frames: usize) -> Result<Vec<PlannedFrame>, String> {
     let mut plan: Vec<PlannedFrame> = Vec::new();
     let extend = |plan: &mut Vec<PlannedFrame>,
                       source: &Path,
@@ -390,7 +535,7 @@ fn build_plan(options: &ExportOptions) -> Result<Vec<PlannedFrame>, String> {
         }
     };
     if let Some(source) = &options.source {
-        let probe = probe_source(source)?;
+        let probe = probe_source(source, probe_cache_frames)?;
         let (first, last) =
             resolve_range(options.first, options.last, options.count, probe.frame_count)
                 .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", source.display()))?;
@@ -400,7 +545,7 @@ fn build_plan(options: &ExportOptions) -> Result<Vec<PlannedFrame>, String> {
             format!("{OPERATION_NAME}: needs a source or a timeline")
         })?;
         for segment in parse_timeline(timeline)? {
-            let probe = probe_source(&segment.source)?;
+            let probe = probe_source(&segment.source, probe_cache_frames)?;
             let (first, last) =
                 resolve_range(segment.first, segment.last, 0, probe.frame_count)
                     .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", segment.source.display()))?;
@@ -591,19 +736,26 @@ struct FrameSamples {
     has_alpha: bool,
 }
 
+impl FrameSamples {
+    fn resident_bytes(&self) -> u64 {
+        (self.rgba16.len() as u64).saturating_mul(std::mem::size_of::<u16>() as u64)
+    }
+}
+
 /// Decode one frame of a planned source.
 fn decode_frame(
     readers: &mut HashMap<PathBuf, PrecisionVideoReader>,
     source: &Path,
     kind: SourceKind,
     index: u64,
+    read_cache_frames: usize,
 ) -> Result<FrameSamples, String> {
     match kind {
         SourceKind::Precision => {
             if !readers.contains_key(source) {
                 readers.insert(
                     source.to_owned(),
-                    PrecisionVideoReader::open(source, READ_CACHE_FRAMES).map_err(|e| {
+                    PrecisionVideoReader::open(source, read_cache_frames.max(1)).map_err(|e| {
                         format!(
                             "{OPERATION_NAME}: cannot open {}: {e}",
                             source.display()
@@ -702,6 +854,7 @@ fn frame_samples(frame: &FrameData) -> FrameSamples {
 }
 
 /// Scale one 16-bit sample down to the requested bit depth.
+#[inline]
 fn scale_sample(sample: u16, bit_depth: u8) -> u32 {
     let value = u32::from(sample);
     match bit_depth {
@@ -713,6 +866,7 @@ fn scale_sample(sample: u16, bit_depth: u8) -> u32 {
 }
 
 /// ITU-R BT.709 luma of one 16-bit colour, matching colorimetric code 6.
+#[inline]
 fn luma709(red: u16, green: u16, blue: u16) -> u16 {
     let luma = u32::from(red) * 2_126 + u32::from(green) * 7_152 + u32::from(blue) * 722;
     ((luma + 5_000) / 10_000).min(u32::from(u16::MAX)) as u16
@@ -751,9 +905,9 @@ fn raster_byte_len(width: u32, height: u32, descriptor: Descriptor, bit_depth: u
     (height as usize) * scanline_bytes(width, descriptor, bit_depth)
 }
 
-/// Write the complete 1664-byte SMPTE 268M-2003 generic DPX header.
+/// Write the complete 1664-byte SMPTE 268M-2003 generic DPX header into `header`.
 fn write_header(
-    out: &mut Vec<u8>,
+    header: &mut [u8; HEADER_SIZE],
     width: u32,
     height: u32,
     descriptor: Descriptor,
@@ -762,7 +916,7 @@ fn write_header(
     bit_depth: u8,
     raster_bytes: usize,
 ) {
-    let mut header = [0u8; HEADER_SIZE];
+    header.fill(0);
     let big = endianness.big_endian();
     header[0..4].copy_from_slice(if big { b"SDPX" } else { b"XPDS" });
     let put_u32 = |header: &mut [u8; HEADER_SIZE], offset: usize, value: u32| {
@@ -789,69 +943,232 @@ fn write_header(
     };
 
     // File Information Header (bytes 0..767).
-    put_u32(&mut header, 4, HEADER_SIZE as u32);
+    put_u32(header, 4, HEADER_SIZE as u32);
     header[8..16].copy_from_slice(HEADER_VERSION);
-    put_u32(&mut header, 16, total_size);
-    put_u32(&mut header, 20, 1); // ditto key: new header
-    put_u32(&mut header, 24, HEADER_SIZE as u32); // generic section header length
-    put_u32(&mut header, 28, 0); // industry-specific header length
-    put_u32(&mut header, 32, 0); // user-defined header length
-    put_u32(&mut header, 764, ENCRYPTION_NONE);
+    put_u32(header, 16, total_size);
+    put_u32(header, 20, 1); // ditto key: new header
+    put_u32(header, 24, HEADER_SIZE as u32); // generic section header length
+    put_u32(header, 28, 0); // industry-specific header length
+    put_u32(header, 32, 0); // user-defined header length
+    put_u32(header, 764, ENCRYPTION_NONE);
 
     // Image Information Header (bytes 768..1407).
-    put_u16(&mut header, 768, 0); // orientation: left-to-right, top-to-bottom
-    put_u16(&mut header, 770, 1); // number of image elements
-    put_u32(&mut header, 772, width);
-    put_u32(&mut header, 776, height);
+    put_u16(header, 768, 0); // orientation: left-to-right, top-to-bottom
+    put_u16(header, 770, 1); // number of image elements
+    put_u32(header, 772, width);
+    put_u32(header, 776, height);
 
     // Image Element 1 (bytes 780..851).
-    put_u32(&mut header, 780, 0); // data sign: unsigned
-    put_u32(&mut header, 784, 0); // reference low data code
-    put_u32(&mut header, 788, 0.0_f32.to_bits()); // reference low quantity
-    put_u32(&mut header, 792, ref_high); // reference high data code
-    put_u32(&mut header, 796, 1.0_f32.to_bits()); // reference high quantity
+    put_u32(header, 780, 0); // data sign: unsigned
+    put_u32(header, 784, 0); // reference low data code
+    put_u32(header, 788, 0.0_f32.to_bits()); // reference low quantity
+    put_u32(header, 792, ref_high); // reference high data code
+    put_u32(header, 796, 1.0_f32.to_bits()); // reference high quantity
     header[800] = descriptor.code();
     header[801] = transfer.code();
     header[802] = COLORIMETRIC_BT709;
     header[803] = bit_depth;
-    put_u16(&mut header, 804, packing_for_bit_depth(bit_depth));
-    put_u16(&mut header, 806, 0); // encoding: uncompressed
-    put_u32(&mut header, 808, HEADER_SIZE as u32); // image-element data offset
-    put_u32(&mut header, 812, 0); // end-of-line padding
-    put_u32(&mut header, 816, 0); // end-of-image padding
+    put_u16(header, 804, packing_for_bit_depth(bit_depth));
+    put_u16(header, 806, 0); // encoding: uncompressed
+    put_u32(header, 808, HEADER_SIZE as u32); // image-element data offset
+    put_u32(header, 812, 0); // end-of-line padding
+    put_u32(header, 816, 0); // end-of-image padding
 
     // Image Source Information Header (bytes 1408..1663).
-    put_u32(&mut header, 1408, 0); // X offset
-    put_u32(&mut header, 1412, 0); // Y offset
-    put_u32(&mut header, 1628, 1); // pixel aspect ratio X
-    put_u32(&mut header, 1632, 1); // pixel aspect ratio Y
-
-    out.extend_from_slice(&header);
+    put_u32(header, 1408, 0); // X offset
+    put_u32(header, 1412, 0); // Y offset
+    put_u32(header, 1628, 1); // pixel aspect ratio X
+    put_u32(header, 1632, 1); // pixel aspect ratio Y
 }
 
-/// Encode one decoded picture as the bytes of a SMPTE 268M-2003 DPX file.
+/// Map one RGBA16 pixel to its ordered on-disk component datums.
 ///
-/// Descriptors 50 (RGB) and 51 (RGBA) emit components in on-disk B, G, R, (A)
-/// order per SMPTE 268M-2003 Table 1, Note 2; descriptor 52 (ABGR) emits
-/// A, B, G, R; descriptor 6 (Luma) emits ITU-R BT.709 luma matching
-/// colorimetric code 6. 8-bit and 16-bit rasters declare packing 0 (packed),
-/// with 8-bit scanlines zero-padded to 32-bit word boundaries. 10-bit rasters
-/// declare packing 1 (Method A) and fill 3 datums per 32-bit word with 2
-/// leading padding bits (bits 31..30). 12-bit rasters declare packing 1
-/// (Method A) and store each 12-bit datum in bits 11..0 of a 16-bit word with
-/// 4 leading padding bits (bits 15..12).
-fn encode_frame(
+/// Descriptors 50 (RGB) and 51 (RGBA) emit R, G, B, (A) for interoperable
+/// SMPTE 268M-2003 interchange (matching FFmpeg and ImageMagick across all
+/// bit depths); descriptor 52 (ABGR) emits A, B, G, R; descriptor 6 (Luma)
+/// emits ITU-R BT.709 luma matching colorimetric code 6.
+#[inline]
+fn pixel_datums(
+    rgba16: &[u16],
+    has_alpha: bool,
+    pixel_index: usize,
+    descriptor: Descriptor,
+) -> [u16; 4] {
+    let base = pixel_index * 4;
+    let red = rgba16[base];
+    let green = rgba16[base + 1];
+    let blue = rgba16[base + 2];
+    let alpha = if has_alpha {
+        rgba16[base + 3]
+    } else {
+        u16::MAX
+    };
+    match descriptor {
+        Descriptor::Luma => [luma709(red, green, blue), 0, 0, 0],
+        Descriptor::Rgb => [red, green, blue, 0],
+        Descriptor::Rgba => [red, green, blue, alpha],
+        Descriptor::Abgr => [alpha, blue, green, red],
+    }
+}
+
+/// Encode a contiguous band of scanlines `[start_row .. start_row + row_count)`
+/// into its pre-allocated output slice. Every scanline is independent so
+/// bands run safely in parallel with deterministic byte-for-byte results.
+fn encode_row_band(
+    samples: &FrameSamples,
+    descriptor: Descriptor,
+    bit_depth: u8,
+    big: bool,
+    start_row: usize,
+    row_count: usize,
+    line_bytes: usize,
+    dst: &mut [u8],
+) {
+    let width = samples.width as usize;
+    let channels_per_pixel = channel_count(descriptor);
+    let write_u16 = |buf: &mut [u8], offset: usize, value: u16| {
+        let bytes = if big {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        };
+        buf[offset..offset + 2].copy_from_slice(&bytes);
+    };
+    let write_u32 = |buf: &mut [u8], offset: usize, value: u32| {
+        let bytes = if big {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        };
+        buf[offset..offset + 4].copy_from_slice(&bytes);
+    };
+
+    for local_row in 0..row_count {
+        let row = start_row + local_row;
+        let row_start = row * width;
+        let line = &mut dst[local_row * line_bytes..(local_row + 1) * line_bytes];
+        match bit_depth {
+            8 => {
+                let mut pos = 0usize;
+                for col in 0..width {
+                    let datums =
+                        pixel_datums(&samples.rgba16, samples.has_alpha, row_start + col, descriptor);
+                    for channel in 0..channels_per_pixel {
+                        line[pos] = scale_sample(datums[channel], 8) as u8;
+                        pos += 1;
+                    }
+                }
+                line[pos..].fill(0);
+            }
+            16 => {
+                let mut pos = 0usize;
+                for col in 0..width {
+                    let datums =
+                        pixel_datums(&samples.rgba16, samples.has_alpha, row_start + col, descriptor);
+                    for channel in 0..channels_per_pixel {
+                        write_u16(line, pos, datums[channel]);
+                        pos += 2;
+                    }
+                }
+            }
+            12 => {
+                // SMPTE 268M-2003 Method A (packing = 1): 12-bit value in bits 15..4,
+                // 4 trailing zero padding bits in bits 3..0.
+                let mut pos = 0usize;
+                for col in 0..width {
+                    let datums =
+                        pixel_datums(&samples.rgba16, samples.has_alpha, row_start + col, descriptor);
+                    for channel in 0..channels_per_pixel {
+                        let packed = ((scale_sample(datums[channel], 12) & 0x0FFF) as u16) << 4;
+                        write_u16(line, pos, packed);
+                        pos += 2;
+                    }
+                }
+            }
+            _ => {
+                // SMPTE 268M-2003 10-bit Method A (packing = 1): 3 datums per 32-bit word
+                // with 2 trailing zero padding bits in bits 1..0.
+                // - Multi-component descriptors (RGB/RGBA/ABGR): datum 0 in bits 31..22,
+                //   datum 1 in bits 21..12, datum 2 in bits 11..2 (putting R in 31..22,
+                //   G in 21..12, B in 11..2 for RGB).
+                // - Single-component Luma (descriptor 6, Figure 3): datum 0 in bits 11..2,
+                //   datum 1 in bits 21..12, datum 2 in bits 31..22.
+                let luma_order = matches!(descriptor, Descriptor::Luma);
+                let mut pos = 0usize;
+                let mut slot = 0usize;
+                let mut word = 0u32;
+                for col in 0..width {
+                    let datums =
+                        pixel_datums(&samples.rgba16, samples.has_alpha, row_start + col, descriptor);
+                    for channel in 0..channels_per_pixel {
+                        let sample = scale_sample(datums[channel], 10) & 0x3FF;
+                        let shift = if luma_order {
+                            2 + slot * 10
+                        } else {
+                            22 - slot * 10
+                        };
+                        word |= sample << shift;
+                        slot += 1;
+                        if slot == 3 {
+                            write_u32(line, pos, word);
+                            pos += 4;
+                            word = 0;
+                            slot = 0;
+                        }
+                    }
+                }
+                if slot > 0 {
+                    write_u32(line, pos, word);
+                }
+            }
+        }
+    }
+}
+
+/// Encode one decoded picture as the bytes of a SMPTE 268M-2003 DPX file,
+/// reserving its buffer under the active R16 memory budget and parallelizing
+/// scanline conversion across `row_workers` CPU threads.
+fn encode_frame_parallel(
     samples: &FrameSamples,
     options: &ExportOptions,
     descriptor: Descriptor,
-) -> Vec<u8> {
-    let width = samples.width as usize;
+    row_workers: usize,
+    resources: &ResolvedResources,
+) -> Result<(Vec<u8>, BudgetLease), String> {
     let height = samples.height as usize;
-    let channels_per_pixel = channel_count(descriptor);
+    let line_bytes = scanline_bytes(samples.width, descriptor, options.bit_depth);
     let raster_bytes = raster_byte_len(samples.width, samples.height, descriptor, options.bit_depth);
-    let mut out = Vec::with_capacity(HEADER_SIZE + raster_bytes);
+    let total_bytes = HEADER_SIZE
+        .checked_add(raster_bytes)
+        .ok_or_else(|| format!("{OPERATION_NAME}: encoded DPX buffer size overflows"))?;
+    let required_bytes = samples.resident_bytes().saturating_add(total_bytes as u64);
+    let ceiling = resources.system_ceiling();
+    if !resources.is_yolo() && ceiling != UNBOUNDED_CEILING && required_bytes > ceiling {
+        return Err(format!(
+            "{OPERATION_NAME}: frame buffer requires {required_bytes} bytes of resident memory and the active {} memory budget allows {ceiling} bytes",
+            resources.mode.key()
+        ));
+    }
+    let lease = BudgetLease::reserve(
+        "dpx_sequence_export.frame",
+        total_bytes as u64,
+        resources.is_yolo(),
+    )?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_bytes).map_err(|error| {
+        format!(
+            "{OPERATION_NAME}: could not allocate {total_bytes} bytes for DPX frame buffer: {error}"
+        )
+    })?;
+    out.resize(total_bytes, 0);
+
+    let (header_bytes, raster_bytes_slice) = out.split_at_mut(HEADER_SIZE);
+    let header_array: &mut [u8; HEADER_SIZE] = header_bytes
+        .try_into()
+        .expect("header slice has exact HEADER_SIZE length");
     write_header(
-        &mut out,
+        header_array,
         samples.width,
         samples.height,
         descriptor,
@@ -860,100 +1177,53 @@ fn encode_frame(
         options.bit_depth,
         raster_bytes,
     );
-    let big = options.endianness.big_endian();
-    let write_u16 = |out: &mut Vec<u8>, value: u16| {
-        let bytes = if big {
-            value.to_be_bytes()
-        } else {
-            value.to_le_bytes()
-        };
-        out.extend_from_slice(&bytes);
-    };
-    let write_u32 = |out: &mut Vec<u8>, value: u32| {
-        let bytes = if big {
-            value.to_be_bytes()
-        } else {
-            value.to_le_bytes()
-        };
-        out.extend_from_slice(&bytes);
-    };
-    let pixel_datums = |pixel_index: usize| -> [u16; 4] {
-        let base = pixel_index * 4;
-        let red = samples.rgba16[base];
-        let green = samples.rgba16[base + 1];
-        let blue = samples.rgba16[base + 2];
-        let alpha = if samples.has_alpha {
-            samples.rgba16[base + 3]
-        } else {
-            u16::MAX
-        };
-        match descriptor {
-            Descriptor::Luma => [luma709(red, green, blue), 0, 0, 0],
-            Descriptor::Rgb => [blue, green, red, 0],
-            Descriptor::Rgba => [blue, green, red, alpha],
-            Descriptor::Abgr => [alpha, blue, green, red],
-        }
-    };
 
-    for row in 0..height {
-        let row_start = row * width;
-        match options.bit_depth {
-            8 => {
-                let raw_bytes = width * channels_per_pixel;
-                for col in 0..width {
-                    let datums = pixel_datums(row_start + col);
-                    for channel in 0..channels_per_pixel {
-                        out.push(scale_sample(datums[channel], 8) as u8);
-                    }
+    let big = options.endianness.big_endian();
+    let effective_row_workers = row_workers.min(height).max(1);
+    if effective_row_workers <= 1 || height == 0 {
+        encode_row_band(
+            samples,
+            descriptor,
+            options.bit_depth,
+            big,
+            0,
+            height,
+            line_bytes,
+            raster_bytes_slice,
+        );
+    } else {
+        let base_rows = height / effective_row_workers;
+        let extra_rows = height % effective_row_workers;
+        std::thread::scope(|scope| {
+            let mut remaining = raster_bytes_slice;
+            let mut start_row = 0usize;
+            for worker_idx in 0..effective_row_workers {
+                let rows = base_rows + usize::from(worker_idx < extra_rows);
+                if rows == 0 {
+                    continue;
                 }
-                let pad = (4 - (raw_bytes % 4)) % 4;
-                for _ in 0..pad {
-                    out.push(0);
-                }
+                let band_bytes = rows * line_bytes;
+                let (band_dst, rest) = remaining.split_at_mut(band_bytes);
+                remaining = rest;
+                let band_start = start_row;
+                start_row += rows;
+                scope.spawn(move || {
+                    encode_row_band(
+                        samples,
+                        descriptor,
+                        options.bit_depth,
+                        big,
+                        band_start,
+                        rows,
+                        line_bytes,
+                        band_dst,
+                    );
+                });
             }
-            16 => {
-                for col in 0..width {
-                    let datums = pixel_datums(row_start + col);
-                    for channel in 0..channels_per_pixel {
-                        write_u16(&mut out, datums[channel]);
-                    }
-                }
-            }
-            12 => {
-                // Method A: 4 leading zero padding bits (bits 15..12), 12-bit value in bits 11..0.
-                for col in 0..width {
-                    let datums = pixel_datums(row_start + col);
-                    for channel in 0..channels_per_pixel {
-                        write_u16(&mut out, (scale_sample(datums[channel], 12) & 0x0FFF) as u16);
-                    }
-                }
-            }
-            _ => {
-                // 10-bit Method A: 3 datums per 32-bit word with 2 leading zero padding bits
-                // (bits 31..30), datum 0 in bits 29..20, datum 1 in bits 19..10, datum 2 in bits 9..0.
-                let mut slot = 0usize;
-                let mut word = 0u32;
-                for col in 0..width {
-                    let datums = pixel_datums(row_start + col);
-                    for channel in 0..channels_per_pixel {
-                        let sample = scale_sample(datums[channel], 10) & 0x3FF;
-                        let shift = 20 - slot * 10;
-                        word |= sample << shift;
-                        slot += 1;
-                        if slot == 3 {
-                            write_u32(&mut out, word);
-                            word = 0;
-                            slot = 0;
-                        }
-                    }
-                }
-                if slot > 0 {
-                    write_u32(&mut out, word);
-                }
-            }
-        }
+        });
     }
-    out
+
+    Ok((out, lease))
 }
 
 /// What the exporter did.
@@ -987,6 +1257,20 @@ pub struct ExportReport {
     pub bytes_written: u64,
     /// Every file written, in output order.
     pub files: Vec<PathBuf>,
+    /// Active R16 resource mode governing this run.
+    pub resource_mode: ResourceMode,
+    /// Effective CPU worker budget applied to this run.
+    pub workers: usize,
+    /// Number of frame-level workers executed in parallel.
+    pub frame_workers: usize,
+    /// Number of intra-frame scanline workers used per frame.
+    pub row_workers: usize,
+    /// Effective reader frame-cache capacity used.
+    pub read_cache_frames: usize,
+    /// Effective probe frame-cache capacity used.
+    pub probe_cache_frames: usize,
+    /// Effective resident system-memory ceiling in bytes (`None` when uncapped/YOLO).
+    pub memory_ceiling_bytes: Option<u64>,
 }
 
 impl ExportReport {
@@ -1009,6 +1293,14 @@ impl ExportReport {
             "name_start": self.name_start,
             "bytes_written": self.bytes_written,
             "files": self.files.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "resource_mode": self.resource_mode.key(),
+            "yolo": self.resource_mode.is_yolo(),
+            "workers": self.workers,
+            "frame_workers": self.frame_workers,
+            "row_workers": self.row_workers,
+            "read_cache_frames": self.read_cache_frames,
+            "probe_cache_frames": self.probe_cache_frames,
+            "memory_ceiling_bytes": self.memory_ceiling_bytes,
         })
     }
 }
@@ -1022,77 +1314,194 @@ struct WrittenFile {
     height: u32,
 }
 
-/// Run the export across CPU workers and collect what was written.
+/// Run the export across CPU workers under the active R16 resource policy and
+/// collect what was written.
 pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
-    let plan = build_plan(options)?;
+    let resources = ResolvedResources::resolve(options);
+    let _budget_guard = ScopedBudgetGuard::enter(&resources);
+    let plan = build_plan(options, resources.probe_cache_frames)?;
     let naming = build_naming(options, &plan[0].source)?;
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(plan.len())
+
+    // Decode frame 0 once up front to establish dimensions, auto descriptor,
+    // and exact per-frame memory footprint before scheduling parallel workers.
+    let mut initial_readers: HashMap<PathBuf, PrecisionVideoReader> = HashMap::new();
+    let first_samples = decode_frame(
+        &mut initial_readers,
+        &plan[0].source,
+        plan[0].kind,
+        plan[0].source_index,
+        resources.read_cache_frames,
+    )?;
+    let expected_width = first_samples.width;
+    let expected_height = first_samples.height;
+    let descriptor = options.descriptor.unwrap_or_else(|| {
+        if first_samples.has_alpha {
+            Descriptor::Rgba
+        } else {
+            Descriptor::Rgb
+        }
+    });
+    let encoded_frame_bytes = HEADER_SIZE
+        .checked_add(raster_byte_len(
+            expected_width,
+            expected_height,
+            descriptor,
+            options.bit_depth,
+        ))
+        .ok_or_else(|| format!("{OPERATION_NAME}: encoded DPX buffer size overflows"))? as u64;
+    let per_frame_bytes = first_samples
+        .resident_bytes()
+        .saturating_add(encoded_frame_bytes)
         .max(1);
-    let written: Mutex<Vec<WrittenFile>> = Mutex::new(Vec::new());
-    let state: Mutex<(Option<(u32, u32)>, Option<Descriptor>)> = Mutex::new((None, None));
+    let ceiling = resources.system_ceiling();
+    if !resources.is_yolo() && ceiling != UNBOUNDED_CEILING && per_frame_bytes > ceiling {
+        return Err(format!(
+            "{OPERATION_NAME}: frame requires {per_frame_bytes} bytes of resident memory and the active {} memory budget allows {ceiling} bytes",
+            resources.mode.key()
+        ));
+    }
+
+    // Bound concurrent frame workers to the active R16 memory budget and shift
+    // remaining CPU workers into parallel intra-frame scanline encoding so
+    // single-frame and small-batch exports utilize multicore CPU without
+    // oversubscription.
+    let budget_frame_cap = if !resources.is_yolo() && ceiling != UNBOUNDED_CEILING {
+        (ceiling / per_frame_bytes).max(1) as usize
+    } else {
+        usize::MAX
+    };
+    let frame_workers = resources
+        .total_workers
+        .min(plan.len())
+        .min(budget_frame_cap)
+        .max(1);
+    let row_workers = (resources.total_workers / frame_workers)
+        .max(1)
+        .min((expected_height as usize).max(1));
+    let effective_read_cache = if !resources.explicit_read_cache
+        && !resources.is_yolo()
+        && ceiling != UNBOUNDED_CEILING
+    {
+        let per_worker_budget = (ceiling / frame_workers as u64).saturating_sub(encoded_frame_bytes);
+        let decoded_bytes = first_samples.resident_bytes().max(1);
+        let budget_cache_cap = (per_worker_budget / decoded_bytes).max(1) as usize;
+        resources.read_cache_frames.min(budget_cache_cap).max(1)
+    } else {
+        resources.read_cache_frames
+    };
+
+    // Fast path for single-frame export: reuse already-decoded frame 0 and
+    // parallelize scanline encoding across `row_workers` CPU threads.
+    if plan.len() == 1 {
+        let (bytes, _lease) =
+            encode_frame_parallel(&first_samples, options, descriptor, row_workers, &resources)?;
+        let path = naming.path(plan[0].output_index, options.name_start);
+        fs::write(&path, &bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        let byte_len = bytes.len() as u64;
+        return Ok(ExportReport {
+            output: path.clone(),
+            directory: naming.directory.clone(),
+            frames: 1,
+            width: expected_width,
+            height: expected_height,
+            bit_depth: options.bit_depth,
+            endianness: options.endianness,
+            descriptor,
+            transfer: options.transfer,
+            first: plan[0].source_index,
+            last: plan[0].source_index,
+            name_start: options.name_start,
+            bytes_written: byte_len,
+            files: vec![path],
+            resource_mode: resources.mode,
+            workers: resources.total_workers,
+            frame_workers,
+            row_workers,
+            read_cache_frames: effective_read_cache,
+            probe_cache_frames: resources.probe_cache_frames,
+            memory_ceiling_bytes: (!resources.is_yolo() && ceiling != UNBOUNDED_CEILING)
+                .then_some(ceiling),
+        });
+    }
+
+    // Multi-frame export: reuse already-decoded frame 0 in worker 0 and spread
+    // frames across `frame_workers` threads, each encoding scanlines across
+    // `row_workers` threads (keeping frame_workers * row_workers <= total_workers).
+    let predecoded_zero: Mutex<Option<FrameSamples>> = Mutex::new(Some(first_samples));
+    let written: Mutex<Vec<WrittenFile>> = Mutex::new(Vec::with_capacity(plan.len()));
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let written_ref = &written;
-    let state_ref = &state;
     let failure_ref = &failure;
     let naming_ref = &naming;
+    let predecoded_ref = &predecoded_zero;
+    let resources_ref = &resources;
+
     std::thread::scope(|scope| {
-        for chunk in plan.chunks(plan.len().div_ceil(workers)) {
+        let chunk_size = plan.len().div_ceil(frame_workers);
+        for chunk in plan.chunks(chunk_size) {
             scope.spawn(move || {
                 let mut readers: HashMap<PathBuf, PrecisionVideoReader> = HashMap::new();
                 for frame in chunk {
                     if failure_ref.lock().unwrap().is_some() {
                         break;
                     }
-                    let samples =
-                        match decode_frame(&mut readers, &frame.source, frame.kind, frame.source_index)
-                        {
+                    let samples = if frame.output_index == 0 {
+                        if let Some(predecoded) = predecoded_ref.lock().unwrap().take() {
+                            predecoded
+                        } else {
+                            match decode_frame(
+                                &mut readers,
+                                &frame.source,
+                                frame.kind,
+                                frame.source_index,
+                                effective_read_cache,
+                            ) {
+                                Ok(samples) => samples,
+                                Err(error) => {
+                                    *failure_ref.lock().unwrap() = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        match decode_frame(
+                            &mut readers,
+                            &frame.source,
+                            frame.kind,
+                            frame.source_index,
+                            effective_read_cache,
+                        ) {
                             Ok(samples) => samples,
                             Err(error) => {
                                 *failure_ref.lock().unwrap() = Some(error);
                                 break;
                             }
-                        };
-                    let descriptor = match options.descriptor {
-                        Some(descriptor) => descriptor,
-                        None => {
-                            let mut guard = state_ref.lock().unwrap();
-                            match guard.1 {
-                                Some(descriptor) => descriptor,
-                                None => {
-                                    let descriptor = if samples.has_alpha {
-                                        Descriptor::Rgba
-                                    } else {
-                                        Descriptor::Rgb
-                                    };
-                                    guard.1 = Some(descriptor);
-                                    descriptor
-                                }
-                            }
                         }
                     };
-                    {
-                        let mut guard = state_ref.lock().unwrap();
-                        match guard.0 {
-                            Some((width, height))
-                                if (width, height) != (samples.width, samples.height) =>
-                            {
-                                *failure_ref.lock().unwrap() = Some(format!(
-                                    "{OPERATION_NAME}: frame {} is {} x {}, but the first frame is {} x {}",
-                                    frame.output_index,
-                                    samples.width,
-                                    samples.height,
-                                    width,
-                                    height
-                                ));
-                                break;
-                            }
-                            Some(_) => {}
-                            None => guard.0 = Some((samples.width, samples.height)),
-                        }
+                    if (samples.width, samples.height) != (expected_width, expected_height) {
+                        *failure_ref.lock().unwrap() = Some(format!(
+                            "{OPERATION_NAME}: frame {} is {} x {}, but the first frame is {} x {}",
+                            frame.output_index,
+                            samples.width,
+                            samples.height,
+                            expected_width,
+                            expected_height
+                        ));
+                        break;
                     }
-                    let bytes = encode_frame(&samples, options, descriptor);
+                    let (bytes, _lease) = match encode_frame_parallel(
+                        &samples,
+                        options,
+                        descriptor,
+                        row_workers,
+                        resources_ref,
+                    ) {
+                        Ok(encoded) => encoded,
+                        Err(error) => {
+                            *failure_ref.lock().unwrap() = Some(error);
+                            break;
+                        }
+                    };
                     let path = naming_ref.path(frame.output_index, options.name_start);
                     if let Err(error) = fs::write(&path, &bytes) {
                         *failure_ref.lock().unwrap() = Some(format!("{}: {error}", path.display()));
@@ -1117,12 +1526,6 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
     let first = written
         .first()
         .ok_or_else(|| format!("{OPERATION_NAME}: nothing was written"))?;
-    let resolved = state
-        .into_inner()
-        .map(|guard| guard.1)
-        .ok()
-        .flatten();
-    let descriptor = options.descriptor.or(resolved).unwrap_or(Descriptor::Rgb);
     Ok(ExportReport {
         output: first.path.clone(),
         directory: naming.directory.clone(),
@@ -1138,6 +1541,14 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         name_start: options.name_start,
         bytes_written: written.iter().map(|file| file.bytes).sum(),
         files: written.into_iter().map(|file| file.path).collect(),
+        resource_mode: resources.mode,
+        workers: resources.total_workers,
+        frame_workers,
+        row_workers,
+        read_cache_frames: effective_read_cache,
+        probe_cache_frames: resources.probe_cache_frames,
+        memory_ceiling_bytes: (!resources.is_yolo() && ceiling != UNBOUNDED_CEILING)
+            .then_some(ceiling),
     })
 }
 
@@ -1169,6 +1580,13 @@ fn parse_i64(value: &Value) -> Result<i64, String> {
     Err(format!("expected a whole number, found {value}"))
 }
 
+/// Read a `usize` from a request field.
+fn parse_usize(field: &str, value: &Value) -> Result<usize, String> {
+    let number = parse_u64(value)?;
+    usize::try_from(number)
+        .map_err(|_| format!("{OPERATION_NAME}: {field} {number} exceeds platform limits"))
+}
+
 /// Read the bit depth from a request field.
 fn parse_bit_depth(value: &Value) -> Result<u8, String> {
     let number = if let Some(text) = value.as_str() {
@@ -1189,6 +1607,24 @@ fn parse_bit_depth(value: &Value) -> Result<u8, String> {
                 .map(u8::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
+        )),
+    }
+}
+
+/// Read the optional R16 resource mode override from a request field.
+fn parse_resource_mode(value: &Value) -> Result<Option<ResourceMode>, String> {
+    let raw = value
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| format!("unknown {OPERATION_NAME} resource_mode {value}"))?;
+    match raw {
+        "" | "auto" => Ok(None),
+        "standard" => Ok(Some(ResourceMode::Standard)),
+        "performance" => Ok(Some(ResourceMode::Performance)),
+        "yolo" => Ok(Some(ResourceMode::Yolo)),
+        other => Err(format!(
+            "unknown {OPERATION_NAME} resource_mode {other}; expected one of {}",
+            RESOURCE_MODES.join(", ")
         )),
     }
 }
@@ -1287,6 +1723,26 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
         Some(value) => parse_i64(value)?,
         None => 0,
     };
+    let resource_mode = match request.get("resource_mode") {
+        Some(value) => parse_resource_mode(value)?,
+        None => None,
+    };
+    let workers = match request.get("workers") {
+        Some(value) => parse_usize("workers", value)?,
+        None => 0,
+    };
+    let read_cache_frames = match request.get("read_cache_frames") {
+        Some(value) => parse_usize("read_cache_frames", value)?,
+        None => 0,
+    };
+    let probe_cache_frames = match request.get("probe_cache_frames") {
+        Some(value) => parse_usize("probe_cache_frames", value)?,
+        None => 0,
+    };
+    let memory_budget_mb = match request.get("memory_budget_mb") {
+        Some(value) => parse_u64(value)?,
+        None => 0,
+    };
     Ok(ExportOptions {
         source,
         timeline,
@@ -1300,6 +1756,11 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
         transfer,
         name_template,
         name_start,
+        resource_mode,
+        workers,
+        read_cache_frames,
+        probe_cache_frames,
+        memory_budget_mb,
     })
 }
 

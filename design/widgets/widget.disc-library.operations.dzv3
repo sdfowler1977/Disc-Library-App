@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2c64a89ed7bef3d824f00ebfefbd2831e57341b212044e1ac80eccd36b3bb489",
+  "content_digest": "sha256:75ac9f10225fb7c23a46789de4a83a3df203925cd24e6f0d3a0f8ea383b29a26",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -15,6 +15,26 @@
         "fps:uint",
         "denominator:uint",
         "sources:list:reel.text|path.path",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "nested_sequences": {
+      "label": "Nested sequences",
+      "fields": [
+        "source:path",
+        "output:path",
+        "preview:path",
+        "fps:uint",
+        "denominator:uint",
+        "root:text",
+        "sequences:list:name.text|text_file.path",
+        "changes:list:sequence.text|text_file.path",
+        "placements:list:parent.text|sequence.text|track.uint|at.float|source_in.float|source_out.float|transition.text",
+        "sources:list:reel.text|path.path",
+        "carry_markers:bool",
+        "carry_effects:bool",
+        "mix_audio:bool",
+        "follow_source_length:bool",
         "bitrate_kbps:uint"
       ]
     },
@@ -258,7 +278,12 @@
         "descriptor:choice:auto|luma|rgb|rgba|abgr",
         "transfer:choice:linear|bt709",
         "name_template:text",
-        "name_start:int"
+        "name_start:int",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "workers:uint",
+        "read_cache_frames:uint",
+        "probe_cache_frames:uint",
+        "memory_budget_mb:uint"
       ]
     },
     "cineon_sequence_export": {

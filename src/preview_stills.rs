@@ -1533,16 +1533,16 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     };
     let payload = &data[start..];
 
-    // Map on-disk component datums to RGBA16 per SMPTE 268M-2003 Table 1:
-    // 6 = Luma [Y], 50 = RGB [B, G, R] (Note 2), 51 = RGBA [B, G, R, A] (Note 2),
+    // Map on-disk component datums to RGBA16 per interoperable SMPTE 268M-2003
+    // interchange: 6 = Luma [Y], 50 = RGB [R, G, B], 51 = RGBA [R, G, B, A],
     // 52 = ABGR [A, B, G, R].
     let store_pixel = |rgba16: &mut [u16], pixel_idx: usize, d: [u16; 4]| {
         let dst = &mut rgba16[pixel_idx * 4..pixel_idx * 4 + 4];
         match descriptor {
             6 => dst.copy_from_slice(&[d[0], d[0], d[0], 65_535]),
-            51 => dst.copy_from_slice(&[d[2], d[1], d[0], d[3]]),
+            51 => dst.copy_from_slice(&[d[0], d[1], d[2], d[3]]),
             52 => dst.copy_from_slice(&[d[3], d[2], d[1], d[0]]),
-            _ => dst.copy_from_slice(&[d[2], d[1], d[0], 65_535]),
+            _ => dst.copy_from_slice(&[d[0], d[1], d[2], 65_535]),
         }
     };
 
@@ -1618,11 +1618,21 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
                         u32::from_le_bytes([line[p], line[p + 1], line[p + 2], line[p + 3]])
                     };
                     let raw = if packing == 1 {
-                        // Method A: 2 leading padding bits (bits 31..30), datums at 29..20, 19..10, 9..0.
-                        (w >> (20 - slot * 10)) & 0x3FF
+                        // Method A: 2 trailing padding bits in bits 1..0.
+                        // Single-component Luma (descriptor 6) packs datum 0..2 from LSB to MSB;
+                        // multi-component RGB/RGBA/ABGR pack datum 0..2 from MSB to LSB.
+                        if descriptor == 6 {
+                            (w >> (2 + slot * 10)) & 0x3FF
+                        } else {
+                            (w >> (22 - slot * 10)) & 0x3FF
+                        }
                     } else {
-                        // Method B: datums at 31..22, 21..12, 11..2, 2 trailing padding bits (bits 1..0).
-                        (w >> (22 - slot * 10)) & 0x3FF
+                        // Method B: 2 leading padding bits in bits 31..30.
+                        if descriptor == 6 {
+                            (w >> (slot * 10)) & 0x3FF
+                        } else {
+                            (w >> (20 - slot * 10)) & 0x3FF
+                        }
                     };
                     ((raw * 65_535 + 511) / 1_023) as u16
                 };
@@ -1684,11 +1694,11 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
                         u16::from_le_bytes([line[s + c * 2], line[s + c * 2 + 1]])
                     };
                     let raw = if packing == 1 {
-                        // Method A: 4 leading padding bits (bits 15..12), 12-bit value in bits 11..0.
-                        container & 0x0FFF
-                    } else {
-                        // Method B: 12-bit value in bits 15..4, 4 trailing padding bits (bits 3..0).
+                        // Method A: 12-bit value in bits 15..4, 4 trailing padding bits (bits 3..0).
                         container >> 4
+                    } else {
+                        // Method B: 4 leading padding bits (bits 15..12), 12-bit value in bits 11..0.
+                        container & 0x0FFF
                     };
                     d[c] = ((u32::from(raw) * 65_535 + 2_047) / 4_095) as u16;
                 }

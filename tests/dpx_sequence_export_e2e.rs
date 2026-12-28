@@ -285,7 +285,7 @@ fn assert_smpte_header(
 }
 
 /// Independent SMPTE 268M-2003 pixel reader that verifies padding bits and
-/// Table 1 Note 2 channel order directly from raw bytes.
+/// interoperable channel order directly from raw bytes.
 fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
     assert!(bytes.len() >= DPX_HEADER_SIZE, "DPX header must be at least 1664 bytes");
     let big = match &bytes[0..4] {
@@ -320,8 +320,8 @@ fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
 
     let push_pixel = |out: &mut Vec<u16>, datums: &[u16]| match descriptor {
         6 => out.extend_from_slice(&[datums[0], datums[0], datums[0], 65_535]),
-        50 => out.extend_from_slice(&[datums[2], datums[1], datums[0], 65_535]), // B,G,R -> R,G,B
-        51 => out.extend_from_slice(&[datums[2], datums[1], datums[0], datums[3]]), // B,G,R,A -> R,G,B,A
+        50 => out.extend_from_slice(&[datums[0], datums[1], datums[2], 65_535]), // R,G,B
+        51 => out.extend_from_slice(&[datums[0], datums[1], datums[2], datums[3]]), // R,G,B,A
         52 => out.extend_from_slice(&[datums[3], datums[2], datums[1], datums[0]]), // A,B,G,R -> R,G,B,A
         other => panic!("unexpected descriptor {other}"),
     };
@@ -375,11 +375,11 @@ fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
                             u16::from_le_bytes([line[o], line[o + 1]])
                         };
                         assert_eq!(
-                            container >> 12,
+                            container & 0x000F,
                             0,
-                            "12-bit Method A must place 4 zero padding bits before the sample (bits 15..12)"
+                            "12-bit Method A must place 4 trailing zero padding bits in bits 3..0"
                         );
-                        d[c] = decode_sample(u32::from(container & 0x0FFF), 12);
+                        d[c] = decode_sample(u32::from(container >> 4), 12);
                     }
                     push_pixel(&mut out, &d);
                 }
@@ -399,13 +399,19 @@ fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
                         u32::from_le_bytes([line[o], line[o + 1], line[o + 2], line[o + 3]])
                     };
                     assert_eq!(
-                        w >> 30,
+                        w & 0x3,
                         0,
-                        "10-bit Method A must place 2 leading zero padding bits in bits 31..30"
+                        "10-bit Method A must place 2 trailing zero padding bits in bits 1..0"
                     );
-                    datums.push(decode_sample((w >> 20) & 0x3FF, 10));
-                    datums.push(decode_sample((w >> 10) & 0x3FF, 10));
-                    datums.push(decode_sample(w & 0x3FF, 10));
+                    if descriptor == 6 {
+                        datums.push(decode_sample((w >> 2) & 0x3FF, 10));
+                        datums.push(decode_sample((w >> 12) & 0x3FF, 10));
+                        datums.push(decode_sample((w >> 22) & 0x3FF, 10));
+                    } else {
+                        datums.push(decode_sample((w >> 22) & 0x3FF, 10));
+                        datums.push(decode_sample((w >> 12) & 0x3FF, 10));
+                        datums.push(decode_sample((w >> 2) & 0x3FF, 10));
+                    }
                 }
                 for col in 0..width {
                     push_pixel(&mut out, &datums[col * channels..(col + 1) * channels]);
@@ -1211,6 +1217,11 @@ fn the_served_surface_lists_and_exports_the_operation() {
         "transfer",
         "name_template",
         "name_start",
+        "resource_mode",
+        "workers",
+        "read_cache_frames",
+        "probe_cache_frames",
+        "memory_budget_mb",
     ] {
         assert!(properties.get(field).is_some(), "the {field} field is published");
     }
@@ -1230,6 +1241,10 @@ fn the_served_surface_lists_and_exports_the_operation() {
     assert_eq!(
         properties["transfer"]["enum"],
         json!(["linear", "bt709"])
+    );
+    assert_eq!(
+        properties["resource_mode"]["enum"],
+        json!(["auto", "standard", "performance", "yolo"])
     );
     assert_eq!(
         tool["inputSchema"]["additionalProperties"],
@@ -1345,16 +1360,16 @@ fn small_2x1_frame_emits_full_smpte_header_and_round_trips_as_source() {
     let bytes = fs::read(&file16).expect("the 2x1 DPX reads");
     assert_smpte_header(&bytes, true, 2, 1, 50, 6, 16);
 
-    // Exact on-disk B,G,R order for descriptor 50:
-    // pixel 0 = pure red  -> B=0x0000, G=0x0000, R=0xFFFF
-    // pixel 1 = pure green -> B=0x0000, G=0xFFFF, R=0x0000
+    // Exact on-disk R,G,B order for descriptor 50:
+    // pixel 0 = pure red  -> R=0xFFFF, G=0x0000, B=0x0000
+    // pixel 1 = pure green -> R=0x0000, G=0xFFFF, B=0x0000
     assert_eq!(
         &bytes[DPX_HEADER_SIZE..],
         &[
-            0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+            0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
         ],
-        "descriptor 50 16-bit big-endian must store B,G,R on disk per SMPTE 268M-2003 Table 1 Note 2"
+        "descriptor 50 16-bit big-endian must store R,G,B on disk for interoperable readers"
     );
 
     // Product's own DPX reader must decode the 2x1 file cleanly.
@@ -1439,7 +1454,7 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     .expect("the 2x1 RGBA fixture builds");
     fs::write(&png, encode_png_rgba(&frame, 16)).expect("the 2x1 PNG writes");
 
-    // 1. 16-bit RGBA (descriptor 51) -> B, G, R, A on disk, packing = 0.
+    // 1. 16-bit RGBA (descriptor 51) -> R, G, B, A on disk, packing = 0.
     let rgba16 = root.join("rgba16");
     export(
         &data,
@@ -1456,12 +1471,12 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     assert_eq!(
         &b[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 8],
         &[
-            0x00, 0x00, // B = 0
-            0x40, 0x00, // G = 16384
             0xFF, 0xFF, // R = 65535
+            0x40, 0x00, // G = 16384
+            0x00, 0x00, // B = 0
             0x80, 0x00, // A = 32768
         ],
-        "descriptor 51 must store B,G,R,A on disk"
+        "descriptor 51 must store R,G,B,A on disk"
     );
 
     // 2. 16-bit ABGR (descriptor 52) -> A, B, G, R on disk, packing = 0.
@@ -1489,8 +1504,8 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
         "descriptor 52 must store A,B,G,R on disk"
     );
 
-    // 3. 10-bit RGB (descriptor 50) -> packing = 1 (Method A), leading 2 padding bits (bits 31..30 = 0),
-    //    datums in B (29..20), G (19..10), R (9..0).
+    // 3. 10-bit RGB (descriptor 50) -> packing = 1 (Method A), trailing 2 padding bits (bits 1..0 = 0),
+    //    datums in R (31..22), G (21..12), B (11..2).
     let rgb10 = root.join("rgb10");
     export(
         &data,
@@ -1505,13 +1520,13 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     let b = fs::read(rgb10.with_file_name("rgb10_0000.dpx")).unwrap();
     assert_smpte_header(&b, true, 2, 1, 50, 6, 10);
     let w0 = u32::from_be_bytes(b[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4].try_into().unwrap());
-    assert_eq!(w0 >> 30, 0, "10-bit Method A must have 2 leading zero padding bits");
-    assert_eq!((w0 >> 20) & 0x3FF, scale_sample(0, 10), "datum 0 in bits 29..20 is B");
-    assert_eq!((w0 >> 10) & 0x3FF, scale_sample(16_384, 10), "datum 1 in bits 19..10 is G");
-    assert_eq!(w0 & 0x3FF, scale_sample(65_535, 10), "datum 2 in bits 9..0 is R");
+    assert_eq!(w0 & 0x3, 0, "10-bit Method A must have 2 trailing zero padding bits");
+    assert_eq!((w0 >> 22) & 0x3FF, scale_sample(65_535, 10), "datum 0 in bits 31..22 is R");
+    assert_eq!((w0 >> 12) & 0x3FF, scale_sample(16_384, 10), "datum 1 in bits 21..12 is G");
+    assert_eq!((w0 >> 2) & 0x3FF, scale_sample(0, 10), "datum 2 in bits 11..2 is B");
 
     // 4. 10-bit RGBA (descriptor 51) -> packing = 1 (Method A): 8 datums across 3 32-bit words (12 bytes),
-    //    NOT two 5-byte groups (10 bytes). Every 32-bit word carries 2 leading zero padding bits.
+    //    every 32-bit word carrying 2 trailing zero padding bits in bits 1..0.
     let rgba10 = root.join("rgba10");
     export(
         &data,
@@ -1528,26 +1543,26 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     assert_eq!(
         b.len() - DPX_HEADER_SIZE,
         12,
-        "2x1 10-bit Method A RGBA must occupy 3 32-bit words (12 bytes), not two 5-byte groups"
+        "2x1 10-bit Method A RGBA must occupy 3 32-bit words (12 bytes)"
     );
     let words: Vec<u32> = b[DPX_HEADER_SIZE..]
         .chunks_exact(4)
         .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
         .collect();
-    assert!(words.iter().all(|w| (w >> 30) == 0), "every 10-bit Method A word has leading 00");
-    // Word 0 = (B0, G0, R0), Word 1 = (A0, B1, G1), Word 2 = (R1, A1, 0)
-    assert_eq!((words[0] >> 20) & 0x3FF, scale_sample(0, 10));
-    assert_eq!((words[0] >> 10) & 0x3FF, scale_sample(16_384, 10));
-    assert_eq!(words[0] & 0x3FF, scale_sample(65_535, 10));
-    assert_eq!((words[1] >> 20) & 0x3FF, scale_sample(32_768, 10));
-    assert_eq!((words[1] >> 10) & 0x3FF, scale_sample(49_152, 10));
-    assert_eq!(words[1] & 0x3FF, scale_sample(65_535, 10));
-    assert_eq!((words[2] >> 20) & 0x3FF, scale_sample(0, 10));
-    assert_eq!((words[2] >> 10) & 0x3FF, scale_sample(16_384, 10));
-    assert_eq!(words[2] & 0x3FF, 0);
+    assert!(words.iter().all(|w| (w & 0x3) == 0), "every 10-bit Method A word has trailing 00");
+    // Word 0 = (R0, G0, B0), Word 1 = (A0, R1, G1), Word 2 = (B1, A1, 0)
+    assert_eq!((words[0] >> 22) & 0x3FF, scale_sample(65_535, 10));
+    assert_eq!((words[0] >> 12) & 0x3FF, scale_sample(16_384, 10));
+    assert_eq!((words[0] >> 2) & 0x3FF, scale_sample(0, 10));
+    assert_eq!((words[1] >> 22) & 0x3FF, scale_sample(32_768, 10));
+    assert_eq!((words[1] >> 12) & 0x3FF, scale_sample(0, 10));
+    assert_eq!((words[1] >> 2) & 0x3FF, scale_sample(65_535, 10));
+    assert_eq!((words[2] >> 22) & 0x3FF, scale_sample(49_152, 10));
+    assert_eq!((words[2] >> 12) & 0x3FF, scale_sample(16_384, 10));
+    assert_eq!((words[2] >> 2) & 0x3FF, 0);
 
-    // 5. 12-bit RGB (descriptor 50) -> packing = 1 (Method A): leading 4 zero padding bits (bits 15..12),
-    //    NOT left-shifted by 4 with trailing padding.
+    // 5. 12-bit RGB (descriptor 50) -> packing = 1 (Method A): 12-bit value in bits 15..4,
+    //    4 trailing zero padding bits in bits 3..0.
     let rgb12 = root.join("rgb12");
     export(
         &data,
@@ -1561,15 +1576,15 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     );
     let b = fs::read(rgb12.with_file_name("rgb12_0000.dpx")).unwrap();
     assert_smpte_header(&b, true, 2, 1, 50, 6, 12);
-    let s_b = u16::from_be_bytes([b[DPX_HEADER_SIZE], b[DPX_HEADER_SIZE + 1]]);
+    let s_r = u16::from_be_bytes([b[DPX_HEADER_SIZE], b[DPX_HEADER_SIZE + 1]]);
     let s_g = u16::from_be_bytes([b[DPX_HEADER_SIZE + 2], b[DPX_HEADER_SIZE + 3]]);
-    let s_r = u16::from_be_bytes([b[DPX_HEADER_SIZE + 4], b[DPX_HEADER_SIZE + 5]]);
-    assert_eq!(s_b, scale_sample(0, 12) as u16);
-    assert_eq!(s_g, scale_sample(16_384, 12) as u16);
-    assert_eq!(s_r, 0x0FFF, "12-bit Method A max red must be 0x0FFF (leading padding), not 0xFFF0");
-    assert_eq!(s_g >> 12, 0, "12-bit Method A leading 4 padding bits must be zero");
+    let s_b = u16::from_be_bytes([b[DPX_HEADER_SIZE + 4], b[DPX_HEADER_SIZE + 5]]);
+    assert_eq!(s_r, 0xFFF0, "12-bit Method A max red must be 0xFFF0 (bits 15..4 with 4 trailing pad bits)");
+    assert_eq!(s_g >> 4, scale_sample(16_384, 12) as u16);
+    assert_eq!(s_g & 0x000F, 0, "12-bit Method A trailing 4 padding bits must be zero");
+    assert_eq!(s_b, (scale_sample(0, 12) as u16) << 4);
 
-    // 6. 8-bit RGB (descriptor 50) -> packing = 0, B,G,R order, 2x1 line (6 bytes) padded to 8 bytes.
+    // 6. 8-bit RGB (descriptor 50) -> packing = 0, R,G,B order, 2x1 line (6 bytes) padded to 8 bytes.
     let rgb8 = root.join("rgb8");
     export(
         &data,
@@ -1586,16 +1601,16 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     assert_eq!(
         &b[DPX_HEADER_SIZE..],
         &[
-            scale_sample(0, 8) as u8,
+            scale_sample(65_535, 8) as u8,
             scale_sample(16_384, 8) as u8,
+            scale_sample(0, 8) as u8,
+            scale_sample(0, 8) as u8,
             scale_sample(65_535, 8) as u8,
             scale_sample(49_152, 8) as u8,
-            scale_sample(65_535, 8) as u8,
-            scale_sample(0, 8) as u8,
             0,
             0,
         ],
-        "8-bit descriptor 50 must store B,G,R with 32-bit scanline padding"
+        "8-bit descriptor 50 must store R,G,B with 32-bit scanline padding"
     );
 }
 
@@ -1634,7 +1649,8 @@ fn luma_samples_match_declared_bt709_colorimetric_specification() {
     assert_eq!(y_green, 46_871, "pure green BT.709 luma must be round(65535 * 0.7152) = 46871 (not Rec. 601 38469)");
     assert_eq!(y_blue, 4_732, "pure blue BT.709 luma must be round(65535 * 0.0722) = 4732 (not Rec. 601 7470)");
 
-    // Also verify 10-bit Method A luma packs all 3 pixels into a single 32-bit word with leading 00 padding.
+    // Also verify 10-bit Method A luma packs all 3 pixels into a single 32-bit word per Figure 3:
+    // trailing 2 zero padding bits (bits 1..0), datum 0 at bits 11..2, datum 1 at 21..12, datum 2 at 31..22.
     let out10 = root.join("luma10");
     export(
         &data,
@@ -1650,11 +1666,429 @@ fn luma_samples_match_declared_bt709_colorimetric_specification() {
     assert_smpte_header(&b10, true, 3, 1, 6, 6, 10);
     assert_eq!(b10.len() - DPX_HEADER_SIZE, 4, "3 luma pixels at 10-bit Method A fit in 1 32-bit word");
     let w = u32::from_be_bytes(b10[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4].try_into().unwrap());
-    assert_eq!(w >> 30, 0, "10-bit Method A luma must carry 2 leading zero padding bits");
-    assert_eq!((w >> 20) & 0x3FF, scale_sample(13_933, 10));
-    assert_eq!((w >> 10) & 0x3FF, scale_sample(46_871, 10));
-    assert_eq!(w & 0x3FF, scale_sample(4_732, 10));
+    assert_eq!(w & 0x3, 0, "10-bit Method A luma must carry 2 trailing zero padding bits");
+    assert_eq!((w >> 2) & 0x3FF, scale_sample(13_933, 10));
+    assert_eq!((w >> 12) & 0x3FF, scale_sample(46_871, 10));
+    assert_eq!((w >> 22) & 0x3FF, scale_sample(4_732, 10));
 
     let decoded10 = decode_dpx(&out10.with_file_name("luma10_0000.dpx"));
     assert_eq!(decoded10.rgba16, independent_smpte_read_rgba16(&b10));
+}
+
+// ---------------------------------------------------------------------------
+// Independent reader color fidelity, single-frame multicore parallelization,
+// and R16 runtime resource settings regression tests.
+// ---------------------------------------------------------------------------
+
+fn command_available(binary: &str) -> bool {
+    Command::new(binary)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn ffmpeg_decode_rgba8(path: &Path) -> Vec<[u8; 4]> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .expect("ffmpeg executes for test verification");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed to decode {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout.len() % 4,
+        0,
+        "ffmpeg raw RGBA output length must be a multiple of 4"
+    );
+    output
+        .stdout
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect()
+}
+
+fn imagemagick_decode_rgba8(path: &Path) -> Vec<[u8; 4]> {
+    let output = Command::new("convert")
+        .arg(path)
+        .args(["-depth", "8", "rgba:-"])
+        .output()
+        .expect("ImageMagick convert executes for test verification");
+    assert!(
+        output.status.success(),
+        "ImageMagick convert failed to decode {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout.len() % 4,
+        0,
+        "ImageMagick raw RGBA output length must be a multiple of 4"
+    );
+    output
+        .stdout
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect()
+}
+
+#[test]
+fn independent_readers_decode_exported_dpx_without_red_blue_swap() {
+    let scratch = Scratch::new("independent-readers");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real 3x1 PPM with pure primaries: Red, Green, Blue.
+    let ppm = root.join("primaries.ppm");
+    fs::write(&ppm, b"P6\n3 1\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff")
+        .expect("the 3x1 PPM writes");
+
+    // Real 3x1 16-bit RGBA PNG with pure primaries + distinct alpha levels.
+    let png = root.join("primaries_rgba.png");
+    let rgba_src = vec![
+        65_535u16, 0, 0, 32_768,
+        0, 65_535, 0, 49_152,
+        0, 0, 65_535, 65_535,
+    ];
+    let frame = FrameData::from_rgba16(
+        3,
+        1,
+        rgba_src,
+        16,
+        true,
+        ColorMetadata::default(),
+        MediaMetadata {
+            container: "png".into(),
+            bit_depth: 16,
+            channels: 4,
+            has_alpha: true,
+            ..Default::default()
+        },
+    )
+    .expect("the 3x1 RGBA PNG builds");
+    fs::write(&png, encode_png_rgba(&frame, 16)).expect("the 3x1 RGBA PNG writes");
+
+    let has_ffmpeg = command_available("ffmpeg");
+    let has_convert = command_available("convert");
+
+    // Test every RGB bit depth (8, 10, 12, 16) in both big and little endianness.
+    for depth in [8_u8, 10, 12, 16] {
+        for endianness in ["big", "little"] {
+            let output = root.join(format!("interop-rgb-{depth}-{endianness}"));
+            export(
+                &data,
+                json!({
+                    "source": ppm.to_string_lossy(),
+                    "output": output.to_string_lossy(),
+                    "bit_depth": depth.to_string(),
+                    "endianness": endianness,
+                    "descriptor": "rgb",
+                }),
+            );
+            let file = output.with_file_name(format!("interop-rgb-{depth}-{endianness}_0000.dpx"));
+            let bytes = fs::read(&file).unwrap();
+            assert_smpte_header(&bytes, endianness == "big", 3, 1, 50, 6, depth);
+
+            if has_ffmpeg {
+                let px = ffmpeg_decode_rgba8(&file);
+                assert_eq!(px.len(), 3, "ffmpeg pixel count for {depth}-bit {endianness} RGB");
+                assert!(
+                    px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5,
+                    "ffmpeg {depth}-bit {endianness} RGB pixel 0 must be RED (no R/B swap), got {:?}",
+                    px[0]
+                );
+                assert!(
+                    px[1][0] <= 5 && px[1][1] >= 250 && px[1][2] <= 5,
+                    "ffmpeg {depth}-bit {endianness} RGB pixel 1 must be GREEN, got {:?}",
+                    px[1]
+                );
+                assert!(
+                    px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250,
+                    "ffmpeg {depth}-bit {endianness} RGB pixel 2 must be BLUE (no R/B swap), got {:?}",
+                    px[2]
+                );
+            }
+            if has_convert {
+                let px = imagemagick_decode_rgba8(&file);
+                assert_eq!(px.len(), 3, "ImageMagick pixel count for {depth}-bit {endianness} RGB");
+                assert!(
+                    px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5,
+                    "ImageMagick {depth}-bit {endianness} RGB pixel 0 must be RED (no R/B swap), got {:?}",
+                    px[0]
+                );
+                assert!(
+                    px[1][0] <= 5 && px[1][1] >= 250 && px[1][2] <= 5,
+                    "ImageMagick {depth}-bit {endianness} RGB pixel 1 must be GREEN, got {:?}",
+                    px[1]
+                );
+                assert!(
+                    px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250,
+                    "ImageMagick {depth}-bit {endianness} RGB pixel 2 must be BLUE (no R/B swap), got {:?}",
+                    px[2]
+                );
+            }
+        }
+    }
+
+    // Verify RGBA (8, 10, 16-bit) preserves R, G, B, and A without channel swap in independent readers.
+    for depth in [8_u8, 10, 16] {
+        for endianness in ["big", "little"] {
+            let output = root.join(format!("interop-rgba-{depth}-{endianness}"));
+            export(
+                &data,
+                json!({
+                    "source": png.to_string_lossy(),
+                    "output": output.to_string_lossy(),
+                    "bit_depth": depth.to_string(),
+                    "endianness": endianness,
+                    "descriptor": "rgba",
+                }),
+            );
+            let file = output.with_file_name(format!("interop-rgba-{depth}-{endianness}_0000.dpx"));
+            if has_ffmpeg {
+                let px = ffmpeg_decode_rgba8(&file);
+                assert_eq!(px.len(), 3);
+                assert!(
+                    px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5 && px[0][3].abs_diff(128) <= 2,
+                    "ffmpeg {depth}-bit {endianness} RGBA pixel 0 mismatch: {:?}",
+                    px[0]
+                );
+                assert!(
+                    px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250 && px[2][3] >= 250,
+                    "ffmpeg {depth}-bit {endianness} RGBA pixel 2 mismatch: {:?}",
+                    px[2]
+                );
+            }
+            if has_convert {
+                let px = imagemagick_decode_rgba8(&file);
+                assert_eq!(px.len(), 3);
+                assert!(
+                    px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5 && px[0][3].abs_diff(128) <= 2,
+                    "ImageMagick {depth}-bit {endianness} RGBA pixel 0 mismatch: {:?}",
+                    px[0]
+                );
+                assert!(
+                    px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250 && px[2][3] >= 250,
+                    "ImageMagick {depth}-bit {endianness} RGBA pixel 2 mismatch: {:?}",
+                    px[2]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn single_frame_export_parallelizes_across_multicore_cpu_and_matches_single_worker_bytes() {
+    let scratch = Scratch::new("single-frame-parallel");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real 64x64 16-bit RGBA PNG still so every worker receives a non-empty band of scanlines.
+    let w = 64u32;
+    let h = 64u32;
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 1023) % 65_536) as u16;
+            let g = ((y * 1023) % 65_536) as u16;
+            let b = (((x + y) * 511) % 65_536) as u16;
+            let a = (32_768 + ((x * 256) % 32_768)) as u16;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let still = root.join("still64.png");
+    let frame = FrameData::from_rgba16(
+        w,
+        h,
+        rgba,
+        16,
+        true,
+        ColorMetadata::default(),
+        MediaMetadata {
+            container: "png".into(),
+            bit_depth: 16,
+            channels: 4,
+            has_alpha: true,
+            ..Default::default()
+        },
+    )
+    .expect("the 64x64 still builds");
+    fs::write(&still, encode_png_rgba(&frame, 16)).expect("the 64x64 still writes");
+
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    for (depth, descriptor) in [(8, "rgb"), (10, "rgb"), (10, "luma"), (12, "rgba"), (16, "abgr")] {
+        let out_parallel = root.join(format!("par-{depth}-{descriptor}"));
+        let par_report = export(
+            &data,
+            json!({
+                "source": still.to_string_lossy(),
+                "output": out_parallel.to_string_lossy(),
+                "bit_depth": depth.to_string(),
+                "endianness": "big",
+                "descriptor": descriptor,
+            }),
+        );
+        assert_eq!(par_report["frames"], json!(1));
+        assert_eq!(par_report["frame_workers"], json!(1));
+        if host_cores > 1 {
+            assert!(
+                par_report["row_workers"].as_u64().unwrap_or(0) > 1,
+                "single-frame export must parallelize scanlines across multicore CPU on a {host_cores}-core host: {par_report}"
+            );
+            assert!(
+                par_report["workers"].as_u64().unwrap_or(0) > 1,
+                "default worker budget must use multicore CPU: {par_report}"
+            );
+        }
+
+        let out_serial = root.join(format!("ser-{depth}-{descriptor}"));
+        let ser_report = export(
+            &data,
+            json!({
+                "source": still.to_string_lossy(),
+                "output": out_serial.to_string_lossy(),
+                "bit_depth": depth.to_string(),
+                "endianness": "big",
+                "descriptor": descriptor,
+                "workers": 1,
+            }),
+        );
+        assert_eq!(ser_report["workers"], json!(1));
+        assert_eq!(ser_report["frame_workers"], json!(1));
+        assert_eq!(ser_report["row_workers"], json!(1));
+
+        let par_bytes = fs::read(out_parallel.with_file_name(format!("par-{depth}-{descriptor}_0000.dpx"))).unwrap();
+        let ser_bytes = fs::read(out_serial.with_file_name(format!("ser-{depth}-{descriptor}_0000.dpx"))).unwrap();
+        assert_eq!(
+            par_bytes, ser_bytes,
+            "parallel single-frame DPX export must be byte-for-byte identical to single-worker export ({depth}-bit {descriptor})"
+        );
+    }
+}
+
+#[test]
+fn runtime_resource_settings_and_memory_budget_govern_dpx_export() {
+    let scratch = Scratch::new("resource-settings");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_prores_4444(&source, FRAMES);
+
+    // 1. Standard vs Performance vs YOLO resource modes adjust default cache and worker sizing.
+    let std_report = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": root.join("mode-std").to_string_lossy(),
+            "resource_mode": "standard",
+        }),
+    );
+    assert_eq!(std_report["resource_mode"], json!("standard"));
+    assert_eq!(std_report["yolo"], json!(false));
+    assert_eq!(std_report["read_cache_frames"], json!(4));
+    assert_eq!(std_report["probe_cache_frames"], json!(2));
+
+    let perf_report = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": root.join("mode-perf").to_string_lossy(),
+            "resource_mode": "performance",
+        }),
+    );
+    assert_eq!(perf_report["resource_mode"], json!("performance"));
+    assert_eq!(perf_report["yolo"], json!(false));
+    assert_eq!(perf_report["read_cache_frames"], json!(8));
+    assert_eq!(perf_report["probe_cache_frames"], json!(4));
+
+    let yolo_report = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": root.join("mode-yolo").to_string_lossy(),
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(yolo_report["resource_mode"], json!("yolo"));
+    assert_eq!(yolo_report["yolo"], json!(true));
+    assert_eq!(yolo_report["read_cache_frames"], json!(16));
+    assert_eq!(yolo_report["probe_cache_frames"], json!(8));
+    assert_eq!(yolo_report["memory_ceiling_bytes"], Value::Null);
+    assert!(
+        yolo_report["workers"].as_u64().unwrap_or(0) >= std_report["workers"].as_u64().unwrap_or(0),
+        "YOLO worker budget must be at least Standard worker budget"
+    );
+
+    // 2. Explicit dpx_sequence_export.* settings drive workers, cache sizes, and resource mode.
+    cli_ok(&data, &["--settings-set", "dpx_sequence_export.resource_mode=performance"]);
+    cli_ok(&data, &["--settings-set", "dpx_sequence_export.workers=2"]);
+    cli_ok(&data, &["--settings-set", "dpx_sequence_export.read_cache_frames=6"]);
+    cli_ok(&data, &["--settings-set", "dpx_sequence_export.probe_cache_frames=3"]);
+    cli_ok(&data, &["--settings-set", "dpx_sequence_export.memory_budget_mb=256"]);
+    let cfg_report = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": root.join("mode-cfg").to_string_lossy(),
+        }),
+    );
+    assert_eq!(cfg_report["resource_mode"], json!("performance"));
+    assert_eq!(cfg_report["workers"], json!(2));
+    assert_eq!(cfg_report["read_cache_frames"], json!(6));
+    assert_eq!(cfg_report["probe_cache_frames"], json!(3));
+    assert!(
+        cfg_report["memory_ceiling_bytes"].as_u64().unwrap_or(u64::MAX) <= 256 * 1024 * 1024,
+        "explicit memory_budget_mb must cap memory_ceiling_bytes: {cfg_report}"
+    );
+
+    // 3. Global memory_budget.mode & memory_budget.ceiling_bytes govern auto DPX runs:
+    //    a tight ceiling smaller than one frame refuses cleanly in standard mode,
+    //    while YOLO lifts software caps and completes the export cleanly.
+    cli_ok(&data, &["--settings-set", "dpx_sequence_export.resource_mode=auto"]);
+    cli_ok(&data, &["--settings-set", "dpx_sequence_export.memory_budget_mb=0"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=1024"]);
+
+    let tight_out = root.join("tight-std");
+    let err = cli_fails(
+        &data,
+        &[
+            "--dpx-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": tight_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("memory budget") || err.contains("resident memory"),
+        "tight memory_budget.ceiling_bytes must produce a truthful budget error: {err}"
+    );
+    assert!(
+        !tight_out.with_file_name("tight-std_0000.dpx").exists(),
+        "budget refusal must not write partial output files"
+    );
+
+    let yolo_override_out = root.join("tight-yolo");
+    let yolo_override = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": yolo_override_out.to_string_lossy(),
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(yolo_override["yolo"], json!(true));
+    assert_eq!(yolo_override["frames"], json!(FRAMES));
+    assert!(yolo_override_out.with_file_name("tight-yolo_0000.dpx").is_file());
 }
