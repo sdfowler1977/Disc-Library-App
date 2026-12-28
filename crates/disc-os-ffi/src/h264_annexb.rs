@@ -461,7 +461,8 @@ fn push_len_prefixed_nalu(out: &mut Vec<u8>, nalu: &[u8]) {
     }
 }
 
-fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
+/// Remove the emulation prevention bytes from a raw byte sequence payload.
+pub fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zeros = 0u32;
     for &b in data {
@@ -722,14 +723,16 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 // Pure-Rust Annex-B Packed Parameter Set Builders (for Linux VA-API Encoders)
 // ---------------------------------------------------------------------------
 
-struct RbspWriter {
+/// A bit writer that lays syntax elements down most significant bit first.
+pub struct RbspWriter {
     bytes: Vec<u8>,
     cur: u8,
     bits_in_cur: u8,
 }
 
 impl RbspWriter {
-    fn new() -> Self {
+    /// Start an empty bit writer.
+    pub fn new() -> Self {
         Self {
             bytes: Vec::with_capacity(64),
             cur: 0,
@@ -737,7 +740,8 @@ impl RbspWriter {
         }
     }
 
-    fn write_bits(&mut self, val: u32, count: u8) {
+    /// Write the low `count` bits of `val`, most significant bit first.
+    pub fn write_bits(&mut self, val: u32, count: u8) {
         for i in (0..count).rev() {
             let bit = ((val >> i) & 1) as u8;
             self.cur = (self.cur << 1) | bit;
@@ -750,11 +754,13 @@ impl RbspWriter {
         }
     }
 
-    fn write_bit(&mut self, b: bool) {
+    /// Write one bit.
+    pub fn write_bit(&mut self, b: bool) {
         self.write_bits(u32::from(b), 1);
     }
 
-    fn write_ue(&mut self, val: u32) {
+    /// Write an unsigned Exp-Golomb coded value.
+    pub fn write_ue(&mut self, val: u32) {
         let code_num = u64::from(val) + 1;
         let bits = 64 - code_num.leading_zeros() as u8;
         let leading_zeros = bits - 1;
@@ -764,7 +770,8 @@ impl RbspWriter {
         self.write_bits(code_num as u32, bits);
     }
 
-    fn write_se(&mut self, val: i32) {
+    /// Write a signed Exp-Golomb coded value.
+    pub fn write_se(&mut self, val: i32) {
         let mapped = if val <= 0 {
             ((-val) as u32) * 2
         } else {
@@ -773,7 +780,8 @@ impl RbspWriter {
         self.write_ue(mapped);
     }
 
-    fn finish_rbsp(mut self) -> Vec<u8> {
+    /// Finish the stream with a stop bit and pad it to a byte boundary.
+    pub fn finish_rbsp(mut self) -> Vec<u8> {
         self.write_bit(true); // rbsp_stop_one_bit
         if self.bits_in_cur > 0 {
             self.cur <<= 8 - self.bits_in_cur;
@@ -795,6 +803,16 @@ impl RbspWriter {
             }
         }
         ebsp
+    }
+
+    /// Zero-pad the current partial byte to a byte boundary without appending a
+    /// stop bit or emulation-prevention bytes (used by AV1 `byte_alignment()`).
+    pub fn finish_byte_aligned(mut self) -> Vec<u8> {
+        if self.bits_in_cur > 0 {
+            self.cur <<= 8 - self.bits_in_cur;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
     }
 }
 
@@ -1038,7 +1056,8 @@ pub fn build_vaapi_hevc_pps_annex_b(init_qp: i32) -> Vec<u8> {
     out
 }
 
-fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
+/// Write an unsigned LEB128 number, the length prefix an AV1 OBU carries.
+pub fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
     loop {
         let mut b = (val & 0x7F) as u8;
         val >>= 7;
@@ -1053,7 +1072,7 @@ fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
 }
 
 /// Finish an AV1 OBU payload (trailing_one_bit + zero-pad to byte boundary, NO H.264 EPB).
-fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
+pub fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
     w.write_bit(true);
     if w.bits_in_cur > 0 {
         w.cur <<= 8 - w.bits_in_cur;
@@ -1062,17 +1081,34 @@ fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
     w.bytes
 }
 
-fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
-    let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
-    if pixels_per_sec > 267_386_880 {
-        13 // Level 5.1 (4K60)
-    } else if pixels_per_sec > 133_693_440 {
-        12 // Level 5.0 (4K30)
-    } else if pixels_per_sec > 66_846_720 {
-        9 // Level 4.1 (1080p60)
-    } else {
-        8 // Level 4.0 (1080p30)
+/// The AV1 level a picture size and rate needs, as the sequence header index
+/// (`seq_level_idx` per AOMedia AV1 Specification Annex A).
+///
+/// Checks `MaxPicSize`, `MaxHSize`, `MaxVSize`, and `MaxDisplayRate` across
+/// levels 4.0 through 6.2, falling back to `31` (maximum parameters) when a
+/// stream exceeds level 6.2 limits.
+pub fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
+    let w = u64::from(width.max(1));
+    let h = u64::from(height.max(1));
+    let pic_size = w.saturating_mul(h);
+    let display_rate = pic_size.saturating_mul(u64::from(fps.max(1)));
+    // (seq_level_idx, MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate)
+    const LEVELS: &[(u32, u64, u64, u64, u64)] = &[
+        (8, 2_359_296, 6_144, 3_456, 70_778_880),       // 4.0 (1080p30)
+        (9, 2_359_296, 6_144, 3_456, 141_557_760),      // 4.1 (1080p60)
+        (12, 8_912_896, 8_192, 4_352, 267_386_880),     // 5.0 (4K30)
+        (13, 8_912_896, 8_192, 4_352, 534_773_760),     // 5.1 (4K60)
+        (14, 8_912_896, 8_192, 4_352, 1_069_547_520),   // 5.2 (4K120)
+        (16, 35_651_584, 16_384, 8_704, 1_069_547_520), // 6.0 (8K30)
+        (17, 35_651_584, 16_384, 8_704, 2_139_095_040), // 6.1 (8K60)
+        (18, 35_651_584, 16_384, 8_704, 4_278_190_080), // 6.2 (8K120)
+    ];
+    for &(idx, max_pic, max_h, max_v, max_rate) in LEVELS {
+        if pic_size <= max_pic && w <= max_h && h <= max_v && display_rate <= max_rate {
+            return idx;
+        }
     }
+    31 // Maximum parameters (exceeds level 6.2)
 }
 
 /// Build an AOMedia AV1 `OBU_SEQUENCE_HEADER` (`0x0A` + LEB128 size + payload)
@@ -1353,5 +1389,20 @@ mod tests {
         assert_eq!(av1c10[0], 0x81);
         assert_eq!(av1c10[1], 13, "Profile 0, Level 5.1 (13) for 4K60");
         assert_ne!(av1c10[2] & 0x40, 0, "10-bit high_bitdepth=1");
+    }
+
+    #[test]
+    fn av1_level_idx_signals_annex_a_levels_above_5_1_accurately() {
+        assert_eq!(av1_level_idx(1280, 720, 24), 8); // 4.0
+        assert_eq!(av1_level_idx(1920, 1080, 30), 8); // 4.0
+        assert_eq!(av1_level_idx(1920, 1080, 60), 9); // 4.1
+        assert_eq!(av1_level_idx(3840, 2160, 10), 12); // 5.0 (MaxPicSize > 4.x)
+        assert_eq!(av1_level_idx(3840, 2160, 30), 12); // 5.0
+        assert_eq!(av1_level_idx(3840, 2160, 60), 13); // 5.1
+        assert_eq!(av1_level_idx(3840, 2160, 120), 14); // 5.2
+        assert_eq!(av1_level_idx(7680, 4320, 30), 16); // 6.0
+        assert_eq!(av1_level_idx(7680, 4320, 60), 17); // 6.1
+        assert_eq!(av1_level_idx(7680, 4320, 120), 18); // 6.2
+        assert_eq!(av1_level_idx(15360, 8640, 30), 31); // Maximum parameters
     }
 }

@@ -400,7 +400,7 @@ fn the_mode_control_matches_the_binding_modes() {
 
 #[test]
 fn the_labels_name_the_modes_and_states_in_product_words() {
-    assert_eq!(StudioMode::Basic.label(), "Basic Mode");
+    assert_eq!(StudioMode::Standard.label(), "Standard Mode");
     assert_eq!(StudioMode::Professional.label(), "Professional Mode");
     assert_eq!(studio_mixer_widgets::MixerState::Idle.label(), "idle");
     assert_eq!(studio_mixer_widgets::MixerState::Mixing.label(), "mixing");
@@ -533,7 +533,7 @@ fn the_mixer_state_round_trips_in_the_professional_mode() {
 #[test]
 fn the_mixer_state_round_trips_in_the_basic_mode() {
     let mut mixer = StudioAudioMixer::new();
-    assert_eq!(mixer.mode(), StudioMode::Basic);
+    assert_eq!(mixer.mode(), StudioMode::Standard);
     let first = mixer.add_track();
     mixer.set_fader_db(first, -6.0).expect("the fader takes");
     mixer.set_muted(first, true).expect("the mute takes");
@@ -543,7 +543,7 @@ fn the_mixer_state_round_trips_in_the_basic_mode() {
     mixer.set_mode(StudioMode::Professional);
     mixer.set_sync_offset_ms(first, -20.0).expect("the offset takes");
     mixer.set_equalizer(first, true).expect("the equalizer takes");
-    mixer.set_mode(StudioMode::Basic);
+    mixer.set_mode(StudioMode::Standard);
     assert_eq!(
         mixer.track(first).expect("the track is carried").sync_offset_ms,
         -20.0,
@@ -559,7 +559,7 @@ fn the_mixer_state_round_trips_in_the_basic_mode() {
     let restored = StudioAudioMixer::from_state_json(&document)
         .expect("the state document reads");
     assert_eq!(restored, mixer, "the state round-trips in the basic mode");
-    assert_eq!(restored.mode(), StudioMode::Basic);
+    assert_eq!(restored.mode(), StudioMode::Standard);
 }
 
 #[test]
@@ -643,7 +643,7 @@ fn a_fader_of_no_finite_level_is_refused() {
 #[test]
 fn the_mixer_starts_at_the_values_the_mix_starts_from() {
     let mixer = StudioAudioMixer::new();
-    assert_eq!(mixer.mode(), StudioMode::Basic);
+    assert_eq!(mixer.mode(), StudioMode::Standard);
     assert_eq!(mixer.track_count(), 0);
     assert_eq!(mixer.state(), studio_mixer_widgets::MixerState::Idle);
     assert!(mixer.loudness_lufs().is_none());
@@ -659,7 +659,7 @@ fn the_mixer_starts_at_the_values_the_mix_starts_from() {
     assert_eq!(mixer.state(), studio_mixer_widgets::MixerState::Mixing);
     mixer.reset();
     assert_eq!(mixer, StudioAudioMixer::new());
-    assert_eq!(mixer.mode(), StudioMode::Basic);
+    assert_eq!(mixer.mode(), StudioMode::Standard);
     assert_eq!(mixer.track_count(), 0);
     assert_eq!(
         mixer.track(0),
@@ -772,7 +772,7 @@ fn a_silent_mix_reports_no_loudness() {
 #[test]
 fn the_timeline_state_round_trips_in_both_modes() {
     let mut timeline = TimelineScopes::new();
-    assert_eq!(timeline.mode(), StudioMode::Basic);
+    assert_eq!(timeline.mode(), StudioMode::Standard);
     timeline
         .move_playhead_to(1234.5)
         .expect("the playhead takes");
@@ -807,12 +807,12 @@ fn the_timeline_state_round_trips_in_both_modes() {
         "the state round-trips in the professional mode"
     );
 
-    timeline.set_mode(StudioMode::Basic);
+    timeline.set_mode(StudioMode::Standard);
     let document = timeline.to_state_json();
     let restored = TimelineScopes::from_state_json(&document)
         .expect("the state document reads");
     assert_eq!(restored, timeline, "the state round-trips in the basic mode");
-    assert_eq!(restored.mode(), StudioMode::Basic);
+    assert_eq!(restored.mode(), StudioMode::Standard);
     assert_eq!(
         restored.playhead_ms(),
         1734.5,
@@ -1042,8 +1042,8 @@ fn the_state_documents_carry_the_defaults_the_controls_start_at() {
         Json::Object(entries) => {
             assert_eq!(
                 entries.get("mode"),
-                Some(&Json::Str("basic".to_owned())),
-                "the mixer starts in the basic mode"
+                Some(&Json::Str("standard".to_owned())),
+                "the mixer starts in the standard mode"
             );
             assert_eq!(entries.get("monitoring"), Some(&Json::Bool(false)));
             assert_eq!(
@@ -1060,8 +1060,8 @@ fn the_state_documents_carry_the_defaults_the_controls_start_at() {
         Json::Object(entries) => {
             assert_eq!(
                 entries.get("mode"),
-                Some(&Json::Str("basic".to_owned())),
-                "the timeline starts in the basic mode"
+                Some(&Json::Str("standard".to_owned())),
+                "the timeline starts in the standard mode"
             );
             assert_eq!(
                 entries.get("state"),

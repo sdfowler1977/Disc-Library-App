@@ -46,12 +46,12 @@ fn mode_node_of(tree: &Value) -> &Value {
                 .and_then(|properties| properties.get("modes"))
                 .and_then(|modes| modes.as_array())
                 .map(|modes| {
-                    modes.iter().any(|mode| mode == "basic")
+                    modes.iter().any(|mode| mode == "standard")
                         && modes.iter().any(|mode| mode == "professional")
                 })
                 .unwrap_or(false)
         })
-        .expect("the declaration carries a Basic and Professional mode state")
+        .expect("the declaration carries a Standard and Professional mode state")
 }
 
 /// The sorted strings of a flat string array.
@@ -312,10 +312,7 @@ fn both_declarations_carry_basic_and_professional_mode_states() {
             .iter()
             .filter_map(|state| state.as_str())
             .collect();
-        assert!(
-            matrix.contains(&"basic"),
-            "{widget} state matrix carries basic"
-        );
+        assert!(matrix.contains(&"standard"), "{widget} state matrix carries standard");
         assert!(
             matrix.contains(&"professional"),
             "{widget} state matrix carries professional"
@@ -333,7 +330,7 @@ fn both_declarations_carry_basic_and_professional_mode_states() {
             .get("children")
             .and_then(|v| v.as_array())
             .expect("the mode state carries toggles");
-        for mode in ["basic", "professional"] {
+        for mode in ["standard", "professional"] {
             let carried = children.iter().any(|child| {
                 child
                     .get("properties")
@@ -524,7 +521,7 @@ fn the_label_rule_finds_every_forbidden_token() {
         "Constant Frame Rate",
         "Multi-track Audio",
         "Scene Transition",
-        "Basic Mode",
+        "Standard Mode",
         "Professional Mode",
         "Record",
         "Stream",
@@ -615,24 +612,32 @@ fn the_source_selector_selects_by_name_index_and_wraps() {
     // The source family vocabulary is the declaration's vocabulary.
     assert_eq!(SourceKind::Screen.label(), "screen");
     assert_eq!(SourceKind::Window.label(), "window");
+    assert_eq!(SourceKind::GameCapture.label(), "game_capture");
     assert_eq!(SourceKind::Camera.label(), "camera");
     assert_eq!(SourceKind::Microphone.label(), "microphone");
     assert_eq!(SourceKind::Media.label(), "media");
+    assert_eq!(SourceKind::Image.label(), "image");
+    assert_eq!(SourceKind::Text.label(), "text");
+    assert_eq!(SourceKind::Browser.label(), "browser");
     assert_eq!(SourceKind::Sdi.label(), "sdi");
     assert_eq!(SourceKind::Color.label(), "color");
     assert_eq!(SourceKind::parse("screen"), Some(SourceKind::Screen));
+    assert_eq!(SourceKind::parse("game_capture"), Some(SourceKind::GameCapture));
+    assert_eq!(SourceKind::parse("image"), Some(SourceKind::Image));
+    assert_eq!(SourceKind::parse("text"), Some(SourceKind::Text));
+    assert_eq!(SourceKind::parse("browser"), Some(SourceKind::Browser));
     assert_eq!(SourceKind::parse("sdi"), Some(SourceKind::Sdi));
     assert_eq!(SourceKind::parse("hue"), None);
     let mut studio = CaptureStudioState::new();
-    assert_eq!(studio.source_count(), 7);
+    assert_eq!(studio.source_count(), 11);
     assert_eq!(studio.selected_source().name, "Screen");
     studio
         .select_source_named("Camera")
         .expect("the source is taken");
     assert_eq!(studio.selected_source().name, "Camera");
-    studio.select_source(5).expect("the source is taken");
+    studio.select_source(9).expect("the source is taken");
     assert_eq!(studio.selected_source().name, "SDI");
-    assert_eq!(studio.selected_source_index(), 5);
+    assert_eq!(studio.selected_source_index(), 9);
     studio.select_next_source().expect("the source is taken");
     assert_eq!(studio.selected_source().name, "Color");
     studio.select_next_source().expect("the source wraps");
@@ -719,8 +724,8 @@ fn the_frame_rate_and_bitrate_carry_no_ceiling() {
 fn basic_mode_holds_the_capture_controls() {
     let mut studio = CaptureStudioState::new();
     assert_eq!(studio.mode(), ProductMode::Professional);
-    studio.set_mode(ProductMode::Basic);
-    assert_eq!(studio.mode(), ProductMode::Basic);
+    studio.set_mode(ProductMode::Standard);
+    assert_eq!(studio.mode(), ProductMode::Standard);
     // Every control the engine holds is refused in Basic mode.
     assert!(matches!(
         studio.set_frame_rate(60),
@@ -774,6 +779,8 @@ fn basic_mode_holds_the_capture_controls() {
         .set_codec(VideoCodec::Av1)
         .expect("the codec is accepted");
     studio.select_source(2).expect("the source is taken");
+    assert_eq!(studio.selected_source().name, "Game Capture");
+    studio.select_source(3).expect("the source is taken");
     assert_eq!(studio.frame_rate(), 60);
     assert_eq!(studio.codec(), VideoCodec::Av1);
     assert_eq!(studio.selected_source().name, "Camera");
@@ -958,10 +965,8 @@ fn the_studio_binding_answers_every_command_it_declares() {
         }
     );
     assert!(matches!(
-        studio
-            .run_command("rescan_sources", None)
-            .expect("the command lands"),
-        StudioCommandOutcome::SourcesRescanned { count: 7 }
+        studio.run_command("rescan_sources", None).expect("the command lands"),
+        StudioCommandOutcome::SourcesRescanned { count: 11 }
     ));
     assert_eq!(
         studio
@@ -1332,19 +1337,20 @@ fn the_pad_binding_answers_its_commands_and_forwards_the_studios() {
 
 #[test]
 fn the_product_modes_parse_and_label() {
-    assert_eq!(ProductMode::parse("basic"), Some(ProductMode::Basic));
+    assert_eq!(ProductMode::parse("standard"), Some(ProductMode::Standard));
+    assert_eq!(ProductMode::parse("basic"), Some(ProductMode::Standard));
     assert_eq!(
         ProductMode::parse("professional"),
         Some(ProductMode::Professional)
     );
     assert_eq!(ProductMode::parse("idle"), None);
-    assert_eq!(ProductMode::Basic.label(), "Basic");
+    assert_eq!(ProductMode::Standard.label(), "Standard");
     assert_eq!(ProductMode::Professional.label(), "Professional");
     // The pad carries the mode state too.
     let mut pad = StreamDeckPadState::new();
     assert_eq!(pad.mode(), ProductMode::Professional);
-    pad.set_mode(ProductMode::Basic);
-    assert_eq!(pad.mode(), ProductMode::Basic);
+    pad.set_mode(ProductMode::Standard);
+    assert_eq!(pad.mode(), ProductMode::Standard);
 }
 
 #[test]
@@ -2439,4 +2445,62 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clip_receipt_duration_formatting_distinguishes_actual_duration_from_requested_window() {
+    use capture_studio_widgets::{format_clip_duration_ms, ClipReceipt};
+
+    assert_eq!(format_clip_duration_ms(0), "0.0 s");
+    assert_eq!(format_clip_duration_ms(33), "33 ms");
+    assert_eq!(format_clip_duration_ms(999), "999 ms");
+    assert_eq!(format_clip_duration_ms(1_000), "1 s");
+    assert_eq!(format_clip_duration_ms(2_940), "2.9 s");
+    assert_eq!(format_clip_duration_ms(2_982), "3.0 s");
+    assert_eq!(format_clip_duration_ms(60_000), "60 s");
+    // Uncapped multi-hour/multi-day durations preserve exact tenths with no cap.
+    assert_eq!(format_clip_duration_ms(100_000_500), "100000.5 s");
+
+    let short_actual = ClipReceipt {
+        requested_seconds: 60,
+        duration_ms: Some(2_982),
+        retention_grown: true,
+        packet_count: 90,
+        byte_count: 24_576,
+        empty: false,
+        saved_path: Some("/tmp/replay.mp4".to_owned()),
+    };
+    assert_eq!(short_actual.pad_summary(), "Saved 3.0 s (req 60 s, 90 pkts)");
+    assert_eq!(
+        short_actual.studio_summary(),
+        "last clip 3.0 s (req 60 s, 90 pkts)"
+    );
+
+    let sub_second = ClipReceipt {
+        requested_seconds: 30,
+        duration_ms: Some(450),
+        retention_grown: false,
+        packet_count: 14,
+        byte_count: 4_096,
+        empty: false,
+        saved_path: Some("/tmp/short.mp4".to_owned()),
+    };
+    assert_eq!(sub_second.pad_summary(), "Saved 450 ms (req 30 s, 14 pkts)");
+    assert_eq!(
+        sub_second.studio_summary(),
+        "last clip 450 ms (req 30 s, 14 pkts)"
+    );
+
+    // Unmeasured widget-only receipts must not falsely report "Saved N s".
+    let unmeasured = ClipReceipt {
+        requested_seconds: 60,
+        duration_ms: None,
+        retention_grown: false,
+        packet_count: 0,
+        byte_count: 0,
+        empty: true,
+        saved_path: None,
+    };
+    assert_eq!(unmeasured.pad_summary(), "Requested 60 s (0 pkts)");
+    assert_eq!(unmeasured.studio_summary(), "last clip req 60 s (0 pkts)");
 }

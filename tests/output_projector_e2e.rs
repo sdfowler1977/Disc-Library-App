@@ -1103,6 +1103,7 @@ fn serve_states_the_projector_bounds_in_its_schema() {
 
 #[test]
 fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
+
     let data = scratch_dir("safe-write");
     let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
     open_windowed(&data, &targets, 64, 64);
@@ -1123,6 +1124,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     assert_eq!(receipt["format"], json!("bmp"));
     let written = fs::read(&bmp_path).expect("the BMP writes");
     assert!(!written.is_empty(), "the BMP is empty");
+    assert_eq!(Bmp::parse(&written).pixel(32, 32), [255, 255, 255]);
 
     // A second write to the same path is refused, and the file is the one
     // the first write left there.
@@ -1195,6 +1197,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
                     &data, "--output-projector", link_request(output, true),
                 );
                 assert!(refusal.contains("symbolic link"), "{refusal}");
+                assert!(fs::symlink_metadata(output).unwrap().file_type().is_symlink());
             }
             assert!(!data.join("nowhere.bmp").exists());
         }
@@ -1293,6 +1296,77 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     );
 }
 
+#[test]
+fn render_frame_refuses_live_and_dangling_output_links() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+    let data = scratch_dir("link-write");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    open_windowed(&data, &targets, 64, 64);
+    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+
+    // A link is not a file to write over.
+    let link_path = data.join("link.bmp");
+    let link_target = data.join("link-target.bmp");
+    fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
+    if let Err(error) = symlink(&link_target, &link_path) {
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(1314) {
+            eprintln!("File link test requires the symbolic-link privilege on this host: {error}");
+            return;
+        }
+        panic!("the link could not be created: {error}");
+    }
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": link_path.to_string_lossy(),
+            "overwrite": true,
+            "badge": ""
+        }),
+    );
+    assert!(
+        refusal.contains("link"),
+        "the refusal does not name the link: {refusal}"
+    );
+    assert_eq!(
+        fs::read(&link_target).expect("the target reads"),
+        b"the bytes that must survive",
+        "the refused write reached through the link"
+    );
+
+    // A link that names nothing is refused as well.
+    let dangling = data.join("dangling.bmp");
+    symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": dangling.to_string_lossy(),
+            "overwrite": true,
+            "badge": ""
+        }),
+    );
+    assert!(
+        refusal.contains("link"),
+        "the refusal does not name the link: {refusal}"
+    );
+    assert_eq!(
+        leftover_temporaries(&data),
+        Vec::<String>::new(),
+        "a refused link write left a temporary file behind"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The projector owns a window on the display server
 // ---------------------------------------------------------------------------
@@ -1359,9 +1433,13 @@ fn the_server_owns_a_native_projector_window() {
     );
 
     // The window system lists the window the projector owns.
+    #[cfg(windows)]
+    assert!(disc_os_ffi::platform_win::get_window_rect(window as isize).is_some());
+    #[cfg(target_os = "linux")]
     let listed = std::process::Command::new("xwininfo")
         .args(["-root", "-tree", "-display", &display])
         .output();
+    #[cfg(target_os = "linux")]
     if let Ok(listed) = listed {
         let tree = String::from_utf8_lossy(&listed.stdout);
         assert!(
@@ -1385,6 +1463,8 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
+    let bmp = Bmp::parse(&fs::read(data.join("frame.bmp")).unwrap());
+    assert_eq!(bmp.pixel(160, 120), [255, 255, 255]);
     #[cfg(target_os = "linux")]
     {
         let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);

@@ -3427,7 +3427,7 @@ fn encode_mp4(canvas_width: u32, canvas_height: u32, rgba: &[u8], path: &Path) -
         }
     }
     let (y_plane, u_plane, v_plane) = rgb24_to_yuv420p(&rgb, w, h)?;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::new(w, h, 30, 8_000);
     let (compressed, _) = encoder.encode_yuv420p(&topology, &y_plane, &u_plane, &v_plane, 0, true);
     let result = (|| -> R<()> {
@@ -4363,7 +4363,7 @@ mod projector_regression_tests {
         let raw = [0, 0x80, 0xff, 0x20, 0x1c, 0xa0, 0xfc, 0x55, 0x31];
         let bytes = encode_test_png(1, 1, 16, 6, 0, None, None, &raw, "fixed");
         let still = still_picture(Path::new("photo.png"), &bytes).unwrap();
-        assert_eq!(still.samples(), &[0x80ff, 0x201c, 0xa0fc, 0x5531]);
+        assert_eq!(still.samples().as_ref(), &[0x80ff, 0x201c, 0xa0fc, 0x5531]);
         assert_eq!(decode_png(&bytes).unwrap().get(0, 0), [0x80, 0x20, 0xa0, 0x55]);
         let short = encode_test_png(1024, 512, 16, 6, 1, None, None, &raw, "fixed");
         assert!(still_picture(Path::new("short.png"), &short).unwrap_err().contains("truncated"));

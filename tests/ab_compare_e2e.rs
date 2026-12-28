@@ -2981,7 +2981,7 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
     let y10 = vec![580u16; w * h];
     let u10 = vec![216u16; (w / 2) * (h / 2)];
     let v10 = vec![136u16; (w / 2) * (h / 2)];
-    let cfg_709 = disc_library::media_pipeline::av1::Av1EncodeConfig {
+    let cfg_709 = disc_library::media_pipeline::av1_comparison_codec::Av1EncodeConfig {
         width: w,
         height: h,
         bit_depth: 10,
@@ -3000,12 +3000,12 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
     cfg_2020.transfer_characteristics = 14;
     cfg_2020.matrix_coefficients = 9;
 
-    let (_av1c_709, s_709) = disc_library::media_pipeline::av1::encode_av1_stream(
+    let (_av1c_709, s_709) = disc_library::media_pipeline::av1_comparison_codec::encode_av1_stream(
         &cfg_709,
         &[(y10.clone(), u10.clone(), v10.clone())],
     )
     .unwrap();
-    let (_av1c_2020, s_2020) = disc_library::media_pipeline::av1::encode_av1_stream(
+    let (_av1c_2020, s_2020) = disc_library::media_pipeline::av1_comparison_codec::encode_av1_stream(
         &cfg_2020,
         &[(y10, u10, v10)],
     )
@@ -3016,13 +3016,13 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
     let ivf_2020 = dir.join("av1_2020.ivf");
     fs::write(
         &ivf_709,
-        disc_library::media_pipeline::av1::write_ivf(w, h, 25, 1, &s_709).unwrap(),
+        disc_library::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &s_709).unwrap(),
     )
     .unwrap();
     fs::write(&obu_709, &s_709[0]).unwrap();
     fs::write(
         &ivf_2020,
-        disc_library::media_pipeline::av1::write_ivf(w, h, 25, 1, &s_2020).unwrap(),
+        disc_library::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &s_2020).unwrap(),
     )
     .unwrap();
 

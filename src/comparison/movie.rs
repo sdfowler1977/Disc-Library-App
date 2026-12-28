@@ -116,7 +116,7 @@ struct MovieSample {
     offset: u64,
     size: u32,
     duration: u32,
-    composition: i32,
+    composition: i64,
     decode_tick: u64,
 }
 fn movie_index_push(v: &mut Vec<MovieSample>, s: MovieSample, budget: &BudgetGuard) -> R<()> {
@@ -364,7 +364,7 @@ fn movie_fragments(
                             offset: cursor,
                             size: z,
                             duration: d,
-                            composition: c,
+                            composition: i64::from(c),
                             decode_tick: tick,
                         },
                         &fragment_budget,

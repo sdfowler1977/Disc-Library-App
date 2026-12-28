@@ -2409,7 +2409,7 @@ mod tests {
             (1u8, 1u8, 1u8, "bt709"),
             (9u8, 14u8, 9u8, "bt2020_ncl"),
         ] {
-            let cfg = crate::media_pipeline::av1::Av1EncodeConfig {
+            let cfg = crate::media_pipeline::av1_comparison_codec::Av1EncodeConfig {
                 width: w,
                 height: h,
                 bit_depth: 8,
@@ -2424,7 +2424,7 @@ mod tests {
                 frame_rate: Some((25, 1)),
             };
             let (av1c, samples) =
-                crate::media_pipeline::av1::encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())])
+                crate::media_pipeline::av1_comparison_codec::encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())])
                     .unwrap();
             let mut dec = VideoDecoder::av1(&av1c, VideoColorSpec::default(), &budget).unwrap();
             let mut rgb = None;
@@ -2448,7 +2448,7 @@ mod tests {
         );
 
         // Container colr fallback must override unspecified (2) bitstream matrix.
-        let cfg_unspec = crate::media_pipeline::av1::Av1EncodeConfig {
+        let cfg_unspec = crate::media_pipeline::av1_comparison_codec::Av1EncodeConfig {
             width: w,
             height: h,
             bit_depth: 8,
@@ -2462,7 +2462,7 @@ mod tests {
             base_q_idx: 0,
             frame_rate: Some((25, 1)),
         };
-        let (av1c_u, samples_u) = crate::media_pipeline::av1::encode_av1_stream(
+        let (av1c_u, samples_u) = crate::media_pipeline::av1_comparison_codec::encode_av1_stream(
             &cfg_unspec,
             &[(y, u, v)],
         )
@@ -2546,7 +2546,7 @@ mod tests {
         let dir = crate::overrides::TestDataDir::new("ab-av1-containers");
         let (w, h) = (16usize, 16usize);
         // 12-bit BT.2020 AV1 with sub-8-bit luminance difference (2048 vs 2056 in 12-bit!)
-        let cfg = crate::media_pipeline::av1::Av1EncodeConfig {
+        let cfg = crate::media_pipeline::av1_comparison_codec::Av1EncodeConfig {
             width: w,
             height: h,
             bit_depth: 12,
@@ -2563,9 +2563,9 @@ mod tests {
         let frame_a = (vec![2048u16; w * h], vec![2048u16; 64], vec![2048u16; 64]);
         let frame_b = (vec![2056u16; w * h], vec![2048u16; 64], vec![2048u16; 64]);
         let (av1c_a, samples_a) =
-            crate::media_pipeline::av1::encode_av1_stream(&cfg, &[frame_a]).unwrap();
+            crate::media_pipeline::av1_comparison_codec::encode_av1_stream(&cfg, &[frame_a]).unwrap();
         let (av1c_b, samples_b) =
-            crate::media_pipeline::av1::encode_av1_stream(&cfg, &[frame_b]).unwrap();
+            crate::media_pipeline::av1_comparison_codec::encode_av1_stream(&cfg, &[frame_b]).unwrap();
 
         let ivf_a = dir.path.join("a12.ivf");
         let ivf_b = dir.path.join("b12.ivf");
@@ -2576,12 +2576,12 @@ mod tests {
 
         std::fs::write(
             &ivf_a,
-            crate::media_pipeline::av1::write_ivf(w, h, 25, 1, &samples_a).unwrap(),
+            crate::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &samples_a).unwrap(),
         )
         .unwrap();
         std::fs::write(
             &ivf_b,
-            crate::media_pipeline::av1::write_ivf(w, h, 25, 1, &samples_b).unwrap(),
+            crate::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &samples_b).unwrap(),
         )
         .unwrap();
         std::fs::write(&obu_a, &samples_a[0]).unwrap();
@@ -2971,7 +2971,7 @@ mod tests {
 
     #[test]
     fn av1_matrix_transforms_bt2020_cl_smpte2085_chromaticity_ictcp_and_reject_reserved() {
-        use crate::media_pipeline::av1::{encode_av1_stream, write_ivf, Av1EncodeConfig};
+        use crate::media_pipeline::av1_comparison_codec::{encode_av1_stream, write_ivf, Av1EncodeConfig};
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("av1-matrices");
         let (w, h) = (16usize, 16usize);

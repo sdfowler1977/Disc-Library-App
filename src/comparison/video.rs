@@ -819,7 +819,7 @@ enum VideoDecoder {
         container_color: VideoColorSpec,
     },
     Av1 {
-        dec: Box<crate::media_pipeline::av1::Av1Decoder>,
+        dec: Box<crate::media_pipeline::av1_comparison_codec::Av1Decoder>,
         container_color: VideoColorSpec,
     },
 }
@@ -865,7 +865,7 @@ impl VideoDecoder {
             64 * 1024 + (config.len() as u64).saturating_mul(8),
             "AV1 configuration",
         )?;
-        let mut dec = Box::new(crate::media_pipeline::av1::Av1Decoder::new());
+        let mut dec = Box::new(crate::media_pipeline::av1_comparison_codec::Av1Decoder::new());
         if !config.is_empty() {
             dec.load_av1c(config)?;
         }
@@ -1325,7 +1325,7 @@ fn looks_like_av1_obu(head: &[u8]) -> bool {
     let Some(&b) = head.get(pos) else {
         return false;
     };
-    if b & 0x80 != 0 || ((b >> 3) & 0x0F) != crate::media_pipeline::av1::OBU_SEQUENCE_HEADER {
+    if b & 0x80 != 0 || ((b >> 3) & 0x0F) != crate::media_pipeline::av1_comparison_codec::OBU_SEQUENCE_HEADER {
         return false;
     }
     let has_ext = (b & 0x04) != 0;
@@ -1334,14 +1334,14 @@ fn looks_like_av1_obu(head: &[u8]) -> bool {
     if !has_sz || p >= head.len() {
         return false;
     }
-    let Ok((sz, used)) = crate::media_pipeline::av1::read_leb128(&head[p..]) else {
+    let Ok((sz, used)) = crate::media_pipeline::av1_comparison_codec::read_leb128(&head[p..]) else {
         return false;
     };
     p += used;
     let Some(payload) = head.get(p..p.saturating_add(sz as usize)) else {
         return false;
     };
-    crate::media_pipeline::av1::parse_sequence_header_payload(payload).is_ok()
+    crate::media_pipeline::av1_comparison_codec::parse_sequence_header_payload(payload).is_ok()
 }
 
 fn load_ivf_video(
@@ -1351,7 +1351,7 @@ fn load_ivf_video(
     budget: &BudgetGuard,
 ) -> R<LoadedInput> {
     let header_bytes = video_bytes(file, 0, len.min(64), budget)?;
-    let hdr = crate::media_pipeline::av1::parse_ivf_header(&header_bytes)?;
+    let hdr = crate::media_pipeline::av1_comparison_codec::parse_ivf_header(&header_bytes)?;
     let fps = (hdr.timebase_den.max(1), hdr.timebase_num.max(1));
     let mut decoder = VideoDecoder::av1(&[], VideoColorSpec::default(), budget)?;
     let mut clock = VideoClock::default();
@@ -1405,13 +1405,13 @@ fn load_elementary_av1(
 ) -> R<LoadedInput> {
     let data = video_bytes(file, 0, len, budget)?;
     let live = budget.with_reserved(data.capacity() as u64, "elementary AV1 stream")?;
-    let fps = crate::media_pipeline::av1::iter_obus(&data)?
+    let fps = crate::media_pipeline::av1_comparison_codec::iter_obus(&data)?
         .into_iter()
-        .find(|obu| obu.obu_type == crate::media_pipeline::av1::OBU_SEQUENCE_HEADER)
-        .and_then(|obu| crate::media_pipeline::av1::parse_sequence_header_payload(obu.payload).ok())
+        .find(|obu| obu.obu_type == crate::media_pipeline::av1_comparison_codec::OBU_SEQUENCE_HEADER)
+        .and_then(|obu| crate::media_pipeline::av1_comparison_codec::parse_sequence_header_payload(obu.payload).ok())
         .and_then(|seq| seq.frame_rate)
         .unwrap_or(STILL_VIDEO_FPS);
-    let mut decoder = crate::media_pipeline::av1::Av1Decoder::new();
+    let mut decoder = crate::media_pipeline::av1_comparison_codec::Av1Decoder::new();
     let mut output = None;
     decoder.decode_temporal_unit(
         &data,

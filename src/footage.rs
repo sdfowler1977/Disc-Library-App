@@ -233,6 +233,54 @@ pub fn unpack_b64a(
         .map_err(|e| e.to_string())
 }
 
+/// The four-character code of a codec name, when it names one.
+fn codec_fourcc(codec: &str) -> Option<[u8; 4]> {
+    let bytes = codec.as_bytes();
+    if bytes.len() != 4 {
+        return None;
+    }
+    Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Decode a ProRes frame into a 16-bit `Picture`. A profile that carries an
+/// alpha plane keeps it; a profile without one stays opaque.
+fn decode_prores_rgba16(
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<disc_library::time_remap::Picture, String> {
+    let decoded = disc_library::mezzanine_codecs::decode_prores_frame_within_budget(
+        data,
+        data.len(),
+    )?;
+    if decoded.width as usize != width || decoded.height as usize != height {
+        return Err(format!(
+            "ProRes frame is {}x{} but the track is {width}x{height}",
+            decoded.width, decoded.height
+        ));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("ProRes frame size overflow")?;
+    if decoded.rgba16.len() < pixels.saturating_mul(4) {
+        return Err("Truncated ProRes frame".into());
+    }
+    let mut rgb = Vec::with_capacity(pixels);
+    let mut alpha = Vec::with_capacity(pixels);
+    for index in 0..pixels {
+        let base = index * 4;
+        rgb.push(disc_library::time_remap::Colour::new(
+            decoded.rgba16[base],
+            decoded.rgba16[base + 1],
+            decoded.rgba16[base + 2],
+        ));
+        alpha.push(decoded.rgba16[base + 3]);
+    }
+    let plane = if decoded.has_alpha { Some(alpha) } else { None };
+    disc_library::time_remap::Picture::with_alpha(width as u32, height as u32, rgb, plane)
+        .map_err(|e| e.to_string())
+}
+
 /// FourCC tag for an uncompressed 16-bit planar YCbCr mezzanine track.
 pub fn yuv16_fourcc(chroma: disc_library::time_remap::ChromaSubsampling) -> [u8; 4] {
     match chroma {
@@ -1371,7 +1419,17 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         .ok_or("Time remap requires video")?;
     if !matches!(
         video.codec.as_str(),
-        "avc1" | "avc3" | "hvc1" | "hev1" | "v210" | "b64a" | "P016" | "Y216" | "Y416"
+        "avc1"
+            | "avc3"
+            | "hvc1"
+            | "hev1"
+            | "v210"
+            | "b64a"
+            | "ap4h"
+            | "ap4x"
+            | "P016"
+            | "Y216"
+            | "Y416"
     ) {
         return Err(format!("Video codec {} is not decodable", video.codec));
     }
@@ -1404,6 +1462,22 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             16u8,
             disc_library::time_remap::ChromaSubsampling::Yuv444,
             true,
+            fallback_color,
+            false,
+        )
+    } else if let Some(profile) = codec_fourcc(&video.codec)
+        .and_then(|code| disc_library::mezzanine_codecs::ProResProfile::from_fourcc(&code))
+    {
+        // ProRes 4444 carries a 16-bit alpha plane beside its 4:4:4 colour; a
+        // ProRes 422 profile has neither. The frames decode to 16-bit RGB.
+        (
+            profile.bit_depth(),
+            if profile.is_444() {
+                disc_library::time_remap::ChromaSubsampling::Yuv444
+            } else {
+                disc_library::time_remap::ChromaSubsampling::Yuv422
+            },
+            profile.is_444(),
             fallback_color,
             false,
         )
@@ -1958,6 +2032,17 @@ impl PrecisionVideoReader {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Rgb16(unpack_b64a(&sample, w, h)?));
                 }
+                if codec_fourcc(&video.codec)
+                    .and_then(|code| {
+                        disc_library::mezzanine_codecs::ProResProfile::from_fourcc(&code)
+                    })
+                    .is_some()
+                {
+                    let sample = mp4::read_sample(file, video, dec_idx)?;
+                    return Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(
+                        &sample, w, h,
+                    )?));
+                }
                 if matches!(video.codec.as_str(), "hvc1" | "hev1") {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     if let Ok((dw, dh, mut pics)) =
@@ -2090,6 +2175,10 @@ impl PrecisionVideoReader {
                             }
                             _ => Err("Unsupported Matroska uncompressed FourCC".into()),
                         }
+                    }
+                    "V_QUICKTIME" => {
+                        let raw = read_raw(file, off, len)?;
+                        Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(&raw, w, h)?))
                     }
                     "V_MPEGH/ISO/HEVC" => {
                         let gop_start = (0..=dec_idx)
@@ -2906,6 +2995,28 @@ pub fn write_with_tags(
     write_with_audio(path, clip, bitrate_kbps, tags, None)
 }
 
+// The muxer preserves declaration order. Choose the main decoded soundtrack
+// here, keeping the sample source paired with the exact label it belongs to.
+// Application stems have no language and stay in their declared order.
+fn order_soundtracks(tracks: &mut [&Soundtrack], languages: &[[u8; 3]]) {
+    if tracks.len() < 2 || tracks.iter().all(|s| s.language.eq_ignore_ascii_case(b"und")) {
+        return;
+    }
+    let commentary = |s: &Soundtrack| {
+        s.name.split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("commentary"))
+    };
+    tracks.sort_by_cached_key(|s| {
+        let rank = languages.iter().position(|code| code.eq_ignore_ascii_case(&s.language))
+            .unwrap_or(languages.len());
+        (rank, commentary(s))
+    });
+    // A commentary-only preferred language must not displace a main mix.
+    if let Some(main) = tracks.iter().position(|s| !commentary(s)) {
+        tracks[..=main].rotate_right(1);
+    }
+}
+
 pub(crate) fn write_with_audio(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
@@ -2955,7 +3066,8 @@ pub(crate) fn write_with_audio(
     {
         return Err("Video output must be MP4".into());
     }
-    for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+    let mut decoded: Vec<_> = if compressed.is_some() { Vec::new() } else { clip.audio.iter().collect() };
+    for sound in &decoded {
         if !matches!(sound.channels, 1 | 2 | 6)
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
@@ -2974,24 +3086,17 @@ pub(crate) fn write_with_audio(
         Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
-    let mut audio_order: Vec<usize> = if compressed.is_some() {
-        Vec::new()
-    } else {
-        (0..clip.audio.len()).collect()
-    };
-    audio_order.sort_by_key(|&i| {
-        let track = &clip.audio[i];
-        let eng = track.language.eq_ignore_ascii_case(b"eng");
-        let commentary = track.name.to_ascii_lowercase().contains("commentary");
-        match (eng, commentary) {
-            (true, false) => 0u8,
-            (true, true) => 1u8,
-            (false, _) => 2u8,
-        }
-    });
     let mut audio_encoders = Vec::new();
-    for src_idx in audio_order {
-        let track = &clip.audio[src_idx];
+    if decoded.len() > 1 {
+        let preferred: Vec<[u8; 3]> = crate::playback::preferred_languages().iter()
+            .filter_map(|code| {
+                let short: [u8; 2] = code.as_bytes().try_into().ok()?;
+                let language = crate::playback::iso639_2(u64::from(u16::from_be_bytes(short)));
+                language.as_bytes().try_into().ok().filter(|c| c != b"und")
+            }).collect();
+        order_soundtracks(&mut decoded, &preferred);
+    }
+    for track in decoded {
         let rate = if matches!(
             track.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -3008,7 +3113,7 @@ pub(crate) fn write_with_audio(
             enc.channels,
             enc.audio_specific_config(),
         ));
-        audio_encoders.push((index, enc, src_idx));
+        audio_encoders.push((index, enc, track));
     }
     if let Some(tracks) = compressed {
         if let Some(first) = tracks.first() {
@@ -3026,8 +3131,7 @@ pub(crate) fn write_with_audio(
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
     }
-    for (track, enc, src_idx) in &audio_encoders {
-        let sound = &clip.audio[*src_idx];
+    for (track, enc, sound) in &audio_encoders {
         let mut pcm: Vec<i16> = sound
             .samples
             .iter()
@@ -3354,6 +3458,27 @@ mod tests {
         std::fs::write(&path, [0, 0, 1, 0xb3, 0x20, 0x18, 0x13, 0, 0, 1, 0xb8]).unwrap();
         assert!(!looks_like_hevc_annexb(&path).unwrap());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn decoded_track_preference_keeps_main_sound_and_stem_identity() {
+        let track = |language, name: &str, sample| {
+            let mut s = Soundtrack::new(48_000, 2, vec![sample; 2]);
+            s.language = language;
+            s.name = name.into();
+            s
+        };
+        let first = track(*b"eng", "Commentary", 0.1);
+        let second = track(*b"fra", "Main", 0.2);
+        let third = track(*b"spa", "Spanish", 0.3);
+        let mut sounds = [&first, &second, &third];
+        order_soundtracks(&mut sounds, &[*b"eng", *b"spa"]);
+        assert_eq!(sounds.map(|s| s.samples[0]), [0.3, 0.1, 0.2]);
+        let room = track(*b"und", "Commentary", 0.4);
+        let game = track(*b"und", "Game", 0.5);
+        let mut stems = [&room, &game];
+        order_soundtracks(&mut stems, &[*b"eng"]);
+        assert_eq!(stems.map(|s| s.samples[0]), [0.4, 0.5]);
     }
 
     #[test]

@@ -634,7 +634,7 @@ fn load_avi_video(
                     (len as u64).saturating_add(packet.capacity() as u64),
                     "AVI bitmap picture",
                 )?;
-                let rgb = crate::legacy_footage::frame_rgb(
+                let rgb = crate::legacy_footage::frame_rgb::<3>(
                     &packet,
                     width,
                     height,

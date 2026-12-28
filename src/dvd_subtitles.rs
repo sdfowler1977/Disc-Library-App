@@ -721,7 +721,7 @@ mod tests {
 
         // Mux video + both mp4s VobSub subtitle tracks into an MP4 and read back.
         let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(64, 64, 24, 500));
-        let topo = crate::media_pipeline::active_topology(false);
+        let topo = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
         let mut writer = Mp4Writer::create(&out, 64, 64, 24, &MediaTags::default(), &[]).unwrap();
         writer.set_video_config(enc.avcc_record());
         let y = vec![64u8; 64 * 64];

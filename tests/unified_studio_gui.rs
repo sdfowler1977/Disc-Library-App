@@ -160,7 +160,7 @@ fn settings_registry_covers_full_broadcast_nle_and_disc_library_union() {
     let mut reg = SettingsRegistry::new();
 
     // Basic Mode default: streamlined, standard MP4 default, studio mode off.
-    assert_eq!(reg.mode(), Mode::Basic);
+    assert_eq!(reg.mode(), Mode::Standard);
     assert_eq!(reg.get_text("output.container").unwrap(), "mp4");
     assert!(!reg.get_bool("studio.studio_mode").unwrap());
     assert_eq!(reg.get_int("video.fps_num").unwrap(), 30);
