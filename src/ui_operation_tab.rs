@@ -6446,7 +6446,9 @@ impl OperationPanel {
                             options.split('|').collect::<Vec<_>>().join(", ")
                         ));
                     }
-                    if self.kind == "per_app_audio" && key == "bit_depth" {
+                    if matches!(self.kind, "per_app_audio" | "jpeg_xl_sequence_export")
+                        && key == "bit_depth"
+                    {
                         OperationValue::from(raw.parse::<u32>().map_err(|_| "Invalid bit depth")?)
                     } else {
                         OperationValue::String(raw.to_owned())

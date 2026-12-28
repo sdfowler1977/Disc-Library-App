@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:0e16415a750951818e1812e754a3a0f9fc98167aedd9254701a561ada9eb1ed6",
+  "content_digest": "sha256:b7e5533bc0cf73c77376cdea5ed59d947a42aea6660b60d090cf8a6e0b1b5f7c",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -191,6 +191,19 @@
         "alpha:choice:keep|premultiplied|straight|discard",
         "source_alpha:choice:auto|straight|premultiplied",
         "background:text"
+      ]
+    },
+    "jpeg_xl_sequence_export": {
+      "label": "JPEG XL sequence export",
+      "fields": [
+        "source:path",
+        "output:path",
+        "name:text",
+        "first_frame:uint",
+        "last_frame:uint",
+        "frame_step:uint",
+        "bit_depth:choice:0|8|10|12|16",
+        "quality:uint"
       ]
     },
     "keyframe_motion": {

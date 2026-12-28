@@ -4293,6 +4293,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "jpeg_xl_sequence_export",
+        "JPEG XL sequence export (source, output, name, first_frame, last_frame, frame_step, bit_depth, quality; quality 0 or absent is lossless)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -6990,6 +6995,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "jpeg_xl_sequence_export"
+        || key.starts_with("jpeg_xl_sequence_export.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"
