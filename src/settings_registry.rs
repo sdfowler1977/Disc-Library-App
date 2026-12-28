@@ -4253,6 +4253,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Photo slideshow movie from folder or ordered images (path and optional duration_ms), output and optional soundtrack",
         "{}",
     ),
+    (
+        "animated_gif",
+        "Animated GIF export (action export or probe, source, output, start_ms, end_ms, frame_rate, width, height, fit, palette, palette_colors, palette_hex, dither, dither_matrix, dither_amount, loop_count, workers, yolo)",
+        "{}",
+    ),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
         "timeline_edl",
@@ -5804,6 +5809,143 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The animated GIF export draws every knob from the settings registry, so
+    // the rate, the geometry, the framing, the palette, the dither, the loop
+    // count and the worker count are set here and not only in the request. The
+    // paths belong to each job and are never carried by a saved setting.
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "animated_gif.frame_rate",
+            "Pictures per second the animated GIF plays at",
+            ValueType::Float,
+            Unit::FramesPerSecond,
+            SettingValue::Float(12.5),
+            Rule::Positive,
+        ),
+        (
+            "animated_gif.start_ms",
+            "Where the export starts in the source (zero for the first picture)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "animated_gif.end_ms",
+            "Where the export stops in the source (zero for the last picture)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "animated_gif.width",
+            "Width of the animated GIF in pixels (zero keeps the source width)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "animated_gif.height",
+            "Height of the animated GIF in pixels (zero keeps the source height)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "animated_gif.fit",
+            "How the source is mapped onto the output box",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("stretch".into()),
+            Rule::Choice(&["stretch", "fit", "fill"]),
+        ),
+        (
+            "animated_gif.palette",
+            "How the colour table is built",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("adaptive".into()),
+            Rule::Choice(&["adaptive", "web", "grayscale", "fixed"]),
+        ),
+        (
+            "animated_gif.palette_colors",
+            "Entries the colour table carries (rounded up to a GIF table size)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(256),
+            Rule::BoundedInt { min: 2, max: 256 },
+        ),
+        (
+            "animated_gif.palette_hex",
+            "Comma separated RGB colours the fixed palette carries",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "animated_gif.dither",
+            "How the colours are dithered onto the palette",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("floyd_steinberg".into()),
+            Rule::Choice(&["none", "bayer", "floyd_steinberg", "atkinson"]),
+        ),
+        (
+            "animated_gif.dither_matrix",
+            "Edge length of the Bayer matrix an ordered dither uses",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(8),
+            Rule::BoundedInt { min: 2, max: 16 },
+        ),
+        (
+            "animated_gif.dither_amount",
+            "How much of the quantisation error the dither carries (percent)",
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(100.0),
+            Rule::Percentage,
+        ),
+        (
+            "animated_gif.loop_count",
+            "Times the animated GIF loops (zero loops forever)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 65535 },
+        ),
+        (
+            "animated_gif.workers",
+            "Threads the encode runs on (zero for the automatic multicore default)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "animated_gif.yolo",
+            "Skip the memory budget for this export",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
@@ -6959,6 +7101,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "motion_graphics"
         || key == "preview_viewport"
         || key.starts_with("timecode_slate.")
+        || key == "animated_gif"
+        || key.starts_with("animated_gif.")
     {
         "nle_color"
     } else if key.starts_with("disc.")

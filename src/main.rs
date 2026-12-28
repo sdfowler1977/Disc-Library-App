@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod output_audit;
 mod accelerator;
+mod animated_gif;
 mod frame_bench;
 mod restore_presets;
 mod upscale_rust;

@@ -5599,6 +5599,7 @@ fn operation_result_lines(
                 | "restore_presets"
                 | "color_scopes"
                 | "timecode_slate"
+                | "animated_gif"
                 | "streaming_outputs"
                 | "stream_health"
                 | "recording_pause"
@@ -6332,6 +6333,7 @@ impl OperationPanel {
                 | "color_scopes"
                 | "captions"
                 | "timecode_slate"
+                | "animated_gif"
                 | "streaming_outputs"
                 | "stream_health"
                 | "live_chapter_markers"
@@ -7277,6 +7279,8 @@ impl App {
                 "measure"
             } else if value == "timecode_slate" {
                 "burn"
+            } else if value == "animated_gif" {
+                "export"
             } else if value == "captions" {
                 "report"
             } else if value == "legacy_intake" {
@@ -9039,6 +9043,8 @@ impl App {
                 ("timecode_slate", "burn") => "Burn in",
                 ("timecode_slate", "slate") => "Slate card",
                 ("timecode_slate", "guides") => "Safe areas",
+                ("animated_gif", "export") => "Export",
+                ("animated_gif", "probe") => "Probe",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",
@@ -9897,6 +9903,7 @@ impl App {
                                     | "restore_presets"
                                     | "color_scopes"
                                     | "timecode_slate"
+                                    | "animated_gif"
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"

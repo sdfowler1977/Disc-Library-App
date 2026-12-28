@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:22e4f4db0b4e3a77b9580f599cef24d9bb3cd950a0cbdea8130c8e225cbb2e91",
+  "content_digest": "sha256:379adad3b44a6ee3dfc4918ba0f08dafae1d7dd0ec7a140dcf51270dc79349c3",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -872,6 +872,32 @@
         "container:choice:auto|mp4|mov",
         "fade_in_ms:uint",
         "fade_out_ms:uint"
+      ]
+    },
+    "animated_gif": {
+      "label": "Animated GIF",
+      "actions": [
+        "export",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "start_ms:uint",
+        "end_ms:uint",
+        "frame_rate:float",
+        "width:uint",
+        "height:uint",
+        "fit:choice:stretch|fit|fill",
+        "palette:choice:adaptive|web|grayscale|fixed",
+        "palette_colors:uint",
+        "palette_hex:text",
+        "dither:choice:none|bayer|floyd_steinberg|atkinson",
+        "dither_matrix:uint",
+        "dither_amount:float",
+        "loop_count:uint",
+        "workers:uint",
+        "yolo:bool"
       ]
     },
     "render_queue": {
