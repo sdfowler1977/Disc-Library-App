@@ -8956,6 +8956,56 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "freeze_min_frames": {"type": "integer", "minimum": 0}
                 });
                 entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
+            } else if name == "beat_analysis" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {"type": "string", "enum": ["analyze", "export", "split"]},
+                    "input": {"type": ["string", "object"], "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "overwrite": {"type": "boolean"},
+                    "sensitivity": {"type": "number", "exclusiveMinimum": 0.0},
+                    "tempo_min_bpm": {
+                        "type": "integer",
+                        "minimum": crate::beat_analysis::MIN_TEMPO_BPM,
+                        "maximum": crate::beat_analysis::MAX_TEMPO_BPM
+                    },
+                    "tempo_max_bpm": {
+                        "type": "integer",
+                        "minimum": crate::beat_analysis::MIN_TEMPO_BPM,
+                        "maximum": crate::beat_analysis::MAX_TEMPO_BPM
+                    },
+                    "window_ms": {
+                        "type": "number",
+                        "minimum": crate::beat_analysis::MIN_WINDOW_MS,
+                        "maximum": crate::beat_analysis::MAX_WINDOW_MS
+                    },
+                    "beats_per_bar": {
+                        "type": "integer",
+                        "minimum": crate::beat_analysis::MIN_BEATS_PER_BAR,
+                        "maximum": crate::beat_analysis::MAX_BEATS_PER_BAR
+                    },
+                    "tempo_window_seconds": {
+                        "type": "number",
+                        "minimum": crate::beat_analysis::MIN_TEMPO_WINDOW_SECONDS,
+                        "maximum": crate::beat_analysis::MAX_TEMPO_WINDOW_SECONDS
+                    },
+                    "tempo_change_tolerance_percent": {
+                        "type": "integer",
+                        "minimum": crate::beat_analysis::MIN_TOLERANCE_PERCENT,
+                        "maximum": crate::beat_analysis::MAX_TOLERANCE_PERCENT
+                    },
+                    "split_mode": {
+                        "type": "string",
+                        "enum": crate::beat_analysis::SPLIT_MODES
+                    },
+                    "split_format": {
+                        "type": "string",
+                        "enum": crate::beat_analysis::SPLIT_FORMATS
+                    },
+                    "write_bpm_tag": {"type": "boolean"},
+                    "workers": {"type": "integer", "minimum": 0}
+                });
+                entry["inputSchema"]["allOf"] = crate::net::beat_analysis_constraints();
             } else if matches!(
                 name,
                 "vhs_calibration" | "vhs_restore"

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:582347e1e60db36fd9f6feb825a91ec37e4f8368668d559cd22e0aeceff00996",
+  "content_digest": "sha256:bea763cdec78d1b5d1db31254855854618e4629322c9ed6f2dea6efa0ceef29a",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -448,6 +448,40 @@
         "text:text",
         "text_file:path",
         "sources:list:reel.text|path.path"
+      ]
+    },
+    "contact_sheet": {
+      "label": "Contact sheet",
+      "actions": [
+        "export"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "sampling:choice:interval|count|scene|chapter",
+        "interval_seconds:float",
+        "frame_count:uint",
+        "scene_change_percent:uint",
+        "scene_gap:uint",
+        "scene_scan_frames:uint",
+        "rows:uint",
+        "columns:uint",
+        "thumbnail_width:uint",
+        "thumbnail_height:uint",
+        "scale_filter:choice:nearest|bilinear|box",
+        "fit:choice:contain|stretch|crop",
+        "spacing:uint",
+        "margin:uint",
+        "background:text",
+        "label_timestamp:bool",
+        "label_chapter:bool",
+        "label_px:uint",
+        "label_color:text",
+        "format:choice:png|jpeg|bmp|webp|qoi",
+        "name_pattern:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "workers:uint"
       ]
     },
     "webp_sequence": {
@@ -2422,6 +2456,11 @@
         "workers:uint",
         "yolo:bool"
       ]
+    },
+    "beat_analysis": {
+      "label": "Beat and tempo analysis",
+      "actions": ["analyze", "export", "split"],
+      "fields": ["input:path", "output:path", "overwrite:bool", "sensitivity:float", "tempo_min_bpm:uint", "tempo_max_bpm:uint", "window_ms:float", "beats_per_bar:uint", "tempo_window_seconds:float", "tempo_change_tolerance_percent:uint", "split_mode:choice:beats|bars", "split_format:choice:pcm16|float32", "write_bpm_tag:bool", "workers:uint"]
     },
     "scene_cut": {
       "label": "Scene cut detection",
