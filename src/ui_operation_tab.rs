@@ -2293,11 +2293,12 @@ fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let depth = response["bit_depth"].as_u64().unwrap_or(8);
     let compression = response["compression"].as_str().unwrap_or("rle");
+    let color_mode = response["color_mode"].as_str().unwrap_or("rgb");
     let alpha = response["alpha"].as_str().unwrap_or("source");
     if response["action"].as_str() == Some("status") {
         push_wrapped(
             &mut lines,
-            format!("Layered document sequence ready  ·  {compression}  ·  {depth} bit  ·  alpha {alpha}"),
+            format!("Layered document sequence ready  ·  {color_mode}  ·  {compression}  ·  {depth} bit  ·  alpha {alpha}"),
         );
         if let Some(prefix) = response["prefix"].as_str() {
             let digits = response["digits"].as_u64().unwrap_or(0);
@@ -2319,7 +2320,7 @@ fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(
             &mut lines,
             format!(
-                "{frames} document{} read  ·  {width} × {height}",
+                "{frames} document{} read  ·  {width} × {height}  ·  {depth} bit  ·  alpha {alpha}",
                 if frames == 1 { "" } else { "s" }
             ),
         );
@@ -2327,7 +2328,7 @@ fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(
             &mut lines,
             format!(
-                "{frames} frame{} written  ·  {width} × {height}  ·  {depth} bit  ·  {compression}  ·  alpha {alpha}",
+                "{frames} frame{} written  ·  {width} × {height}  ·  {color_mode}  ·  {depth} bit  ·  {compression}  ·  alpha {alpha}",
                 if frames == 1 { "" } else { "s" }
             ),
         );
@@ -31699,9 +31700,39 @@ mod operation_tests {
             "the panel offers the ways of storing the picture"
         );
         assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:color_mode:")),
+            "the panel offers the PSD colour mode selector"
+        );
+        app.action("op:choice:color_mode:cmyk").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "cmyk");
+        app.action("op:choice:color_mode:lab").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "lab");
+        app.action("op:choice:color_mode:rgb").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "rgb");
+        assert!(
             app.hits.iter().any(|h| h.action == "op:choice:alpha:source"),
             "the panel offers the ways of handling the transparency"
         );
+        let mut all_export_hits = std::collections::BTreeSet::new();
+        for page in 0..4 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            for h in &app.hits {
+                all_export_hits.insert(h.action.clone());
+            }
+        }
+        assert!(
+            all_export_hits.contains("op:field:read_cache_frames"),
+            "the panel exposes runtime-configurable read_cache_frames"
+        );
+        assert!(
+            all_export_hits.contains("op:field:queue_depth"),
+            "the panel exposes runtime-configurable queue_depth"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
         assert!(
             !app.hits.iter().any(|h| h.action == "op:field:timeline"),
             "the export action does not offer the field of the timeline export"

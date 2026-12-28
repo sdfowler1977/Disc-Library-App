@@ -9017,6 +9017,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     // so they do not ride into a request.
                     continue
                 }
+                None if name == "psd_sequence"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset)
+                    && ((field == "bit_depth" && explicit.contains_key("color_mode"))
+                        || (field == "color_mode" && explicit.contains_key("bit_depth"))) =>
+                {
+                    // Allow explicit color_mode ("bitmap") or bit_depth (1) to
+                    // auto-pair without a built-in default conflicting with it.
+                    continue
+                }
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
                         || (name == "time_remap"

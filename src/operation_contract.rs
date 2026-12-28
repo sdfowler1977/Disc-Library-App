@@ -132,10 +132,25 @@ fn properties(name: &str, props: &mut Value) {
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
         "psd_sequence" => {
-            props["bit_depth"] = json!({"type":"integer","enum":[8,16]});
+            props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
+            props["color_mode"] = json!({
+                "type": "string",
+                "enum": [
+                    "bitmap",
+                    "grayscale",
+                    "indexed",
+                    "rgb",
+                    "cmyk",
+                    "multichannel",
+                    "duotone",
+                    "lab"
+                ]
+            });
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
             props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+            props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+            props["queue_depth"] = json!({"type":"integer","minimum":0});
         }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));

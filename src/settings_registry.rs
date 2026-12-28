@@ -6087,8 +6087,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "psd_sequence",
-        "Layered document image sequence export and import (source, timeline, sources, output, compression, alpha, bit_depth, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, bitrate_kbps)",
-        r#"{"compression":"rle","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"bitrate_kbps":8000}"#,
+        "Layered document image sequence export and import (source, timeline, sources, output, compression, color_mode, alpha, bit_depth, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, read_cache_frames, queue_depth, bitrate_kbps)",
+        r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"bitrate_kbps":8000}"#,
     ),
     (
         "keyframe_motion",
@@ -7490,6 +7490,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "psd_sequence.color_mode", "Colour mode of a written document", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rgb".into()),
+        Rule::Choice(&["bitmap", "grayscale", "indexed", "rgb", "cmyk", "multichannel", "duotone", "lab"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "psd_sequence.alpha", "Where the transparency of a written picture comes from", ValueType::Text, Unit::Choice,
         SettingValue::Text("source".into()),
         Rule::Choice(&["source", "opaque"]),
@@ -7497,7 +7503,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "psd_sequence.bit_depth", "Bits each sample of a written picture carries", ValueType::Int, Unit::None,
-        SettingValue::Int(8), Rule::BoundedInt { min: 8, max: 16 }, BOTH_MODES, 2,
+        SettingValue::Int(8), Rule::IntChoice(&[1, 8, 16, 32]), BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "psd_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
@@ -7533,6 +7539,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "psd_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.read_cache_frames", "Reader frame-cache capacity (0 = automatic per resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.queue_depth", "In-flight export frame queue depth (0 = automatic; uncapped in YOLO)", ValueType::Int, Unit::Count,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(

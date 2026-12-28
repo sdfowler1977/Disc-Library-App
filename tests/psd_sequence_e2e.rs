@@ -1031,7 +1031,9 @@ fn the_import_reads_a_folder_of_documents_back_into_a_movie() {
     assert_eq!(answer["skipped_files"], json!([] as [String; 0]));
     assert_eq!(answer["width"], json!(WIDTH as u64));
     assert_eq!(answer["height"], json!(HEIGHT as u64));
-    assert_eq!(answer["alpha"], json!("dropped"));
+    assert_eq!(answer["alpha"], json!("preserved"));
+    assert_eq!(answer["bit_depth"], json!(16));
+    assert_eq!(answer["codec"], json!("b64a"));
     assert!(
         answer["files_read"]
             .as_array()
@@ -1041,8 +1043,8 @@ fn the_import_reads_a_folder_of_documents_back_into_a_movie() {
     );
     assert!(movie.exists(), "the movie is written");
 
-    // The movie holds the pictures of the documents, so a second export of it
-    // gives the same colours back.
+    // The movie holds the pictures of the documents losslessly at 16-bit ARGB,
+    // so a second export preserves both exact colours and alpha end to end.
     let again = root.join("again");
     let answer = export(
         &data,
@@ -1052,29 +1054,25 @@ fn the_import_reads_a_folder_of_documents_back_into_a_movie() {
         }),
     );
     assert_eq!(answer["frames"], json!(FRAMES as u64));
-    assert_eq!(answer["source_has_alpha"], json!(false));
-    // The movie carries the picture through the codec of the product, which
-    // shifts a colour by a few levels, so the picture is measured against
-    // the source with the room the codec takes. The frames of the fixture
-    // differ far more than that, so the order of the frames still shows.
+    assert_eq!(answer["source_has_alpha"], json!(true));
     let mut reds = Vec::new();
     for (index, name) in files_in(&again).iter().take(FRAMES).enumerate() {
         let document = read_document(&again.join(name));
         let expected = fixture_colour(index, 0);
         let colour = document.colour(0, 0);
-        for (seen, wanted) in [colour.0, colour.1, colour.2].into_iter().zip([
-            expected.0,
-            expected.1,
-            expected.2,
-        ]) {
-            let difference = i32::from(seen) - i32::from(wanted);
-            assert!(
-                difference.abs() <= 24,
-                "{name} keeps its colour: {colour:?} against {expected:?}"
+        assert_eq!(
+            colour, expected,
+            "{name} keeps exact colour through lossless import: {colour:?} vs {expected:?}"
+        );
+        reds.push(colour.0);
+        assert_eq!(document.channels, 4, "{name} preserves its transparency plane");
+        for x in [0u32, WIDTH / 2, WIDTH - 1] {
+            assert_eq!(
+                document.alpha(x, 0),
+                Some(to_byte(fixture_alpha(index, x))),
+                "{name} preserves exact alpha at x={x}"
             );
         }
-        reds.push(colour.0);
-        assert_eq!(document.channels, 3, "{name} carries no transparency plane");
     }
     for pair in reds.windows(2) {
         assert!(
@@ -1444,6 +1442,7 @@ fn the_operation_is_served_and_writes_the_documents() {
         "source",
         "output",
         "compression",
+        "color_mode",
         "alpha",
         "bit_depth",
         "frame_start",
@@ -1453,6 +1452,8 @@ fn the_operation_is_served_and_writes_the_documents() {
         "digits",
         "overwrite",
         "workers",
+        "read_cache_frames",
+        "queue_depth",
         "bitrate_kbps",
     ] {
         assert!(properties.get(key).is_some(), "the served operation takes {key}");
@@ -1463,13 +1464,18 @@ fn the_operation_is_served_and_writes_the_documents() {
         "the served operation names every way of storing the picture"
     );
     assert_eq!(
+        properties["color_mode"]["enum"],
+        json!(["bitmap", "grayscale", "indexed", "rgb", "cmyk", "multichannel", "duotone", "lab"]),
+        "the served operation names every PSD colour mode"
+    );
+    assert_eq!(
         properties["alpha"]["enum"],
         json!(["source", "opaque"]),
         "the served operation names every way of handling the transparency"
     );
     assert_eq!(
         properties["bit_depth"]["enum"],
-        json!([8, 16]),
+        json!([1, 8, 16, 32]),
         "the served operation names every depth the format carries"
     );
 
@@ -1887,4 +1893,306 @@ fn operations_widget_declaration_preserves_master_controls_and_canonical_digest(
         declared, computed,
         "widget.disc-library.operations.dzv3 content_digest must match canonical document"
     );
+}
+
+#[test]
+fn sixteen_bit_and_alpha_round_trip_losslessly_through_import() {
+    let scratch = Scratch::new("import-16bit-alpha");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("deep-16bit-alpha.mov");
+
+    // Non-multiple-of-257 16-bit colour and alpha values that would lose
+    // precision if routed through 8-bit or YUV420.
+    let expected_r = 4660u16;
+    let expected_g = 22136u16;
+    let expected_b = 39612u16;
+    let expected_a = 43210u16;
+    let pixels = vec![Colour::new(expected_r, expected_g, expected_b); (WIDTH * HEIGHT) as usize];
+    let alpha = vec![expected_a; (WIDTH * HEIGHT) as usize];
+    let pic = Picture::with_alpha(WIDTH, HEIGHT, pixels, Some(alpha)).expect("16-bit picture");
+    write_uncompressed_rgba(&source, &[pic]);
+
+    let exported_dir = root.join("psd-16");
+    let exp = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": exported_dir.to_string_lossy(),
+            "bit_depth": 16,
+            "compression": "zip_prediction",
+        }),
+    );
+    assert_eq!(exp["bit_depth"], json!(16));
+
+    // Import into both .mov and .mp4 and verify bit-exact 16-bit RGB + 16-bit alpha survive end to end.
+    for ext in ["mov", "mp4"] {
+        let imported = root.join(format!("imported-16.{ext}"));
+        let imp = import(
+            &data,
+            json!({
+                "action": "import",
+                "source": exported_dir.to_string_lossy(),
+                "output": imported.to_string_lossy(),
+            }),
+        );
+        assert_eq!(imp["bit_depth"], json!(16));
+        assert_eq!(imp["source_bit_depth"], json!(16));
+        assert_eq!(imp["alpha"], json!("preserved"));
+        assert_eq!(imp["codec"], json!("b64a"));
+        assert!(imported.is_file());
+
+        let reexported = root.join(format!("reexport-{ext}"));
+        let re = export(
+            &data,
+            json!({
+                "source": imported.to_string_lossy(),
+                "output": reexported.to_string_lossy(),
+                "bit_depth": 16,
+            }),
+        );
+        assert_eq!(re["source_has_alpha"], json!(true));
+        let doc = read_document(&reexported.join("frame0001.psd"));
+        assert_eq!(doc.depth, 16);
+        assert_eq!(doc.channels, 4);
+        assert_eq!(doc.composite[0][0], expected_r, "{ext} exact 16-bit R");
+        assert_eq!(doc.composite[1][0], expected_g, "{ext} exact 16-bit G");
+        assert_eq!(doc.composite[2][0], expected_b, "{ext} exact 16-bit B");
+        assert_eq!(doc.composite[3][0], expected_a, "{ext} exact 16-bit A");
+    }
+}
+
+#[test]
+fn all_psd_depths_and_color_modes_round_trip_through_export_and_import() {
+    let scratch = Scratch::new("all-modes-depths");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    let pic = Picture::with_alpha(
+        WIDTH,
+        HEIGHT,
+        vec![Colour::new(48_000, 16_000, 32_000); (WIDTH * HEIGHT) as usize],
+        Some(vec![40_000; (WIDTH * HEIGHT) as usize]),
+    )
+    .expect("picture");
+    write_uncompressed_rgba(&source, &[pic]);
+
+    let matrix: &[(&str, u16, u16)] = &[
+        ("bitmap", 1, 0),
+        ("grayscale", 8, 1),
+        ("grayscale", 16, 1),
+        ("grayscale", 32, 1),
+        ("indexed", 8, 2),
+        ("rgb", 8, 3),
+        ("rgb", 16, 3),
+        ("rgb", 32, 3),
+        ("cmyk", 8, 4),
+        ("cmyk", 16, 4),
+        ("cmyk", 32, 4),
+        ("multichannel", 8, 7),
+        ("multichannel", 16, 7),
+        ("multichannel", 32, 7),
+        ("duotone", 8, 8),
+        ("duotone", 16, 8),
+        ("duotone", 32, 8),
+        ("lab", 8, 9),
+        ("lab", 16, 9),
+        ("lab", 32, 9),
+    ];
+
+    for &(mode, depth, expected_code) in matrix {
+        let out_dir = root.join(format!("out-{mode}-{depth}"));
+        let ans = export(
+            &data,
+            json!({
+                "source": source.to_string_lossy(),
+                "output": out_dir.to_string_lossy(),
+                "color_mode": mode,
+                "bit_depth": depth,
+                "compression": "zip_prediction",
+            }),
+        );
+        assert_eq!(ans["color_mode"], json!(mode));
+        assert_eq!(ans["bit_depth"], json!(depth));
+        let psd_bytes = fs::read(out_dir.join("frame0001.psd")).expect("psd file readable");
+        let parsed = disc_library::psd::decode(&psd_bytes)
+            .unwrap_or_else(|e| panic!("decode {mode}/{depth}: {e}"));
+        assert_eq!(parsed.color_mode.code(), expected_code);
+        assert_eq!(parsed.depth.bits(), depth);
+
+        let movie = root.join(format!("imp-{mode}-{depth}.mov"));
+        let imp = import(
+            &data,
+            json!({
+                "action": "import",
+                "source": out_dir.to_string_lossy(),
+                "output": movie.to_string_lossy(),
+            }),
+        );
+        assert_eq!(imp["frames"], json!(1));
+        assert_eq!(imp["source_bit_depth"], json!(depth));
+        if mode == "bitmap" {
+            assert_eq!(imp["alpha"], json!("none"));
+        } else {
+            assert_eq!(imp["alpha"], json!("preserved"));
+        }
+        assert!(movie.is_file());
+    }
+}
+
+#[test]
+fn layered_import_memory_accounting_counts_every_expanded_layer_channel() {
+    let scratch = Scratch::new("layered-import-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a 64x48 16-bit RGBA PSD with 8 full-canvas layers:
+    // composite alone = 64 * 48 * 4 * 2 = 24,576 B (~24 KiB)
+    // composite + 8 layers = 9 * 24,576 = 221,184 B (~216 KiB).
+    let w = 64u32;
+    let h = 48u32;
+    let pixels = (w * h) as usize;
+    let make_layer = |name: &str| {
+        disc_library::psd::Layer::full(
+            w,
+            h,
+            name,
+            vec![
+                disc_library::psd::LayerChannel::new(0, w, h, vec![12_345; pixels]),
+                disc_library::psd::LayerChannel::new(1, w, h, vec![23_456; pixels]),
+                disc_library::psd::LayerChannel::new(2, w, h, vec![34_567; pixels]),
+                disc_library::psd::LayerChannel::new(-1, w, h, vec![55_555; pixels]),
+            ],
+        )
+    };
+    let doc = disc_library::psd::Document {
+        width: w,
+        height: h,
+        depth: disc_library::psd::Depth::Sixteen,
+        color_mode: disc_library::psd::ColorMode::Rgb,
+        color_mode_data: Vec::new(),
+        layers: (0..8).map(|i| make_layer(&format!("Layer{i}"))).collect(),
+        composite: vec![
+            disc_library::psd::Plane::new(vec![12_345; pixels]),
+            disc_library::psd::Plane::new(vec![23_456; pixels]),
+            disc_library::psd::Plane::new(vec![34_567; pixels]),
+            disc_library::psd::Plane::new(vec![55_555; pixels]),
+        ],
+    };
+    let bytes = disc_library::psd::encode(&doc, disc_library::psd::Compression::Rle).unwrap();
+    let psd_path = root.join("layered-8.psd");
+    fs::write(&psd_path, &bytes).unwrap();
+
+    // A 128 KiB Standard ceiling would have erroneously passed a composite-only
+    // estimate (~24 KiB), but must refuse because all 8 expanded layers need ~216 KiB.
+    cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=131072"]);
+    let blocked = root.join("blocked-layered.mov");
+    let err = cli_fails(
+        &data,
+        &[
+            "--psd-sequence",
+            &json!({
+                "action": "import",
+                "source": psd_path.to_string_lossy(),
+                "output": blocked.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("memory budget"),
+        "layered import must count every expanded layer channel against Standard ceiling: {err}"
+    );
+    assert!(!blocked.exists());
+
+    // YOLO mode lifts the ceiling and imports the layered document cleanly.
+    let yolo_out = root.join("yolo-layered.mov");
+    let ok = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--psd-sequence",
+            &json!({
+                "action": "import",
+                "source": psd_path.to_string_lossy(),
+                "output": yolo_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(ok["frames"], json!(1));
+    assert_eq!(ok["alpha"], json!("preserved"));
+    assert_eq!(ok["yolo"], json!(true));
+    assert!(yolo_out.is_file());
+}
+
+#[test]
+fn export_reserves_host_memory_and_honors_configurable_cache_and_queue_and_yolo() {
+    let scratch = Scratch::new("export-budget-and-config");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // 1. Standard mode with a 4 KiB ceiling refuses export cleanly and leaves no output.
+    cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=4096"]);
+    let blocked = root.join("blocked-export");
+    let err = cli_fails(
+        &data,
+        &[
+            "--psd-sequence",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": blocked.to_string_lossy(),
+                "bit_depth": 16,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("memory budget"),
+        "Standard mode must reserve host memory on export and refuse over-budget work: {err}"
+    );
+    assert!(!blocked.exists(), "refused export must leave no output folder");
+
+    // 2. YOLO mode lifts memory and queue caps and honors explicit worker count.
+    let host_cores = std::thread::available_parallelism().map_or(1, |c| c.get());
+    let yolo_dir = root.join("yolo-export");
+    let yolo_ans = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--psd-sequence",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": yolo_dir.to_string_lossy(),
+                "bit_depth": 16,
+                "workers": host_cores + 2,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(yolo_ans["frames"], json!(FRAMES as u64));
+    assert_eq!(yolo_ans["yolo"], json!(true));
+    assert_eq!(yolo_ans["queue_uncapped"], json!(true));
+    assert_eq!(yolo_ans["workers"], json!(host_cores + 2));
+
+    // 3. Reset ceiling to automatic and verify explicit read_cache_frames & queue_depth.
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=0"]);
+    let configured_dir = root.join("configured-export");
+    let cfg_ans = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": configured_dir.to_string_lossy(),
+            "read_cache_frames": 6,
+            "queue_depth": 5,
+        }),
+    );
+    assert_eq!(cfg_ans["frames"], json!(FRAMES as u64));
+    assert_eq!(cfg_ans["read_cache_frames"], json!(6));
+    assert_eq!(cfg_ans["queue_depth"], json!(5));
+    assert_eq!(cfg_ans["queue_uncapped"], json!(false));
 }

@@ -2,13 +2,17 @@
 //! The module writes layered raster documents, one file per frame, from a
 //! decoded source or from an edit list, and reads a folder of such documents
 //! back into a source movie. The way the picture of a document is stored, the
-//! transparency, the depth of the samples, the frame range, the frame rate
-//! and the file naming are all chosen by the caller, and every choice is
-//! checked before a file is written.
+//! colour mode, the transparency, the depth of the samples, the frame range,
+//! the frame rate, the reader cache, the in-flight queue depth, and the file
+//! naming are all chosen by the caller, and every choice is checked before a
+//! file is written.
 //!
 //! A document keeps the layers of the picture it was written from and the
 //! transparency of that picture, so the frames that are handed to a layered
-//! editor carry the layers and the transparency of the source.
+//! editor carry the layers and the transparency of the source. On import,
+//! every supported colour mode and sample depth is decoded at full 16-bit
+//! precision with alpha preserved end to end into a lossless 16-bit ARGB
+//! (`b64a`) movie.
 //!
 //! A file is only written again when this operation wrote it before. The
 //! names of the files the operation wrote are kept beside them in a small
@@ -31,13 +35,23 @@ use std::thread;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use disc_library::psd::{self, Compression, Depth};
+use disc_library::psd::{self, ColorMode, Compression, Depth};
 use disc_library::timeline_edl::{Rational, Timeline, TrackKind};
 
-use crate::footage::{MovieSink, PrecisionFrame, PrecisionVideoReader};
-use crate::memory_budget::{reserve_host_memory, HostMemoryLease};
+use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionVideoReader};
+use crate::media_pipeline::mp4::Mp4Writer;
+use crate::media_pipeline::types::MediaTags;
+use crate::memory_budget::{
+    self, reserve_host_memory, HostMemoryLease, MemoryCapacity, ResourceMode, UNBOUNDED_CEILING,
+};
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Default reader frame-cache capacities for Standard and Performance modes.
+/// Automatic YOLO mode scales from measured available host memory with no
+/// fixed software cap.
+const STANDARD_READ_CACHE_FRAMES: usize = 4;
+const PERFORMANCE_READ_CACHE_FRAMES: usize = 8;
 
 /// The actions the operation accepts.
 pub const ACTIONS: &[&str] = &["export", "export_timeline", "import", "status"];
@@ -45,6 +59,7 @@ pub const ACTIONS: &[&str] = &["export", "export_timeline", "import", "status"];
 /// The fields the configuration of the sequence is read from.
 pub const CONFIG_FIELDS: &[&str] = &[
     "compression",
+    "color_mode",
     "alpha",
     "bit_depth",
     "frame_start",
@@ -56,6 +71,8 @@ pub const CONFIG_FIELDS: &[&str] = &[
     "digits",
     "overwrite",
     "workers",
+    "read_cache_frames",
+    "queue_depth",
     "yolo",
 ];
 
@@ -107,6 +124,8 @@ impl AlphaMode {
 pub struct SequenceConfig {
     /// The way the picture of a document is stored.
     pub compression: Compression,
+    /// The colour mode of a written document.
+    pub color_mode: ColorMode,
     /// Where the transparency of a written picture comes from.
     pub alpha: AlphaMode,
     /// The number of bits a sample of a written picture carries.
@@ -129,9 +148,14 @@ pub struct SequenceConfig {
     pub overwrite: bool,
     /// The number of threads that write the frames, zero for every core.
     pub workers: usize,
+    /// Reader frame-cache capacity (`0` = automatic per active resource mode).
+    pub read_cache_frames: usize,
+    /// In-flight export frame queue depth (`0` = automatic per active resource
+    /// mode; uncapped in YOLO mode).
+    pub queue_depth: usize,
     /// Whether the run is uncapped.
     pub yolo: bool,
-    /// The bit rate of the movie the import writes.
+    /// The bit rate setting retained for compatibility and reporting.
     pub bitrate_kbps: u32,
 }
 
@@ -139,6 +163,7 @@ impl Default for SequenceConfig {
     fn default() -> Self {
         SequenceConfig {
             compression: Compression::Rle,
+            color_mode: ColorMode::Rgb,
             alpha: AlphaMode::Source,
             depth: Depth::Eight,
             frame_start: 0,
@@ -150,6 +175,8 @@ impl Default for SequenceConfig {
             digits: 4,
             overwrite: false,
             workers: 0,
+            read_cache_frames: 0,
+            queue_depth: 0,
             yolo: false,
             bitrate_kbps: 8000,
         }
@@ -160,6 +187,167 @@ impl SequenceConfig {
     /// The frame rate of the sequence as a numerator and a denominator.
     pub fn rate(&self) -> (u32, u32) {
         (self.fps_num, self.fps_den)
+    }
+}
+
+/// Active resource mode for a request (per-request `yolo` flag or shared mode).
+fn effective_resource_mode(config: &SequenceConfig) -> ResourceMode {
+    if config.yolo {
+        ResourceMode::Yolo
+    } else {
+        memory_budget::shared_mode()
+    }
+}
+
+/// Active host system-memory ceiling in bytes (`UNBOUNDED_CEILING` in YOLO mode
+/// or when no finite ceiling applies).
+fn active_system_ceiling(config: &SequenceConfig) -> u64 {
+    let mode = effective_resource_mode(config);
+    if mode.is_yolo() {
+        return UNBOUNDED_CEILING;
+    }
+    let shared = memory_budget::effective_config();
+    let policy = shared.to_policy(memory_budget::measure_system());
+    policy.system_ceiling()
+}
+
+/// Measured available host system memory usable by automatic YOLO caching.
+fn yolo_available_memory_bytes(capacity: MemoryCapacity) -> u64 {
+    if capacity.system_available > 0 {
+        capacity.system_available
+    } else {
+        capacity.system_total
+    }
+}
+
+/// Computes effective reader frame-cache capacity for a source.
+///
+/// - An explicit `read_cache_frames > 0` is always honored.
+/// - In YOLO mode with `read_cache_frames == 0`, the software cap is lifted
+///   and sized from measured available host memory (up to the source frame count
+///   when known, with no fixed 8-frame ceiling).
+/// - In Standard and Performance modes with `read_cache_frames == 0`, uses the
+///   mode default (`4` / `8`), bounded to fit the active memory ceiling.
+fn effective_read_cache_frames(
+    config: &SequenceConfig,
+    per_frame_bytes: u64,
+    frame_count: usize,
+) -> usize {
+    effective_read_cache_frames_with_capacity(
+        config,
+        per_frame_bytes,
+        frame_count,
+        memory_budget::measure_system(),
+        active_system_ceiling(config),
+    )
+}
+
+fn effective_read_cache_frames_with_capacity(
+    config: &SequenceConfig,
+    per_frame_bytes: u64,
+    frame_count: usize,
+    capacity: MemoryCapacity,
+    ceiling: u64,
+) -> usize {
+    if config.read_cache_frames > 0 {
+        return config.read_cache_frames;
+    }
+    let mode = effective_resource_mode(config);
+    match mode {
+        ResourceMode::Yolo => {
+            let available = yolo_available_memory_bytes(capacity);
+            let frame_bytes = per_frame_bytes.max(1);
+            let fit = if available == 0 {
+                frame_count.max(PERFORMANCE_READ_CACHE_FRAMES)
+            } else {
+                usize::try_from(available / frame_bytes).unwrap_or(usize::MAX)
+            };
+            let target = if frame_count > 0 {
+                fit.min(frame_count)
+            } else {
+                fit
+            };
+            target.max(2)
+        }
+        ResourceMode::Performance => {
+            let mut cap = PERFORMANCE_READ_CACHE_FRAMES;
+            if ceiling != UNBOUNDED_CEILING && per_frame_bytes > 0 {
+                let budget_cap = ((ceiling / 2) / per_frame_bytes).max(1) as usize;
+                cap = cap.min(budget_cap).max(1);
+            }
+            cap
+        }
+        ResourceMode::Standard => {
+            let mut cap = STANDARD_READ_CACHE_FRAMES;
+            if ceiling != UNBOUNDED_CEILING && per_frame_bytes > 0 {
+                let budget_cap = ((ceiling / 2) / per_frame_bytes).max(1) as usize;
+                cap = cap.min(budget_cap).max(1);
+            }
+            cap
+        }
+    }
+}
+
+/// Queue bounding policy for the export worker pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueuePolicy {
+    /// Bounded in-flight capacity (in frames).
+    Bounded(usize),
+    /// Unbounded queue (software queue cap lifted in YOLO mode).
+    Unbounded,
+}
+
+impl QueuePolicy {
+    fn is_uncapped(self) -> bool {
+        matches!(self, QueuePolicy::Unbounded)
+    }
+
+    fn reported_depth(self) -> Option<usize> {
+        match self {
+            QueuePolicy::Bounded(n) => Some(n),
+            QueuePolicy::Unbounded => None,
+        }
+    }
+}
+
+/// Resolves the export in-flight queue policy from `config`, `workers`, and
+/// the active R16 resource mode / memory budget.
+fn effective_queue_policy(
+    config: &SequenceConfig,
+    workers: usize,
+    per_frame_bytes: u64,
+) -> QueuePolicy {
+    effective_queue_policy_with_ceiling(
+        config,
+        workers,
+        per_frame_bytes,
+        active_system_ceiling(config),
+    )
+}
+
+fn effective_queue_policy_with_ceiling(
+    config: &SequenceConfig,
+    workers: usize,
+    per_frame_bytes: u64,
+    ceiling: u64,
+) -> QueuePolicy {
+    if config.queue_depth > 0 {
+        return QueuePolicy::Bounded(config.queue_depth);
+    }
+    let mode = effective_resource_mode(config);
+    if mode.is_yolo() {
+        return QueuePolicy::Unbounded;
+    }
+    let base = match mode {
+        ResourceMode::Standard => (workers.saturating_mul(2)).max(2),
+        ResourceMode::Performance => (workers.saturating_mul(4)).max(4),
+        ResourceMode::Yolo => unreachable!(),
+    };
+    if ceiling != UNBOUNDED_CEILING && per_frame_bytes > 0 {
+        let budget_cap = (ceiling / per_frame_bytes).max(1) as usize;
+        QueuePolicy::Bounded(base.min(budget_cap).max(1))
+    } else {
+        QueuePolicy::Bounded(base)
     }
 }
 
@@ -186,9 +374,6 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<&'static str>, Stri
         "status" => {
             let mut all = vec!["action"];
             all.extend_from_slice(CONFIG_FIELDS);
-            // The status answers with the bit rate of the movie the import
-            // writes, so it reads the setting that carries it rather than
-            // reporting the default under a saved value.
             all.push("bitrate_kbps");
             all
         }
@@ -207,13 +392,31 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<&'static str>, Stri
 /// Reads the configuration of the sequence from the fields of a request.
 pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig, String> {
     let mut config = SequenceConfig::default();
+    let mut explicit_color_mode = false;
+    let mut explicit_bit_depth = false;
+
     if let Some(value) = fields.get("compression") {
         let name = value
             .as_str()
             .ok_or("compression must name the way the picture is stored")?;
         config.compression = Compression::from_name(name).ok_or_else(|| {
-            format!("compression {name} is not a way to store a picture; use one of {}", Compression::names().join(", "))
+            format!(
+                "compression {name} is not a way to store a picture; use one of {}",
+                Compression::names().join(", ")
+            )
         })?;
+    }
+    if let Some(value) = fields.get("color_mode") {
+        let name = value
+            .as_str()
+            .ok_or("color_mode must name the colour mode of the document")?;
+        config.color_mode = ColorMode::from_name(name).ok_or_else(|| {
+            format!(
+                "color_mode {name} is not a colour mode; use one of {}",
+                ColorMode::names().join(", ")
+            )
+        })?;
+        explicit_color_mode = true;
     }
     if let Some(value) = fields.get("alpha") {
         let name = value
@@ -230,9 +433,18 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
             return Err(format!("bit_depth {bits} is not a bit depth"));
         }
         config.depth = Depth::from_bits(bits as u16).ok_or_else(|| {
-            format!("bit_depth {bits} is not a bit depth; use 8 or 16")
+            format!("bit_depth {bits} is not a bit depth; use 1, 8, 16, or 32")
         })?;
+        explicit_bit_depth = true;
     }
+    // Automatically pair Bitmap <-> 1-bit when only one of the pair is specified.
+    if explicit_color_mode && !explicit_bit_depth && config.color_mode == ColorMode::Bitmap {
+        config.depth = Depth::One;
+    } else if explicit_bit_depth && !explicit_color_mode && config.depth == Depth::One {
+        config.color_mode = ColorMode::Bitmap;
+    }
+    config.color_mode.validate_depth(config.depth)?;
+
     if let Some(value) = fields.get("frame_start") {
         config.frame_start = value
             .as_u64()
@@ -245,7 +457,6 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
                     .as_u64()
                     .ok_or("frame_end must be the number of the last frame of the sequence")?,
             ),
-            // An empty text stands for the end of the source.
             Value::String(text) if text.trim().is_empty() => None,
             Value::String(text) => Some(
                 text.trim()
@@ -262,7 +473,6 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
         if fps > u32::MAX as u64 {
             return Err(format!("fps {fps} is larger than the frame rate can carry"));
         }
-        // A rate of zero means the rate of the source is used.
         config.fps_num = fps as u32;
     }
     if let Some(value) = fields.get("denominator") {
@@ -316,6 +526,28 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
         }
         config.workers = workers as usize;
     }
+    if let Some(value) = fields.get("read_cache_frames") {
+        let cache = value
+            .as_u64()
+            .ok_or("read_cache_frames must be the reader frame-cache capacity")?;
+        if cache > usize::MAX as u64 {
+            return Err(format!(
+                "read_cache_frames {cache} is larger than this machine can hold"
+            ));
+        }
+        config.read_cache_frames = cache as usize;
+    }
+    if let Some(value) = fields.get("queue_depth") {
+        let depth = value
+            .as_u64()
+            .ok_or("queue_depth must be the in-flight frame queue depth")?;
+        if depth > usize::MAX as u64 {
+            return Err(format!(
+                "queue_depth {depth} is larger than this machine can hold"
+            ));
+        }
+        config.queue_depth = depth as usize;
+    }
     if let Some(value) = fields.get("yolo") {
         config.yolo = value.as_bool().ok_or("yolo must say whether the run is uncapped")?;
     }
@@ -366,6 +598,17 @@ struct Picture {
     alpha: Option<Vec<u16>>,
 }
 
+impl Picture {
+    fn resident_bytes(&self) -> u64 {
+        let rgb_bytes = self.rgb.len() * std::mem::size_of::<u16>();
+        let alpha_bytes = self
+            .alpha
+            .as_ref()
+            .map_or(0, |a| a.len() * std::mem::size_of::<u16>());
+        (rgb_bytes + alpha_bytes) as u64
+    }
+}
+
 /// The digest of the bytes of a file.
 fn digest_of(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -394,10 +637,6 @@ struct WrittenList {
 }
 
 impl WrittenList {
-    /// Reads the list from the output folder.
-    ///
-    /// A folder that holds no list yet holds no files this operation wrote.
-    /// A file that is there but is not a list is never written over.
     fn read(output: &Path) -> Result<WrittenList, String> {
         let path = output.join(WRITTEN_LIST);
         if !path.exists() {
@@ -434,7 +673,6 @@ impl WrittenList {
         ))
     }
 
-    /// Writes the list into the output folder atomically via a staged file.
     fn write(&self, output: &Path) -> Result<(), String> {
         let mut files = serde_json::Map::new();
         for (name, entry) in &self.files {
@@ -462,12 +700,6 @@ impl WrittenList {
         })
     }
 
-    /// Whether the file of the given name may be written again.
-    ///
-    /// A file that is not there may always be written. A file that is there
-    /// may only be written again when this operation wrote it and the file
-    /// still holds the bytes that were written, so a file that was changed
-    /// by somebody else is never lost.
     fn may_write(&self, output: &Path, name: &str, overwrite: bool) -> Result<bool, String> {
         let path = output.join(name);
         if !path.exists() {
@@ -490,116 +722,175 @@ impl WrittenList {
     }
 }
 
-/// The samples of a picture at the given depth, red, green and blue, and the
-/// transparency when the picture has one.
-fn samples_of(picture: &Picture, depth: Depth) -> (Vec<u16>, Vec<u16>, Vec<u16>, Option<Vec<u16>>) {
-    let pixels = picture.width as usize * picture.height as usize;
-    let mut red = Vec::with_capacity(pixels);
-    let mut green = Vec::with_capacity(pixels);
-    let mut blue = Vec::with_capacity(pixels);
-    for pixel in 0..pixels {
-        red.push(sample_at_depth(picture.rgb[pixel * 3], depth));
-        green.push(sample_at_depth(picture.rgb[pixel * 3 + 1], depth));
-        blue.push(sample_at_depth(picture.rgb[pixel * 3 + 2], depth));
-    }
-    let alpha = picture.alpha.as_ref().map(|plane| {
-        plane
-            .iter()
-            .map(|sample| sample_at_depth(*sample, depth))
-            .collect()
-    });
-    (red, green, blue, alpha)
-}
-
-/// One 16-bit sample of a picture quantized to the given depth.
-fn sample_at_depth(sample: u16, depth: Depth) -> u16 {
-    match depth {
-        Depth::Eight => u16::from(to_byte(sample)),
-        Depth::Sixteen => sample,
-    }
-}
-
-/// The eight bit sample of a sixteen bit one.
-fn to_byte(sample: u16) -> u8 {
-    ((u32::from(sample) * 255 + 32_768) / 65_535) as u8
-}
-
-/// The layer that holds a picture of a document.
-fn layer_of(name: &str, picture: &Picture, depth: Depth, alpha: AlphaMode) -> psd::Layer {
-    let (red, green, blue, transparency) = samples_of(picture, depth);
-    let mut channels = vec![
-        psd::LayerChannel {
-            id: psd::CHANNEL_RED,
-            width: picture.width,
-            height: picture.height,
-            samples: red,
-        },
-        psd::LayerChannel {
-            id: psd::CHANNEL_GREEN,
-            width: picture.width,
-            height: picture.height,
-            samples: green,
-        },
-        psd::LayerChannel {
-            id: psd::CHANNEL_BLUE,
-            width: picture.width,
-            height: picture.height,
-            samples: blue,
-        },
-    ];
-    if alpha == AlphaMode::Source {
-        if let Some(transparency) = transparency {
-            channels.push(psd::LayerChannel {
-                id: psd::CHANNEL_TRANSPARENCY,
-                width: picture.width,
-                height: picture.height,
-                samples: transparency,
-            });
-        }
-    }
-    psd::Layer {
-        name: name.to_owned(),
-        top: 0,
-        left: 0,
-        bottom: picture.height as i32,
-        right: picture.width as i32,
-        opacity: 255,
-        blend: "norm".to_owned(),
-        channels,
-    }
+/// The layer that holds a picture of a document in the requested colour mode and depth.
+fn layer_of(
+    name: &str,
+    picture: &Picture,
+    color_mode: ColorMode,
+    depth: Depth,
+    alpha: AlphaMode,
+) -> Result<psd::Layer, String> {
+    let alpha_slice = if alpha == AlphaMode::Source {
+        picture.alpha.as_deref()
+    } else {
+        None
+    };
+    let channels = psd::convert_rgb16_to_layer_channels(
+        picture.width,
+        picture.height,
+        &picture.rgb,
+        alpha_slice,
+        color_mode,
+        depth,
+    )?;
+    Ok(psd::Layer::full(picture.width, picture.height, name, channels))
 }
 
 /// The document that holds the given layers and the given composite picture.
 fn document_of(
     width: u32,
     height: u32,
+    color_mode: ColorMode,
     depth: Depth,
     layers: Vec<psd::Layer>,
     composite: &Picture,
     alpha: AlphaMode,
-) -> psd::Document {
-    let (red, green, blue, transparency) = samples_of(composite, depth);
-    let mut planes = vec![
-        psd::Plane::new(red),
-        psd::Plane::new(green),
-        psd::Plane::new(blue),
-    ];
-    if alpha == AlphaMode::Source {
-        if let Some(transparency) = transparency {
-            planes.push(psd::Plane::new(transparency));
-        }
-    }
-    psd::Document {
+) -> Result<psd::Document, String> {
+    let alpha_slice = if alpha == AlphaMode::Source {
+        composite.alpha.as_deref()
+    } else {
+        None
+    };
+    let (planes, color_mode_data) = psd::convert_rgb16_to_planes(
+        width,
+        height,
+        &composite.rgb,
+        alpha_slice,
+        color_mode,
+        depth,
+    )?;
+    Ok(psd::Document {
         width,
         height,
         depth,
-        color_mode: psd::ColorMode::Rgb,
+        color_mode,
+        color_mode_data,
         layers,
         composite: planes,
+    })
+}
+
+/// Estimates the host working-set bytes required to hold, convert, and encode
+/// one frame for export (decoded 16-bit composite + every layer's expanded
+/// channels + composite planes + encoded PSD output buffer).
+fn estimate_export_frame_bytes(
+    width: u32,
+    height: u32,
+    layer_count: usize,
+    color_mode: ColorMode,
+    depth: Depth,
+    has_alpha: bool,
+) -> Result<u64, String> {
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or("picture dimensions overflow")?;
+    let extra_alpha = u64::from(has_alpha && color_mode != ColorMode::Bitmap);
+    let doc_channels = (color_mode.base_channels() as u64)
+        .checked_add(extra_alpha)
+        .ok_or("channel count overflows")?;
+    let sample_bytes = depth.decoded_sample_bytes() as u64;
+    let raw_row_bytes = depth.row_bytes(width)? as u64;
+    let raw_plane_bytes = raw_row_bytes
+        .checked_mul(u64::from(height))
+        .ok_or("encoded plane size overflows")?;
+
+    // Decoded 16-bit source composite picture (RGB16 + optional Alpha16).
+    let picture_bytes = pixels
+        .checked_mul(if has_alpha { 8 } else { 6 })
+        .ok_or("picture memory estimate overflows")?;
+    // Decoded layers + composite planes held in psd::Document.
+    let total_planes = doc_channels
+        .checked_mul(layer_count as u64 + 1)
+        .ok_or("plane count overflows")?;
+    let doc_bytes = pixels
+        .checked_mul(total_planes)
+        .and_then(|s| s.checked_mul(sample_bytes))
+        .ok_or("document memory estimate overflows")?;
+    // Encoded PSD bytes (upper bound before compression).
+    let encoded_bytes = raw_plane_bytes
+        .checked_mul(total_planes)
+        .and_then(|v| v.checked_add(4096))
+        .ok_or("encoded memory estimate overflows")?;
+
+    picture_bytes
+        .checked_add(doc_bytes)
+        .and_then(|v| v.checked_add(encoded_bytes))
+        .ok_or_else(|| "export frame memory estimate overflows".to_owned())
+}
+
+/// Exact resident + encoding working-set bytes for an already-constructed `Frame`.
+fn frame_working_bytes(frame: &Frame, color_mode: ColorMode, depth: Depth) -> Result<u64, String> {
+    let pixels = u64::from(frame.composite.width)
+        .checked_mul(u64::from(frame.composite.height))
+        .ok_or("picture dimensions overflow")?;
+    let layer_bytes: u64 = frame
+        .layers
+        .iter()
+        .map(|l| l.resident_bytes() as u64)
+        .sum();
+    let has_alpha = frame.composite.alpha.is_some();
+    let extra_alpha = u64::from(has_alpha && color_mode != ColorMode::Bitmap);
+    let composite_channels = (color_mode.base_channels() as u64) + extra_alpha;
+    let composite_bytes = pixels
+        .checked_mul(composite_channels)
+        .and_then(|v| v.checked_mul(depth.decoded_sample_bytes() as u64))
+        .ok_or("composite memory estimate overflows")?;
+    let raw_row = depth.row_bytes(frame.composite.width)? as u64;
+    let raw_plane = raw_row
+        .checked_mul(u64::from(frame.composite.height))
+        .ok_or("encoded plane size overflows")?;
+    let layer_channel_count: u64 = frame.layers.iter().map(|l| l.channels.len() as u64).sum();
+    let encoded_bytes = raw_plane
+        .checked_mul(composite_channels.saturating_add(layer_channel_count))
+        .and_then(|v| v.checked_add(4096))
+        .ok_or("encoded memory estimate overflows")?;
+    frame
+        .composite
+        .resident_bytes()
+        .checked_add(layer_bytes)
+        .and_then(|v| v.checked_add(composite_bytes))
+        .and_then(|v| v.checked_add(encoded_bytes))
+        .ok_or_else(|| "export frame working-set overflows".to_owned())
+}
+
+/// Reserves host memory against the shared R16 memory budget.
+///
+/// Honors Standard, Performance, and YOLO modes from the active budget, and
+/// lifts software ceiling refusals when `yolo_override` or shared YOLO mode is
+/// active.
+fn reserve_work_memory(bytes: u64, yolo_override: bool) -> Result<HostMemoryLease, String> {
+    match reserve_host_memory(bytes, 0) {
+        Ok(lease) => Ok(lease),
+        Err(_) if yolo_override || memory_budget::shared_mode().is_yolo() => {
+            Ok(HostMemoryLease::empty())
+        }
+        Err(error) => Err(error),
     }
 }
 
-/// A source of frames, read one at a time.
+/// Enters a thread-local YOLO budget override when `config.yolo` is set so
+/// overlapping requests on other threads keep their own shared policy untouched.
+fn enter_request_budget(config: &SequenceConfig) -> Option<memory_budget::LocalBudgetGuard> {
+    if !config.yolo {
+        return None;
+    }
+    let mut cfg = memory_budget::effective_config();
+    cfg.mode = ResourceMode::Yolo;
+    Some(memory_budget::enter_local_config(cfg))
+}
+
+/// A source of frames, read one at a time with a runtime-configured,
+/// budget-accounted frame cache.
 struct Reader {
     reader: PrecisionVideoReader,
     width: usize,
@@ -607,17 +898,53 @@ struct Reader {
     fps: (u32, u32),
     frame_count: usize,
     has_alpha: bool,
+    cache_frames: usize,
+    _cache_lease: HostMemoryLease,
 }
 
 impl Reader {
-    /// Opens a source and reads its header.
-    fn open(path: &Path) -> Result<Reader, String> {
-        let reader = PrecisionVideoReader::open(path, 8)
+    /// Opens a source with runtime-configured frame caching and reserves host
+    /// memory for its resident decoded frame cache.
+    fn open(path: &Path, config: &SequenceConfig) -> Result<Reader, String> {
+        let probed = probe_precision_header(path).ok();
+        let (est_frame_bytes, est_frame_count) = match &probed {
+            Some(header) => {
+                let px = (header.width as u64).saturating_mul(header.height as u64);
+                let per_px = if header.has_alpha { 8u64 } else { 6u64 };
+                (px.saturating_mul(per_px).max(1), header.frame_count)
+            }
+            None => (1u64, 0usize),
+        };
+        let cache_frames = effective_read_cache_frames(config, est_frame_bytes, est_frame_count);
+        let resident_slots = if est_frame_count > 0 {
+            cache_frames.min(est_frame_count)
+        } else {
+            cache_frames
+        };
+        let cache_bytes = if probed.is_some() {
+            est_frame_bytes.saturating_mul(resident_slots as u64)
+        } else {
+            0
+        };
+        let cache_lease = reserve_work_memory(cache_bytes, config.yolo)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+
+        let reader = PrecisionVideoReader::open(path, cache_frames)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let header = reader.header().clone();
         if header.frame_count == 0 {
             return Err(format!("{} holds no picture", path.display()));
         }
+        // If header was not available prior to open, reserve cache bytes now.
+        let cache_lease = if probed.is_none() {
+            let px = (header.width as u64).saturating_mul(header.height as u64);
+            let per_px = if header.has_alpha { 8u64 } else { 6u64 };
+            let slots = cache_frames.min(header.frame_count) as u64;
+            reserve_work_memory(px.saturating_mul(per_px).saturating_mul(slots), config.yolo)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+        } else {
+            cache_lease
+        };
         Ok(Reader {
             reader,
             width: header.width,
@@ -625,6 +952,8 @@ impl Reader {
             fps: header.fps,
             frame_count: header.frame_count,
             has_alpha: header.has_alpha,
+            cache_frames,
+            _cache_lease: cache_lease,
         })
     }
 
@@ -690,9 +1019,6 @@ fn rational_frames(duration: Rational, rate: (u32, u32)) -> u64 {
 }
 
 /// The frames of the sequence that are written.
-///
-/// The source holds the sequence frames from zero to the last one it covers,
-/// so a frame range that reaches past that is refused rather than filled.
 fn frame_range(config: &SequenceConfig, available: u64) -> Result<(u64, u64), String> {
     if available == 0 {
         return Err("the source holds no frame at the frame rate of the sequence".to_owned());
@@ -717,11 +1043,11 @@ fn frame_range(config: &SequenceConfig, available: u64) -> Result<(u64, u64), St
 }
 
 /// The number of threads that write the frames. A worker count above the
-/// number of cores of the host is bounded to the host, and uncapped in YOLO
-/// mode.
+/// number of cores of the host is bounded to the host outside YOLO mode, and
+/// honors the user's requested worker count in YOLO mode.
 fn worker_count(config: &SequenceConfig) -> usize {
     let host = thread::available_parallelism().map_or(1, |count| count.get());
-    let uncapped = config.yolo || crate::memory_budget::shared_mode().is_yolo();
+    let uncapped = config.yolo || memory_budget::shared_mode().is_yolo();
     if config.workers == 0 {
         host
     } else if uncapped {
@@ -731,7 +1057,8 @@ fn worker_count(config: &SequenceConfig) -> usize {
     }
 }
 
-/// One frame of the sequence, on its way to a file.
+/// One frame of the sequence, on its way to a file, carrying its active host
+/// memory lease until the worker stages it to disk.
 struct Frame {
     /// The place of the frame in the sequence.
     index: u64,
@@ -741,6 +1068,24 @@ struct Frame {
     layers: Vec<psd::Layer>,
     /// The flattened picture of the document of the frame.
     composite: Picture,
+    /// Host memory reservation held while this frame is queued and encoded.
+    _lease: HostMemoryLease,
+}
+
+/// Queue sender supporting bounded queues in Standard/Performance modes and an
+/// uncapped queue when YOLO mode lifts software queue caps.
+enum FrameQueueSender {
+    Bounded(mpsc::SyncSender<Frame>),
+    Unbounded(mpsc::Sender<Frame>),
+}
+
+impl FrameQueueSender {
+    fn send(&self, frame: Frame) -> Result<(), mpsc::SendError<Frame>> {
+        match self {
+            FrameQueueSender::Bounded(tx) => tx.send(frame),
+            FrameQueueSender::Unbounded(tx) => tx.send(frame),
+        }
+    }
 }
 
 /// The outcome of writing the sequence.
@@ -757,6 +1102,8 @@ struct Written {
     files: Vec<String>,
     /// The names of the files that were not written.
     skipped: Vec<String>,
+    /// Queue policy applied during export.
+    queue_policy: QueuePolicy,
 }
 
 /// One staged frame waiting to be committed into its final filename.
@@ -860,19 +1207,17 @@ fn composite_over(dst: &mut Picture, src: &Picture) {
 
 /// Writes the frames of the sequence into the output folder.
 ///
-/// Frames are encoded and written to staged temporary files by a bounded pool
-/// of threads, then committed atomically once every frame succeeds so a failed
-/// export leaves no untracked partial files and keeps the ownership manifest
-/// consistent.
+/// Frames are encoded and written to staged temporary files by a worker pool
+/// with runtime-configured queue depth (uncapped in YOLO mode) and per-frame
+/// host-memory reservation against the shared R16 budget, then committed
+/// atomically once every frame succeeds.
 fn write_sequence(
     output: &Path,
     config: &SequenceConfig,
+    estimated_per_frame_bytes: u64,
     mut frames: impl FnMut(u64) -> Result<Frame, String>,
     count: u64,
 ) -> Result<Written, String> {
-    // The file numbers run from start_number upward, one per frame. Refuse a
-    // sequence whose last number would pass the largest number there is
-    // before the output folder or any picture is created.
     if count > 0 && config.start_number.checked_add(count - 1).is_none() {
         return Err(format!(
             "start_number {} plus {} frames passes the largest frame number {}; lower start_number or export fewer frames",
@@ -880,6 +1225,11 @@ fn write_sequence(
             count,
             u64::MAX
         ));
+    }
+    // Check single-frame memory admission up front before creating any output directory.
+    if estimated_per_frame_bytes > 0 {
+        let probe_lease = reserve_work_memory(estimated_per_frame_bytes, config.yolo)?;
+        drop(probe_lease);
     }
     let created_output_dir = !output.exists();
     fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
@@ -894,13 +1244,29 @@ fn write_sequence(
     };
     let run_id = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let workers = worker_count(config).max(1).min(count.max(1) as usize);
-    let (sender, receiver) = mpsc::sync_channel::<Frame>(workers * 2);
+    let queue_policy = effective_queue_policy(config, workers, estimated_per_frame_bytes);
+    let (sender, receiver) = match queue_policy {
+        QueuePolicy::Bounded(cap) => {
+            let (tx, rx) = mpsc::sync_channel::<Frame>(cap.max(1));
+            (FrameQueueSender::Bounded(tx), rx)
+        }
+        QueuePolicy::Unbounded => {
+            let (tx, rx) = mpsc::channel::<Frame>();
+            (FrameQueueSender::Unbounded(tx), rx)
+        }
+    };
     let receiver = Mutex::new(receiver);
     let failed = AtomicBool::new(false);
     let staged = Mutex::new(Vec::<StagedFrame>::with_capacity(count as usize));
     let skipped = Mutex::new(Vec::new());
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let failure = &failure;
+    let worker_budget_cfg = config.yolo.then(|| {
+        let mut cfg = memory_budget::effective_config();
+        cfg.mode = ResourceMode::Yolo;
+        cfg
+    });
+
     thread::scope(|scope| {
         for _ in 0..workers {
             let receiver = &receiver;
@@ -908,36 +1274,41 @@ fn write_sequence(
             let staged = &staged;
             let skipped = &skipped;
             let list = &list;
-            scope.spawn(move || loop {
-                if failed.load(Ordering::Relaxed) {
-                    break;
-                }
-                let frame = {
-                    let guard = receiver.lock().expect("the frame queue is not poisoned");
-                    guard.recv()
-                };
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(_) => break,
-                };
-                match stage_frame(output, config, list, run_id, &frame) {
-                    Ok(Some(item)) => {
-                        let mut held = staged.lock().expect("the staged list is not poisoned");
-                        held.push(item);
-                    }
-                    Ok(None) => {
-                        let name = frame_file_name(&config.prefix, frame.number, config.digits);
-                        let mut held = skipped.lock().expect("the skipped list is not poisoned");
-                        held.push(name);
-                    }
-                    Err(error) => {
-                        failed.store(true, Ordering::Relaxed);
-                        let mut guard = failure.lock().expect("the failure is not poisoned");
-                        if guard.is_none() {
-                            *guard = Some(error);
-                        }
+            scope.spawn(move || {
+                let _local_budget = worker_budget_cfg.map(memory_budget::enter_local_config);
+                loop {
+                    if failed.load(Ordering::Relaxed) {
                         break;
                     }
+                    let frame = {
+                        let guard = receiver.lock().expect("the frame queue is not poisoned");
+                        guard.recv()
+                    };
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    };
+                    match stage_frame(output, config, list, run_id, &frame) {
+                        Ok(Some(item)) => {
+                            let mut held = staged.lock().expect("the staged list is not poisoned");
+                            held.push(item);
+                        }
+                        Ok(None) => {
+                            let name = frame_file_name(&config.prefix, frame.number, config.digits);
+                            let mut held = skipped.lock().expect("the skipped list is not poisoned");
+                            held.push(name);
+                        }
+                        Err(error) => {
+                            failed.store(true, Ordering::Relaxed);
+                            let mut guard = failure.lock().expect("the failure is not poisoned");
+                            if guard.is_none() {
+                                *guard = Some(error);
+                            }
+                            break;
+                        }
+                    }
+                    // Dropping `frame` releases its HostMemoryLease immediately.
+                    drop(frame);
                 }
             });
         }
@@ -945,7 +1316,7 @@ fn write_sequence(
             if failed.load(Ordering::Relaxed) {
                 break;
             }
-            let frame = match frames(config.frame_start + index) {
+            let mut frame = match frames(config.frame_start + index) {
                 Ok(frame) => frame,
                 Err(error) => {
                     failed.store(true, Ordering::Relaxed);
@@ -971,12 +1342,31 @@ fn write_sequence(
                     break;
                 }
             };
-            let frame = Frame {
-                index,
-                number,
-                layers: frame.layers,
-                composite: frame.composite,
+            let frame_bytes = match frame_working_bytes(&frame, config.color_mode, config.depth) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    let mut guard = failure.lock().expect("the failure is not poisoned");
+                    if guard.is_none() {
+                        *guard = Some(error);
+                    }
+                    break;
+                }
             };
+            let lease = match reserve_work_memory(frame_bytes, config.yolo) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    let mut guard = failure.lock().expect("the failure is not poisoned");
+                    if guard.is_none() {
+                        *guard = Some(error);
+                    }
+                    break;
+                }
+            };
+            frame.index = index;
+            frame.number = number;
+            frame._lease = lease;
             if sender.send(frame).is_err() {
                 break;
             }
@@ -1006,9 +1396,6 @@ fn write_sequence(
             skipped.join(", ")
         ));
     }
-    // Commit every staged file into place. If a commit error occurs partway
-    // through, clean up remaining staging files, remove newly created target
-    // files, and keep the ownership manifest consistent with any replaced file.
     let mut committed: Vec<(String, bool, u64, String)> = Vec::with_capacity(held.len());
     let mut commit_error: Option<String> = None;
     for (pos, item) in held.iter().enumerate() {
@@ -1083,8 +1470,6 @@ fn write_sequence(
         .expect("committed is non-empty")
         .0
         .clone();
-    // The list of the files that were written is kept beside them, so a later
-    // run knows which files it may write again.
     updated.files.retain(|name, _| output.join(name).exists());
     if let Err(error) = updated.write(output) {
         for (name, existed_before, _, _) in &committed {
@@ -1107,13 +1492,11 @@ fn write_sequence(
         last_file,
         files,
         skipped,
+        queue_policy,
     })
 }
 
 /// Encodes and writes one frame to a staged temporary file in the output folder.
-///
-/// The answer is the staged frame details, or `None` when the target file was
-/// skipped because a file this operation did not write is already there.
 fn stage_frame(
     output: &Path,
     config: &SequenceConfig,
@@ -1133,11 +1516,12 @@ fn stage_frame(
     let document = document_of(
         frame.composite.width,
         frame.composite.height,
+        config.color_mode,
         config.depth,
         frame.layers.clone(),
         &frame.composite,
         config.alpha,
-    );
+    )?;
     let bytes = psd::encode(&document, config.compression)
         .map_err(|e| format!("writing {name}: {e}"))?;
     let stage_path = output.join(format!(
@@ -1235,10 +1619,12 @@ fn export_source(
     source: &Path,
     output: &Path,
 ) -> Result<Value, String> {
+    let _local_budget = enter_request_budget(config);
+    let effective_mode = effective_resource_mode(config);
     if !source.is_file() {
         return Err(format!("{} is not a file", source.display()));
     }
-    let mut reader = Reader::open(source)?;
+    let mut reader = Reader::open(source, config)?;
     let source_rate = reader.fps;
     let sequence_rate = if config.fps_num == 0 {
         source_rate
@@ -1249,18 +1635,35 @@ fn export_source(
     let (first, last) = frame_range(config, available)?;
     let count = last - first + 1;
     let has_alpha = reader.has_alpha;
+    let read_cache_frames = reader.cache_frames;
+    let est_frame_bytes = estimate_export_frame_bytes(
+        reader.width as u32,
+        reader.height as u32,
+        1,
+        config.color_mode,
+        config.depth,
+        has_alpha && config.alpha == AlphaMode::Source,
+    )?;
     let written = write_sequence(
         output,
         config,
+        est_frame_bytes,
         |index| {
             let source_index = source_frame_for(index, sequence_rate, source_rate);
             let picture = reader.frame(source_index as usize)?;
-            let layer = layer_of(PICTURE_LAYER, &picture, config.depth, config.alpha);
+            let layer = layer_of(
+                PICTURE_LAYER,
+                &picture,
+                config.color_mode,
+                config.depth,
+                config.alpha,
+            )?;
             Ok(Frame {
                 index: 0,
                 number: 0,
                 layers: vec![layer],
                 composite: picture,
+                _lease: HostMemoryLease::empty(),
             })
         },
         count,
@@ -1279,6 +1682,7 @@ fn export_source(
         "width": reader.width,
         "height": reader.height,
         "bit_depth": config.depth.bits(),
+        "color_mode": config.color_mode.name(),
         "compression": config.compression.name(),
         "alpha": config.alpha.name(),
         "layers": 1,
@@ -1293,25 +1697,28 @@ fn export_source(
         "first_file": written.first_file,
         "last_file": written.last_file,
         "workers": worker_count(config),
-        "yolo": config.yolo,
+        "read_cache_frames": read_cache_frames,
+        "queue_depth": written.queue_policy.reported_depth(),
+        "queue_uncapped": written.queue_policy.is_uncapped(),
+        "memory_mode": effective_mode.key(),
+        "yolo": effective_mode.is_yolo(),
     }))
 }
 
 /// Writes the frames of a timeline into the output folder.
-///
-/// Every reel that stands at a frame of the timeline becomes a layer of the
-/// document of that frame, so the layers of the document are the reels of the
-/// timeline, and the flattened picture of the document is the frame of the
-/// timeline as it plays.
 fn export_timeline(
     config: &SequenceConfig,
     timeline: &Timeline,
     sources: &BTreeMap<String, PathBuf>,
     output: &Path,
 ) -> Result<Value, String> {
+    let _local_budget = enter_request_budget(config);
+    let effective_mode = effective_resource_mode(config);
     let mut readers: BTreeMap<String, Reader> = BTreeMap::new();
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut any_alpha = false;
+    let mut read_cache_frames = 0usize;
     let mut source_rates: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     for track in &timeline.tracks {
         if track.kind != TrackKind::Video {
@@ -1324,9 +1731,11 @@ fn export_timeline(
             let path = sources.get(&clip.reel).ok_or_else(|| {
                 format!("the reel {} has no source file", clip.reel)
             })?;
-            let reader = Reader::open(path)?;
+            let reader = Reader::open(path, config)?;
             width = width.max(reader.width as u32);
             height = height.max(reader.height as u32);
+            any_alpha = any_alpha || reader.has_alpha;
+            read_cache_frames = read_cache_frames.max(reader.cache_frames);
             source_rates.insert(clip.reel.clone(), reader.fps);
             readers.insert(clip.reel.clone(), reader);
         }
@@ -1343,10 +1752,19 @@ fn export_timeline(
     let available = rational_frames(duration, sequence_rate);
     let (first, last) = frame_range(config, available)?;
     let count = last - first + 1;
+    let est_frame_bytes = estimate_export_frame_bytes(
+        width,
+        height,
+        readers.len().max(1),
+        config.color_mode,
+        config.depth,
+        any_alpha && config.alpha == AlphaMode::Source,
+    )?;
     let readers = &mut readers;
     let written = write_sequence(
         output,
         config,
+        est_frame_bytes,
         |index| {
             let time = Rational::new(
                 (index as i64) * i64::from(sequence_rate.1),
@@ -1363,7 +1781,13 @@ fn export_timeline(
                     .ok_or_else(|| format!("the reel {reel} has no source"))?;
                 let source_index = rational_frames(source_time, rate) as usize;
                 let picture = reader.frame(source_index)?;
-                layers.push(layer_of(&reel, &picture, config.depth, config.alpha));
+                layers.push(layer_of(
+                    &reel,
+                    &picture,
+                    config.color_mode,
+                    config.depth,
+                    config.alpha,
+                )?);
                 active_pictures.push(picture);
             }
             let composite = composite_layers(width, height, &active_pictures);
@@ -1372,6 +1796,7 @@ fn export_timeline(
                 number: 0,
                 layers,
                 composite,
+                _lease: HostMemoryLease::empty(),
             })
         },
         count,
@@ -1390,6 +1815,7 @@ fn export_timeline(
         "width": width,
         "height": height,
         "bit_depth": config.depth.bits(),
+        "color_mode": config.color_mode.name(),
         "compression": config.compression.name(),
         "alpha": config.alpha.name(),
         "fps": format!("{}/{}", sequence_rate.0, sequence_rate.1),
@@ -1401,7 +1827,11 @@ fn export_timeline(
         "first_file": written.first_file,
         "last_file": written.last_file,
         "workers": worker_count(config),
-        "yolo": config.yolo,
+        "read_cache_frames": read_cache_frames,
+        "queue_depth": written.queue_policy.reported_depth(),
+        "queue_uncapped": written.queue_policy.is_uncapped(),
+        "memory_mode": effective_mode.key(),
+        "yolo": effective_mode.is_yolo(),
     }))
 }
 
@@ -1458,79 +1888,38 @@ fn documents_of(source: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// Converts a decoded document's flattened composite into an RGB24 frame buffer.
-fn rgb24_of(document: &psd::Document, name: &str) -> Result<(u32, u32, Vec<u8>, bool), String> {
-    if document.composite.len() < 3 {
-        return Err(format!(
-            "{name} carries {} channels, which is not a picture",
-            document.composite.len()
-        ));
-    }
-    let pixels = (document.width as usize)
-        .checked_mul(document.height as usize)
+/// Packs 16-bit RGB and optional 16-bit alpha directly into QuickTime `b64a`
+/// (16-bit big-endian ARGB) with zero precision or alpha loss.
+fn pack_b64a_samples(
+    width: u32,
+    height: u32,
+    rgb16: &[u16],
+    alpha16: Option<&[u16]>,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
         .ok_or_else(|| format!("{name} carries dimensions that overflow"))?;
-    let red = &document.composite[0].samples;
-    let green = &document.composite[1].samples;
-    let blue = &document.composite[2].samples;
-    if red.len() != pixels || green.len() != pixels || blue.len() != pixels {
-        return Err(format!("{name} carries a picture of a different size"));
-    }
-    let rgb_len = pixels
-        .checked_mul(3)
+    let byte_len = pixels
+        .checked_mul(8)
         .ok_or_else(|| format!("{name} carries dimensions that overflow"))?;
-    let mut rgb = Vec::new();
-    rgb.try_reserve_exact(rgb_len)
-        .map_err(|e| format!("reading {name}: cannot allocate picture buffer: {e}"))?;
-    for pixel in 0..pixels {
-        rgb.push(byte_of(red[pixel], document.depth));
-        rgb.push(byte_of(green[pixel], document.depth));
-        rgb.push(byte_of(blue[pixel], document.depth));
+    let mut out = Vec::new();
+    out.try_reserve_exact(byte_len)
+        .map_err(|e| format!("reading {name}: cannot allocate 16-bit ARGB sample buffer: {e}"))?;
+    for i in 0..pixels {
+        let a = alpha16.map_or(65_535u16, |plane| plane[i]);
+        out.extend_from_slice(&a.to_be_bytes());
+        out.extend_from_slice(&rgb16[i * 3].to_be_bytes());
+        out.extend_from_slice(&rgb16[i * 3 + 1].to_be_bytes());
+        out.extend_from_slice(&rgb16[i * 3 + 2].to_be_bytes());
     }
-    let carries = document.composite_alpha().is_some();
-    Ok((document.width, document.height, rgb, carries))
+    Ok(out)
 }
 
-/// One sample of a document as a byte.
-fn byte_of(sample: u16, depth: Depth) -> u8 {
-    match depth {
-        Depth::Eight => sample as u8,
-        Depth::Sixteen => to_byte(sample),
-    }
-}
-
-/// Estimates the per-frame host working-set bytes from a PSD header before
-/// decoding the full document and converting it to RGB24 + YUV420p.
+/// Estimates the exact host bytes required to decode a PSD/PSB document,
+/// counting composite planes, colour-mode data, AND every expanded layer channel.
 fn estimate_decode_work_bytes(bytes: &[u8]) -> Result<u64, String> {
-    if bytes.len() < 26 || &bytes[0..4] != b"8BPS" {
-        return Ok(0);
-    }
-    let channels = u64::from(u16::from_be_bytes([bytes[12], bytes[13]])).max(3);
-    let height = u64::from(u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]));
-    let width = u64::from(u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]));
-    let pixels = width
-        .checked_mul(height)
-        .ok_or("picture dimensions overflow")?;
-    // Decoded composite channels (u16 per sample) + RGB24 (3 B/px) + YUV420p (~2 B/px).
-    let per_pixel = channels
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(5))
-        .ok_or("picture memory estimate overflow")?;
-    pixels
-        .checked_mul(per_pixel)
-        .ok_or_else(|| "picture memory estimate overflow".to_owned())
-}
-
-/// Reserves host memory against the shared R16 memory budget.
-///
-/// Honors Standard, Performance, and YOLO modes from the process-wide shared
-/// budget, and lifts software ceiling refusals when the request explicitly
-/// enables `yolo`.
-fn reserve_import_memory(bytes: u64, yolo_override: bool) -> Result<HostMemoryLease, String> {
-    match reserve_host_memory(bytes, 0) {
-        Ok(lease) => Ok(lease),
-        Err(_) if yolo_override => Ok(HostMemoryLease::empty()),
-        Err(error) => Err(error),
-    }
+    psd::estimate_decoded_bytes(bytes)
 }
 
 /// Removes a staging file automatically if the import returns early on error.
@@ -1544,25 +1933,32 @@ impl Drop for StagingGuard {
     }
 }
 
-/// Builds a temporary staging path beside `output` with the `.mp4` extension.
+/// Builds a temporary staging path beside `output` preserving its `.mov`/`.mp4` extension.
 fn import_staging_path(output: &Path) -> PathBuf {
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.eq_ignore_ascii_case("mov") || e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or("mp4");
     output.with_file_name(format!(
-        ".psd-import-stage-{}-{seq}.mp4",
+        ".psd-import-stage-{}-{seq}.{ext}",
         std::process::id()
     ))
 }
 
-/// Reads a folder of documents, or one document, back into a source movie.
+/// Reads a folder of documents, or one document, back into a lossless 16-bit
+/// ARGB (`b64a`) source movie preserving 16-bit precision and alpha end to end.
 ///
-/// Streams one decoded document at a time into the movie sink while reserving
-/// each frame's working set against the shared R16 memory budget, rather than
-/// retaining the full decoded sequence in memory.
+/// Streams one decoded document at a time while reserving host memory for the
+/// file buffer, the decoded composite + every expanded layer channel, the
+/// 16-bit RGBA conversion buffer, and the encoded `b64a` sample buffer.
 fn import_sequence(
     config: &SequenceConfig,
     source: &Path,
     output: &Path,
 ) -> Result<Value, String> {
+    let _local_budget = enter_request_budget(config);
     let files = documents_of(source)?;
     if output.exists() {
         return Err(format!(
@@ -1570,34 +1966,30 @@ fn import_sequence(
             output.display()
         ));
     }
-    if !output
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-    {
-        return Err("Video output must be MP4".to_owned());
+    let ext_ok = output.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov")
+    });
+    if !ext_ok {
+        return Err("Video output must be MP4 or MOV".to_owned());
     }
     let rate = if config.fps_num == 0 {
         (25, 1)
     } else {
         config.rate()
     };
-    let effective_mode = if config.yolo {
-        crate::memory_budget::ResourceMode::Yolo
-    } else {
-        crate::memory_budget::shared_mode()
-    };
+    let effective_mode = effective_resource_mode(config);
 
     let staging = import_staging_path(output);
-    // Declared before `sink` so `sink` drops and closes the staging file handle
-    // before `staging_guard` deletes it on early return.
     let mut staging_guard = StagingGuard(Some(staging.clone()));
-    let mut _encoder_lease = HostMemoryLease::empty();
-    let mut sink: Option<MovieSink> = None;
+    let mut _writer_lease = HostMemoryLease::empty();
+    let mut writer: Option<Mp4Writer> = None;
 
-    let mut width = 0usize;
-    let mut height = 0usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
     let mut carries_alpha = false;
+    let mut max_source_depth = 0u16;
     let mut read = Vec::with_capacity(files.len());
+
     for path in &files {
         let name = path
             .file_name()
@@ -1607,62 +1999,84 @@ fn import_sequence(
         let file_len = fs::metadata(path)
             .map_err(|e| format!("reading {name}: {e}"))?
             .len();
-        let file_lease = reserve_import_memory(file_len, config.yolo)
+        let file_lease = reserve_work_memory(file_len, config.yolo)
             .map_err(|e| format!("reading {name}: {e}"))?;
         let bytes = fs::read(path).map_err(|e| format!("reading {name}: {e}"))?;
-        let decode_work = estimate_decode_work_bytes(&bytes)
+        let doc_bytes = estimate_decode_work_bytes(&bytes)
             .map_err(|e| format!("reading {name}: {e}"))?;
-        let decode_lease = reserve_import_memory(decode_work, config.yolo)
+        let doc_lease = reserve_work_memory(doc_bytes, config.yolo)
             .map_err(|e| format!("reading {name}: {e}"))?;
         let document = psd::decode(&bytes).map_err(|e| format!("reading {name}: {e}"))?;
         drop(bytes);
         drop(file_lease);
 
-        let (doc_w, doc_h, rgb, carries) = rgb24_of(&document, &name)?;
-        drop(document);
+        let doc_w = document.width;
+        let doc_h = document.height;
+        max_source_depth = max_source_depth.max(document.depth.bits());
 
-        let w = doc_w as usize;
-        let h = doc_h as usize;
-        if sink.is_none() {
-            // The movie writer takes pictures of an even size of at least sixteen
-            // pixels, so a document of another size is refused before anything is
-            // written.
-            if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
-                return Err(format!(
-                    "the documents carry pictures of {w} by {h} pixels; the movie writer needs an even size of at least sixteen pixels"
-                ));
-            }
-            let encoder_work = (w as u64)
-                .checked_mul(h as u64)
-                .and_then(|px| px.checked_mul(6))
-                .ok_or("picture dimensions overflow")?;
-            _encoder_lease = reserve_import_memory(encoder_work, config.yolo)
+        let rgba16_bytes = u64::from(doc_w)
+            .checked_mul(u64::from(doc_h))
+            .and_then(|px| px.checked_mul(8))
+            .ok_or_else(|| format!("{name} carries dimensions that overflow"))?;
+        let convert_lease = reserve_work_memory(rgba16_bytes, config.yolo)
+            .map_err(|e| format!("reading {name}: {e}"))?;
+        let (rgb16, alpha16) = document
+            .to_rgba16()
+            .map_err(|e| format!("reading {name}: {e}"))?;
+        let carries = alpha16.is_some();
+        drop(document);
+        drop(doc_lease);
+
+        if writer.is_none() {
+            let writer_work = rgba16_bytes;
+            _writer_lease = reserve_work_memory(writer_work, config.yolo)
                 .map_err(|e| format!("writing {}: {e}", output.display()))?;
-            let created = MovieSink::create(&staging, w, h, rate, config.bitrate_kbps, None)
+            let mut created = Mp4Writer::create(
+                &staging,
+                doc_w,
+                doc_h,
+                rate.0.max(1),
+                &MediaTags::default(),
+                &[],
+            )
+            .map_err(|e| format!("writing {}: {e}", output.display()))?;
+            created
+                .set_picture_rate(rate.0, rate.1)
                 .map_err(|e| format!("writing {}: {e}", output.display()))?;
-            width = w;
-            height = h;
-            sink = Some(created);
-        } else if w != width || h != height {
+            created.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            width = doc_w;
+            height = doc_h;
+            writer = Some(created);
+        } else if doc_w != width || doc_h != height {
             return Err(format!(
-                "{name} carries a picture of {w} by {h} pixels where the first document carries {width} by {height}"
+                "{name} carries a picture of {doc_w} by {doc_h} pixels where the first document carries {width} by {height}"
             ));
         }
 
-        carries_alpha = carries_alpha || carries;
-        sink.as_mut()
-            .expect("sink initialized on first frame")
-            .push_rgb24(&rgb)
+        let sample_lease = reserve_work_memory(rgba16_bytes, config.yolo)
             .map_err(|e| format!("writing {}: {e}", output.display()))?;
-        drop(rgb);
-        drop(decode_lease);
+        let sample = pack_b64a_samples(doc_w, doc_h, &rgb16, alpha16.as_deref(), &name)?;
+        drop(rgb16);
+        drop(alpha16);
+        drop(convert_lease);
+
+        carries_alpha = carries_alpha || carries;
+        writer
+            .as_mut()
+            .expect("writer initialized on first frame")
+            .write_video_sample(&sample, true)
+            .map_err(|e| format!("writing {}: {e}", output.display()))?;
+        drop(sample);
+        drop(sample_lease);
         read.push(name);
     }
 
-    let sink = sink.ok_or_else(|| format!("{} holds no document of this format", source.display()))?;
-    sink.finish()
+    let writer =
+        writer.ok_or_else(|| format!("{} holds no document of this format", source.display()))?;
+    writer
+        .finish()
         .map_err(|e| format!("writing {}: {e}", output.display()))?;
-    drop(_encoder_lease);
+    drop(_writer_lease);
 
     if output.exists() {
         return Err(format!(
@@ -1695,7 +2109,10 @@ fn import_sequence(
         "height": height,
         "fps": format!("{}/{}", rate.0, rate.1),
         "bitrate_kbps": config.bitrate_kbps,
-        "alpha": if carries_alpha { "dropped" } else { "none" },
+        "bit_depth": 16,
+        "source_bit_depth": max_source_depth,
+        "codec": "b64a",
+        "alpha": if carries_alpha { "preserved" } else { "none" },
         "memory_mode": effective_mode.key(),
         "yolo": effective_mode.is_yolo(),
     }))
@@ -1703,13 +2120,17 @@ fn import_sequence(
 
 /// The answer of the status action.
 fn status(config: &SequenceConfig) -> Value {
+    let effective_mode = effective_resource_mode(config);
     json!({
         "operation": "psd_sequence",
         "action": "status",
         "compression": config.compression.name(),
         "compressions": Compression::names(),
+        "color_mode": config.color_mode.name(),
+        "color_modes": ColorMode::names(),
         "alpha": config.alpha.name(),
         "bit_depth": config.depth.bits(),
+        "bit_depths": [1, 8, 16, 32],
         "frame_start": config.frame_start,
         "frame_end": config.frame_end,
         "fps": if config.fps_num == 0 {
@@ -1722,7 +2143,10 @@ fn status(config: &SequenceConfig) -> Value {
         "digits": config.digits,
         "overwrite": config.overwrite,
         "workers": config.workers,
-        "yolo": config.yolo,
+        "read_cache_frames": config.read_cache_frames,
+        "queue_depth": config.queue_depth,
+        "memory_mode": effective_mode.key(),
+        "yolo": effective_mode.is_yolo(),
         "bitrate_kbps": config.bitrate_kbps,
         "written_list": WRITTEN_LIST,
     })
@@ -1801,6 +2225,10 @@ pub fn operation(request: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
 
+    fn to_byte(sample: u16) -> u8 {
+        ((u32::from(sample) * 255 + 32_768) / 65_535) as u8
+    }
+
     /// A 16-bit picture of a colour that changes from pixel to pixel.
     fn picture(width: u32, height: u32) -> Picture {
         let pixels = width as usize * height as usize;
@@ -1856,21 +2284,63 @@ mod tests {
     }
 
     #[test]
+    fn all_depths_and_color_modes_parse_and_validate() {
+        for mode_name in ColorMode::names() {
+            let depth = match *mode_name {
+                "bitmap" => 1,
+                "indexed" => 8,
+                _ => 32,
+            };
+            let mut fields = Map::new();
+            fields.insert("color_mode".into(), json!(mode_name));
+            fields.insert("bit_depth".into(), json!(depth));
+            let cfg = config_from_request(&fields).expect("valid mode+depth parses");
+            assert_eq!(cfg.color_mode.name(), *mode_name);
+            assert_eq!(cfg.depth.bits(), depth as u16);
+        }
+        // Bitmap auto-selects 1-bit when bit_depth is omitted.
+        let mut bm = Map::new();
+        bm.insert("color_mode".into(), json!("bitmap"));
+        let bm_cfg = config_from_request(&bm).unwrap();
+        assert_eq!(bm_cfg.color_mode, ColorMode::Bitmap);
+        assert_eq!(bm_cfg.depth, Depth::One);
+
+        // 1-bit auto-selects bitmap when color_mode is omitted.
+        let mut one = Map::new();
+        one.insert("bit_depth".into(), json!(1));
+        let one_cfg = config_from_request(&one).unwrap();
+        assert_eq!(one_cfg.color_mode, ColorMode::Bitmap);
+        assert_eq!(one_cfg.depth, Depth::One);
+
+        // Incompatible explicit pair is refused.
+        let mut bad = Map::new();
+        bad.insert("color_mode".into(), json!("rgb"));
+        bad.insert("bit_depth".into(), json!(1));
+        assert!(config_from_request(&bad).is_err());
+    }
+
+    #[test]
     fn the_configuration_is_read_from_the_request() {
         let mut fields = Map::new();
         fields.insert("compression".into(), json!("zip"));
+        fields.insert("color_mode".into(), json!("cmyk"));
         fields.insert("alpha".into(), json!("opaque"));
         fields.insert("bit_depth".into(), json!(16));
         fields.insert("frame_start".into(), json!(4));
         fields.insert("frame_end".into(), json!(9));
         fields.insert("digits".into(), json!(3));
+        fields.insert("read_cache_frames".into(), json!(12));
+        fields.insert("queue_depth".into(), json!(6));
         let config = config_from_request(&fields).expect("the request is read");
         assert_eq!(config.compression, Compression::Zip);
+        assert_eq!(config.color_mode, ColorMode::Cmyk);
         assert_eq!(config.alpha, AlphaMode::Opaque);
         assert_eq!(config.depth, Depth::Sixteen);
         assert_eq!(config.frame_start, 4);
         assert_eq!(config.frame_end, Some(9));
         assert_eq!(config.digits, 3);
+        assert_eq!(config.read_cache_frames, 12);
+        assert_eq!(config.queue_depth, 6);
     }
 
     #[test]
@@ -1882,11 +2352,9 @@ mod tests {
 
     #[test]
     fn the_worker_count_is_bounded_to_the_host_outside_yolo_mode() {
-        let _lock = crate::overrides::test_env_lock();
-        let previous = crate::memory_budget::shared_config();
-        let mut standard = previous;
-        standard.mode = crate::memory_budget::ResourceMode::Standard;
-        crate::memory_budget::apply_shared_config(standard);
+        let mut standard = memory_budget::effective_config();
+        standard.mode = ResourceMode::Standard;
+        let _guard = memory_budget::enter_local_config(standard);
         let host = thread::available_parallelism().map_or(1, |count| count.get());
         let mut config = SequenceConfig::default();
         config.workers = host + 4;
@@ -1899,11 +2367,58 @@ mod tests {
         assert_eq!(
             worker_count(&config),
             host + 4,
-            "yolo mode lifts the bound on the writers of the frames"
+            "yolo mode honors the user's requested worker count without clamping"
         );
         config.workers = 0;
         assert_eq!(worker_count(&config), host, "no count means every core");
-        crate::memory_budget::apply_shared_config(previous);
+    }
+
+    #[test]
+    fn read_cache_and_queue_depth_are_configurable_and_uncapped_in_yolo() {
+        let _guard = memory_budget::enter_local_config(memory_budget::BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Auto,
+            reserve: None,
+        });
+        let cap = MemoryCapacity::new(64 << 30, 32 << 30, 0, 0, false);
+
+        // Standard mode defaults.
+        let mut cfg = SequenceConfig::default();
+        assert_eq!(
+            effective_read_cache_frames_with_capacity(&cfg, 1024, 100, cap, 32 << 30),
+            STANDARD_READ_CACHE_FRAMES
+        );
+        assert_eq!(
+            effective_queue_policy_with_ceiling(&cfg, 4, 1024, 32 << 30),
+            QueuePolicy::Bounded(8)
+        );
+
+        // Explicit runtime configuration overrides automatic defaults.
+        cfg.read_cache_frames = 16;
+        cfg.queue_depth = 12;
+        assert_eq!(
+            effective_read_cache_frames_with_capacity(&cfg, 1024, 100, cap, 32 << 30),
+            16
+        );
+        assert_eq!(
+            effective_queue_policy_with_ceiling(&cfg, 4, 1024, 32 << 30),
+            QueuePolicy::Bounded(12)
+        );
+
+        // YOLO mode with automatic (0) lifts both the 8-frame cache cap and the queue cap.
+        cfg.read_cache_frames = 0;
+        cfg.queue_depth = 0;
+        cfg.yolo = true;
+        assert_eq!(
+            effective_read_cache_frames_with_capacity(&cfg, 1024, 100, cap, UNBOUNDED_CEILING),
+            100,
+            "YOLO mode lifts the fixed 8-frame reader cache cap"
+        );
+        assert_eq!(
+            effective_queue_policy_with_ceiling(&cfg, 4, 1024, UNBOUNDED_CEILING),
+            QueuePolicy::Unbounded,
+            "YOLO mode lifts the fixed software queue cap"
+        );
     }
 
     #[test]
@@ -1947,10 +2462,19 @@ mod tests {
     #[test]
     fn a_document_carries_the_layers_and_the_transparency() {
         let picture = picture(4, 3);
-        let layer = layer_of(PICTURE_LAYER, &picture, Depth::Eight, AlphaMode::Source);
+        let layer = layer_of(PICTURE_LAYER, &picture, ColorMode::Rgb, Depth::Eight, AlphaMode::Source).unwrap();
         assert_eq!(layer.channels.len(), 4);
         assert_eq!(layer.channels[3].id, psd::CHANNEL_TRANSPARENCY);
-        let document = document_of(4, 3, Depth::Eight, vec![layer], &picture, AlphaMode::Source);
+        let document = document_of(
+            4,
+            3,
+            ColorMode::Rgb,
+            Depth::Eight,
+            vec![layer],
+            &picture,
+            AlphaMode::Source,
+        )
+        .unwrap();
         assert_eq!(document.composite.len(), 4);
         let bytes = psd::encode(&document, Compression::Rle).expect("the document is written");
         let back = psd::decode(&bytes).expect("the document is read");
@@ -1967,9 +2491,18 @@ mod tests {
     #[test]
     fn an_opaque_document_carries_no_transparency() {
         let picture = picture(4, 3);
-        let layer = layer_of(PICTURE_LAYER, &picture, Depth::Eight, AlphaMode::Opaque);
+        let layer = layer_of(PICTURE_LAYER, &picture, ColorMode::Rgb, Depth::Eight, AlphaMode::Opaque).unwrap();
         assert_eq!(layer.channels.len(), 3);
-        let document = document_of(4, 3, Depth::Eight, vec![layer], &picture, AlphaMode::Opaque);
+        let document = document_of(
+            4,
+            3,
+            ColorMode::Rgb,
+            Depth::Eight,
+            vec![layer],
+            &picture,
+            AlphaMode::Opaque,
+        )
+        .unwrap();
         assert_eq!(document.composite.len(), 3);
     }
 
@@ -1989,8 +2522,17 @@ mod tests {
             Compression::Zip,
             Compression::ZipPrediction,
         ] {
-            let layer = layer_of(PICTURE_LAYER, &pic, Depth::Sixteen, AlphaMode::Source);
-            let doc = document_of(2, 2, Depth::Sixteen, vec![layer], &pic, AlphaMode::Source);
+            let layer = layer_of(PICTURE_LAYER, &pic, ColorMode::Rgb, Depth::Sixteen, AlphaMode::Source).unwrap();
+            let doc = document_of(
+                2,
+                2,
+                ColorMode::Rgb,
+                Depth::Sixteen,
+                vec![layer],
+                &pic,
+                AlphaMode::Source,
+            )
+            .unwrap();
             let bytes = psd::encode(&doc, compression).expect("16-bit encode succeeds");
             let back = psd::decode(&bytes).expect("16-bit decode succeeds");
             assert_eq!(back.depth, Depth::Sixteen);
@@ -2016,17 +2558,19 @@ mod tests {
         let err = write_sequence(
             &fresh,
             &config,
+            0,
             |index| {
                 if index == 2 {
                     return Err("simulated mid-sequence read fault".to_owned());
                 }
                 let pic = picture(4, 4);
-                let layer = layer_of(PICTURE_LAYER, &pic, config.depth, config.alpha);
+                let layer = layer_of(PICTURE_LAYER, &pic, config.color_mode, config.depth, config.alpha)?;
                 Ok(Frame {
                     index: 0,
                     number: 0,
                     layers: vec![layer],
                     composite: pic,
+                    _lease: HostMemoryLease::empty(),
                 })
             },
             4,
@@ -2044,20 +2588,20 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&fresh);
 
-        // Pre-existing owned sequence overwritten by a failing export must stay
-        // untouched and consistent with written-files.json.
         let existing = test_scratch("failed-overwrite");
         let ok_res = write_sequence(
             &existing,
             &config,
+            0,
             |_index| {
                 let pic = picture(4, 4);
-                let layer = layer_of(PICTURE_LAYER, &pic, config.depth, config.alpha);
+                let layer = layer_of(PICTURE_LAYER, &pic, config.color_mode, config.depth, config.alpha)?;
                 Ok(Frame {
                     index: 0,
                     number: 0,
                     layers: vec![layer],
                     composite: pic,
+                    _lease: HostMemoryLease::empty(),
                 })
             },
             3,
@@ -2075,18 +2619,26 @@ mod tests {
         let err2 = write_sequence(
             &existing,
             &overwrite_cfg,
+            0,
             |index| {
                 if index == 2 {
                     return Err("simulated overwrite fault".to_owned());
                 }
                 let mut pic = picture(4, 4);
                 pic.rgb[0] = 65_535;
-                let layer = layer_of(PICTURE_LAYER, &pic, overwrite_cfg.depth, overwrite_cfg.alpha);
+                let layer = layer_of(
+                    PICTURE_LAYER,
+                    &pic,
+                    overwrite_cfg.color_mode,
+                    overwrite_cfg.depth,
+                    overwrite_cfg.alpha,
+                )?;
                 Ok(Frame {
                     index: 0,
                     number: 0,
                     layers: vec![layer],
                     composite: pic,
+                    _lease: HostMemoryLease::empty(),
                 })
             },
             3,
@@ -2131,14 +2683,16 @@ mod tests {
         let written = write_sequence(
             &dir,
             &config,
+            0,
             |_index| {
                 let pic = picture(4, 4);
-                let layer = layer_of(PICTURE_LAYER, &pic, config.depth, config.alpha);
+                let layer = layer_of(PICTURE_LAYER, &pic, config.color_mode, config.depth, config.alpha)?;
                 Ok(Frame {
                     index: 0,
                     number: 0,
                     layers: vec![layer],
                     composite: pic,
+                    _lease: HostMemoryLease::empty(),
                 })
             },
             4,
@@ -2152,37 +2706,104 @@ mod tests {
     }
 
     #[test]
+    fn export_write_sequence_reserves_host_memory_and_lifts_caps_in_yolo() {
+        let _guard = memory_budget::enter_local_config(memory_budget::BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Bytes(2048),
+            reserve: None,
+        });
+
+        let dir = test_scratch("export-budget");
+        let cfg = SequenceConfig {
+            workers: 2,
+            ..SequenceConfig::default()
+        };
+        let est = estimate_export_frame_bytes(32, 32, 1, ColorMode::Rgb, Depth::Sixteen, true).unwrap();
+        let err = write_sequence(
+            &dir,
+            &cfg,
+            est,
+            |_| {
+                let pic = picture(32, 32);
+                let layer = layer_of(PICTURE_LAYER, &pic, cfg.color_mode, cfg.depth, cfg.alpha)?;
+                Ok(Frame {
+                    index: 0,
+                    number: 0,
+                    layers: vec![layer],
+                    composite: pic,
+                    _lease: HostMemoryLease::empty(),
+                })
+            },
+            2,
+        )
+        .err()
+        .expect("Standard mode 2 KiB ceiling must refuse 32x32 16-bit export");
+        assert!(err.to_ascii_lowercase().contains("memory budget"), "{err}");
+        assert!(!dir.exists(), "refused export must leave no output directory");
+
+        // YOLO mode lifts the software budget ceiling and queue cap.
+        let yolo_cfg = SequenceConfig {
+            workers: 2,
+            yolo: true,
+            depth: Depth::Sixteen,
+            ..SequenceConfig::default()
+        };
+        let written = write_sequence(
+            &dir,
+            &yolo_cfg,
+            est,
+            |_| {
+                let pic = picture(32, 32);
+                let layer = layer_of(
+                    PICTURE_LAYER,
+                    &pic,
+                    yolo_cfg.color_mode,
+                    yolo_cfg.depth,
+                    yolo_cfg.alpha,
+                )?;
+                Ok(Frame {
+                    index: 0,
+                    number: 0,
+                    layers: vec![layer],
+                    composite: pic,
+                    _lease: HostMemoryLease::empty(),
+                })
+            },
+            2,
+        )
+        .expect("YOLO mode lifts export ceiling");
+        assert_eq!(written.frames, 2);
+        assert!(written.queue_policy.is_uncapped());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn composite_layers_blends_overlapping_clips_and_alpha_at_16_bit_precision() {
-        // Bottom opaque green (0, 65535, 0) over 4x2 canvas.
         let bg = Picture {
             width: 4,
             height: 2,
             rgb: vec![0, 65_535, 0].repeat(8),
             alpha: Some(vec![65_535; 8]),
         };
-        // Top 2x2 overlay: half-transparent red (65535, 0, 0, 32768) at x=0,
-        // fully transparent at x=1.
         let fg = Picture {
             width: 2,
             height: 2,
-            rgb: vec![65_535, 0, 0, 65_535, 65_535, 65_535, 65_535, 0, 0, 65_535, 65_535, 65_535],
+            rgb: vec![
+                65_535, 0, 0, 65_535, 65_535, 65_535, 65_535, 0, 0, 65_535, 65_535, 65_535,
+            ],
             alpha: Some(vec![32_768, 0, 32_768, 0]),
         };
         let out = composite_layers(4, 2, &[bg, fg]);
         assert_eq!(out.width, 4);
         assert_eq!(out.height, 2);
-        // Pixel (0, 0): 50% red over 100% green -> (~32768, ~32767, 0, 65535).
         assert!((i32::from(out.rgb[0]) - 32_768).abs() <= 1, "r={}", out.rgb[0]);
         assert!((i32::from(out.rgb[1]) - 32_767).abs() <= 1, "g={}", out.rgb[1]);
         assert_eq!(out.rgb[2], 0);
         assert_eq!(out.alpha.as_ref().unwrap()[0], 65_535);
-        // Pixel (1, 0): transparent top leaves background green intact.
         assert_eq!(&out.rgb[3..6], &[0, 65_535, 0]);
-        // Pixel (3, 1): outside 2x2 overlay leaves background green intact.
         let outside = (1 * 4 + 3) * 3;
         assert_eq!(&out.rgb[outside..outside + 3], &[0, 65_535, 0]);
 
-        // Two semi-transparent layers (50% over 50% -> 75% alpha, straight RGB = (2*src + dst)/3).
         let semi_bg = Picture {
             width: 1,
             height: 1,
@@ -2203,47 +2824,79 @@ mod tests {
     }
 
     #[test]
-    fn reserve_import_memory_respects_standard_performance_and_yolo_modes() {
-        let _lock = crate::overrides::test_env_lock();
-        let previous = crate::memory_budget::shared_config();
+    fn reserve_work_memory_respects_standard_performance_and_yolo_modes() {
+        {
+            let _guard = memory_budget::enter_local_config(memory_budget::BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: memory_budget::Ceiling::Bytes(4096),
+                reserve: None,
+            });
+            let err = reserve_work_memory(16_384, false)
+                .expect_err("Standard mode must refuse reservation above configured ceiling");
+            assert!(err.to_ascii_lowercase().contains("memory budget"), "{err}");
 
-        // Standard mode with a tight configured ceiling refuses an over-budget reservation.
-        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
-            mode: crate::memory_budget::ResourceMode::Standard,
-            ceiling: crate::memory_budget::Ceiling::Bytes(4096),
-            reserve: None,
-        });
-        let err = reserve_import_memory(16_384, false)
-            .expect_err("Standard mode must refuse reservation above configured ceiling");
-        assert!(err.to_ascii_lowercase().contains("memory budget"), "{err}");
+            let lease_override = reserve_work_memory(16_384, true)
+                .expect("per-request YOLO override must lift software ceiling");
+            drop(lease_override);
+        }
 
-        // Explicit per-request YOLO override lifts the software ceiling refusal.
-        let lease_override = reserve_import_memory(16_384, true)
-            .expect("per-request YOLO override must lift software ceiling");
-        drop(lease_override);
+        {
+            let _guard = memory_budget::enter_local_config(memory_budget::BudgetConfig {
+                mode: ResourceMode::Performance,
+                ceiling: memory_budget::Ceiling::Bytes(65_536),
+                reserve: Some(0),
+            });
+            let perf_lease = reserve_work_memory(16_384, false)
+                .expect("Performance mode must admit reservation within its ceiling");
+            assert_eq!(perf_lease.bytes(), 16_384);
+            drop(perf_lease);
+        }
 
-        // Performance mode with a raised ceiling admits the same reservation.
-        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
-            mode: crate::memory_budget::ResourceMode::Performance,
-            ceiling: crate::memory_budget::Ceiling::Bytes(65_536),
-            reserve: Some(0),
-        });
-        let perf_lease = reserve_import_memory(16_384, false)
-            .expect("Performance mode must admit reservation within its ceiling");
-        assert_eq!(perf_lease.bytes(), 16_384);
-        drop(perf_lease);
+        {
+            let _guard = memory_budget::enter_local_config(memory_budget::BudgetConfig {
+                mode: ResourceMode::Yolo,
+                ceiling: memory_budget::Ceiling::Bytes(4096),
+                reserve: None,
+            });
+            let yolo_lease = reserve_work_memory(16_384, false)
+                .expect("YOLO mode must lift software ceiling");
+            assert_eq!(yolo_lease.bytes(), 16_384);
+            drop(yolo_lease);
+        }
+    }
 
-        // Process-wide YOLO mode lifts even a 4096-byte configured ceiling.
-        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
-            mode: crate::memory_budget::ResourceMode::Yolo,
-            ceiling: crate::memory_budget::Ceiling::Bytes(4096),
-            reserve: None,
-        });
-        let yolo_lease = reserve_import_memory(16_384, false)
-            .expect("YOLO mode must lift software ceiling");
-        assert_eq!(yolo_lease.bytes(), 16_384);
-        drop(yolo_lease);
-
-        crate::memory_budget::apply_shared_config(previous);
+    #[test]
+    fn layered_import_memory_estimate_counts_all_expanded_layer_channels() {
+        let w = 16u32;
+        let h = 16u32;
+        let pixels = (w * h) as usize;
+        let pic = picture(w, h);
+        let layers: Vec<psd::Layer> = (0..5)
+            .map(|i| {
+                layer_of(
+                    &format!("Layer{i}"),
+                    &pic,
+                    ColorMode::Rgb,
+                    Depth::Sixteen,
+                    AlphaMode::Source,
+                )
+                .unwrap()
+            })
+            .collect();
+        let doc = document_of(
+            w,
+            h,
+            ColorMode::Rgb,
+            Depth::Sixteen,
+            layers,
+            &pic,
+            AlphaMode::Source,
+        )
+        .unwrap();
+        let bytes = psd::encode(&doc, Compression::Rle).unwrap();
+        let est = estimate_decode_work_bytes(&bytes).unwrap();
+        // Composite (4 ch) + 5 layers * 4 ch = 24 channels * 256 px * 2 B = 12,288 B.
+        assert_eq!(est, 24 * (pixels as u64) * 2);
+        assert_eq!(est, doc.resident_bytes());
     }
 }
