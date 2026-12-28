@@ -3785,7 +3785,11 @@ mod queue {
 #[path = "../src/queue_device.rs"]
 mod queue_device;
 
-pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry, web_page};
+pub use disc_library::{
+    layout_scaling, live_chapter_markers, settings_registry, stream_ingest, web_page,
+};
+#[path = "../src/video_capture_device.rs"]
+mod video_capture_device;
 #[cfg(windows)]
 pub use disc_library::{
     captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
