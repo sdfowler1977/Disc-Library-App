@@ -5051,6 +5051,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"bit_depth":24,"row_order":"bottom_up","alpha":"source","prefix":"frame","start_number":1,"digits":4,"overwrite":false}"#,
     ),
     (
+        "farbfeld_sequence",
+        "Farbfeld image sequence export and import (source, timeline, sources, output, compression, alpha, bit_depth, conversion, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -6035,6 +6040,64 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "bmp_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.compression", "Compression level of a written farbfeld stream (zero stores the bytes)", ValueType::Int, Unit::None,
+        SettingValue::Int(6), Rule::BoundedInt { min: 0, max: 9 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.bit_depth", "Sample depth each written farbfeld picture carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("16".into()),
+        Rule::Choice(&["8", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.conversion", "How a sample is moved between the depths the sequence carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("scale".into()),
+        Rule::Choice(&["scale", "shift"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.alpha", "Where the alpha of a written farbfeld picture comes from", ValueType::Text, Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&["source", "opaque", "unpremultiply"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Text, Unit::Count,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.prefix", "Text every written file name starts with", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.overwrite", "Whether a file that is already there may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     for (key, label) in [
@@ -9375,6 +9438,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("qoi_sequence.")
         || key == "bmp_sequence"
         || key.starts_with("bmp_sequence.")
+        || key == "farbfeld_sequence"
+        || key.starts_with("farbfeld_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

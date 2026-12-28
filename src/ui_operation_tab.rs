@@ -2073,6 +2073,81 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a farbfeld sequence result into the lines the operations page shows.
+fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let depth = response["bit_depth"].as_u64().unwrap_or(16);
+    let alpha = response["alpha"].as_str().unwrap_or("source");
+    let compression = response["compression"].as_u64().unwrap_or(6);
+    if response["action"].as_str() == Some("status") {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Farbfeld sequence ready  ·  {depth} bit  ·  alpha {alpha}  ·  compression {compression}"
+            ),
+        );
+        if let Some(prefix) = response["prefix"].as_str() {
+            let digits = response["digits"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Names {prefix}{:01$}.ff  ·  first number {}  ·  {digits} digits",
+                    response["start_number"].as_u64().unwrap_or(0),
+                    digits as usize
+                ),
+            );
+        }
+        return lines;
+    }
+    if response["action"].as_str() == Some("import") {
+        let frames = response["frames"].as_u64().unwrap_or(0);
+        let width = response["width"].as_u64().unwrap_or(0);
+        let height = response["height"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{frames} farbfeld picture{} read  ·  {width} × {height}",
+                if frames == 1 { "" } else { "s" }
+            ),
+        );
+        if let Some(output) = response["output"].as_str() {
+            push_wrapped(&mut lines, format!("Movie {output}"));
+        }
+        if let Some(bytes) = response["bytes"].as_u64() {
+            push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{} written  ·  {width} × {height}  ·  {depth} bit  ·  alpha {alpha}  ·  compression {compression}",
+            if frames == 1 { "" } else { "s" }
+        ),
+    );
+    if let Some(fps) = response["fps"].as_str() {
+        push_wrapped(&mut lines, format!("Frame rate {fps}"));
+    }
+    if let Some(first) = response["first_file"].as_str() {
+        let last = response["last_file"].as_str().unwrap_or(first);
+        if first == last {
+            push_wrapped(&mut lines, format!("File {first}"));
+        } else {
+            push_wrapped(&mut lines, format!("Files {first} to {last}"));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -7826,6 +7901,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "farbfeld_sequence" {
+            let lines = format_farbfeld_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "cineon_sequence_export" {
             let lines = format_cineon_sequence_export_lines(resp);
             if !lines.is_empty() {
@@ -9524,6 +9605,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "farbfeld_sequence" {
+            if let Ok(allowed) = crate::farbfeld_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -9665,6 +9754,7 @@ impl OperationPanel {
                 | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
+                | "farbfeld_sequence"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -9763,7 +9853,9 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if self.kind == "bmp_sequence" && key == "sources" {
+                    if matches!(self.kind, "bmp_sequence" | "farbfeld_sequence")
+                        && key == "sources"
+                    {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
                         // reel of a timeline draws from.
@@ -10152,7 +10244,11 @@ impl OperationPanel {
                 continue;
             }
             if !rows.is_empty() {
-                if matches!(self.kind, "timeline_edl" | "qoi_sequence" | "cineon_sequence_export") && key == "sources" {
+                if matches!(
+                    self.kind,
+                    "timeline_edl" | "qoi_sequence" | "cineon_sequence_export" | "farbfeld_sequence"
+                ) && key == "sources"
+                {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
@@ -11292,6 +11388,8 @@ impl App {
                 "set"
             } else if value == "bmp_sequence" {
                 "export"
+            } else if value == "farbfeld_sequence" {
+                "export"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
@@ -11362,6 +11460,15 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("preserve_alpha".into(), preserve_alpha);
+            }
+            if value == "farbfeld_sequence" {
+                // The overwrite switch belongs to the saved settings, so the
+                // panel shows what a run will do rather than a bare false.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                let overwrite = settings
+                    .get_bool("farbfeld_sequence.overwrite")
+                    .unwrap_or(false);
+                self.operation.bool_defaults.insert("overwrite".into(), overwrite);
             }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
@@ -13017,6 +13124,8 @@ impl App {
                             format_jpeg2000_lines(&v).join("\n")
                         } else if self.operation.kind == "bmp_sequence" {
                             format_bmp_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "farbfeld_sequence" {
+                            format_farbfeld_sequence_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -13770,6 +13879,9 @@ impl App {
                 ("captions", "report") => "Report",
                 ("bmp_sequence", "export") => "Export frames",
                 ("bmp_sequence", "export_timeline") => "Export timeline",
+                ("farbfeld_sequence", "export") => "Export frames",
+                ("farbfeld_sequence", "export_timeline") => "Export timeline",
+                ("farbfeld_sequence", "import") => "Import pictures",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",

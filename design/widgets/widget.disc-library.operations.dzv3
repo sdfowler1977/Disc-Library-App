@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:953f135a7fb44120d2675612bd8f0b8fa0d35e0c85e938d7f883ae0ae3478934",
+  "content_digest": "sha256:41f951f6d1fc75c784868033b9516957480b8c52d08f615b6480aed62cdbb265",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -321,6 +321,35 @@
         "bit_depth:uint",
         "row_order:choice:top_down|bottom_up",
         "alpha:choice:source|opaque",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "yolo:bool"
+      ]
+    },
+    "farbfeld_sequence": {
+      "label": "Farbfeld sequence",
+      "actions": [
+        "export",
+        "export_timeline",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "compression:uint",
+        "alpha:choice:source|opaque|unpremultiply",
+        "bit_depth:choice:8|16",
+        "conversion:choice:scale|shift",
         "frame_start:uint",
         "frame_end:uint",
         "fps:uint",

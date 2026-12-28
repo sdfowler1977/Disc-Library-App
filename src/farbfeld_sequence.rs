@@ -1,0 +1,1886 @@
+//! Native farbfeld image-sequence export and import.
+//!
+//! The module writes farbfeld pictures, one file per frame, from a decoded
+//! source or from an edit list, and reads a folder or a single farbfeld
+//! picture back into a source movie. The compression level, the alpha
+//! handling, the sample depth, the frame range, the frame rate and the file
+//! naming are all chosen by the caller, and every choice is checked before a
+//! file is written.
+//!
+//! The writer is written from the published format: an eight byte magic, the
+//! width and the height as big-endian 32-bit numbers, and one zlib stream
+//! that carries the red, green, blue and alpha sample of every pixel as a
+//! big-endian 16-bit number, row after row from the top down. The samples are
+//! straight and never premultiplied, so a picture whose alpha is multiplied
+//! into its colour is divided back before it is written.
+//!
+//! The zlib stream is written by this crate's own DEFLATE encoder. Level zero
+//! stores the bytes in RFC 1951 stored blocks; every higher level walks a
+//! longer hash chain and takes a lazy match, so the level decides how much
+//! work the compressor does and how small the file becomes. The stream is
+//! read back by the inflater the colour scopes carry, which checks the header,
+//! the block types, the length and the Adler-32 checksum.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Mutex;
+use std::thread;
+
+use serde_json::{json, Map, Value};
+
+use crate::color_scopes::media::{adler32, zlib_decompress};
+use crate::footage::{PrecisionFrame, PrecisionVideoReader};
+use crate::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+use crate::media_pipeline::MediaTags;
+use crate::timeline_edl::{Rational, Timeline, TrackKind};
+
+/// The extension every frame of the sequence is written under.
+pub const EXTENSION: &str = "ff";
+
+/// The actions the operation accepts.
+pub const ACTIONS: &[&str] = &["export", "export_timeline", "import", "status"];
+
+/// The fields the configuration of the sequence is read from.
+pub const CONFIG_FIELDS: &[&str] = &[
+    "compression",
+    "alpha",
+    "bit_depth",
+    "conversion",
+    "frame_start",
+    "frame_end",
+    "fps",
+    "denominator",
+    "prefix",
+    "start_number",
+    "digits",
+    "overwrite",
+    "workers",
+    "yolo",
+];
+
+/// The fields the source export reads.
+pub const SOURCE_FIELDS: &[&str] = &["source", "output"];
+
+/// The fields the timeline export reads.
+pub const TIMELINE_FIELDS: &[&str] = &["timeline", "timeline_text", "sources", "source", "output"];
+
+/// The fields the import reads.
+pub const IMPORT_FIELDS: &[&str] = &["source", "output", "overwrite", "fps", "denominator"];
+
+/// The largest number of bytes a stored DEFLATE block carries.
+const STORED_BLOCK: usize = 65_535;
+
+/// The number of bytes back a match may reach.
+const WINDOW: usize = 32_768;
+
+/// The bits of the hash table that locates a previous occurrence.
+const HASH_BITS: usize = 15;
+
+/// The shortest match DEFLATE carries.
+const MIN_MATCH: usize = 3;
+
+/// The longest match DEFLATE carries.
+const MAX_MATCH: usize = 258;
+
+/// The length of a match, the extra bits of its symbol and the value of those
+/// extra bits, for the length a match of `length` bytes encodes as.
+const LENGTH_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+
+/// The extra bits a length symbol carries.
+const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+
+/// The shortest distance a distance symbol covers.
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+
+/// The extra bits a distance symbol carries.
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13,
+];
+
+/// The sample depth a farbfeld picture carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitDepth {
+    /// Sixteen bits per channel, the depth the format carries.
+    Sixteen,
+    /// Eight bits of precision held in the sixteen bit slots.
+    Eight,
+}
+
+impl BitDepth {
+    /// The depth a name chooses.
+    pub fn from_name(name: &str) -> Option<BitDepth> {
+        match name {
+            "16" => Some(BitDepth::Sixteen),
+            "8" => Some(BitDepth::Eight),
+            _ => None,
+        }
+    }
+
+    /// The bits one channel carries.
+    pub fn bits(self) -> u16 {
+        match self {
+            BitDepth::Sixteen => 16,
+            BitDepth::Eight => 8,
+        }
+    }
+}
+
+/// How a sample is moved between the sixteen bit code range and eight bit
+/// precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conversion {
+    /// The whole code range is scaled onto the whole destination range.
+    Scale,
+    /// The low bits are dropped, the fast rule a shift carries out.
+    Shift,
+}
+
+impl Conversion {
+    /// The rule a name chooses.
+    pub fn from_name(name: &str) -> Option<Conversion> {
+        match name {
+            "scale" => Some(Conversion::Scale),
+            "shift" => Some(Conversion::Shift),
+            _ => None,
+        }
+    }
+
+    /// The name the rule answers to.
+    pub fn name(self) -> &'static str {
+        match self {
+            Conversion::Scale => "scale",
+            Conversion::Shift => "shift",
+        }
+    }
+}
+
+/// Where the alpha of a written picture comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaMode {
+    /// The picture's own alpha plane, or opaque where it carries none.
+    Source,
+    /// Every pixel is written opaque.
+    Opaque,
+    /// The colour samples are divided by the alpha so the file carries
+    /// straight alpha.
+    Unpremultiply,
+}
+
+impl AlphaMode {
+    /// The mode a name chooses.
+    pub fn from_name(name: &str) -> Option<AlphaMode> {
+        match name {
+            "source" => Some(AlphaMode::Source),
+            "opaque" => Some(AlphaMode::Opaque),
+            "unpremultiply" => Some(AlphaMode::Unpremultiply),
+            _ => None,
+        }
+    }
+
+    /// The name the mode answers to.
+    pub fn name(self) -> &'static str {
+        match self {
+            AlphaMode::Source => "source",
+            AlphaMode::Opaque => "opaque",
+            AlphaMode::Unpremultiply => "unpremultiply",
+        }
+    }
+}
+
+/// The settings that shape the written sequence and the read back movie.
+#[derive(Clone, Debug)]
+pub struct SequenceConfig {
+    /// The DEFLATE compression level, zero stores the bytes.
+    pub compression: u32,
+    /// Where the alpha of a written picture comes from.
+    pub alpha: AlphaMode,
+    /// The sample depth a written picture carries.
+    pub bit_depth: BitDepth,
+    /// How a sample is moved between depths.
+    pub conversion: Conversion,
+    /// The first frame of the sequence, counted from zero.
+    pub frame_start: u64,
+    /// The last frame of the sequence, counted from the first.
+    pub frame_end: Option<u64>,
+    /// The numerator of the frame rate of the sequence, zero for the rate of
+    /// the source.
+    pub fps_num: u32,
+    /// The denominator of the frame rate of the sequence.
+    pub fps_den: u32,
+    /// The text every file name starts with.
+    pub prefix: String,
+    /// The number the first written file carries.
+    pub start_number: u64,
+    /// The number of digits the file number is padded to.
+    pub digits: u32,
+    /// Whether a file that is already there may be written again.
+    pub overwrite: bool,
+    /// The number of threads that write the frames, zero for every core.
+    pub workers: usize,
+    /// Whether the run is uncapped.
+    pub yolo: bool,
+}
+
+impl Default for SequenceConfig {
+    fn default() -> Self {
+        SequenceConfig {
+            compression: 6,
+            alpha: AlphaMode::Source,
+            bit_depth: BitDepth::Sixteen,
+            conversion: Conversion::Scale,
+            frame_start: 0,
+            frame_end: None,
+            fps_num: 0,
+            fps_den: 1,
+            prefix: "frame".to_owned(),
+            start_number: 1,
+            digits: 4,
+            overwrite: false,
+            workers: 0,
+            yolo: false,
+        }
+    }
+}
+
+impl SequenceConfig {
+    /// The frame rate of the sequence as a numerator and a denominator.
+    pub fn rate(&self) -> (u32, u32) {
+        (self.fps_num, self.fps_den)
+    }
+}
+
+/// The fields an action accepts.
+pub fn allowed_fields_for_action(action: &str) -> Result<Vec<&'static str>, String> {
+    let mut fields = match action {
+        "export" => {
+            let mut all = vec!["action"];
+            all.extend_from_slice(SOURCE_FIELDS);
+            all.extend_from_slice(CONFIG_FIELDS);
+            all
+        }
+        "export_timeline" => {
+            let mut all = vec!["action"];
+            all.extend_from_slice(TIMELINE_FIELDS);
+            all.extend_from_slice(CONFIG_FIELDS);
+            all
+        }
+        "import" => {
+            let mut all = vec!["action"];
+            all.extend_from_slice(IMPORT_FIELDS);
+            all
+        }
+        "status" => {
+            let mut all = vec!["action"];
+            all.extend_from_slice(CONFIG_FIELDS);
+            all
+        }
+        other => {
+            return Err(format!(
+                "unknown action {other}; the actions are {}",
+                ACTIONS.join(", ")
+            ))
+        }
+    };
+    fields.sort_unstable();
+    fields.dedup();
+    Ok(fields)
+}
+
+/// Reads the configuration of the sequence from the fields of a request.
+pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig, String> {
+    let mut config = SequenceConfig::default();
+    if let Some(value) = fields.get("compression") {
+        let level = value
+            .as_u64()
+            .ok_or("compression must be the DEFLATE compression level")?;
+        if level > 9 {
+            return Err(format!(
+                "compression {level} is not a DEFLATE level; use 0 to store the bytes or 1 to 9"
+            ));
+        }
+        config.compression = level as u32;
+    }
+    if let Some(value) = fields.get("alpha") {
+        let name = value
+            .as_str()
+            .ok_or("alpha must name where the alpha of a picture comes from")?;
+        config.alpha = AlphaMode::from_name(name).ok_or_else(|| {
+            format!(
+                "alpha {name} is not an alpha mode; use source, opaque or unpremultiply"
+            )
+        })?;
+    }
+    if let Some(value) = fields.get("bit_depth") {
+        let name = value
+            .as_str()
+            .ok_or("bit_depth must name the sample depth a picture carries")?;
+        config.bit_depth = BitDepth::from_name(name)
+            .ok_or_else(|| format!("bit_depth {name} is not a sample depth; use 8 or 16"))?;
+    }
+    if let Some(value) = fields.get("conversion") {
+        let name = value
+            .as_str()
+            .ok_or("conversion must name how a sample is moved between depths")?;
+        config.conversion = Conversion::from_name(name).ok_or_else(|| {
+            format!("conversion {name} is not a conversion; use scale or shift")
+        })?;
+    }
+    if let Some(value) = fields.get("frame_start") {
+        config.frame_start = value
+            .as_u64()
+            .ok_or("frame_start must be the number of the first frame of the sequence")?;
+    }
+    if let Some(value) = fields.get("frame_end") {
+        config.frame_end = match value {
+            Value::Number(number) => Some(
+                number
+                    .as_u64()
+                    .ok_or("frame_end must be the number of the last frame of the sequence")?,
+            ),
+            // An empty text stands for the end of the source.
+            Value::String(text) if text.trim().is_empty() => None,
+            Value::String(text) => Some(
+                text.trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("frame_end {text:?} is not the number of a frame"))?,
+            ),
+            _ => return Err("frame_end must be the number of the last frame of the sequence".into()),
+        };
+    }
+    if let Some(value) = fields.get("fps") {
+        let fps = value
+            .as_u64()
+            .ok_or("fps must be the numerator of the frame rate of the sequence")?;
+        if fps > u32::MAX as u64 {
+            return Err(format!("fps {fps} is larger than the frame rate can carry"));
+        }
+        // A rate of zero means the rate of the source is used.
+        config.fps_num = fps as u32;
+    }
+    if let Some(value) = fields.get("denominator") {
+        let denominator = value
+            .as_u64()
+            .ok_or("denominator must be the denominator of the frame rate of the sequence")?;
+        if denominator == 0 {
+            return Err("denominator must be greater than zero".to_owned());
+        }
+        if denominator > u32::MAX as u64 {
+            return Err(format!(
+                "denominator {denominator} is larger than the frame rate can carry"
+            ));
+        }
+        config.fps_den = denominator as u32;
+    }
+    if let Some(value) = fields.get("prefix") {
+        let prefix = value
+            .as_str()
+            .ok_or("prefix must be the text every file name starts with")?;
+        config.prefix = prefix.to_owned();
+    }
+    if let Some(value) = fields.get("start_number") {
+        config.start_number = value
+            .as_u64()
+            .ok_or("start_number must be the number the first written file carries")?;
+    }
+    if let Some(value) = fields.get("digits") {
+        let digits = value
+            .as_u64()
+            .ok_or("digits must be the number of digits the file number is padded to")?;
+        if digits == 0 {
+            return Err("digits must be greater than zero".to_owned());
+        }
+        if digits > u32::MAX as u64 {
+            return Err(format!("digits {digits} is larger than the file name can carry"));
+        }
+        config.digits = digits as u32;
+    }
+    if let Some(value) = fields.get("overwrite") {
+        config.overwrite = value.as_bool().ok_or(
+            "overwrite must say whether a file that is already there may be written again",
+        )?;
+    }
+    if let Some(value) = fields.get("workers") {
+        let workers = value
+            .as_u64()
+            .ok_or("workers must be the number of threads that write the frames")?;
+        if workers > usize::MAX as u64 {
+            return Err(format!("workers {workers} is larger than this machine can hold"));
+        }
+        config.workers = workers as usize;
+    }
+    if let Some(value) = fields.get("yolo") {
+        config.yolo = value
+            .as_bool()
+            .ok_or("yolo must say whether the run is uncapped")?;
+    }
+    check_prefix(&config.prefix)?;
+    Ok(config)
+}
+
+/// The file name one frame of the sequence is written under.
+pub fn frame_file_name(prefix: &str, number: u64, digits: u32) -> String {
+    format!("{prefix}{number:0width$}.{EXTENSION}", width = digits as usize)
+}
+
+/// Checks that a file name prefix can be used on a file system.
+fn check_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.contains('/') || prefix.contains('\\') {
+        return Err(format!(
+            "prefix {prefix:?} holds a path separator; the file names are written in one folder"
+        ));
+    }
+    if prefix.chars().any(|c| c.is_control()) {
+        return Err("prefix holds a control character".to_owned());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The zlib stream
+// ---------------------------------------------------------------------------
+
+/// A DEFLATE bit sink. DEFLATE packs its fields least significant bit first
+/// and its Huffman codes most significant bit first, so the two writers below
+/// differ only in the order they hand bits over.
+struct BitSink {
+    bytes: Vec<u8>,
+    accumulator: u32,
+    held: u8,
+}
+
+impl BitSink {
+    fn new(capacity: usize) -> Self {
+        BitSink {
+            bytes: Vec::with_capacity(capacity),
+            accumulator: 0,
+            held: 0,
+        }
+    }
+
+    /// Appends the low `count` bits of `value`, least significant bit first.
+    fn bits(&mut self, value: u32, count: u8) {
+        self.accumulator |= (value & ((1u32 << count) - 1)) << self.held;
+        self.held += count;
+        while self.held >= 8 {
+            self.bytes.push((self.accumulator & 0xFF) as u8);
+            self.accumulator >>= 8;
+            self.held -= 8;
+        }
+    }
+
+    /// Appends a Huffman code, most significant bit first.
+    fn code(&mut self, code: u32, count: u8) {
+        for shift in (0..count).rev() {
+            self.bits((code >> shift) & 1, 1);
+        }
+    }
+
+    /// Closes the sink and hands over the bytes.
+    fn finish(mut self) -> Vec<u8> {
+        if self.held > 0 {
+            self.bytes.push((self.accumulator & 0xFF) as u8);
+        }
+        self.bytes
+    }
+}
+
+/// The fixed-Huffman code and length of a literal or length symbol.
+fn fixed_code(symbol: usize) -> (u32, u8) {
+    match symbol {
+        0..=143 => (0x30 + symbol as u32, 8),
+        144..=255 => (0x190 + (symbol - 144) as u32, 9),
+        256..=279 => ((symbol - 256) as u32, 7),
+        _ => (0xC0 + (symbol - 280) as u32, 8),
+    }
+}
+
+/// The length symbol, its extra bits and the value of those extra bits for a
+/// match of `length` bytes.
+fn length_symbol(length: usize) -> (usize, u8, u16) {
+    let mut slot = 0usize;
+    for (index, &base) in LENGTH_BASE.iter().enumerate() {
+        if base <= length {
+            slot = index;
+        } else {
+            break;
+        }
+    }
+    (
+        257 + slot,
+        LENGTH_EXTRA[slot],
+        (length - LENGTH_BASE[slot]) as u16,
+    )
+}
+
+/// The distance symbol, its extra bits and the value of those extra bits for a
+/// match that reaches `distance` bytes back.
+fn distance_symbol(distance: usize) -> (usize, u8, u16) {
+    let mut slot = 0usize;
+    for (index, &base) in DIST_BASE.iter().enumerate() {
+        if base <= distance {
+            slot = index;
+        } else {
+            break;
+        }
+    }
+    (slot, DIST_EXTRA[slot], (distance - DIST_BASE[slot]) as u16)
+}
+
+/// The length of the hash chain a compression level walks. Level zero stores
+/// the bytes and never searches; every higher level searches further.
+fn chain_length(level: u32) -> usize {
+    match level {
+        1 => 1,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        5 => 32,
+        6 => 64,
+        7 => 128,
+        8 => 256,
+        _ => 512,
+    }
+}
+
+/// Whether a compression level takes a lazy match, deferring a short match to
+/// look for a longer one at the next byte.
+fn lazy_match(level: u32) -> bool {
+    level >= 5
+}
+
+/// Locates the matches of one picture.
+struct MatchFinder<'a> {
+    raw: &'a [u8],
+    head: Vec<usize>,
+    prev: Vec<usize>,
+}
+
+impl<'a> MatchFinder<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        MatchFinder {
+            raw,
+            head: vec![usize::MAX; 1 << HASH_BITS],
+            prev: vec![usize::MAX; WINDOW],
+        }
+    }
+
+    /// The hash of the three bytes at `pos`.
+    fn hash(&self, pos: usize) -> usize {
+        (((usize::from(self.raw[pos]) << 5)
+            ^ (usize::from(self.raw[pos + 1]) << 2)
+            ^ usize::from(self.raw[pos + 2]))
+            .wrapping_mul(2_654_435_761))
+            & ((1 << HASH_BITS) - 1)
+    }
+
+    /// Records `pos` as the newest place that starts with the same three bytes.
+    fn insert(&mut self, pos: usize) {
+        let slot = self.hash(pos);
+        self.prev[pos % WINDOW] = self.head[slot];
+        self.head[slot] = pos;
+    }
+
+    /// The longest match at `pos` within `chain` previous occurrences, and the
+    /// distance it reaches back.
+    fn search(&self, pos: usize, chain: usize) -> (usize, usize) {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        let longest = (self.raw.len() - pos).min(MAX_MATCH);
+        let mut candidate = self.head[self.hash(pos)];
+        let mut walked = 0usize;
+        while candidate != usize::MAX && walked < chain {
+            // The position itself was just recorded, and a match that reaches
+            // zero bytes back is no match at all.
+            if candidate == pos {
+                candidate = self.prev[candidate % WINDOW];
+                continue;
+            }
+            walked += 1;
+            // A slot the ring has reused can name a place ahead of `pos`, and
+            // one the window has left behind cannot be reached any more.
+            let Some(dist) = pos.checked_sub(candidate) else {
+                break;
+            };
+            if dist > WINDOW {
+                break;
+            }
+            let mut len = 0usize;
+            while len < longest && self.raw[candidate + len] == self.raw[pos + len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_dist = dist;
+                if len >= longest {
+                    break;
+                }
+            }
+            candidate = self.prev[candidate % WINDOW];
+        }
+        // The stride one and stride three runs a flat picture is full of are
+        // cheaper to walk than to hash.
+        for stride in [1usize, 3usize] {
+            if pos >= stride {
+                let mut len = 0usize;
+                while len < longest && self.raw[pos - stride + len] == self.raw[pos + len] {
+                    len += 1;
+                }
+                if len > best_len && len >= MIN_MATCH {
+                    best_len = len;
+                    best_dist = stride;
+                }
+            }
+        }
+        (best_len, best_dist)
+    }
+}
+
+/// Compresses `raw` into RFC 1951 stored blocks, the level zero stream.
+fn stored_deflate(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / STORED_BLOCK * 5 + 8);
+    let mut pos = 0usize;
+    loop {
+        let take = (raw.len() - pos).min(STORED_BLOCK);
+        let last = pos + take >= raw.len();
+        // A stored block begins at a byte boundary, so the header is one byte
+        // of the final flag and the two bit block type, then the length and
+        // its complement, then the bytes themselves.
+        out.push(if last { 1 } else { 0 });
+        out.extend_from_slice(&(take as u16).to_le_bytes());
+        out.extend_from_slice(&(!(take as u16)).to_le_bytes());
+        out.extend_from_slice(&raw[pos..pos + take]);
+        pos += take;
+        if last {
+            return out;
+        }
+    }
+}
+
+/// Compresses `raw` into one RFC 1951 fixed-Huffman block. The compression
+/// level decides how far the match search reaches and whether a short match
+/// is deferred, so a higher level writes a smaller stream.
+fn fixed_deflate(raw: &[u8], level: u32) -> Vec<u8> {
+    let mut sink = BitSink::new(raw.len() / 2 + 64);
+    // BFINAL = 1, BTYPE = 01, the fixed Huffman codes.
+    sink.bits(1, 1);
+    sink.bits(1, 2);
+    let mut finder = MatchFinder::new(raw);
+    let chain = chain_length(level);
+    let lazy = lazy_match(level);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let (mut best_len, mut best_dist) = (0usize, 0usize);
+        if pos + MIN_MATCH <= raw.len() {
+            finder.insert(pos);
+            let found = finder.search(pos, chain);
+            best_len = found.0;
+            best_dist = found.1;
+            // A short match may be the first half of a longer one that starts
+            // at the next byte, so a higher level looks before it commits.
+            if lazy && best_len >= MIN_MATCH && best_len < 8 && pos + MIN_MATCH + 1 <= raw.len() {
+                let deferred = finder.search(pos + 1, chain);
+                if deferred.0 > best_len {
+                    let (code, bits) = fixed_code(raw[pos] as usize);
+                    sink.code(code, bits);
+                    pos += 1;
+                    continue;
+                }
+            }
+        }
+        if best_len >= MIN_MATCH {
+            let (symbol, extra, value) = length_symbol(best_len);
+            let (code, bits) = fixed_code(symbol);
+            sink.code(code, bits);
+            if extra > 0 {
+                sink.bits(u32::from(value), extra);
+            }
+            let (symbol, extra, value) = distance_symbol(best_dist);
+            sink.code(symbol as u32, 5);
+            if extra > 0 {
+                sink.bits(u32::from(value), extra);
+            }
+            for step in 1..best_len {
+                if pos + step + MIN_MATCH <= raw.len() {
+                    finder.insert(pos + step);
+                }
+            }
+            pos += best_len;
+        } else {
+            let (code, bits) = fixed_code(raw[pos] as usize);
+            sink.code(code, bits);
+            pos += 1;
+        }
+    }
+    let (code, bits) = fixed_code(256);
+    sink.code(code, bits);
+    sink.finish()
+}
+
+/// Compresses `raw` into a complete RFC 1950 zlib stream at `level`.
+fn zlib_stream(raw: &[u8], level: u32) -> Vec<u8> {
+    let deflate = if level == 0 {
+        stored_deflate(raw)
+    } else {
+        fixed_deflate(raw, level)
+    };
+    let mut stream = Vec::with_capacity(deflate.len() + 6);
+    // The fidelity field of the header tells a reader how hard the writer
+    // worked; a stored stream asks for none of it.
+    stream.extend_from_slice(if level == 0 {
+        &[0x78u8, 0x01]
+    } else {
+        &[0x78u8, 0x9C]
+    });
+    stream.extend_from_slice(&deflate);
+    stream.extend_from_slice(&adler32(raw).to_be_bytes());
+    stream
+}
+
+// ---------------------------------------------------------------------------
+// The farbfeld file
+// ---------------------------------------------------------------------------
+
+/// The picture a farbfeld file holds: its size and its samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FarbfeldFile {
+    /// The width of the picture in pixels.
+    pub width: u32,
+    /// The height of the picture in pixels.
+    pub height: u32,
+    /// The red, green, blue and alpha sample of every pixel, one group of four
+    /// per pixel, row after row from the top down.
+    pub samples: Vec<u16>,
+}
+
+impl FarbfeldFile {
+    /// The picture as a sixteen bit picture with an alpha plane.
+    pub fn picture(&self) -> Result<crate::time_remap::Picture, String> {
+        let pixels = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .ok_or("the farbfeld picture is too large to hold")?;
+        let mut colours = Vec::with_capacity(pixels);
+        let mut alpha = Vec::with_capacity(pixels);
+        for group in self.samples.chunks_exact(4) {
+            colours.push(crate::time_remap::Colour::new(group[0], group[1], group[2]));
+            alpha.push(group[3]);
+        }
+        crate::time_remap::Picture::with_alpha(self.width, self.height, colours, Some(alpha))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Writes one picture as a farbfeld file.
+///
+/// The samples are given as one big-endian compatible sixteen bit number per
+/// channel, red, green, blue and alpha per pixel, row after row from the top
+/// down. `compression` is the DEFLATE level: zero stores the bytes and every
+/// higher level compresses them.
+pub fn encode_farbfeld(
+    width: u32,
+    height: u32,
+    samples: &[u16],
+    compression: u32,
+) -> Result<Vec<u8>, String> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("the picture is too large to write")?;
+    if width == 0 || height == 0 {
+        return Err("the picture has no pixels".to_owned());
+    }
+    if samples.len() != pixels * 4 {
+        return Err(format!(
+            "the picture carries {} samples but {pixels} pixels need {}",
+            samples.len(),
+            pixels * 4
+        ));
+    }
+    let raw: Vec<u8> = samples
+        .iter()
+        .flat_map(|sample| sample.to_be_bytes())
+        .collect();
+    let stream = zlib_stream(&raw, compression);
+    let mut out = Vec::with_capacity(16 + stream.len());
+    out.extend_from_slice(b"farbfeld");
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&stream);
+    Ok(out)
+}
+
+/// Reads one farbfeld file and expands its pixel stream.
+pub fn read(path: &Path) -> Result<FarbfeldFile, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() < 16 {
+        return Err(format!(
+            "{} is shorter than a farbfeld header",
+            path.display()
+        ));
+    }
+    if &bytes[0..8] != b"farbfeld" {
+        return Err(format!(
+            "{} does not open with the farbfeld magic",
+            path.display()
+        ));
+    }
+    let width = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let height = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "{} carries a {}x{} picture",
+            path.display(),
+            width,
+            height
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(8))
+        .ok_or_else(|| format!("{} carries a picture too large to expand", path.display()))?;
+    let stream = zlib_decompress(&bytes[16..], expected)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // The stream carries every sample as two big-endian bytes, red, green,
+    // blue and alpha per pixel, row after row from the top down.
+    let samples = stream
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    Ok(FarbfeldFile {
+        width,
+        height,
+        samples,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The sequence
+// ---------------------------------------------------------------------------
+
+/// The samples one picture contributes to a farbfeld file.
+fn farbfeld_samples(picture: &crate::time_remap::Picture, config: &SequenceConfig) -> Vec<u16> {
+    let alpha = picture.alpha();
+    let mut samples = Vec::with_capacity(picture.pixels().len() * 4);
+    for (index, colour) in picture.pixels().iter().enumerate() {
+        let held = alpha
+            .and_then(|plane| plane.get(index))
+            .copied()
+            .unwrap_or(65_535);
+        // A farbfeld picture carries straight alpha, so a picture whose colour
+        // is multiplied by its alpha is divided back before it is written. A
+        // fully transparent pixel has nothing to divide by and keeps its
+        // colour.
+        let (r, g, b) = match config.alpha {
+            AlphaMode::Unpremultiply if held > 0 => {
+                let straight = |value: u16| -> u16 {
+                    let widened = u32::from(value) * 65_535;
+                    ((widened + u32::from(held) / 2) / u32::from(held)).min(65_535) as u16
+                };
+                (straight(colour.r), straight(colour.g), straight(colour.b))
+            }
+            _ => (colour.r, colour.g, colour.b),
+        };
+        let a = match config.alpha {
+            AlphaMode::Opaque => 65_535,
+            _ => held,
+        };
+        samples.push(depth_sample(r, config));
+        samples.push(depth_sample(g, config));
+        samples.push(depth_sample(b, config));
+        samples.push(depth_sample(a, config));
+    }
+    samples
+}
+
+/// Moves one sample to the depth the file carries.
+fn depth_sample(sample: u16, config: &SequenceConfig) -> u16 {
+    match config.bit_depth {
+        BitDepth::Sixteen => sample,
+        BitDepth::Eight => match config.conversion {
+            Conversion::Scale => ((u32::from(sample) * 255 + 32_767) / 65_535) as u16,
+            Conversion::Shift => sample >> 8,
+        },
+    }
+}
+
+/// One frame of the sequence, ready to be written.
+struct Frame {
+    /// The place of the frame in the sequence.
+    index: u64,
+    /// The number the file carries.
+    number: u64,
+    /// The samples of the frame, red, green, blue and alpha per pixel.
+    samples: Vec<u16>,
+}
+
+/// A source of frames, read one at a time.
+struct Reader {
+    reader: PrecisionVideoReader,
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    frame_count: usize,
+    has_alpha: bool,
+}
+
+impl Reader {
+    /// Opens a source and reads its header.
+    fn open(path: &Path) -> Result<Reader, String> {
+        let reader = PrecisionVideoReader::open(path, 8)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let header = reader.header().clone();
+        if header.frame_count == 0 {
+            return Err(format!("{} holds no picture", path.display()));
+        }
+        Ok(Reader {
+            reader,
+            width: header.width,
+            height: header.height,
+            fps: header.fps,
+            frame_count: header.frame_count,
+            has_alpha: header.has_alpha,
+        })
+    }
+
+    /// Reads one picture of the source as farbfeld samples.
+    fn frame(&mut self, index: usize, config: &SequenceConfig) -> Result<Vec<u16>, String> {
+        let frame = self
+            .reader
+            .load_frame(index)
+            .map_err(|e| format!("picture {index}: {e}"))?;
+        let picture = match frame {
+            PrecisionFrame::Rgb16(picture) => picture,
+            PrecisionFrame::Yuv(picture) => picture.to_picture16(),
+        };
+        Ok(farbfeld_samples(&picture, config))
+    }
+}
+
+/// The frame of a source that a frame of the sequence falls on.
+fn source_frame_for(sequence: u64, sequence_rate: (u32, u32), source_rate: (u32, u32)) -> u64 {
+    // Sequence frame n stands at n * sd / sn seconds; the source frame that
+    // holds that moment is n * sd * rn / (sn * rd).
+    let numerator = sequence as u128 * u128::from(sequence_rate.1) * u128::from(source_rate.0);
+    let denominator = u128::from(sequence_rate.0) * u128::from(source_rate.1);
+    (numerator / denominator) as u64
+}
+
+/// The number of frames of the sequence that a source of the given length holds.
+fn frames_in_source(source_frames: u64, source_rate: (u32, u32), sequence_rate: (u32, u32)) -> u64 {
+    // The source stands for source_frames * rd / rn seconds, which is
+    // source_frames * rd * sn / (rn * sd) frames of the sequence.
+    let numerator = source_frames as u128 * u128::from(source_rate.1) * u128::from(sequence_rate.0);
+    let denominator = u128::from(source_rate.0) * u128::from(sequence_rate.1);
+    (numerator / denominator) as u64
+}
+
+/// The frames of the sequence that are written.
+///
+/// The source holds the sequence frames from zero to the last one it covers,
+/// so a frame range that reaches past that is refused rather than filled.
+fn frame_range(config: &SequenceConfig, available: u64) -> Result<(u64, u64), String> {
+    if available == 0 {
+        return Err("the source holds no frame at the frame rate of the sequence".to_owned());
+    }
+    let last = match config.frame_end {
+        Some(end) => end,
+        None => available - 1,
+    };
+    if last < config.frame_start {
+        return Err(format!(
+            "the frame range {} to {last} holds no frame",
+            config.frame_start
+        ));
+    }
+    if last >= available {
+        return Err(format!(
+            "the frame range {} to {last} reaches past the {available} frames the source holds at that rate",
+            config.frame_start
+        ));
+    }
+    Ok((config.frame_start, last))
+}
+
+/// The number of threads that write the frames. A worker count above the
+/// number of cores of the host is bounded to the host, and uncapped in YOLO
+/// mode.
+fn worker_count(config: &SequenceConfig) -> usize {
+    let host = thread::available_parallelism().map_or(1, |count| count.get());
+    if config.workers == 0 {
+        host
+    } else if config.yolo {
+        config.workers
+    } else {
+        config.workers.min(host)
+    }
+}
+
+/// The outcome of writing the sequence.
+struct Written {
+    /// The number of frames that were written.
+    frames: u64,
+    /// The number of bytes that were written.
+    bytes: u64,
+    /// The number of bytes the uncompressed pixel stream would have taken.
+    stored: u64,
+    /// The name of the first file that was written.
+    first_file: String,
+    /// The name of the last file that was written.
+    last_file: String,
+}
+
+/// Writes the frames of the sequence into the output folder.
+///
+/// The frames are read one at a time and written by a bounded pool of
+/// threads, so the work spreads over the cores of the machine without the
+/// whole sequence being held in memory.
+fn write_sequence(
+    output: &Path,
+    config: &SequenceConfig,
+    width: usize,
+    height: usize,
+    mut frames: impl FnMut(u64) -> Result<Vec<u16>, String>,
+    count: u64,
+) -> Result<Written, String> {
+    // The file numbers run from start_number upward, one per frame. Refuse a
+    // sequence whose last number would pass the largest number there is
+    // before the output folder or any picture is created.
+    if count > 0 && config.start_number.checked_add(count - 1).is_none() {
+        return Err(format!(
+            "start_number {} plus {} frames passes the largest frame number {}; lower start_number or export fewer frames",
+            config.start_number,
+            count,
+            u64::MAX
+        ));
+    }
+    fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    let workers = worker_count(config).max(1).min(count.max(1) as usize);
+    let (sender, receiver) = mpsc::sync_channel::<Frame>(workers * 2);
+    let receiver = Mutex::new(receiver);
+    let failed = AtomicBool::new(false);
+    let written = Mutex::new(Vec::with_capacity(count as usize));
+    let failure: Mutex<Option<String>> = Mutex::new(None);
+    let failure = &failure;
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let receiver = &receiver;
+            let failed = &failed;
+            let written = &written;
+            scope.spawn(move || loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let frame = {
+                    let guard = receiver.lock().expect("the frame queue is not poisoned");
+                    guard.recv()
+                };
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                };
+                match write_frame(output, config, width, height, &frame) {
+                    Ok(bytes) => {
+                        let mut list = written.lock().expect("the written list is not poisoned");
+                        list.push((frame.index, frame.number, bytes));
+                    }
+                    Err(error) => {
+                        failed.store(true, Ordering::Relaxed);
+                        let mut guard = failure.lock().expect("the failure is not poisoned");
+                        if guard.is_none() {
+                            *guard = Some(error);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+        for index in 0..count {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let samples = match frames(config.frame_start + index) {
+                Ok(samples) => samples,
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    let mut guard = failure.lock().expect("the failure is not poisoned");
+                    if guard.is_none() {
+                        *guard = Some(error);
+                    }
+                    break;
+                }
+            };
+            let number = match config.start_number.checked_add(index) {
+                Some(number) => number,
+                None => {
+                    failed.store(true, Ordering::Relaxed);
+                    let mut guard = failure.lock().expect("the failure is not poisoned");
+                    if guard.is_none() {
+                        *guard = Some(format!(
+                            "start_number {} plus frame {index} passes the largest frame number {}",
+                            config.start_number,
+                            u64::MAX
+                        ));
+                    }
+                    break;
+                }
+            };
+            let frame = Frame {
+                index,
+                number,
+                samples,
+            };
+            if sender.send(frame).is_err() {
+                break;
+            }
+        }
+        drop(sender);
+    });
+    if let Some(error) = failure.lock().expect("the failure is not poisoned").take() {
+        return Err(error);
+    }
+    let mut list = written.lock().expect("the written list is not poisoned").clone();
+    list.sort_by_key(|(index, _, _)| *index);
+    if list.is_empty() {
+        return Err("no frame was written".to_owned());
+    }
+    let bytes = list.iter().map(|(_, _, bytes)| *bytes).sum();
+    let first = list.first().map(|(_, number, _)| *number).unwrap_or(0);
+    let last = list.last().map(|(_, number, _)| *number).unwrap_or(0);
+    let stored = list.len() as u64 * u64::try_from(width * height * 8).unwrap_or(0);
+    Ok(Written {
+        frames: list.len() as u64,
+        bytes,
+        stored,
+        first_file: frame_file_name(&config.prefix, first, config.digits),
+        last_file: frame_file_name(&config.prefix, last, config.digits),
+    })
+}
+
+/// Writes one frame of the sequence into the output folder.
+fn write_frame(
+    output: &Path,
+    config: &SequenceConfig,
+    width: usize,
+    height: usize,
+    frame: &Frame,
+) -> Result<u64, String> {
+    let name = frame_file_name(&config.prefix, frame.number, config.digits);
+    if name.len() > 255 {
+        return Err(format!(
+            "the file name {name} is longer than a file system accepts"
+        ));
+    }
+    let path = output.join(&name);
+    if path.exists() && !config.overwrite {
+        return Err(format!(
+            "{name} is already there; the export refuses to write over it"
+        ));
+    }
+    let bytes = encode_farbfeld(
+        width as u32,
+        height as u32,
+        &frame.samples,
+        config.compression,
+    )?;
+    fs::write(&path, &bytes).map_err(|e| format!("writing {name}: {e}"))?;
+    Ok(bytes.len() as u64)
+}
+
+/// The sources of a timeline, named by the reel they stand for.
+fn timeline_sources(fields: &Map<String, Value>) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut sources = BTreeMap::new();
+    if let Some(value) = fields.get("sources") {
+        let map = value
+            .as_object()
+            .ok_or("sources must name the file every reel draws from")?;
+        for (reel, path) in map {
+            let path = path
+                .as_str()
+                .ok_or_else(|| format!("the source of reel {reel} must be a path"))?;
+            sources.insert(reel.clone(), PathBuf::from(path));
+        }
+    }
+    if let Some(value) = fields.get("source") {
+        let path = value
+            .as_str()
+            .ok_or("source must be the path of the file the sequence is written from")?;
+        sources
+            .entry("AX".to_owned())
+            .or_insert_with(|| PathBuf::from(path));
+    }
+    Ok(sources)
+}
+
+/// Reads a timeline from the text of an edit list or of an interchange document.
+fn read_timeline(text: &str, rate: Rational) -> Result<Timeline, String> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('<') {
+        return Timeline::from_xml(text).map_err(|e| e.to_string());
+    }
+    Timeline::from_edl_text(text, rate).map_err(|e| e.to_string())
+}
+
+/// Writes the frames of a source into the output folder.
+fn export_source(
+    config: &SequenceConfig,
+    source: &Path,
+    output: &Path,
+) -> Result<Value, String> {
+    if !source.is_file() {
+        return Err(format!("{} is not a file", source.display()));
+    }
+    let mut reader = Reader::open(source)?;
+    let source_rate = reader.fps;
+    let sequence_rate = if config.fps_num == 0 {
+        source_rate
+    } else {
+        config.rate()
+    };
+    let available = frames_in_source(reader.frame_count as u64, source_rate, sequence_rate);
+    let (first, last) = frame_range(config, available)?;
+    let count = last - first + 1;
+    let width = reader.width;
+    let height = reader.height;
+    let has_alpha = reader.has_alpha;
+    let written = write_sequence(
+        output,
+        config,
+        width,
+        height,
+        |index| {
+            let source_index = source_frame_for(index, sequence_rate, source_rate);
+            reader.frame(source_index as usize, config)
+        },
+        count,
+    )?;
+    Ok(json!({
+        "operation": "farbfeld_sequence",
+        "action": "export",
+        "source": source.to_string_lossy(),
+        "output": output.to_string_lossy(),
+        "frames": written.frames,
+        "bytes": written.bytes,
+        "stored_bytes": written.stored,
+        "width": width,
+        "height": height,
+        "bit_depth": config.bit_depth.bits(),
+        "pixel_format": format!("rgba{}", config.bit_depth.bits()),
+        "conversion": config.conversion.name(),
+        "alpha": config.alpha.name(),
+        "source_has_alpha": has_alpha,
+        "compression": config.compression,
+        "fps": format!("{}/{}", sequence_rate.0, sequence_rate.1),
+        "source_fps": format!("{}/{}", source_rate.0, source_rate.1),
+        "frame_start": first,
+        "frame_end": last,
+        "prefix": config.prefix,
+        "start_number": config.start_number,
+        "digits": config.digits,
+        "first_file": written.first_file,
+        "last_file": written.last_file,
+        "workers": worker_count(config),
+        "yolo": config.yolo,
+    }))
+}
+
+/// Writes the frames of a timeline into the output folder.
+fn export_timeline(
+    config: &SequenceConfig,
+    timeline: &Timeline,
+    sources: &BTreeMap<String, PathBuf>,
+    output: &Path,
+) -> Result<Value, String> {
+    let mut readers: BTreeMap<String, Reader> = BTreeMap::new();
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut source_rates: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    for track in &timeline.tracks {
+        if track.kind != TrackKind::Video {
+            continue;
+        }
+        for clip in &track.clips {
+            if readers.contains_key(&clip.reel) {
+                continue;
+            }
+            let path = sources.get(&clip.reel).ok_or_else(|| {
+                format!("the reel {} has no source file", clip.reel)
+            })?;
+            let reader = Reader::open(path)?;
+            width = width.max(reader.width);
+            height = height.max(reader.height);
+            source_rates.insert(clip.reel.clone(), reader.fps);
+            readers.insert(clip.reel.clone(), reader);
+        }
+    }
+    if readers.is_empty() {
+        return Err("the timeline holds no picture on a picture track".to_owned());
+    }
+    let sequence_rate = if config.fps_num == 0 {
+        (timeline.frame_rate.num() as u32, timeline.frame_rate.den() as u32)
+    } else {
+        config.rate()
+    };
+    let duration = timeline_duration(timeline);
+    let available = (duration.to_f64() * f64::from(sequence_rate.0) / f64::from(sequence_rate.1))
+        .floor() as u64;
+    let (first, last) = frame_range(config, available)?;
+    let count = last - first + 1;
+    let readers = &mut readers;
+    let written = write_sequence(
+        output,
+        config,
+        width,
+        height,
+        |index| {
+            let time = Rational::new(
+                ((index as i64) * i64::from(sequence_rate.1)) as i64,
+                sequence_rate.0 as i64,
+            );
+            let Some((reel, source_time)) = clip_at(&timeline, time) else {
+                // A hole in the timeline is written as a black picture, the
+                // way the edit list reads.
+                return Ok(vec![0u16; width * height * 4]);
+            };
+            let rate = *source_rates
+                .get(&reel)
+                .ok_or_else(|| format!("the reel {reel} has no source"))?;
+            let reader = readers
+                .get_mut(&reel)
+                .ok_or_else(|| format!("the reel {reel} has no source"))?;
+            let index = (source_time.to_f64() * f64::from(rate.0) / f64::from(rate.1))
+                .floor()
+                .max(0.0) as usize;
+            reader.frame(index, config)
+        },
+        count,
+    )?;
+    Ok(json!({
+        "operation": "farbfeld_sequence",
+        "action": "export_timeline",
+        "timeline": timeline.title,
+        "output": output.to_string_lossy(),
+        "frames": written.frames,
+        "bytes": written.bytes,
+        "stored_bytes": written.stored,
+        "width": width,
+        "height": height,
+        "bit_depth": config.bit_depth.bits(),
+        "pixel_format": format!("rgba{}", config.bit_depth.bits()),
+        "conversion": config.conversion.name(),
+        "alpha": config.alpha.name(),
+        "compression": config.compression,
+        "fps": format!("{}/{}", sequence_rate.0, sequence_rate.1),
+        "frame_start": first,
+        "frame_end": last,
+        "prefix": config.prefix,
+        "start_number": config.start_number,
+        "digits": config.digits,
+        "first_file": written.first_file,
+        "last_file": written.last_file,
+        "workers": worker_count(config),
+        "yolo": config.yolo,
+    }))
+}
+
+/// The length of the timeline.
+fn timeline_duration(timeline: &Timeline) -> Rational {
+    let mut end = Rational::from_int(0);
+    for track in &timeline.tracks {
+        if track.kind != TrackKind::Video {
+            continue;
+        }
+        for clip in &track.clips {
+            let out = clip.timeline_out();
+            if out > end {
+                end = out;
+            }
+        }
+    }
+    end
+}
+
+/// The clip of the picture track that stands at the given time.
+fn clip_at(timeline: &Timeline, time: Rational) -> Option<(String, Rational)> {
+    for track in &timeline.tracks {
+        if track.kind != TrackKind::Video {
+            continue;
+        }
+        for clip in &track.clips {
+            if time < clip.timeline_in || time >= clip.timeline_out() {
+                continue;
+            }
+            let source_time = clip.source_in + (time - clip.timeline_in);
+            return Some((clip.reel.clone(), source_time));
+        }
+    }
+    None
+}
+
+/// The farbfeld pictures of a folder or of one file, in the order they are
+/// read back.
+///
+/// A movie holds one picture size, so a folder that mixes sizes is refused
+/// rather than padded.
+fn read_sequence(source: &Path) -> Result<(Vec<PathBuf>, Vec<FarbfeldFile>), String> {
+    let files = if source.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(source)
+            .map_err(|e| format!("{}: {e}", source.display()))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
+            })
+            .collect();
+        entries.sort();
+        if entries.is_empty() {
+            return Err(format!(
+                "{} holds no farbfeld picture",
+                source.display()
+            ));
+        }
+        entries
+    } else if source.is_file() {
+        vec![source.to_path_buf()]
+    } else {
+        return Err(format!("{} is neither a file nor a folder", source.display()));
+    };
+    let mut pictures = Vec::with_capacity(files.len());
+    for path in &files {
+        pictures.push(read(path)?);
+    }
+    let (width, height) = (pictures[0].width, pictures[0].height);
+    for (index, picture) in pictures.iter().enumerate() {
+        if (picture.width, picture.height) != (width, height) {
+            return Err(format!(
+                "{} carries a {}x{} picture while the first carries {width}x{height}",
+                files[index].display(),
+                picture.width,
+                picture.height
+            ));
+        }
+    }
+    Ok((files, pictures))
+}
+
+/// Reads the farbfeld pictures back into a source movie.
+///
+/// The movie is written uncompressed as sixteen bit red, green, blue and alpha
+/// samples, so every sample of every picture survives the round trip exactly.
+fn import_sequence(config: &SequenceConfig, source: &Path, output: &Path) -> Result<Value, String> {
+    let (files, pictures) = read_sequence(source)?;
+    if output.exists() {
+        if !config.overwrite {
+            return Err(format!(
+                "{} is already there; the import refuses to write over it",
+                output.display()
+            ));
+        }
+        fs::remove_file(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    }
+    let (width, height) = (pictures[0].width, pictures[0].height);
+    let rate = if config.fps_num == 0 {
+        (25, 1)
+    } else {
+        config.rate()
+    };
+    let mut writer = Mp4Writer::create_exclusive(output, width, height, rate.0, &MediaTags::default(), &[])
+        .map_err(|e| format!("{}: {e}", output.display()))?;
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    writer
+        .set_picture_rate(rate.0, rate.1)
+        .map_err(|e| format!("{}: {e}", output.display()))?;
+    let mut bytes = 0u64;
+    for file in &pictures {
+        // The movie stores alpha first and then red, green and blue, while the
+        // farbfeld file stores red, green, blue and alpha; the footage packer
+        // already carries that order.
+        let picture = file.picture()?;
+        let sample = crate::footage::pack_b64a(&picture);
+        writer
+            .write_video_sample(&sample, true)
+            .map_err(|e| format!("{}: {e}", output.display()))?;
+        bytes += sample.len() as u64;
+    }
+    writer
+        .finish()
+        .map_err(|e| format!("{}: {e}", output.display()))?;
+    Ok(json!({
+        "operation": "farbfeld_sequence",
+        "action": "import",
+        "source": source.to_string_lossy(),
+        "output": output.to_string_lossy(),
+        "files": files.len(),
+        "frames": pictures.len(),
+        "bytes": bytes,
+        "width": width,
+        "height": height,
+        "bit_depth": 16,
+        "pixel_format": "rgba16",
+        "alpha": "source",
+        "fps": format!("{}/{}", rate.0, rate.1),
+        "first_file": files.first().map(|path| path.to_string_lossy()).unwrap_or_default(),
+        "last_file": files.last().map(|path| path.to_string_lossy()).unwrap_or_default(),
+    }))
+}
+
+/// The answer of the status action.
+fn status(config: &SequenceConfig) -> Value {
+    json!({
+        "operation": "farbfeld_sequence",
+        "action": "status",
+        "compression": config.compression,
+        "alpha": config.alpha.name(),
+        "bit_depth": config.bit_depth.bits(),
+        "pixel_format": format!("rgba{}", config.bit_depth.bits()),
+        "conversion": config.conversion.name(),
+        "frame_start": config.frame_start,
+        "frame_end": config.frame_end,
+        "fps": if config.fps_num == 0 {
+            json!(null)
+        } else {
+            json!(format!("{}/{}", config.fps_num, config.fps_den))
+        },
+        "prefix": config.prefix,
+        "start_number": config.start_number,
+        "digits": config.digits,
+        "overwrite": config.overwrite,
+        "workers": config.workers,
+        "yolo": config.yolo,
+    })
+}
+
+/// Runs the operation.
+pub fn operation(request: &Value) -> Result<Value, String> {
+    let fields = request
+        .as_object()
+        .ok_or("the request must be an object of fields")?;
+    let action = fields
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("export")
+        .to_owned();
+    let allowed = allowed_fields_for_action(&action)?;
+    for key in fields.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "the {action} action does not read the field {key}"
+            ));
+        }
+    }
+    let config = config_from_request(fields)?;
+    match action.as_str() {
+        "status" => Ok(status(&config)),
+        "export" => {
+            let source = fields
+                .get("source")
+                .and_then(Value::as_str)
+                .ok_or("the export needs the source it writes the frames from")?;
+            let output = fields
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or("the export needs the folder it writes the frames into")?;
+            export_source(&config, Path::new(source), Path::new(output))
+        }
+        "export_timeline" => {
+            let text = match fields.get("timeline_text").and_then(Value::as_str) {
+                Some(text) => text.to_owned(),
+                None => {
+                    let path = fields
+                        .get("timeline")
+                        .and_then(Value::as_str)
+                        .ok_or("the export needs the timeline it writes the frames from")?;
+                    fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
+                }
+            };
+            let rate = if config.fps_num == 0 {
+                Rational::new(25, 1)
+            } else {
+                Rational::new(config.fps_num as i64, config.fps_den as i64)
+            };
+            let timeline = read_timeline(&text, rate)?;
+            let sources = timeline_sources(fields)?;
+            let output = fields
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or("the export needs the folder it writes the frames into")?;
+            export_timeline(&config, &timeline, &sources, Path::new(output))
+        }
+        "import" => {
+            let source = fields
+                .get("source")
+                .and_then(Value::as_str)
+                .ok_or("the import needs the source it reads the pictures from")?;
+            let output = fields
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or("the import needs the movie it writes the pictures into")?;
+            import_sequence(&config, Path::new(source), Path::new(output))
+        }
+        other => Err(format!("unknown action {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture whose samples are known without running the codec.
+    fn picture(width: u32, height: u32, colour: crate::time_remap::Colour) -> crate::time_remap::Picture {
+        crate::time_remap::Picture::solid(width, height, colour)
+    }
+
+    #[test]
+    fn a_farbfeld_file_carries_the_magic_the_size_and_the_stream() {
+        let samples = vec![1u16, 2, 3, 65_535, 4, 5, 6, 32_768];
+        let bytes = encode_farbfeld(2, 1, &samples, 6).expect("the picture is written");
+        assert_eq!(&bytes[0..8], b"farbfeld");
+        assert_eq!(u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 2);
+        assert_eq!(u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]), 1);
+        // The zlib header names deflate with a 32 KiB window.
+        assert_eq!(bytes[16], 0x78);
+        assert_eq!((u16::from(bytes[16]) << 8 | u16::from(bytes[17])) % 31, 0);
+    }
+
+    #[test]
+    fn a_stored_stream_carries_the_bytes_unchanged() {
+        let samples: Vec<u16> = (0..400u16).collect();
+        let bytes = encode_farbfeld(10, 10, &samples, 0).expect("the picture is written");
+        let expanded = zlib_decompress(&bytes[16..], 10 * 10 * 8).expect("the stream expands");
+        assert_eq!(expanded.len(), 800);
+        for (index, byte) in expanded.iter().enumerate() {
+            let expected = (samples[index / 2] >> (8 - 8 * (index % 2))) as u8;
+            assert_eq!(*byte, expected, "the stored stream carries the big-endian sample");
+        }
+    }
+
+    #[test]
+    fn every_compression_level_round_trips_every_sample() {
+        // 16 by 8 is 128 pixels, and every pixel carries four samples.
+        let mut samples = Vec::new();
+        for index in 0..128u32 {
+            samples.push((index * 128) as u16);
+            samples.push((index * 977) as u16);
+            samples.push((index * 4_096) as u16);
+            samples.push(if index % 3 == 0 { 0 } else { 65_535 });
+        }
+        for level in 0..=9 {
+            let bytes = encode_farbfeld(16, 8, &samples, level)
+                .unwrap_or_else(|e| panic!("level {level} is written: {e}"));
+            let expanded = zlib_decompress(&bytes[16..], samples.len() * 2)
+                .unwrap_or_else(|e| panic!("level {level} expands: {e}"));
+            let held: Vec<u16> = expanded
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            assert_eq!(held, samples, "level {level} carries every sample");
+        }
+    }
+
+    #[test]
+    fn a_higher_level_writes_a_smaller_or_equal_stream() {
+        // A picture with long runs gives the match search something to find.
+        let mut samples = vec![0u16; 64 * 64 * 4];
+        for row in 0..64 {
+            for column in 0..64 {
+                let index = (row * 64 + column) * 4;
+                let value = ((row * 7 + column) % 5) as u16 * 4_000;
+                samples[index] = value;
+                samples[index + 1] = value;
+                samples[index + 2] = value;
+                samples[index + 3] = 65_535;
+            }
+        }
+        let size = |level| {
+            encode_farbfeld(64, 64, &samples, level)
+                .expect("the picture is written")
+                .len()
+        };
+        let mut previous = size(9);
+        for level in (1..=8).rev() {
+            let current = size(level);
+            assert!(
+                current >= previous,
+                "level {level} writes {current} bytes against the {previous} of the level above"
+            );
+            previous = current;
+        }
+        assert!(size(0) > previous, "storing the bytes writes the largest stream");
+    }
+
+    #[test]
+    fn a_file_that_is_not_farbfeld_is_refused() {
+        let dir = std::env::temp_dir().join("farbfeld-sequence-unit-magic");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the folder is made");
+        let path = dir.join("plain.bmp");
+        // The file carries a whole header so the refusal names the magic
+        // rather than the short read.
+        fs::write(&path, b"BM..............").expect("the file is written");
+        let error = read(&path).expect_err("the file is refused");
+        assert!(
+            error.contains("farbfeld magic"),
+            "the refusal names the reason: {error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_truncated_stream_is_refused() {
+        let dir = std::env::temp_dir().join("farbfeld-sequence-unit-truncated");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the folder is made");
+        let samples = vec![7u16; 4 * 4 * 4];
+        let mut bytes = encode_farbfeld(4, 4, &samples, 6).expect("the picture is written");
+        bytes.truncate(bytes.len() - 3);
+        let path = dir.join("short.ff");
+        fs::write(&path, &bytes).expect("the file is written");
+        let error = read(&path).expect_err("the file is refused");
+        assert!(
+            error.contains("short.ff"),
+            "the refusal names the file: {error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_frame_number_is_padded_to_the_chosen_width() {
+        assert_eq!(frame_file_name("frame", 1, 4), "frame0001.ff");
+        assert_eq!(frame_file_name("shot-", 42, 3), "shot-042.ff");
+        assert_eq!(frame_file_name("", 7, 1), "7.ff");
+    }
+
+    #[test]
+    fn a_compression_level_past_nine_is_refused() {
+        let mut fields = Map::new();
+        fields.insert("compression".into(), json!(12));
+        let error = config_from_request(&fields).expect_err("the level is refused");
+        assert!(
+            error.contains("compression 12"),
+            "the refusal names the level: {error}"
+        );
+    }
+
+    #[test]
+    fn a_sample_depth_is_read_from_the_request() {
+        let mut fields = Map::new();
+        fields.insert("bit_depth".into(), json!("8"));
+        fields.insert("conversion".into(), json!("shift"));
+        fields.insert("alpha".into(), json!("unpremultiply"));
+        fields.insert("compression".into(), json!(1));
+        let config = config_from_request(&fields).expect("the request is read");
+        assert_eq!(config.bit_depth, BitDepth::Eight);
+        assert_eq!(config.conversion, Conversion::Shift);
+        assert_eq!(config.alpha, AlphaMode::Unpremultiply);
+        assert_eq!(config.compression, 1);
+    }
+
+    #[test]
+    fn a_bad_alpha_mode_is_refused() {
+        let mut fields = Map::new();
+        fields.insert("alpha".into(), json!("premultiplied"));
+        let error = config_from_request(&fields).expect_err("the mode is refused");
+        assert!(
+            error.contains("premultiplied"),
+            "the refusal names the mode: {error}"
+        );
+    }
+
+    #[test]
+    fn a_prefix_with_a_path_separator_is_refused() {
+        let mut fields = Map::new();
+        fields.insert("prefix".into(), json!("a/b"));
+        let error = config_from_request(&fields).expect_err("the prefix is refused");
+        assert!(
+            error.contains("path separator"),
+            "the refusal names the reason: {error}"
+        );
+    }
+
+    #[test]
+    fn an_eight_bit_sample_is_narrowed_by_the_chosen_rule() {
+        let mut config = SequenceConfig::default();
+        config.bit_depth = BitDepth::Eight;
+        config.conversion = Conversion::Scale;
+        assert_eq!(depth_sample(65_535, &config), 255);
+        assert_eq!(depth_sample(255, &config), 1);
+        config.conversion = Conversion::Shift;
+        assert_eq!(depth_sample(65_535, &config), 255);
+        assert_eq!(depth_sample(255, &config), 0);
+        config.bit_depth = BitDepth::Sixteen;
+        assert_eq!(depth_sample(255, &config), 255, "a sixteen bit sample is kept");
+    }
+
+    #[test]
+    fn an_opaque_picture_carries_a_full_alpha_sample() {
+        let mut config = SequenceConfig::default();
+        config.alpha = AlphaMode::Opaque;
+        let held = picture(2, 1, crate::time_remap::Colour::new(1, 2, 3));
+        let samples = farbfeld_samples(&held, &config);
+        assert_eq!(samples, vec![1, 2, 3, 65_535, 1, 2, 3, 65_535]);
+    }
+
+    #[test]
+    fn a_premultiplied_picture_is_divided_back_to_straight_alpha() {
+        let mut config = SequenceConfig::default();
+        config.alpha = AlphaMode::Unpremultiply;
+        // Half bright colour multiplied by half alpha.
+        let colours = vec![
+            crate::time_remap::Colour::new(32_768, 16_384, 0),
+            crate::time_remap::Colour::new(0, 0, 0),
+        ];
+        let alpha = vec![32_768u16, 0];
+        let held = crate::time_remap::Picture::with_alpha(2, 1, colours, Some(alpha))
+            .expect("the picture is built");
+        let samples = farbfeld_samples(&held, &config);
+        assert_eq!(samples[0], 65_535, "the colour is divided back to full");
+        assert_eq!(samples[1], 32_768);
+        assert_eq!(samples[3], 32_768, "the alpha is carried unchanged");
+        assert_eq!(samples[4], 0, "a transparent pixel keeps its colour");
+        assert_eq!(samples[7], 0);
+    }
+
+    #[test]
+    fn the_sequence_frames_are_mapped_onto_the_source_frames() {
+        assert_eq!(source_frame_for(0, (50, 1), (25, 1)), 0);
+        assert_eq!(source_frame_for(1, (50, 1), (25, 1)), 0);
+        assert_eq!(source_frame_for(2, (50, 1), (25, 1)), 1);
+        assert_eq!(source_frame_for(5, (24, 1), (24, 1)), 5);
+    }
+
+    #[test]
+    fn a_frame_range_past_the_source_is_refused() {
+        let mut config = SequenceConfig::default();
+        config.frame_end = Some(20);
+        let error = frame_range(&config, 10).expect_err("the range is refused");
+        assert!(
+            error.contains("reaches past the 10 frames the source holds"),
+            "the refusal counts: {error}"
+        );
+    }
+
+    #[test]
+    fn the_worker_count_is_bounded_to_the_host_outside_yolo_mode() {
+        let host = thread::available_parallelism().map_or(1, |count| count.get());
+        let mut config = SequenceConfig::default();
+        config.workers = host + 4;
+        assert_eq!(worker_count(&config), host);
+        config.yolo = true;
+        assert_eq!(worker_count(&config), host + 4);
+        config.workers = 0;
+        assert_eq!(worker_count(&config), host);
+    }
+}

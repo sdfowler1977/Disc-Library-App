@@ -1792,6 +1792,18 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "farbfeld_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The farbfeld sequence action must be text")?,
+            };
+            let allowed = crate::farbfeld_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown farbfeld_sequence field {key:?}"));
+                }
+            }
+        }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
@@ -7515,6 +7527,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "midi_control"
             | "premiere_ingest"
             | "bmp_sequence"
+            | "farbfeld_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -7565,6 +7578,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
+    } else {
+        None
+    };
+    // The farbfeld import reads a different field set from the export, and a
+    // saved shape setting the import does not read is left out rather than
+    // carried into a request the import would refuse.
+    let farbfeld_allowed = if name == "farbfeld_sequence" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let allowed = crate::farbfeld_sequence::allowed_fields_for_action(action)?;
+        Some(allowed.to_vec())
     } else {
         None
     };
@@ -7700,6 +7726,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "radio_recorder"
                 | "podcast_manager"
                 | "bmp_sequence"
+                | "farbfeld_sequence"
         ) {
             // Keep the panel's request alongside the built fields instead of
             // moving it into them, so the saved settings below only fill what
@@ -7855,6 +7882,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "webp_sequence" => Some("webp_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
+        "farbfeld_sequence" => Some("farbfeld_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
@@ -7993,6 +8021,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 }
             }
             if let Some(allowed) = scene_cut_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(ref allowed) = farbfeld_allowed {
                 if !allowed.contains(&field) {
                     continue;
                 }
@@ -8587,6 +8620,7 @@ pub(crate) fn run_operation(
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
+        "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
