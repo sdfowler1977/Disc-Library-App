@@ -9649,6 +9649,28 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "silence_threshold_db": {"type": "number"},
                     "min_silence_seconds": {"type": "number"}
                 });
+            } else if name == "dlna" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "start", "stop", "discover", "renderers",
+                                 "browse", "search", "send", "control"]
+                    },
+                    "renderer": {"type": "string", "minLength": 1},
+                    "source": {"type": "string", "minLength": 1},
+                    "object_id": {"type": "string", "minLength": 1},
+                    "filter": {"type": "string", "minLength": 1},
+                    "command": {
+                        "type": "string",
+                        "enum": ["play", "pause", "stop", "next", "previous", "seek",
+                                 "volume", "transport_info", "position_info"]
+                    },
+                    "position": {"type": "string", "minLength": 1},
+                    "volume": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "timeout_ms": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string"}
+                });
             } else if name == "audio_track_splitter" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

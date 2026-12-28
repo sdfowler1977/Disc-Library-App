@@ -3796,8 +3796,8 @@ pub use disc_library::stream_ingest;
 mod video_capture_device;
 #[cfg(windows)]
 pub use disc_library::{
-    captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
-    transport_srt,
+    audio_track_splitter, captions_engine, media_organizer, monitor_picker, motion_graphics,
+    streaming_outputs, transport_rist, transport_srt,
 };
 
 #[cfg(windows)]
