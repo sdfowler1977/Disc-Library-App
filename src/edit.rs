@@ -123,7 +123,8 @@ fn media_output_with_tags(
     )
 }
 
-fn position(time: crate::timeline_edl::Rational, rate: u32, den: u32) -> Result<usize, String> {
+/// The frame a media time falls on.
+pub(crate) fn position(time: crate::timeline_edl::Rational, rate: u32, den: u32) -> Result<usize, String> {
     if time.is_negative() || rate == 0 || den == 0 {
         return Err("Invalid media time".into());
     }

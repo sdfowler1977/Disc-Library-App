@@ -94,6 +94,10 @@ fn properties(name: &str, props: &mut Value) {
                 "at":{"type":"number"},"source_in":{"type":"number"},"source_out":{"type":"number"},
                 "transition":{"type":"string","enum":["C","D"]}}));
         }
+        "qoi_sequence" => {
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
+                "items":record(json!({"reel":text,"path":text}))});
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));

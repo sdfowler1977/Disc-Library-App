@@ -62,6 +62,7 @@ pub mod chroma_key;
 pub mod cd_rip;
 pub mod disc_mastering;
 pub mod disc_filesystem;
+pub mod iso_archive;
 pub mod hevc_av1;
 pub mod hdr_color;
 pub mod color_scopes;
@@ -160,6 +161,8 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
+    #[path = "vc3.rs"]
+    pub mod vc3;
     #[path = "vp9.rs"]
     pub mod vp9;
 

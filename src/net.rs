@@ -388,6 +388,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
+                | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
@@ -404,6 +405,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_route"
                 | "library_export"
                 | "live_voice_chain"
+                | "iso_archive"
                 | "premiere_ingest"
                 | "per_app_audio"
         ) {
@@ -519,6 +521,12 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["carry_effects"] = json!({"type":"boolean"});
                 props["mix_audio"] = json!({"type":"boolean"});
                 props["follow_source_length"] = json!({"type":"boolean"});
+            }
+            "qoi_sequence" => {
+                props["sources"] = json!({"type":["object","array"]});
+                // An edit decision list spans lines, so the timeline text is
+                // a multiline string rather than a single one.
+                props["text"] = json!({"type":"string","format":"multiline"});
             }
             "video_filters" => {
                 props["source_path"] = json!({"type":"string"});

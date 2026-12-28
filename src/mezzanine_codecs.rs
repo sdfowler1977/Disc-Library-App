@@ -2754,6 +2754,31 @@ impl ProRes422Encoder {
         Ok(encoded)
     }
 
+    /// Encode one 10-bit 4:2:2 frame and retain it for duplicate-frame holds.
+    pub fn encode_and_retain_422(&mut self, y: &[u16], cb: &[u16], cr: &[u16]) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        if y.len() < w * h || cb.len() < cw * h || cr.len() < cw * h {
+            return Err("ProRes 422 input YUV422p10 planes are truncated".into());
+        }
+        let y10: Vec<i32> = y[..w * h]
+            .iter()
+            .map(|&v| i32::from(v.min(1023)) - 512)
+            .collect();
+        let cb10: Vec<i32> = cb[..cw * h]
+            .iter()
+            .map(|&v| i32::from(v.min(1023)) - 512)
+            .collect();
+        let cr10: Vec<i32> = cr[..cw * h]
+            .iter()
+            .map(|&v| i32::from(v.min(1023)) - 512)
+            .collect();
+        let encoded = self.encode_yuv422_10bit(&y10, &cb10, &cr10)?;
+        self.last_frame = Some(encoded.clone());
+        Ok(encoded)
+    }
+
     /// Encode one planar YUV 4:2:0 8-bit frame into a complete SMPTE RDD 36
     /// 10-bit 4:2:2 ProRes `icpf` frame.
     pub fn encode_yuv420p(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> R<Vec<u8>> {
