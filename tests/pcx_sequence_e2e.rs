@@ -1373,3 +1373,137 @@ fn the_served_surface_writes_the_sequence() {
         assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 }
+
+/// The text the served surface answers with.
+fn answer_text(answer: &Value) -> String {
+    answer["content"]
+        .as_array()
+        .expect("the answer carries content")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>()
+}
+
+/// Every published field travels under its own name, and a field spelled
+/// wrongly is refused by name, so a client can never send a request the
+/// engine silently drops.
+#[test]
+fn the_published_fields_round_trip_and_a_misspelled_field_is_refused() {
+    let scratch = Scratch::new("fields");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let output = root.join("pictures");
+    let server = Server::start(&data);
+
+    let mut request = serde_json::Map::new();
+    request.insert("action".into(), json!("export"));
+    request.insert("source".into(), json!(source.to_string_lossy()));
+    request.insert("output".into(), json!(output.to_string_lossy()));
+    request.insert("pixel_format".into(), json!("rgba32"));
+    request.insert("compression".into(), json!("rle"));
+    request.insert("alpha".into(), json!("keep"));
+    request.insert("frame_start".into(), json!(0));
+    request.insert("frame_count".into(), json!(FRAMES));
+    request.insert("frame_rate".into(), json!("25"));
+    request.insert("prefix".into(), json!("round"));
+    request.insert("start_number".into(), json!(1));
+    request.insert("digits".into(), json!(2));
+    request.insert("overwrite".into(), json!(true));
+
+    // The published surface and the request agree on the field names.
+    let tools = server.tools_list();
+    let tool = tools["tools"]
+        .as_array()
+        .expect("the tool list is an array")
+        .iter()
+        .find(|tool| tool["name"] == json!("pcx_sequence"))
+        .cloned()
+        .expect("the operation is published");
+    let properties = tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("the published properties are an object");
+    for key in request.keys() {
+        assert!(
+            properties.contains_key(key),
+            "the {key} field is published"
+        );
+    }
+
+    // The whole request, every field under its own name, is accepted.
+    let answer = server.call("pcx_sequence", Value::Object(request.clone()));
+    assert_eq!(answer["isError"], false, "{answer}");
+    assert!(output.join("round01.pcx").is_file(), "the pictures are written");
+
+    // Every field, spelled wrongly, is refused and named in the refusal.
+    for key in request.keys() {
+        let mut typo = request.clone();
+        let value = typo.remove(key).expect("the field is there");
+        let bad = format!("{key}_typo");
+        typo.insert(bad.clone(), value);
+        let answer = server.call("pcx_sequence", Value::Object(typo));
+        assert_eq!(answer["isError"], true, "the {bad} field is refused");
+        let text = answer_text(&answer);
+        assert!(text.contains(&bad), "the refusal names {bad}: {text}");
+    }
+}
+
+/// The widget control declares only fields the served surface accepts, and
+/// its choices are the choices the surface publishes.
+#[test]
+fn the_widget_control_declares_only_fields_the_served_surface_accepts() {
+    let scratch = Scratch::new("widget");
+    let data = scratch.data();
+    let server = Server::start(&data);
+
+    let document: Value = serde_json::from_str(include_str!(
+        "../design/widgets/widget.disc-library.operations.dzv3"
+    ))
+    .expect("the operations widget declaration parses");
+    let control = document["controls"]["pcx_sequence"].clone();
+    assert!(
+        !control.is_null(),
+        "the operation carries a .dzv3 control"
+    );
+    let specs = control["fields"]
+        .as_array()
+        .expect("the control declares fields")
+        .clone();
+    assert!(!specs.is_empty(), "the control declares fields");
+
+    let tools = server.tools_list();
+    let tool = tools["tools"]
+        .as_array()
+        .expect("the tool list is an array")
+        .iter()
+        .find(|tool| tool["name"] == json!("pcx_sequence"))
+        .cloned()
+        .expect("the operation is published");
+    let properties = tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("the published properties are an object");
+
+    for spec in specs.iter().filter_map(Value::as_str) {
+        let mut parts = spec.split(':');
+        let key = parts.next().unwrap_or(spec);
+        assert!(
+            properties.contains_key(key),
+            "the control declares {key} but the request table rejects it"
+        );
+        // A choice the control offers is a choice the surface publishes.
+        if let Some(choices) = parts.find_map(|part| part.strip_prefix("choice:")) {
+            let offered: Vec<String> = choices.split('|').map(str::to_owned).collect();
+            let published: Vec<String> = properties[key]["enum"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the {key} field publishes its choices"))
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(
+                offered, published,
+                "the control and the surface publish the same {key} choices"
+            );
+        }
+    }
+}
