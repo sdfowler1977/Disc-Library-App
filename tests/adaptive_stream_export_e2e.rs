@@ -899,8 +899,8 @@ fn the_command_line_drives_the_export() {
         &root,
         &[
             "--adaptive-stream-export",
-            source.display().to_str().expect("a UTF-8 path"),
-            positional.display().to_str().expect("a UTF-8 path"),
+            source.to_str().expect("a UTF-8 path"),
+            positional.to_str().expect("a UTF-8 path"),
         ],
     );
     assert_eq!(receipt["status"], json!("exported"));
@@ -923,7 +923,7 @@ fn the_command_line_drives_the_export() {
     // A single path is not a package request.
     let refused = cli_fails(
         &root,
-        &["--adaptive-stream-export", source.display().to_str().expect("a UTF-8 path")],
+        &["--adaptive-stream-export", source.to_str().expect("a UTF-8 path")],
     );
     assert!(
         refused.contains("SOURCE OUTPUT"),

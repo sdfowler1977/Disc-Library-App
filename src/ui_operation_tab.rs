@@ -13514,6 +13514,8 @@ impl App {
                 "burn"
             } else if value == "animated_gif" {
                 "export"
+            } else if value == "adaptive_stream_export" {
+                "export"
             } else if value == "captions" {
                 "report"
             } else if value == "render_delay" {
@@ -19239,7 +19241,7 @@ mod operation_tests {
     /// A small movie for the adaptive streaming panel: 128x96 at 25 fps, ten
     /// keyframes and a 440 Hz tone, so the default four second segment grid
     /// holds the whole picture and sound in one segment.
-    fn write_adaptive_panel_movie(path: &Path) {
+    fn write_adaptive_panel_movie(path: &std::path::Path) {
         use crate::media_pipeline::aac::AacEncoder;
         use crate::media_pipeline::compute::ComputeTopology;
         use crate::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
@@ -19283,7 +19285,7 @@ mod operation_tests {
                     .expect("the video sample is written");
             }
         }
-        let total_audio_frames = ((10 * 48_000) / 25).div_ceil(1024) * 1024;
+        let total_audio_frames = ((10usize * 48_000) / 25).div_ceil(1024) * 1024;
         let mut pcm = Vec::with_capacity(total_audio_frames * 2);
         for n in 0..total_audio_frames {
             let s =
@@ -19320,10 +19322,13 @@ mod operation_tests {
             "op:field:source",
             "op:field:output",
             "op:field:segment_ms",
-            "op:field:segment_format",
             "op:field:renditions",
             "op:fields:1",
         ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        // The segment format is a segmented control with one button per option.
+        for action in ["op:choice:segment_format:fmp4", "op:choice:segment_format:ts"] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
         // The second field page carries the remaining typed controls.
@@ -19331,13 +19336,23 @@ mod operation_tests {
         app.draw(&mut canvas);
         for action in [
             "op:field:audio_bitrate_kbps",
-            "op:field:audio_sample_rate",
             "op:field:subtitles",
             "op:field:naming",
-            "op:field:verify",
         ] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
+        // The sample-rate cycle embeds the next option in its hit action, and
+        // the verify switch renders as a bool toggle.
+        assert!(
+            app.hits
+                .iter()
+                .any(|hit| hit.action.starts_with("op:choice:audio_sample_rate:")),
+            "the audio sample rate cycle control is missing"
+        );
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:toggle:verify"),
+            "op:toggle:verify"
+        );
         app.action("op:fields:0").unwrap();
         app.draw(&mut canvas);
         app.action("op:field:source").unwrap();

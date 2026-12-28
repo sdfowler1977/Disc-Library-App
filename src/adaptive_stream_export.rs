@@ -1794,7 +1794,7 @@ fn encode_rendition(
                 None if index == 0 => black_frame(video.width, video.height),
                 None => break 'grid,
             }
-        } else if pts <= last_pts.saturating_add(frame_dur_us) {
+        } else if pts < last_pts.saturating_add(frame_dur_us) || queue.front().is_some() {
             last_displayed
                 .clone()
                 .unwrap_or_else(|| black_frame(video.width, video.height))
@@ -3520,9 +3520,9 @@ mod tests {
         assert!(text.contains("#EXT-X-TARGETDURATION:4\n"));
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:1\n"));
         assert!(text.contains("#EXT-X-PLAYLIST-TYPE:VOD\n"));
-        assert!(text.contains("#EXT-X-MAP:URI=\"init.mp4\"\n"));
-        assert!(text.contains("#EXTINF:4.000,\nseg_00001.mp4\n"));
-        assert!(text.contains("#EXTINF:2.500,\nseg_00003.mp4\n"));
+        assert!(text.contains("#EXT-X-MAP:URI=\"v720/init.mp4\"\n"));
+        assert!(text.contains("#EXTINF:4.000,\nv720/seg_00001.mp4\n"));
+        assert!(text.contains("#EXTINF:2.500,\nv720/seg_00003.mp4\n"));
         assert!(text.ends_with("#EXT-X-ENDLIST\n"));
         assert_eq!(written.len(), 1);
         assert_eq!(bytes, text.len() as u64);
@@ -3558,11 +3558,15 @@ mod tests {
             (pkt[1] & 0x1F) == 0x00 && pkt[2] == 0x00 && pkt[1] & 0x40 == 0x40
         });
         let _ = pmt_at;
-        // The picture carries an access unit delimiter and the parameter sets.
-        let window = data.windows(6).position(|window| window == [0, 0, 0, 1, 0x09, 0xF0]);
-        assert!(window.is_some(), "the AUD is present");
-        let window = window.expect("the AUD is present");
-        assert_eq!(&data[window + 6..window + 10], &[0x67, 0x42, 0xC0, 0x1F]);
+        // The picture carries an access unit delimiter followed by the
+        // parameter sets, each behind its own Annex B start code.
+        let window = data.windows(14).position(|window| {
+            window == [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F]
+        });
+        assert!(
+            window.is_some(),
+            "the AUD and the sequence parameter set are present"
+        );
     }
 
     #[test]
@@ -3653,7 +3657,7 @@ mod tests {
 
     #[test]
     fn parse_renditions_accepts_comma_separated_heights() {
-        let plan = parse_renditions(&Some(Value::String("96, 48 ;240".to_owned())))
+        let plan = parse_renditions(Some(&Value::String("96, 48 ;240".to_owned())))
             .expect("the string parses");
         let RenditionPlan::Explicit(specs) = plan else {
             panic!("the plan must list explicit renditions");
@@ -3669,26 +3673,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["h264_96p", "h264_48p", "h264_240p"]
         );
-        let auto = parse_renditions(&Some(Value::String("  AUTO ".to_owned())))
+        let auto = parse_renditions(Some(&Value::String("  AUTO ".to_owned())))
             .expect("the keyword parses");
         assert!(matches!(auto, RenditionPlan::Auto));
-        assert!(parse_renditions(&Some(Value::String("48, bad".to_owned()))).is_err());
-        assert!(parse_renditions(&Some(Value::String("48, 48".to_owned()))).is_err());
+        assert!(parse_renditions(Some(&Value::String("48, bad".to_owned()))).is_err());
+        assert!(parse_renditions(Some(&Value::String("48, 48".to_owned()))).is_err());
     }
 
     #[test]
     fn parse_naming_accepts_json_object_text() {
-        let naming = parse_naming(&Some(Value::String(
+        let naming = parse_naming(Some(&Value::String(
             r#"{"video_segment":"video/{id}/seg_{number:05}.mp4"}"#.to_owned(),
         )))
         .expect("the text parses");
         assert_eq!(naming.video_segment, "video/{id}/seg_{number:05}.mp4");
         assert_eq!(naming.master, "master.m3u8");
-        let defaults = parse_naming(&Some(Value::String("   ".to_owned())))
+        let defaults = parse_naming(Some(&Value::String("   ".to_owned())))
             .expect("the blank text parses");
         assert_eq!(defaults.video_segment, Naming::default().video_segment);
-        assert!(parse_naming(&Some(Value::String("not json".to_owned()))).is_err());
-        assert!(parse_naming(&Some(Value::String("{\"video_segment\":\"\"}".to_owned())))
+        assert!(parse_naming(Some(&Value::String("not json".to_owned()))).is_err());
+        assert!(parse_naming(Some(&Value::String("{\"video_segment\":\"\"}".to_owned())))
             .is_err());
     }
 }
