@@ -27564,4 +27564,76 @@ mod operation_tests {
                 .expect("switching back from capture must remain valid");
         }
     }
+
+    #[test]
+    fn vc3_codec_gui_wires_slice_count_into_row_band_encoding() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("vc3-slice-count-gui");
+        let w = 320usize;
+        let h = 240usize;
+        let source = data.path.join("vc3-source.yuv");
+        {
+            let mut raw = Vec::with_capacity(w * h + 2 * (w / 2) * (h / 2));
+            for y in 0..h {
+                for x in 0..w {
+                    raw.push((16 + ((x * 180 / w) + (y * 36 / h)) % 219) as u8);
+                }
+            }
+            raw.resize(w * h + 2 * (w / 2) * (h / 2), 128);
+            fs::write(&source, &raw).unwrap();
+        }
+        let output = data.path.join("vc3-gui-out.vc3");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:vc3_codec").unwrap();
+        app.draw(&mut canvas);
+
+        // Locate slice_count across operation field pages to confirm it is UI-exposed.
+        let mut saw_slice_count = false;
+        for page in 0..8 {
+            if page > 0 {
+                let _ = app.action(&format!("op:fields:{page}"));
+                app.draw(&mut canvas);
+            }
+            if app.hits.iter().any(|h| h.action == "op:field:slice_count") {
+                saw_slice_count = true;
+                break;
+            }
+        }
+        assert!(saw_slice_count, "vc3_codec GUI must expose op:field:slice_count");
+
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:width").unwrap();
+        app.input("320");
+        app.action("op:field:height").unwrap();
+        app.input("240");
+        app.action("op:field:bit_depth").unwrap();
+        app.input("8");
+        app.action("op:field:bitrate_mbps").unwrap();
+        app.input("145");
+        app.action("op:field:slice_count").unwrap();
+        app.input("5");
+        app.draw(&mut canvas);
+
+        let payload = app.operation.payload().unwrap();
+        let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["slice_count"], 5);
+
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["operation"], "vc3_codec");
+        assert_eq!(response["action"], "encode");
+        assert_eq!(response["slice_count"], 5);
+        assert_eq!(response["slice_bands"], 5);
+        assert!(output.is_file(), "GUI vc3_codec encode must write the .vc3 file");
+    }
 }

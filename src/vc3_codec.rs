@@ -369,6 +369,7 @@ fn vc3_encode_operation(map: &Map<String, Value>) -> R<Value> {
     let started = std::time::Instant::now();
     let written;
     let infos: Vec<Vc3FrameInfo>;
+    let active_slice_bands;
     match container {
         None | Some("vc3") => {
             let mut encoder = Vc3Encoder::new(&settings)?;
@@ -380,11 +381,13 @@ fn vc3_encode_operation(map: &Map<String, Value>) -> R<Value> {
                 units.push(encoded.bytes);
             }
             written = write_vc3_access_units(path, &units)?;
+            active_slice_bands = encoder.last_slice_bands();
             infos = coded_infos;
         }
         Some(name) => {
             let (bytes_written, coded_infos) = vc3_write_container(path, name, &settings, &pictures)?;
             written = bytes_written;
+            active_slice_bands = settings.coding_unit_slice_bands().len();
             infos = coded_infos;
         }
     }
@@ -395,6 +398,8 @@ fn vc3_encode_operation(map: &Map<String, Value>) -> R<Value> {
         "output": output,
         "bytes": written,
         "elapsed_us": elapsed,
+        "slice_count": settings.slice_count,
+        "slice_bands": active_slice_bands,
         "report": vc3::vc3_encode_report(&infos, elapsed),
     }))
 }
@@ -415,7 +420,7 @@ fn vc3_write_container(
         settings.bitrate_mbps.saturating_mul(1000).max(64),
         None,
     );
-    options.video_codec = match settings.family {
+    options.video_codec = match settings.effective_family() {
         Vc3Family::Hd => crate::container_recording::RecordingVideoCodec::Vc3Hd,
         Vc3Family::Hr => crate::container_recording::RecordingVideoCodec::Vc3Hr,
     };

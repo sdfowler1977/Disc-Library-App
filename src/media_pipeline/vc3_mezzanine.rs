@@ -43,6 +43,8 @@ const CODING_CONTROL_A_LOSSLESS_ALPHA: u8 = 0x02;
 const FLAG_DEPTH_16BIT_IO: u8 = 0x02;
 /// Reserved header flag bit indicating 4:2:0 source sampling (coded as 4:2:2 on the wire).
 const FLAG_CHROMA_420_IO: u8 = 0x04;
+/// Reserved header flag bit indicating 8-bit I/O source precision (coded at 10-bit wire depth, e.g. CID 1270).
+const FLAG_DEPTH_8BIT_IO: u8 = 0x08;
 
 /// Fast VLC lookup table width in bits.
 const FAST_VLC_BITS: u32 = 12;
@@ -519,6 +521,7 @@ impl Vc3Settings {
     pub fn to_json(&self) -> Value {
         let mut out = json!({
             "family": self.family.label(),
+            "effective_family": self.effective_family().label(),
             "cid": self.selected_cid(),
             "width": self.width,
             "height": self.height,
@@ -531,6 +534,7 @@ impl Vc3Settings {
             "quantisation_scale": self.quantisation_scale,
             "intra_quantisation_bias": self.intra_quantisation_bias,
             "slice_count": self.slice_count,
+            "slice_bands": self.coding_unit_slice_bands().len(),
             "rate_control": self.rate_control,
             "max_slice_bytes": self.max_slice_bytes,
         });
@@ -540,47 +544,59 @@ impl Vc3Settings {
         out
     }
 
+    /// Effective SMPTE VC-3 family corresponding to [`Self::selected_cid`].
+    pub fn effective_family(&self) -> Vc3Family {
+        vc3_family_for_cid(self.selected_cid())
+    }
+
     /// Select the interoperable SMPTE ST 2019-1 Compression ID (CID) for these settings.
     pub fn selected_cid(&self) -> u32 {
         if self.chroma.is_wire_444() {
             return 1270;
         }
-        // Interlaced HD profiles (SMPTE ST 2019-1 Table C.1: field-coded 1080i).
-        if self.interlaced && !self.alpha {
+        // Interlaced HD profiles (SMPTE ST 2019-1 Table C.1: field-coded 1080i;
+        // SMPTE ST 2019-1:2023 extends ALP=1 alpha support to HD CIDs 1235-1260).
+        if self.interlaced {
             if self.width == 1920 && self.height == 1080 {
-                if self.bit_depth >= 10 {
+                if self.bit_depth == 10 {
                     return 1241;
                 }
-                if self.bitrate_mbps <= 150 {
-                    return 1242;
+                if self.bit_depth == 8 {
+                    if self.bitrate_mbps <= 150 {
+                        return 1242;
+                    }
+                    return 1243;
                 }
-                return 1243;
             }
             if self.width == 1440 && self.height == 1080 && self.bit_depth == 8 {
                 return 1244;
             }
         }
-        if self.family == Vc3Family::Hd && !self.interlaced && !self.alpha {
+        if self.family == Vc3Family::Hd && !self.interlaced {
             if self.width == 1920 && self.height == 1080 {
-                if self.bit_depth >= 10 {
+                if self.bit_depth == 10 {
                     return 1235;
                 }
-                if self.bitrate_mbps <= 50 {
-                    return 1253;
+                if self.bit_depth == 8 {
+                    if self.bitrate_mbps <= 50 {
+                        return 1253;
+                    }
+                    if self.bitrate_mbps <= 150 {
+                        return 1237;
+                    }
+                    return 1238;
                 }
-                if self.bitrate_mbps <= 150 {
-                    return 1237;
-                }
-                return 1238;
             }
             if self.width == 1280 && self.height == 720 {
-                if self.bit_depth >= 10 {
+                if self.bit_depth == 10 {
                     return 1250;
                 }
-                if self.bitrate_mbps <= 150 {
-                    return 1252;
+                if self.bit_depth == 8 {
+                    if self.bitrate_mbps <= 150 {
+                        return 1252;
+                    }
+                    return 1251;
                 }
-                return 1251;
             }
         }
         if self.bit_depth >= 10 {
@@ -702,6 +718,16 @@ impl Vc3Settings {
         if self.family == Vc3Family::Hd && self.chroma.is_wire_444() {
             return Err("vc3_hd supports 4:2:2 / 4:2:0 only; use vc3_hr for 4:4:4 or RGB".into());
         }
+        if self.interlaced && self.alpha && !matches!(self.selected_cid(), 1241 | 1242 | 1243 | 1244) {
+            return Err(format!(
+                "interlaced VC-3 with alpha requires an interlaced HD CID (1080i 4:2:2/4:2:0 8- or 10-bit: CIDs 1241-1244); {}x{} {}-bit {} would select progressive CID {}",
+                self.width,
+                self.height,
+                self.bit_depth,
+                self.chroma.label(),
+                self.selected_cid()
+            ));
+        }
         if self.bitrate_mbps == 0 {
             return Err("the target bit rate cannot be zero".into());
         }
@@ -733,22 +759,50 @@ impl Vc3Settings {
         )
     }
 
-    /// Row-band slice groupings (16-line macroblock row boundaries).
+    /// Row-band slice groupings (16-line macroblock row boundaries) for the full frame height.
     pub fn slice_bands(&self) -> Vec<(usize, usize)> {
-        let height = self.height as usize;
-        let bands = self.slice_count.clamp(1, (height / 16).max(1));
-        let rows_per_band = height.div_ceil(bands).next_multiple_of(16).max(16);
-        let mut out = Vec::new();
-        let mut start = 0usize;
-        while start < height {
-            let end = (start + rows_per_band).min(height);
-            out.push((start, end));
-            start = end;
+        slice_bands_for_height(self.height as usize, self.slice_count)
+    }
+
+    /// Row-band slice groupings for one coding unit (field height when interlaced,
+    /// full frame height when progressive).
+    pub fn coding_unit_slice_bands(&self) -> Vec<(usize, usize)> {
+        let unit_height = if self.interlaced {
+            (self.height as usize) / 2
+        } else {
+            self.height as usize
+        };
+        slice_bands_for_height(unit_height, self.slice_count)
+    }
+}
+
+/// Partition `unit_height` picture lines into `slice_count` contiguous
+/// 16-line macroblock row-band slices (`(start_line, end_line)`).
+pub fn slice_bands_for_height(unit_height: usize, slice_count: usize) -> Vec<(usize, usize)> {
+    let mb_h = unit_height.div_ceil(16).max(1);
+    let bands = slice_count.clamp(1, mb_h);
+    let mut out = Vec::with_capacity(bands);
+    for idx in 0..bands {
+        let start_row = (idx * mb_h) / bands;
+        let end_row = ((idx + 1) * mb_h) / bands;
+        if end_row > start_row {
+            let start_y = start_row * 16;
+            let end_y = (end_row * 16).min(unit_height);
+            out.push((start_y, end_y));
         }
-        if out.is_empty() {
-            out.push((0, height));
-        }
-        out
+    }
+    if out.is_empty() {
+        out.push((0, unit_height));
+    }
+    out
+}
+
+/// Effective SMPTE VC-3 profile family for a Compression ID (`Hr` for RI CIDs 1270..=1274, `Hd` otherwise).
+pub fn vc3_family_for_cid(cid: u32) -> Vc3Family {
+    if (1270..=1274).contains(&cid) {
+        Vc3Family::Hr
+    } else {
+        Vc3Family::Hd
     }
 }
 
@@ -797,15 +851,16 @@ pub fn smpte_frame_size_for_cid_with_alpha(
     height: usize,
     alpha: bool,
 ) -> usize {
+    let scale_hd_alpha = |base: usize| if alpha { (base * 3) / 2 } else { base };
     match cid {
-        1235 | 1238 | 1241 | 1243 => 917_504,
-        1237 | 1242 | 1244 => 606_208,
-        1253 => 188_416,
-        1250 | 1251 => 458_752,
-        1252 => 303_104,
-        1256 => 1_835_008,
-        1258 => 212_992,
-        1259 | 1260 => 417_792,
+        1235 | 1238 | 1241 | 1243 => scale_hd_alpha(917_504),
+        1237 | 1242 | 1244 => scale_hd_alpha(606_208),
+        1253 => scale_hd_alpha(188_416),
+        1250 | 1251 => scale_hd_alpha(458_752),
+        1252 => scale_hd_alpha(303_104),
+        1256 => scale_hd_alpha(1_835_008),
+        1258 => scale_hd_alpha(212_992),
+        1259 | 1260 => scale_hd_alpha(417_792),
         1270..=1274 => smpte_ri_size(cid, width, height, alpha),
         _ => {
             let mb_w = width.div_ceil(16);
@@ -825,17 +880,18 @@ fn smpte_coding_unit_size(
     alpha: bool,
     field_coded: bool,
 ) -> usize {
+    let scale_hd_alpha = |base: usize| if alpha { (base * 3) / 2 } else { base };
     match cid {
-        1241 | 1243 => 458_752,
-        1242 | 1244 => 303_104,
-        1235 | 1238 => 917_504,
-        1237 => 606_208,
-        1253 => 188_416,
-        1250 | 1251 => 458_752,
-        1252 => 303_104,
-        1256 => 1_835_008,
-        1258 => 212_992,
-        1259 | 1260 => 417_792,
+        1241 | 1243 => scale_hd_alpha(458_752),
+        1242 | 1244 => scale_hd_alpha(303_104),
+        1235 | 1238 => scale_hd_alpha(917_504),
+        1237 => scale_hd_alpha(606_208),
+        1253 => scale_hd_alpha(188_416),
+        1250 | 1251 => scale_hd_alpha(458_752),
+        1252 => scale_hd_alpha(303_104),
+        1256 => scale_hd_alpha(1_835_008),
+        1258 => scale_hd_alpha(212_992),
+        1259 | 1260 => scale_hd_alpha(417_792),
         1270..=1274 => smpte_ri_size(cid, width, unit_height, alpha),
         _ => {
             let full = smpte_frame_size_for_cid_with_alpha(
@@ -1545,6 +1601,8 @@ pub struct Vc3Encoder {
     frame_number: u32,
     frames: usize,
     bytes_written: u64,
+    last_slice_bands: usize,
+    last_workers_used: usize,
 }
 
 impl Vc3Encoder {
@@ -1556,6 +1614,8 @@ impl Vc3Encoder {
             frame_number: 0,
             frames: 0,
             bytes_written: 0,
+            last_slice_bands: 0,
+            last_workers_used: 0,
         })
     }
 
@@ -1569,6 +1629,16 @@ impl Vc3Encoder {
 
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+
+    /// Number of row-band slices executed for the most recently encoded coding unit.
+    pub fn last_slice_bands(&self) -> usize {
+        self.last_slice_bands
+    }
+
+    /// Number of parallel worker threads used for the most recently encoded coding unit.
+    pub fn last_workers_used(&self) -> usize {
+        self.last_workers_used
     }
 
     /// Encode one picture into a complete SMPTE ST 2019-1 VC-3 frame.
@@ -1666,7 +1736,7 @@ impl Vc3Encoder {
             .map(i32::from)
             .unwrap_or_else(|| default_start_q(cid, settings.bitrate_mbps));
 
-        let (bytes, mean_q, slice_count) = if settings.interlaced {
+        let (bytes, mean_q, slice_count, bands_used, workers_used) = if settings.interlaced {
             // SMPTE ST 2019-1 field encoding: split frame into two fields (even lines = Field 1,
             // odd lines = Field 2) and concatenate two complete coding units.
             let field_h = height / 2;
@@ -1675,6 +1745,8 @@ impl Vc3Encoder {
                 smpte_coding_unit_size(cid, width, field_h, settings.alpha, true) * 2,
             );
             let mut q_accum = 0i64;
+            let mut field_bands = 0usize;
+            let mut field_workers = 0usize;
             for (field_idx, ffc) in [(0usize, 0x02u8), (1usize, 0x03u8)] {
                 let fy = extract_field_plane(&wire_y, width, height, field_idx);
                 let fcb = extract_field_plane(&wire_cb, wire_cw, height, field_idx);
@@ -1683,7 +1755,7 @@ impl Vc3Encoder {
                     .as_deref()
                     .map(|a| extract_field_plane(a, width, height, field_idx));
                 let fplanes: [&[u16]; 3] = [&fy, &fcb, &fcr];
-                let (cu_bytes, fq) = encode_smpte_coding_unit(
+                let (cu_bytes, fq, cu_bands, cu_workers) = encode_smpte_coding_unit(
                     settings,
                     &books,
                     &self.cos,
@@ -1702,12 +1774,20 @@ impl Vc3Encoder {
                 );
                 frame_bytes.extend_from_slice(&cu_bytes);
                 q_accum += i64::from(fq);
+                field_bands = cu_bands;
+                field_workers = cu_workers;
             }
-            (frame_bytes, ((q_accum + 1) / 2).max(1) as i32, field_mb_h * 2)
+            (
+                frame_bytes,
+                ((q_accum + 1) / 2).max(1) as i32,
+                field_mb_h * 2,
+                field_bands,
+                field_workers,
+            )
         } else {
             let planes: [&[u16]; 3] = [&wire_y, &wire_cb, &wire_cr];
             let mb_h = height.div_ceil(16);
-            let (cu_bytes, mean_q) = encode_smpte_coding_unit(
+            let (cu_bytes, mean_q, cu_bands, cu_workers) = encode_smpte_coding_unit(
                 settings,
                 &books,
                 &self.cos,
@@ -1724,19 +1804,21 @@ impl Vc3Encoder {
                 false,
                 start_q,
             );
-            (cu_bytes, mean_q, mb_h)
+            (cu_bytes, mean_q, mb_h, cu_bands, cu_workers)
         };
 
         let frame_number = self.frame_number;
         self.frame_number = self.frame_number.wrapping_add(1);
         self.frames += 1;
         self.bytes_written += bytes.len() as u64;
+        self.last_slice_bands = bands_used;
+        self.last_workers_used = workers_used;
 
         let achieved = (bytes.len() as f64 * 8.0 * f64::from(settings.frame_rate.0))
             / f64::from(settings.frame_rate.1.max(1))
             / 1_000_000.0;
         let info = Vc3FrameInfo {
-            family: settings.family,
+            family: vc3_family_for_cid(cid),
             cid,
             profile: settings.profile_name(),
             width: settings.width,
@@ -1812,7 +1894,7 @@ fn encode_smpte_coding_unit(
     ffc: u8,
     field_coded: bool,
     start_q: i32,
-) -> (Vec<u8>, i32) {
+) -> (Vec<u8>, i32, usize, usize) {
     let mb_w = width.div_ceil(16);
     let mb_h = unit_height.div_ceil(16);
     let data_offset = if mb_h > SHORT_HEADER_ROWS {
@@ -1821,13 +1903,32 @@ fn encode_smpte_coding_unit(
         SHORT_HEADER_DATA_OFFSET
     };
     let target_cu_bytes = smpte_coding_unit_size(cid, width, unit_height, settings.alpha, field_coded);
-    let avail_payload = target_cu_bytes
-        .saturating_sub(data_offset + 4)
-        .max(mb_h * 16);
-    let row_budget_bytes = (avail_payload / mb_h.max(1)).max(16);
-    let row_cap_bytes = row_budget_bytes.min(settings.max_slice_bytes as usize).max(4);
+    let row_cap_bytes = if settings.rate_control {
+        let avail_payload = target_cu_bytes
+            .saturating_sub(data_offset + 4)
+            .max(mb_h * 16);
+        let row_budget_bytes = (avail_payload / mb_h.max(1)).max(16);
+        row_budget_bytes.min(settings.max_slice_bytes as usize).max(4)
+    } else {
+        usize::MAX
+    };
 
-    let (rows, mean_q) = encode_rows_parallel(
+    // Partition macroblock rows according to configured row-band slice_count.
+    let line_bands = if field_coded {
+        slice_bands_for_height(unit_height, settings.slice_count)
+    } else {
+        settings.slice_bands()
+    };
+    let row_bands: Vec<(usize, usize)> = line_bands
+        .into_iter()
+        .filter_map(|(start_y, end_y)| {
+            let start_row = start_y / 16;
+            let end_row = end_y.div_ceil(16).min(mb_h);
+            (end_row > start_row).then_some((start_row, end_row))
+        })
+        .collect();
+
+    let (rows, mean_q, bands_used, workers_used) = encode_rows_parallel(
         books,
         cos,
         planes,
@@ -1837,6 +1938,7 @@ fn encode_smpte_coding_unit(
         unit_height,
         mb_w,
         mb_h,
+        &row_bands,
         is_444,
         mb_act_bit,
         wire_depth,
@@ -1857,7 +1959,7 @@ fn encode_smpte_coding_unit(
         target_cu_bytes,
         &rows,
     );
-    (bytes, mean_q)
+    (bytes, mean_q, bands_used, workers_used)
 }
 
 fn default_start_q(cid: u32, bitrate_mbps: u32) -> i32 {
@@ -1899,6 +2001,7 @@ fn encode_rows_parallel(
     height: usize,
     mb_w: usize,
     mb_h: usize,
+    row_bands: &[(usize, usize)],
     is_444: bool,
     mb_act_bit: u32,
     wire_depth: u8,
@@ -1906,17 +2009,23 @@ fn encode_rows_parallel(
     intra_bias: i32,
     rate_control: bool,
     row_cap_bytes: usize,
-) -> (Vec<Vec<u8>>, i32) {
+) -> (Vec<Vec<u8>>, i32, usize, usize) {
+    let fallback_band = [(0usize, mb_h)];
+    let bands: &[(usize, usize)] = if row_bands.is_empty() {
+        &fallback_band
+    } else {
+        row_bands
+    };
+    let band_count = bands.len();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let workers = cores.min(mb_h.max(1));
+    let workers = cores.min(band_count).max(1);
 
-    if workers <= 1 || mb_h < 2 {
-        let mut rows = Vec::with_capacity(mb_h);
-        let mut q_sum = 0i64;
-        for row in 0..mb_h {
-            let (bytes, q_used) = encode_single_row(
+    let encode_band = |start_row: usize, end_row: usize| -> Vec<(Vec<u8>, i32)> {
+        let mut band_rows = Vec::with_capacity(end_row.saturating_sub(start_row));
+        for row in start_row..end_row {
+            band_rows.push(encode_single_row(
                 books,
                 cos,
                 planes,
@@ -1933,43 +2042,43 @@ fn encode_rows_parallel(
                 intra_bias,
                 rate_control,
                 row_cap_bytes,
-            );
-            rows.push(bytes);
-            q_sum += i64::from(q_used);
+            ));
         }
-        return (rows, (q_sum / mb_h.max(1) as i64).max(1) as i32);
+        band_rows
+    };
+
+    if workers <= 1 || band_count <= 1 {
+        let mut rows = Vec::with_capacity(mb_h);
+        let mut q_sum = 0i64;
+        for &(start_row, end_row) in bands {
+            for (bytes, q_used) in encode_band(start_row, end_row) {
+                rows.push(bytes);
+                q_sum += i64::from(q_used);
+            }
+        }
+        return (
+            rows,
+            (q_sum / mb_h.max(1) as i64).max(1) as i32,
+            band_count,
+            1,
+        );
     }
 
-    let slots: Vec<Mutex<(Vec<u8>, i32)>> = (0..mb_h)
-        .map(|_| Mutex::new((Vec::new(), start_q)))
-        .collect();
-    let next_row = AtomicUsize::new(0);
+    let band_slots: Vec<Mutex<Vec<(Vec<u8>, i32)>>> =
+        (0..band_count).map(|_| Mutex::new(Vec::new())).collect();
+    let next_band = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
-                let row = next_row.fetch_add(1, Ordering::Relaxed);
-                if row >= mb_h {
+                let band_idx = next_band.fetch_add(1, Ordering::Relaxed);
+                if band_idx >= band_count {
                     break;
                 }
-                let result = encode_single_row(
-                    books,
-                    cos,
-                    planes,
-                    plane_widths,
-                    alpha_plane,
-                    width,
-                    height,
-                    mb_w,
-                    row,
-                    is_444,
-                    mb_act_bit,
-                    wire_depth,
-                    start_q,
-                    intra_bias,
-                    rate_control,
-                    row_cap_bytes,
-                );
-                let mut guard = slots[row].lock().unwrap_or_else(|e| e.into_inner());
+                let (start_row, end_row) = bands[band_idx];
+                let result = encode_band(start_row, end_row);
+                let mut guard = band_slots[band_idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 *guard = result;
             });
         }
@@ -1977,12 +2086,18 @@ fn encode_rows_parallel(
 
     let mut rows = Vec::with_capacity(mb_h);
     let mut q_sum = 0i64;
-    for slot in slots {
-        let (bytes, q_used) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
-        rows.push(bytes);
-        q_sum += i64::from(q_used);
+    for slot in band_slots {
+        for (bytes, q_used) in slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            rows.push(bytes);
+            q_sum += i64::from(q_used);
+        }
     }
-    (rows, (q_sum / mb_h.max(1) as i64).max(1) as i32)
+    (
+        rows,
+        (q_sum / mb_h.max(1) as i64).max(1) as i32,
+        band_count,
+        workers,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2111,9 +2226,15 @@ fn encode_single_row(
     let mut q = start_q.clamp(1, MAX_QUANTISER);
     let mut coded = encode_at_q(q);
 
-    // Enforce row byte cap (from frame budget when rate_control is on, or always from max_slice_bytes).
+    // When rate control is disabled, honor the fixed quantizer without applying
+    // frame-budget caps or raising/lowering q.
+    if !rate_control {
+        return (coded, q);
+    }
+
+    // Enforce row byte cap (frame budget and max_slice_bytes) when rate_control is enabled.
     if coded.len() <= row_cap_bytes {
-        if rate_control && q > 1 && coded.len() * 2 < row_cap_bytes {
+        if q > 1 && coded.len() * 2 < row_cap_bytes {
             // Try finer quantiser if plenty of headroom exists.
             let finer_q = (q / 2).max(1);
             let finer = encode_at_q(finer_q);
@@ -2350,6 +2471,8 @@ fn assemble_smpte_coding_unit(
     let mut ext_flags = 0u8;
     if settings.bit_depth == 16 {
         ext_flags |= FLAG_DEPTH_16BIT_IO;
+    } else if settings.bit_depth == 8 && wire_depth == 10 {
+        ext_flags |= FLAG_DEPTH_8BIT_IO;
     }
     if settings.chroma == Vc3Chroma::Yuv420 {
         ext_flags |= FLAG_CHROMA_420_IO;
@@ -2456,6 +2579,8 @@ fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
     let ext_flags = bytes[0x24];
     let reported_bit_depth = if wire_bit_depth == 12 && (ext_flags & FLAG_DEPTH_16BIT_IO) != 0 {
         16
+    } else if wire_bit_depth == 10 && (ext_flags & FLAG_DEPTH_8BIT_IO) != 0 {
+        8
     } else {
         wire_bit_depth
     };
@@ -2481,11 +2606,7 @@ fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
     let sst = (bytes[0x22] & 0x04) != 0;
     let field_coded = matches!(ffc, 0x02 | 0x03);
     let interlaced = field_coded || sst;
-    let family = if (1270..=1274).contains(&cid) {
-        Vc3Family::Hr
-    } else {
-        Vc3Family::Hd
-    };
+    let family = vc3_family_for_cid(cid);
 
     let declared_mb_h = u16::from_be_bytes([bytes[0x16C], bytes[0x16D]]) as usize;
     let mb_h = if declared_mb_h > 0 {
@@ -2547,9 +2668,6 @@ fn vc3_coding_unit_length(bytes: &[u8]) -> R<usize> {
         hdr.alpha,
         hdr.field_coded,
     );
-    if expected <= bytes.len() && bytes[expected - 4..expected] == VC3_EOF_MARKER {
-        return Ok(expected);
-    }
     // Start searching after the last macroblock scan-line offset to avoid matching inside DCT bits.
     let last_row_off = if hdr.mb_h > 0 {
         let t = ROW_TABLE_OFFSET + (hdr.mb_h - 1) * 4;
@@ -2558,6 +2676,12 @@ fn vc3_coding_unit_length(bytes: &[u8]) -> R<usize> {
         0
     };
     let search_from = hdr.data_offset.saturating_add(last_row_off).min(bytes.len());
+    if expected >= search_from + 4
+        && expected <= bytes.len()
+        && bytes[expected - 4..expected] == VC3_EOF_MARKER
+    {
+        return Ok(expected);
+    }
     if search_from + 4 <= bytes.len() {
         for pos in search_from..=bytes.len() - 4 {
             if bytes[pos..pos + 4] == VC3_EOF_MARKER {
@@ -2566,7 +2690,7 @@ fn vc3_coding_unit_length(bytes: &[u8]) -> R<usize> {
         }
     }
     // Single standalone coding unit without trailing EOF marker (some muxers strip it).
-    if expected <= bytes.len() {
+    if expected >= search_from && expected <= bytes.len() {
         return Ok(expected);
     }
     Ok(bytes.len())
@@ -2913,6 +3037,22 @@ pub fn decode_vc3_frame(bytes: &[u8]) -> R<DecodedVc3Frame> {
                 *v = (*v << 4) | (*v >> 8);
             }
         }
+    } else if hdr0.reported_bit_depth == 8 && hdr0.wire_bit_depth == 10 {
+        // 8-bit I/O coded on a 10-bit wire CID (e.g. CID 1270 4:4:4/RGB).
+        for v in &mut luma {
+            *v = ((u32::from(*v) + 2) >> 2).min(255) as u16;
+        }
+        for v in &mut cb {
+            *v = ((u32::from(*v) + 2) >> 2).min(255) as u16;
+        }
+        for v in &mut cr {
+            *v = ((u32::from(*v) + 2) >> 2).min(255) as u16;
+        }
+        if let Some(ref mut a) = alpha_plane {
+            for v in a.iter_mut() {
+                *v = ((u32::from(*v) + 2) >> 2).min(255) as u16;
+            }
+        }
     }
 
     Ok(DecodedVc3Frame {
@@ -3032,6 +3172,15 @@ pub fn vc3_sample_entry(family: Vc3Family, _bit_depth: u8, _chroma: Vc3Chroma, _
     }
 }
 
+/// QuickTime / ISO BMFF FourCC derived from the effective SMPTE VC-3 Compression ID
+/// (`AVdn` for HD CIDs, `AVdh` for RI/HR CIDs `1270..=1274`).
+pub fn vc3_sample_entry_for_cid(cid: u32) -> [u8; 4] {
+    match vc3_family_for_cid(cid) {
+        Vc3Family::Hd => *b"AVdn",
+        Vc3Family::Hr => *b"AVdh",
+    }
+}
+
 /// Matroska codec ID for SMPTE VC-3.
 pub fn vc3_matroska_codec_id(
     family: Vc3Family,
@@ -3040,6 +3189,15 @@ pub fn vc3_matroska_codec_id(
     alpha: bool,
 ) -> String {
     let fourcc = vc3_sample_entry(family, bit_depth, chroma, alpha);
+    format!(
+        "V_MS/VFW/FOURCC/{}",
+        std::str::from_utf8(&fourcc).unwrap_or("AVdh")
+    )
+}
+
+/// Matroska codec ID derived from the effective SMPTE VC-3 Compression ID.
+pub fn vc3_matroska_codec_id_for_cid(cid: u32) -> String {
+    let fourcc = vc3_sample_entry_for_cid(cid);
     format!(
         "V_MS/VFW/FOURCC/{}",
         std::str::from_utf8(&fourcc).unwrap_or("AVdh")
@@ -3097,21 +3255,19 @@ impl Vc3MezzanineEncoder {
     }
 
     pub fn fourcc(&self) -> [u8; 4] {
-        vc3_sample_entry(
-            self.settings.family,
-            self.settings.bit_depth,
-            self.settings.chroma,
-            self.settings.alpha,
-        )
+        vc3_sample_entry_for_cid(self.settings.selected_cid())
     }
 
     pub fn codec_id(&self) -> String {
-        vc3_matroska_codec_id(
-            self.settings.family,
-            self.settings.bit_depth,
-            self.settings.chroma,
-            self.settings.alpha,
-        )
+        vc3_matroska_codec_id_for_cid(self.settings.selected_cid())
+    }
+
+    pub fn last_slice_bands(&self) -> usize {
+        self.encoder.last_slice_bands()
+    }
+
+    pub fn last_workers_used(&self) -> usize {
+        self.encoder.last_workers_used()
     }
 
     /// Encode one 8-bit planar 4:2:0 frame (opaque alpha when profile expects alpha).
@@ -3534,6 +3690,377 @@ mod tests {
             let _ = enc.encode_frame(&pic).expect("encode");
             assert_eq!(published_vc3_profiles_ref().as_ptr(), ptr_first);
             assert_eq!(published_vc3_profiles_ref().len(), count_first);
+        }
+    }
+
+    #[test]
+    fn interlaced_alpha_selects_hd_cid_and_rejects_progressive_cid_combos() {
+        // 1080i 4:2:2 with alpha selects compatible HD CIDs (1241, 1242, 1243, 1244)
+        // for both explicit HD family and default HR family.
+        let valid_cases: [(Vc3Family, u32, u32, u8, u32, u32, usize); 5] = [
+            (Vc3Family::Hr, 1920, 1080, 8, 185, 1243, 1_376_256),
+            (Vc3Family::Hd, 1920, 1080, 8, 185, 1243, 1_376_256),
+            (Vc3Family::Hr, 1920, 1080, 8, 120, 1242, 909_312),
+            (Vc3Family::Hr, 1920, 1080, 10, 185, 1241, 1_376_256),
+            (Vc3Family::Hr, 1440, 1080, 8, 120, 1244, 909_312),
+        ];
+        for (family, w, h, depth, mbps, expected_cid, expected_bytes) in valid_cases {
+            let settings = Vc3Settings {
+                family,
+                width: w,
+                height: h,
+                bit_depth: depth,
+                chroma: Vc3Chroma::Yuv422,
+                alpha: true,
+                interlaced: true,
+                bitrate_mbps: mbps,
+                ..Vc3Settings::default()
+            };
+            assert_eq!(settings.selected_cid(), expected_cid);
+            assert_eq!(settings.effective_family(), Vc3Family::Hd);
+            settings.validate().expect("1080i alpha must validate");
+
+            // Build an interlaced picture with distinct top (even) and bottom (odd)
+            // fields and an independent alpha matte so field interleaving is verified.
+            let wi = w as usize;
+            let hi = h as usize;
+            let cw = wi / 2;
+            let peak = (1u32 << depth) - 1;
+            let shift = depth.saturating_sub(8);
+            let mut luma = vec![0u16; wi * hi];
+            let mut alpha = vec![0u16; wi * hi];
+            for row in 0..hi {
+                let a_val = if ((row / 16) + (row & 1)) % 2 == 0 {
+                    (peak * 7 / 8) as u16
+                } else {
+                    (peak / 8) as u16
+                };
+                for col in 0..wi {
+                    let base = if (row & 1) == 0 {
+                        ((col * 160 / wi) + 32) as u32
+                    } else {
+                        (200usize.saturating_sub(col * 160 / wi) + 16) as u32
+                    };
+                    luma[row * wi + col] = ((base << shift).min(peak)) as u16;
+                    alpha[row * wi + col] = a_val;
+                }
+            }
+            let src = Vc3Picture::new(
+                w,
+                h,
+                depth,
+                luma,
+                test_pattern(cw, hi, depth, 5),
+                test_pattern(cw, hi, depth, 11),
+                Some(alpha),
+            );
+            let mut enc = Vc3Encoder::new(&settings).expect("interlaced alpha encoder");
+            let frame = enc.encode_frame(&src).expect("interlaced alpha encode");
+            assert_eq!(frame.info.cid, expected_cid);
+            assert_eq!(frame.info.family, Vc3Family::Hd);
+            assert!(frame.info.interlaced);
+            assert!(frame.info.alpha);
+            assert_eq!(frame.bytes.len(), expected_bytes);
+            assert_eq!(frame.bytes[0x07], 0xA1, "Field 0 must signal normative ALP=1");
+            assert_eq!(frame.bytes[5], 0x02, "Field 0 FFC");
+            let cu0_len = vc3_coding_unit_length(&frame.bytes).expect("cu0 len");
+            assert_eq!(cu0_len, expected_bytes / 2);
+            assert_eq!(frame.bytes[cu0_len + 0x07], 0xA1, "Field 1 must signal normative ALP=1");
+            assert_eq!(frame.bytes[cu0_len + 5], 0x03, "Field 1 FFC");
+
+            let probed = probe_vc3_frame(&frame.bytes).expect("probe 1080i alpha");
+            assert_eq!(probed.cid, expected_cid);
+            assert_eq!(probed.family, Vc3Family::Hd);
+            assert_eq!(probed.width, w);
+            assert_eq!(probed.height, h);
+            assert_eq!(probed.bit_depth, depth);
+            assert!(probed.interlaced);
+            assert!(probed.alpha);
+
+            let dec = decode_vc3_frame(&frame.bytes).expect("decode 1080i alpha");
+            assert_eq!(dec.cid, expected_cid);
+            assert!(dec.interlaced);
+            assert!(dec.alpha);
+            let luma_psnr = dec.psnr(&src.luma, Vc3PlaneComponent::Luma);
+            let alpha_psnr = dec.psnr(src.alpha.as_ref().unwrap(), Vc3PlaneComponent::Alpha);
+            assert!(
+                luma_psnr > 32.0,
+                "CID {expected_cid} {w}x{h}i {depth}-bit {mbps}M q={} luma PSNR={luma_psnr:.2} dB (alpha={alpha_psnr:.2} dB)",
+                frame.info.quantisation_scale
+            );
+            assert!(
+                alpha_psnr > 32.0,
+                "CID {expected_cid} {w}x{h}i {depth}-bit {mbps}M q={} alpha PSNR={alpha_psnr:.2} dB (luma={luma_psnr:.2} dB)",
+                frame.info.quantisation_scale
+            );
+        }
+
+        // Non-HD interlaced + alpha combinations that would fall back to progressive CIDs
+        // must be explicitly rejected in both validate() and Vc3Encoder::new().
+        for invalid in [
+            Vc3Settings {
+                family: Vc3Family::Hr,
+                width: 320,
+                height: 240,
+                bit_depth: 8,
+                chroma: Vc3Chroma::Yuv422,
+                alpha: true,
+                interlaced: true,
+                bitrate_mbps: 145,
+                ..Vc3Settings::default()
+            },
+            Vc3Settings {
+                family: Vc3Family::Hr,
+                width: 1920,
+                height: 1080,
+                bit_depth: 10,
+                chroma: Vc3Chroma::Yuv444,
+                alpha: true,
+                interlaced: true,
+                bitrate_mbps: 440,
+                ..Vc3Settings::default()
+            },
+            Vc3Settings {
+                family: Vc3Family::Hr,
+                width: 1920,
+                height: 1080,
+                bit_depth: 12,
+                chroma: Vc3Chroma::Yuv422,
+                alpha: true,
+                interlaced: true,
+                bitrate_mbps: 440,
+                ..Vc3Settings::default()
+            },
+        ] {
+            assert!(
+                invalid.validate().is_err(),
+                "interlaced+alpha on progressive CID {} must be rejected",
+                invalid.selected_cid()
+            );
+            assert!(Vc3Encoder::new(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn sample_entry_fourcc_follows_effective_cid() {
+        // Default HR family with 1080i 4:2:2 selects HD CID 1243 -> AVdn.
+        let hr_1080i = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: 1920,
+            height: 1080,
+            bit_depth: 8,
+            chroma: Vc3Chroma::Yuv422,
+            interlaced: true,
+            bitrate_mbps: 185,
+            ..Vc3Settings::default()
+        };
+        assert_eq!(hr_1080i.selected_cid(), 1243);
+        let enc_1080i = Vc3MezzanineEncoder::new(1920, 1080, &hr_1080i).expect("1080i enc");
+        assert_eq!(enc_1080i.fourcc(), *b"AVdn");
+        assert_eq!(enc_1080i.codec_id(), "V_MS/VFW/FOURCC/AVdn");
+
+        // Explicit HD family with non-HD 320x240 raster selects HR CID 1271 -> AVdh.
+        let hd_320 = Vc3Settings {
+            family: Vc3Family::Hd,
+            width: 320,
+            height: 240,
+            bit_depth: 10,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 145,
+            ..Vc3Settings::default()
+        };
+        assert_eq!(hd_320.selected_cid(), 1271);
+        let enc_320 = Vc3MezzanineEncoder::new(320, 240, &hd_320).expect("320 enc");
+        assert_eq!(enc_320.fourcc(), *b"AVdh");
+        assert_eq!(enc_320.codec_id(), "V_MS/VFW/FOURCC/AVdh");
+    }
+
+    #[test]
+    fn rate_control_disabled_honors_fixed_quantization_under_tight_budget() {
+        // High-frequency textured picture that exceeds a 36M LB row budget at q=1.
+        let w = 320usize;
+        let h = 240usize;
+        let mut luma = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let hash = ((x.wrapping_mul(73) ^ y.wrapping_mul(151))
+                    .wrapping_add((x ^ y).wrapping_mul(29)))
+                    % 220;
+                luma[y * w + x] = (16 + hash) as u16;
+            }
+        }
+        let cw = w / 2;
+        let cb = test_pattern(cw, h, 8, 3);
+        let cr = test_pattern(cw, h, 8, 9);
+        let pic = Vc3Picture::new(w as u32, h as u32, 8, luma, cb, cr, None);
+
+        let fixed_settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: w as u32,
+            height: h as u32,
+            bit_depth: 8,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 36,
+            rate_control: false,
+            quantisation_scale: Some(1),
+            ..Vc3Settings::default()
+        };
+        let rc_settings = Vc3Settings {
+            rate_control: true,
+            ..fixed_settings.clone()
+        };
+
+        let mut fixed_enc = Vc3Encoder::new(&fixed_settings).expect("fixed enc");
+        let fixed_frame = fixed_enc.encode_frame(&pic).expect("fixed encode");
+        let mut rc_enc = Vc3Encoder::new(&rc_settings).expect("rc enc");
+        let rc_frame = rc_enc.encode_frame(&pic).expect("rc encode");
+
+        assert_eq!(fixed_frame.info.quantisation_scale, 1);
+        assert!(
+            rc_frame.info.quantisation_scale > 1,
+            "rate_control=true should have raised q on complex texture, got {}",
+            rc_frame.info.quantisation_scale
+        );
+        assert!(
+            fixed_frame.bytes.len() > rc_frame.bytes.len(),
+            "fixed q=1 stream ({} B) should exceed rate-controlled 36M stream ({} B)",
+            fixed_frame.bytes.len(),
+            rc_frame.bytes.len()
+        );
+
+        // Verify EVERY macroblock row header in fixed_frame carries q == 1.
+        let hdr = parse_smpte_header(&fixed_frame.bytes).expect("hdr");
+        for row in 0..hdr.mb_h {
+            let t = ROW_TABLE_OFFSET + row * 4;
+            let off = u32::from_be_bytes([
+                fixed_frame.bytes[t],
+                fixed_frame.bytes[t + 1],
+                fixed_frame.bytes[t + 2],
+                fixed_frame.bytes[t + 3],
+            ]) as usize;
+            let p = hdr.data_offset + off;
+            let row_q = (u16::from(fixed_frame.bytes[p]) << 3)
+                | (u16::from(fixed_frame.bytes[p + 1]) >> 5);
+            assert_eq!(row_q, 1, "row {row} altered fixed quantizer to {row_q}");
+        }
+
+        // Verify probe, multi-frame split, and decode round-trip on oversize fixed-Q frames.
+        let probed = probe_vc3_frame(&fixed_frame.bytes).expect("probe fixed-q");
+        assert_eq!(probed.quantisation_scale, 1);
+        let mut two_frames = Vec::new();
+        two_frames.extend_from_slice(&fixed_frame.bytes);
+        two_frames.extend_from_slice(&fixed_frame.bytes);
+        let split = split_vc3_elementary_stream(&two_frames, 0).expect("split fixed-q stream");
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].len(), fixed_frame.bytes.len());
+
+        let dec_fixed = decode_vc3_frame(&fixed_frame.bytes).expect("decode fixed-q");
+        let dec_rc = decode_vc3_frame(&rc_frame.bytes).expect("decode rc");
+        assert_eq!(dec_fixed.quantisation_scale, 1);
+        assert!(
+            dec_fixed.psnr(&pic.luma, Vc3PlaneComponent::Luma)
+                > dec_rc.psnr(&pic.luma, Vc3PlaneComponent::Luma),
+            "fixed q=1 should preserve higher PSNR than rate-controlled 36M"
+        );
+    }
+
+    #[test]
+    fn slice_count_drives_row_band_partitioning_deterministically() {
+        let w = 320u32;
+        let h = 240u32;
+        let src = test_picture(w, h, 8, Vc3Chroma::Yuv422, false);
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+
+        let mut reference_bytes: Option<Vec<u8>> = None;
+        for (requested, expected_bands) in [(1usize, 1usize), (2, 2), (4, 4), (10, 10), (64, 15)] {
+            let settings = Vc3Settings {
+                family: Vc3Family::Hr,
+                width: w,
+                height: h,
+                bit_depth: 8,
+                chroma: Vc3Chroma::Yuv422,
+                bitrate_mbps: 145,
+                slice_count: requested,
+                ..Vc3Settings::default()
+            };
+            let bands = settings.slice_bands();
+            assert_eq!(bands.len(), expected_bands);
+            assert_eq!(bands.first().unwrap().0, 0);
+            assert_eq!(bands.last().unwrap().1, h as usize);
+            for pair in bands.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0, "row bands must be contiguous");
+                assert_eq!(pair[0].1 % 16, 0, "row bands must align to 16 lines");
+            }
+
+            let mut enc = Vc3Encoder::new(&settings).expect("slice enc");
+            let frame = enc.encode_frame(&src).expect("slice encode");
+            assert_eq!(enc.last_slice_bands(), expected_bands);
+            assert_eq!(enc.last_workers_used(), cores.min(expected_bands).max(1));
+
+            if let Some(ref expected) = reference_bytes {
+                assert_eq!(
+                    &frame.bytes, expected,
+                    "slice_count={requested} must assemble bit-for-bit deterministic VC-3 output"
+                );
+            } else {
+                reference_bytes = Some(frame.bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn eight_bit_444_and_rgb_encode_probe_decode_depths_agree() {
+        for (chroma, alpha) in [
+            (Vc3Chroma::Yuv444, false),
+            (Vc3Chroma::Yuv444, true),
+            (Vc3Chroma::Rgb, false),
+            (Vc3Chroma::Rgb, true),
+        ] {
+            let settings = Vc3Settings {
+                family: Vc3Family::Hr,
+                width: 320,
+                height: 240,
+                bit_depth: 8,
+                chroma,
+                alpha,
+                bitrate_mbps: 365,
+                ..Vc3Settings::default()
+            };
+            assert_eq!(settings.selected_cid(), 1270);
+            assert_eq!(settings.wire_bit_depth(), 10);
+
+            let src = test_picture(320, 240, 8, chroma, alpha);
+            let mut enc = Vc3Encoder::new(&settings).expect("8-bit 444/rgb enc");
+            let frame = enc.encode_frame(&src).expect("8-bit 444/rgb encode");
+            assert_eq!(frame.info.cid, 1270);
+            assert_eq!(frame.info.bit_depth, 8);
+            assert_eq!(frame.bytes[0x21], 0x58, "CID 1270 wire SBD stays 10-bit");
+            assert_ne!(frame.bytes[0x24] & FLAG_DEPTH_8BIT_IO, 0);
+
+            let probed = probe_vc3_frame(&frame.bytes).expect("probe 8-bit 444/rgb");
+            assert_eq!(probed.cid, 1270);
+            assert_eq!(probed.bit_depth, 8);
+            assert_eq!(probed.chroma, chroma);
+            assert_eq!(probed.alpha, alpha);
+
+            let dec = decode_vc3_frame(&frame.bytes).expect("decode 8-bit 444/rgb");
+            assert_eq!(dec.cid, 1270);
+            assert_eq!(dec.bit_depth, 8);
+            assert_eq!(dec.chroma, chroma);
+            assert_eq!(dec.alpha, alpha);
+            assert!(dec.luma.iter().all(|&v| v <= 255));
+            assert!(
+                dec.psnr(&src.luma, Vc3PlaneComponent::Luma) > 34.0,
+                "8-bit {chroma:?} alpha={alpha} luma PSNR too low"
+            );
+            if alpha {
+                assert!(
+                    dec.psnr(src.alpha.as_ref().unwrap(), Vc3PlaneComponent::Alpha) > 34.0,
+                    "8-bit {chroma:?} alpha PSNR too low"
+                );
+            }
         }
     }
 }

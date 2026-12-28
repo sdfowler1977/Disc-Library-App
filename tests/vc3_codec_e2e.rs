@@ -374,27 +374,29 @@ fn every_published_point_round_trips_on_real_media() {
 #[test]
 fn containers_carry_the_vc_3_stream_and_read_back() {
     let scratch = ScratchDir::new("containers");
-    let source = scratch.path().join("source.yuv");
-    write_real_picture(&source, 320, 240, 2);
+    let source_hr = scratch.path().join("source_hr.yuv");
+    write_real_picture(&source_hr, 320, 240, 2);
+    let source_hd = scratch.path().join("source_hd.yuv");
+    write_real_picture(&source_hd, 1280, 720, 2);
 
-    for (name, family, fourcc, codec_id) in [
-        ("vc3_hr.mov", "vc3_hr", "AVdh", "V_MS/VFW/FOURCC"),
-        ("vc3_hr.mkv", "vc3_hr", "AVdh", "V_MS/VFW/FOURCC"),
-        ("vc3_hd.mov", "vc3_hd", "AVdn", "V_MS/VFW/FOURCC"),
+    for (name, family, width, height, src_path, fourcc, codec_id) in [
+        ("vc3_hr.mov", "vc3_hr", 320u32, 240u32, &source_hr, "AVdh", "V_MS/VFW/FOURCC"),
+        ("vc3_hr.mkv", "vc3_hr", 320u32, 240u32, &source_hr, "AVdh", "V_MS/VFW/FOURCC"),
+        ("vc3_hd.mov", "vc3_hd", 1280u32, 720u32, &source_hd, "AVdn", "V_MS/VFW/FOURCC"),
     ] {
         let output = scratch.path().join(name);
         let report = cli_ok(
             scratch.path(),
             &json!({
                 "action": "encode",
-                "source": source.to_string_lossy(),
+                "source": src_path.to_string_lossy(),
                 "output": output.to_string_lossy(),
                 "frames": 2,
-                "width": 320,
-                "height": 240,
+                "width": width,
+                "height": height,
                 "family": family,
                 "bit_depth": 10,
-                "bitrate_mbps": 145,
+                "bitrate_mbps": 180,
             }),
         );
         assert_eq!(report["action"], json!("encode"), "{name} did not encode");
@@ -421,7 +423,7 @@ fn containers_carry_the_vc_3_stream_and_read_back() {
                 "action": "decode",
                 "source": output.to_string_lossy(),
                 "output": decoded.to_string_lossy(),
-                "reference": source.to_string_lossy(),
+                "reference": src_path.to_string_lossy(),
             }),
         );
         assert_eq!(dec["frames"], json!(2));
@@ -1320,5 +1322,496 @@ fn out_of_range_json_integer_settings_are_refused_without_wrapping() {
             !err.is_empty(),
             "expected refusal for out-of-range request {req}"
         );
+    }
+}
+
+/// Regression (Finding 1): 1080i 4:2:2 with alpha selects compatible HD CIDs
+/// (1241, 1242, 1243) per SMPTE ST 2019-1:2023 and round-trips through bare
+/// `.vc3` and `.mov`, while non-HD interlaced+alpha combinations that would
+/// otherwise select a progressive CID are rejected in settings and encoding.
+#[test]
+fn interlaced_alpha_selects_hd_cid_and_rejects_progressive_cid_combos() {
+    let scratch = ScratchDir::new("interlaced_alpha_hd");
+    let width = 1920usize;
+    let height = 1080usize;
+    let source = scratch.path().join("src_1080i.yuv");
+    let alpha_path = scratch.path().join("alpha_1080i.raw");
+    write_interlaced_picture(&source, width, height, 1);
+    write_independent_alpha(&alpha_path, width, height, 1);
+
+    for (tag, family, depth, mbps, expected_cid, expected_bytes) in [
+        ("default_hr_1080i_8bit_185m", None, 8u8, 185u32, 1243u32, 1_376_256usize),
+        ("hd_1080i_8bit_120m", Some("vc3_hd"), 8, 120, 1242, 909_312),
+        ("default_hr_1080i_10bit_185m", None, 10, 185, 1241, 1_376_256),
+    ] {
+        let stream = scratch.path().join(format!("{tag}.vc3"));
+        let mut req = json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "alpha_source": alpha_path.to_string_lossy(),
+            "output": stream.to_string_lossy(),
+            "frames": 1,
+            "width": width,
+            "height": height,
+            "bit_depth": depth,
+            "chroma": "422",
+            "alpha": true,
+            "interlaced": true,
+            "bitrate_mbps": mbps,
+            "frame_rate": 25,
+        });
+        if let Some(fam) = family {
+            req["family"] = json!(fam);
+        }
+        let enc = cli_ok(scratch.path(), &req);
+        let detail = &enc["report"]["frames_detail"][0];
+        assert_eq!(detail["cid"], json!(expected_cid), "{tag} encode CID");
+        assert_eq!(detail["family"], json!("vc3_hd"), "{tag} encode family");
+        assert_eq!(detail["interlaced"], json!(true), "{tag} encode interlaced");
+        assert_eq!(detail["alpha"], json!(true), "{tag} encode alpha");
+
+        let raw = fs::read(&stream).unwrap();
+        assert_eq!(raw.len(), expected_bytes, "{tag} frame bytes");
+        assert_eq!(raw[0x07], 0xA1, "{tag} field 0 ALP=1");
+        assert_eq!(raw[5], 0x02, "{tag} field 0 FFC");
+        assert_eq!(raw[expected_bytes / 2 + 0x07], 0xA1, "{tag} field 1 ALP=1");
+        assert_eq!(raw[expected_bytes / 2 + 5], 0x03, "{tag} field 1 FFC");
+
+        let probe = cli_ok(
+            scratch.path(),
+            &json!({"action": "probe", "source": stream.to_string_lossy()}),
+        );
+        let pd = &probe["report"]["frames_detail"][0];
+        assert_eq!(pd["cid"], json!(expected_cid), "{tag} probe CID");
+        assert_eq!(pd["family"], json!("vc3_hd"), "{tag} probe family");
+        assert_eq!(pd["bit_depth"], json!(depth), "{tag} probe depth");
+        assert_eq!(pd["interlaced"], json!(true), "{tag} probe interlaced");
+        assert_eq!(pd["alpha"], json!(true), "{tag} probe alpha");
+
+        let decoded = scratch.path().join(format!("{tag}.raw"));
+        let dec = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "decode",
+                "source": stream.to_string_lossy(),
+                "output": decoded.to_string_lossy(),
+                "reference": source.to_string_lossy(),
+                "alpha_source": alpha_path.to_string_lossy(),
+            }),
+        );
+        assert_eq!(dec["cid"], json!(expected_cid));
+        assert_eq!(dec["interlaced"], json!(true));
+        assert_eq!(dec["alpha"], json!(true));
+        assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+        assert!(dec["psnr_alpha_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+    }
+
+    // MOV container for default HR family + 1080i 4:2:2 + alpha carries AVdn.
+    let mov = scratch.path().join("default_hr_1080i_alpha.mov");
+    let _ = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "alpha_source": alpha_path.to_string_lossy(),
+            "output": mov.to_string_lossy(),
+            "frames": 1,
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "alpha": true,
+            "interlaced": true,
+            "bitrate_mbps": 185,
+        }),
+    );
+    let mov_bytes = fs::read(&mov).unwrap();
+    assert!(mov_bytes.windows(4).any(|w| w == b"AVdn"), "1080i alpha MOV must carry AVdn");
+    assert!(!mov_bytes.windows(4).any(|w| w == b"AVdh"), "1080i alpha MOV must not carry AVdh");
+
+    // Non-HD interlaced + alpha combinations must be refused consistently in settings and encode.
+    let small_src = scratch.path().join("small.yuv");
+    let small_alpha = scratch.path().join("small.alpha");
+    write_real_picture(&small_src, 320, 240, 1);
+    write_independent_alpha(&small_alpha, 320, 240, 1);
+    for bad_req in [
+        json!({
+            "action": "settings",
+            "width": 320,
+            "height": 240,
+            "bit_depth": 8,
+            "chroma": "422",
+            "alpha": true,
+            "interlaced": true,
+        }),
+        json!({
+            "action": "settings",
+            "width": 1920,
+            "height": 1080,
+            "bit_depth": 10,
+            "chroma": "444",
+            "alpha": true,
+            "interlaced": true,
+        }),
+        json!({
+            "action": "encode",
+            "source": small_src.to_string_lossy(),
+            "alpha_source": small_alpha.to_string_lossy(),
+            "output": scratch.path().join("refused_interlaced_alpha.vc3").to_string_lossy(),
+            "width": 320,
+            "height": 240,
+            "bit_depth": 8,
+            "chroma": "422",
+            "alpha": true,
+            "interlaced": true,
+            "bitrate_mbps": 145,
+        }),
+    ] {
+        let err = cli_err(scratch.path(), &bad_req);
+        assert!(
+            err.to_ascii_lowercase().contains("interlaced"),
+            "expected interlaced+alpha refusal, got: {err}"
+        );
+    }
+}
+
+/// Regression (Finding 2): Container sample entry (`AVdn` vs `AVdh`) must match
+/// the effective CID rather than the requested family.
+#[test]
+fn container_sample_entry_follows_effective_cid() {
+    let scratch = ScratchDir::new("effective_cid_container");
+    let src_1080i = scratch.path().join("src_1080i.yuv");
+    write_interlaced_picture(&src_1080i, 1920, 1080, 1);
+
+    // Default HR family with 1080i 4:2:2 selects HD CID 1243 -> AVdn in MOV and MKV.
+    for ext in ["mov", "mkv"] {
+        let out = scratch.path().join(format!("default_hr_1080i.{ext}"));
+        let enc = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "encode",
+                "source": src_1080i.to_string_lossy(),
+                "output": out.to_string_lossy(),
+                "frames": 1,
+                "family": "vc3_hr",
+                "width": 1920,
+                "height": 1080,
+                "bit_depth": 8,
+                "chroma": "422",
+                "interlaced": true,
+                "bitrate_mbps": 185,
+            }),
+        );
+        assert_eq!(enc["report"]["frames_detail"][0]["cid"], json!(1243));
+        assert_eq!(enc["report"]["frames_detail"][0]["family"], json!("vc3_hd"));
+        let raw = fs::read(&out).unwrap();
+        assert!(
+            raw.windows(4).any(|w| w == b"AVdn"),
+            "1080i {ext} with effective CID 1243 must write AVdn"
+        );
+        assert!(
+            !raw.windows(4).any(|w| w == b"AVdh"),
+            "1080i {ext} with effective CID 1243 must not write AVdh"
+        );
+
+        let probe = cli_ok(
+            scratch.path(),
+            &json!({"action": "probe", "source": out.to_string_lossy()}),
+        );
+        assert_eq!(probe["report"]["frames_detail"][0]["cid"], json!(1243));
+        assert_eq!(probe["report"]["frames_detail"][0]["family"], json!("vc3_hd"));
+
+        let dec = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "decode",
+                "source": out.to_string_lossy(),
+                "reference": src_1080i.to_string_lossy(),
+            }),
+        );
+        assert_eq!(dec["cid"], json!(1243));
+        assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+    }
+
+    // Explicit HD family on non-HD 320x240 raster selects HR CID 1271 -> AVdh.
+    let src_320 = scratch.path().join("src_320.yuv");
+    write_real_picture(&src_320, 320, 240, 1);
+    let out_320 = scratch.path().join("hd_req_320.mov");
+    let enc_320 = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": src_320.to_string_lossy(),
+            "output": out_320.to_string_lossy(),
+            "frames": 1,
+            "family": "vc3_hd",
+            "width": 320,
+            "height": 240,
+            "bit_depth": 10,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+        }),
+    );
+    assert_eq!(enc_320["report"]["frames_detail"][0]["cid"], json!(1271));
+    let raw_320 = fs::read(&out_320).unwrap();
+    assert!(raw_320.windows(4).any(|w| w == b"AVdh"), "CID 1271 MOV must write AVdh");
+    assert!(!raw_320.windows(4).any(|w| w == b"AVdn"), "CID 1271 MOV must not write AVdn");
+}
+
+/// Regression (Finding 3): `rate_control: false` must preserve the fixed
+/// quantizer even when a complex picture exceeds the frame bitrate budget.
+#[test]
+fn rate_control_disabled_preserves_fixed_quantization_on_complex_material() {
+    let scratch = ScratchDir::new("fixed_quant");
+    let width = 320usize;
+    let height = 240usize;
+    let source = scratch.path().join("noisy.yuv");
+    {
+        let cw = width / 2;
+        let ch = height / 2;
+        let mut raw = Vec::with_capacity(width * height + 2 * cw * ch);
+        for y in 0..height {
+            for x in 0..width {
+                let v = ((x.wrapping_mul(73) ^ y.wrapping_mul(151))
+                    .wrapping_add((x ^ y).wrapping_mul(29)))
+                    % 219;
+                raw.push((16 + v) as u8);
+            }
+        }
+        for _ in 0..2 * cw * ch {
+            raw.push(128);
+        }
+        fs::write(&source, &raw).unwrap();
+    }
+
+    let fixed_out = scratch.path().join("fixed_q1.vc3");
+    let rc_out = scratch.path().join("rc_36m.vc3");
+    let fixed_enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": fixed_out.to_string_lossy(),
+            "frames": 1,
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 36,
+            "rate_control": false,
+            "quantisation_scale": 1,
+        }),
+    );
+    let rc_enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": rc_out.to_string_lossy(),
+            "frames": 1,
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 36,
+            "rate_control": true,
+            "quantisation_scale": 1,
+        }),
+    );
+
+    assert_eq!(fixed_enc["report"]["frames_detail"][0]["quantisation_scale"], json!(1));
+    assert!(
+        rc_enc["report"]["frames_detail"][0]["quantisation_scale"].as_u64().unwrap_or(0) > 1,
+        "rate_control=true must adapt quantizer upward under 36M budget"
+    );
+    assert!(
+        fixed_enc["bytes"].as_u64().unwrap_or(0) > rc_enc["bytes"].as_u64().unwrap_or(0),
+        "fixed q=1 stream must not be capped to the 36M frame budget"
+    );
+
+    let probe = cli_ok(
+        scratch.path(),
+        &json!({"action": "probe", "source": fixed_out.to_string_lossy()}),
+    );
+    assert_eq!(probe["report"]["frames_detail"][0]["quantisation_scale"], json!(1));
+
+    let dec_fixed = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": fixed_out.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+        }),
+    );
+    let dec_rc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": rc_out.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+        }),
+    );
+    assert!(
+        dec_fixed["psnr_luma_worst_db"].as_f64().unwrap_or(0.0)
+            > dec_rc["psnr_luma_worst_db"].as_f64().unwrap_or(0.0),
+        "fixed q=1 decode PSNR must exceed rate-controlled 36M decode PSNR"
+    );
+}
+
+/// Regression (Finding 4): `slice_count` must wire through settings and CLI into
+/// parallel row-band encoding with deterministic output.
+#[test]
+fn slice_count_controls_row_band_encoding_through_settings_and_cli() {
+    let scratch = ScratchDir::new("slice_bands");
+    let source = scratch.path().join("src.yuv");
+    write_real_picture(&source, 320, 240, 2);
+
+    // Configure via settings registry and encode without explicit slice_count in JSON.
+    settings_set(scratch.path(), "vc3.slice_count", "6");
+    let from_settings_out = scratch.path().join("from_settings.vc3");
+    let from_settings = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": from_settings_out.to_string_lossy(),
+            "frames": 2,
+            "width": 320,
+            "height": 240,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+        }),
+    );
+    assert_eq!(from_settings["slice_count"], json!(6));
+    assert_eq!(from_settings["slice_bands"], json!(6));
+
+    // Explicit CLI overrides: 1 band (sequential) and 8 bands (parallel).
+    let one_out = scratch.path().join("one_band.vc3");
+    let one = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": one_out.to_string_lossy(),
+            "frames": 2,
+            "width": 320,
+            "height": 240,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+            "slice_count": 1,
+        }),
+    );
+    assert_eq!(one["slice_count"], json!(1));
+    assert_eq!(one["slice_bands"], json!(1));
+
+    let eight_out = scratch.path().join("eight_bands.vc3");
+    let eight = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": eight_out.to_string_lossy(),
+            "frames": 2,
+            "width": 320,
+            "height": 240,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+            "slice_count": 8,
+        }),
+    );
+    assert_eq!(eight["slice_count"], json!(8));
+    assert_eq!(eight["slice_bands"], json!(8));
+
+    // Bit-for-bit deterministic output across band counts, and clean decode round-trip.
+    let bytes_6 = fs::read(&from_settings_out).unwrap();
+    assert_eq!(bytes_6, fs::read(&one_out).unwrap());
+    assert_eq!(bytes_6, fs::read(&eight_out).unwrap());
+    let dec = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": eight_out.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+        }),
+    );
+    assert_eq!(dec["frames"], json!(2));
+    assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+}
+
+/// Regression (Finding 5): 8-bit 4:4:4 and RGB on CID 1270 must report 8 bits
+/// consistently across encode, probe, and decode while carrying 10-bit CID 1270 wire SBD.
+#[test]
+fn eight_bit_444_and_rgb_encode_probe_decode_depths_are_consistent() {
+    let scratch = ScratchDir::new("eight_bit_444_rgb");
+    let source = scratch.path().join("src.yuv");
+    let alpha_path = scratch.path().join("alpha.raw");
+    write_real_picture(&source, 320, 240, 2);
+    write_independent_alpha(&alpha_path, 320, 240, 2);
+
+    for (tag, chroma, alpha, ext) in [
+        ("yuv444_8bit_vc3", "444", false, "vc3"),
+        ("yuv444a_8bit_vc3", "444", true, "vc3"),
+        ("rgb_8bit_vc3", "rgb", false, "vc3"),
+        ("rgb_8bit_mov", "rgb", false, "mov"),
+    ] {
+        let out = scratch.path().join(format!("{tag}.{ext}"));
+        let mut req = json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": out.to_string_lossy(),
+            "frames": 2,
+            "width": 320,
+            "height": 240,
+            "bit_depth": 8,
+            "chroma": chroma,
+            "alpha": alpha,
+            "bitrate_mbps": 365,
+        });
+        if alpha {
+            req["alpha_source"] = json!(alpha_path.to_string_lossy());
+        }
+        let enc = cli_ok(scratch.path(), &req);
+        let ed = &enc["report"]["frames_detail"][0];
+        assert_eq!(ed["cid"], json!(1270), "{tag} encode CID");
+        assert_eq!(ed["bit_depth"], json!(8), "{tag} encode bit_depth");
+        assert_eq!(ed["chroma"], json!(chroma), "{tag} encode chroma");
+
+        if ext == "vc3" {
+            let raw = fs::read(&out).unwrap();
+            assert_eq!(raw[0x21], 0x58, "{tag} wire SBD must remain 10-bit for CID 1270");
+        }
+
+        let probe = cli_ok(
+            scratch.path(),
+            &json!({"action": "probe", "source": out.to_string_lossy()}),
+        );
+        let pd = &probe["report"]["frames_detail"][0];
+        assert_eq!(pd["cid"], json!(1270), "{tag} probe CID");
+        assert_eq!(pd["bit_depth"], json!(8), "{tag} probe bit_depth must match encode");
+        assert_eq!(pd["chroma"], json!(chroma), "{tag} probe chroma");
+        assert_eq!(pd["alpha"], json!(alpha), "{tag} probe alpha");
+
+        let decoded = scratch.path().join(format!("{tag}_dec.raw"));
+        let mut dec_req = json!({
+            "action": "decode",
+            "source": out.to_string_lossy(),
+            "output": decoded.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+        });
+        if alpha {
+            dec_req["alpha_source"] = json!(alpha_path.to_string_lossy());
+        }
+        let dec = cli_ok(scratch.path(), &dec_req);
+        assert_eq!(dec["frames"], json!(2));
+        assert_eq!(dec["cid"], json!(1270));
+        assert_eq!(dec["bit_depth"], json!(8), "{tag} decode bit_depth must match encode/probe");
+        assert_eq!(dec["chroma"], json!(chroma));
+        assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+        if alpha {
+            assert!(dec["psnr_alpha_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+        }
     }
 }

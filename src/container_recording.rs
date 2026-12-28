@@ -463,10 +463,12 @@ fn vc3_settings_from_registry(
 /// Settle VC-3 description against the recorded picture geometry and rate.
 fn vc3_settings_for(options: &ContainerEncodeOptions) -> Vc3Settings {
     let mut settings = options.vc3.clone().unwrap_or_default();
-    settings.family = match options.video_codec {
-        RecordingVideoCodec::Vc3Hd => Vc3Family::Hd,
-        _ => Vc3Family::Hr,
-    };
+    if options.vc3.is_none() {
+        settings.family = match options.video_codec {
+            RecordingVideoCodec::Vc3Hd => Vc3Family::Hd,
+            _ => Vc3Family::Hr,
+        };
+    }
     settings.width = options.width.max(16) as u32 & !1;
     settings.height = options.height.max(2) as u32 & !1;
     settings.frame_rate = options.fps;
