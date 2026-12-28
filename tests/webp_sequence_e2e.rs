@@ -526,6 +526,30 @@ fn memory_admission_precedes_output_and_yolo_lifts_the_ceiling() {
     assert!(err.contains("file list") && err.contains("budget"), "{err}");
     assert!(!output.exists());
 
+    // Leave room for the stream and file list, but not one encoder.
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=262144"],
+    );
+    let request = json!({"source":source, "output":output}).to_string();
+    let err = cli_fails(&data, &["--webp-sequence", &request]);
+    assert!(err.contains("encoding") && err.contains("budget"), "{err}");
+    assert!(!output.exists());
+
+    // Headroom for one slot must still allow the entire sequence.
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=1572864"],
+    );
+    let limited = scratch.path().join("limited");
+    let answer = export(&data, json!({"source":source, "output":limited}));
+    assert_eq!(answer["frames"], FRAMES);
+    assert_eq!(answer["encode_threads"], 1);
+    assert_eq!(
+        read_webp(&limited.join("frame0002.webp")).rgba16[3],
+        128 * 257
+    );
+
     let legacy = scratch.path().join("legacy.m2v");
     fs::write(
         &legacy,
