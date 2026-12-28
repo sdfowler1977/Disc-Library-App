@@ -1216,6 +1216,20 @@ impl RateControlSettings {
         }
     }
 
+    /// Configure explicit VBR 2-pass (`quarter_res` or `full_res`) or 1-pass (`single`)
+    /// from the studio `output.multipass` setting.
+    pub fn for_vbr_multipass(
+        rate: &RateProfile,
+        codec: &NegotiatedCodec,
+        multipass: &str,
+    ) -> Self {
+        let two_pass = matches!(
+            multipass.trim().to_ascii_lowercase().as_str(),
+            "quarter_res" | "full_res" | "two_pass" | "2pass"
+        );
+        Self::for_rate_with_passes(rate, codec, if two_pass { 2 } else { 1 })
+    }
+
     /// Export `(target_bitrate_kbps, max_bitrate_kbps, quantizer, two_pass)`
     /// for direct consumption by `ContainerEncodeOptions::apply_rate_control_tuning`.
     pub const fn container_tuning_params(&self) -> (u32, u32, u8, bool) {
@@ -2720,5 +2734,36 @@ mod tests {
         assert_eq!(out["rate"]["passes"], 2);
         assert_eq!(out["rate"]["two_pass"], true);
         assert_eq!(out["rate"]["max_bitrate_kbps"], 18000);
+    }
+
+    #[test]
+    fn vbr_multipass_supports_explicit_one_pass_and_two_pass_modes() {
+        let rate = RateProfile::for_bitrate(8_000, RateControlMode::VariableBitrate);
+        let codec = NegotiatedCodec {
+            codec: VideoCodec::H264,
+            pixel_format: PixelFormat::Nv12,
+            bit_depth: 8,
+            hardware: true,
+            rate_control: RateControlMode::VariableBitrate,
+            lookahead_frames: 4,
+            adjustments: Vec::new(),
+        };
+        let one_pass = RateControlSettings::for_vbr_multipass(&rate, &codec, "single");
+        assert_eq!(one_pass.mode, RateControlMode::VariableBitrate);
+        assert_eq!(one_pass.target_bitrate_kbps, 8_000);
+        assert_eq!(one_pass.max_bitrate_kbps, 12_000);
+        assert!(!one_pass.two_pass, "single multipass must stay 1-pass VBR");
+
+        let qres = RateControlSettings::for_vbr_multipass(&rate, &codec, "quarter_res");
+        assert!(qres.two_pass, "quarter_res must enable 2-pass VBR");
+        assert_eq!(qres.target_bitrate_kbps, 8_000);
+        assert_eq!(qres.max_bitrate_kbps, 12_000);
+
+        let fres = RateControlSettings::for_vbr_multipass(&rate, &codec, "full_res");
+        assert!(fres.two_pass, "full_res must enable 2-pass VBR");
+
+        let explicit = RateControlSettings::for_rate_with_passes(&rate, &codec, 2);
+        assert!(explicit.two_pass);
+        assert_eq!(explicit.passes, 2);
     }
 }

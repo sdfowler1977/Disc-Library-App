@@ -18,6 +18,79 @@ fn media_output(x: &Value, clip: &crate::footage::Clip) -> Result<Value, String>
     media_output_with_tags(x, clip, None)
 }
 
+fn first_source_path(x: &Value) -> Option<&str> {
+    x.get("source_path")
+        .and_then(Value::as_str)
+        .or_else(|| x.get("source").and_then(Value::as_str))
+        .or_else(|| {
+            x.get("sources").and_then(|v| {
+                v.as_object()
+                    .and_then(|m| m.values().next().and_then(Value::as_str))
+                    .or_else(|| {
+                        v.as_array().and_then(|arr| {
+                            arr.iter()
+                                .find_map(|item| item.get("path").and_then(Value::as_str))
+                        })
+                    })
+            })
+        })
+}
+
+fn read_reel_sources(
+    x: &Value,
+) -> Result<std::collections::BTreeMap<String, crate::footage::Clip>, String> {
+    let mut sources = std::collections::BTreeMap::new();
+    let Some(raw) = x.get("sources") else {
+        return Ok(sources);
+    };
+    if let Some(reels) = raw.as_object() {
+        for (reel, path) in reels {
+            let path = path.as_str().ok_or("Invalid reel path")?;
+            sources.insert(reel.clone(), crate::footage::read(Path::new(path))?);
+        }
+        return Ok(sources);
+    }
+    if let Some(rows) = raw.as_array() {
+        for row in rows {
+            let reel = row
+                .get("reel")
+                .and_then(Value::as_str)
+                .ok_or("Invalid reel name")?;
+            let path = row
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Invalid reel path")?;
+            sources.insert(reel.to_owned(), crate::footage::read(Path::new(path))?);
+        }
+        return Ok(sources);
+    }
+    Err("Invalid sources".into())
+}
+
+fn primary_cut_media(
+    x: &Value,
+    sources: &std::collections::BTreeMap<String, crate::footage::Clip>,
+) -> Result<crate::footage::Clip, String> {
+    if let (Some(a), Some(b)) = (
+        x.get("source").and_then(Value::as_str),
+        x.get("source_path").and_then(Value::as_str),
+    ) {
+        if a != b {
+            return Err("Conflicting source and source_path".into());
+        }
+    }
+    if x.get("source_path").is_some() || x.get("source").is_some() {
+        return media_source(x);
+    }
+    if let Some(video) = sources.values().find(|clip| !clip.frames.is_empty()) {
+        return Ok(video.clone());
+    }
+    if let Some(any) = sources.values().next() {
+        return Ok(any.clone());
+    }
+    Err("Missing source_path".into())
+}
+
 fn media_output_with_tags(
     x: &Value,
     clip: &crate::footage::Clip,
@@ -31,12 +104,7 @@ fn media_output_with_tags(
     if !Path::new(path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case(expected)) {
         return Err(format!("Media output must be a {expected} file"));
     }
-    let src = x
-        .get("source_path")
-        .and_then(Value::as_str)
-        .or_else(|| x.get("source").and_then(Value::as_str))
-        .or_else(|| x.get("sources").and_then(Value::as_object).and_then(|v| v.values().next()).and_then(Value::as_str))
-        .ok_or("Missing source_path")?;
+    let src = first_source_path(x).ok_or("Missing source_path")?;
     if Path::new(path).exists() || Path::new(path) == Path::new(src) {
         return Err("Output already exists or matches source".into());
     }
@@ -123,7 +191,7 @@ fn request_time(
 ) -> Result<crate::timeline_edl::Rational, String> {
     let number = value.get(key).ok_or_else(|| format!("Missing {key}"))?;
     let seconds = number.as_f64().ok_or_else(|| format!("Invalid {key}"))?;
-    if !seconds.is_finite() || seconds < 0.0 {
+    if !seconds.is_finite() || seconds < 0.0 || seconds > 1e12 {
         return Err(format!("Invalid {key}"));
     }
     let exact = crate::timeline_edl::Rational::new((seconds * 1_000_000.0).round() as i64, 1_000_000);
@@ -139,7 +207,7 @@ fn sequence_timeline(
     rate: crate::timeline_edl::Rational,
 ) -> Result<crate::timeline_edl::Timeline, String> {
     let text = value.as_str().ok_or("A sequence holds edit list text")?;
-    let body = if text.contains('\n') || text.trim_start().starts_with(['<', 'T']) {
+    let body = if text.contains('\n') || text.trim_start().starts_with('<') {
         text.to_owned()
     } else {
         std::fs::read_to_string(text)
@@ -376,8 +444,10 @@ fn mix_sound(
                 Overlap::Mix => {
                     for index in 0..shared {
                         for channel in 0..channels {
-                            dest.samples[(ap + index) * channels + channel] +=
-                                samples[index * channels + channel];
+                            let summed = dest.samples[(ap + index) * channels + channel]
+                                + samples[index * channels + channel];
+                            dest.samples[(ap + index) * channels + channel] =
+                                summed.clamp(-1.0, 1.0);
                         }
                     }
                     dest.samples.truncate((ap + crossing) * channels);
@@ -603,40 +673,63 @@ fn copy_spans(x: &Value, spans: &[Value]) -> Result<Option<Value>, String> {
 /// Renders a cut to media: the picture of one track laid end to end and the
 /// sound of every track mixed beside it.
 ///
-/// The sound carried out of a nested sequence is mixed in as well, so the
-/// sound of a sequence placed inside another is heard in the export.
+/// The sound of the root cut's audio tracks and the sound carried out of any
+/// nested sequences are mixed in as well, without double-mixing audio already
+/// embedded in a rendered picture clip.
 fn render_cut(
     timeline: &crate::timeline_edl::Timeline,
     sources: &mut std::collections::BTreeMap<String, crate::footage::Clip>,
     primary: &crate::footage::Clip,
     sound: &[disc_library::nested_sequences::CarriedSound],
 ) -> Result<(crate::footage::Clip, usize), String> {
-    let edit_track = timeline
+    let edit_track_index = timeline
         .tracks
         .iter()
-        .find(|t| {
+        .position(|t| {
             t.kind == crate::timeline_edl::TrackKind::Video && !primary.frames.is_empty()
         })
         .or_else(|| {
             timeline
                 .tracks
                 .iter()
-                .find(|t| matches!(t.kind, crate::timeline_edl::TrackKind::Audio(_)))
+                .position(|t| matches!(t.kind, crate::timeline_edl::TrackKind::Audio(_)))
         })
         .ok_or("EDL has no media track")?;
+    let edit_track = &timeline.tracks[edit_track_index];
+    let edit_is_video = edit_track.kind == crate::timeline_edl::TrackKind::Video;
     let clips = edit_track.clips.len();
-    for clip in &edit_track.clips {
-        if !sources.contains_key(&clip.reel) {
-            if sources.is_empty() || clip.reel == "AX" {
-                sources.insert(clip.reel.clone(), primary.clone());
+
+    let ensure_reel = |reel: &str,
+                       sources: &mut std::collections::BTreeMap<String, crate::footage::Clip>|
+     -> Result<(), String> {
+        if !sources.contains_key(reel) {
+            if sources.is_empty() || reel == "AX" {
+                sources.insert(reel.to_owned(), primary.clone());
             } else {
-                return Err(format!("Missing source for reel {}", clip.reel));
+                return Err(format!("Missing source for reel {reel}"));
             }
         }
+        Ok(())
+    };
+    for clip in &edit_track.clips {
+        ensure_reel(&clip.reel, sources)?;
     }
+    for (idx, track) in timeline.tracks.iter().enumerate() {
+        if idx == edit_track_index || !matches!(track.kind, crate::timeline_edl::TrackKind::Audio(_)) {
+            continue;
+        }
+        for clip in &track.clips {
+            ensure_reel(&clip.reel, sources)?;
+        }
+    }
+    for placement in sound {
+        ensure_reel(&placement.reel, sources)?;
+    }
+
     let mut rendered = Vec::new();
     let mut audio: Vec<Soundtrack> = Vec::new();
     let mut cursor = 0usize;
+    let mut mixed_audio_keys = Vec::new();
     for clip in &edit_track.clips {
         let media = sources.get(&clip.reel).ok_or("Missing reel")?;
         if media.width != primary.width || media.height != primary.height || media.fps != primary.fps {
@@ -689,11 +782,58 @@ fn render_cut(
             clip.timeline_in,
             overlap,
         )?;
+        if !media.audio.is_empty() {
+            mixed_audio_keys.push((
+                clip.reel.clone(),
+                clip.source_in,
+                clip.source_out,
+                clip.timeline_in,
+            ));
+        }
+    }
+    for (idx, track) in timeline.tracks.iter().enumerate() {
+        if idx == edit_track_index
+            || !matches!(track.kind, crate::timeline_edl::TrackKind::Audio(_))
+        {
+            continue;
+        }
+        for clip in &track.clips {
+            let key = (
+                clip.reel.clone(),
+                clip.source_in,
+                clip.source_out,
+                clip.timeline_in,
+            );
+            if edit_is_video && mixed_audio_keys.contains(&key) {
+                continue;
+            }
+            let media = sources
+                .get(&clip.reel)
+                .ok_or_else(|| format!("Missing source for reel {}", clip.reel))?;
+            mix_sound(
+                &mut audio,
+                media,
+                clip.source_in,
+                clip.source_out,
+                clip.timeline_in,
+                Overlap::Mix,
+            )?;
+            mixed_audio_keys.push(key);
+        }
     }
     for placement in sound {
+        let key = (
+            placement.reel.clone(),
+            placement.source_in,
+            placement.source_out,
+            placement.timeline_in,
+        );
+        if mixed_audio_keys.contains(&key) {
+            continue;
+        }
         let media = sources
             .get(&placement.reel)
-            .ok_or(format!("Missing source for reel {}", placement.reel))?;
+            .ok_or_else(|| format!("Missing source for reel {}", placement.reel))?;
         mix_sound(
             &mut audio,
             media,
@@ -702,6 +842,7 @@ fn render_cut(
             placement.timeline_in,
             Overlap::Mix,
         )?;
+        mixed_audio_keys.push(key);
     }
     Ok((
         crate::footage::Clip {
@@ -718,14 +859,8 @@ fn render_cut(
 pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
     match name {
         "timeline_edl" => {
-            let primary = if x.get("source_path").is_some() || x.get("source").is_some() {
-                media_source(x)?
-            } else {
-                let first = x.get("sources").and_then(Value::as_object)
-                    .and_then(|sources| sources.values().next())
-                    .and_then(Value::as_str).ok_or("Missing EDL source")?;
-                crate::footage::read(Path::new(first))?
-            };
+            let mut sources = read_reel_sources(x)?;
+            let primary = primary_cut_media(x, &sources)?;
             let fps = integer(x, "fps")?;
             let den = integer(x, "denominator")?;
             let rate = crate::timeline_edl::Rational::checked_new(
@@ -736,13 +871,6 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             .ok_or("Invalid frame rate")?;
             let timeline = crate::timeline_edl::Timeline::from_edl_text(field(x, "text")?, rate)
                 .map_err(|e| e.to_string())?;
-            let mut sources = std::collections::BTreeMap::new();
-            if let Some(reels) = x.get("sources").and_then(Value::as_object) {
-                for (reel, path) in reels {
-                    let path = path.as_str().ok_or("Invalid reel path")?;
-                    sources.insert(reel.clone(), crate::footage::read(Path::new(path))?);
-                }
-            }
             let (result, clips) = render_cut(&timeline, &mut sources, &primary, &[])?;
             let mut receipt = media_output(x, &result)?;
             receipt["source_frames"] = json!(if primary.frames.is_empty() {
@@ -757,8 +885,14 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             Ok(receipt)
         }
         "nested_sequences" => {
-            let fps = x.get("fps").and_then(Value::as_u64).unwrap_or(25);
-            let den = x.get("denominator").and_then(Value::as_u64).unwrap_or(1);
+            let fps = match x.get("fps") {
+                Some(v) => v.as_u64().ok_or("Invalid fps")?,
+                None => 25,
+            };
+            let den = match x.get("denominator") {
+                Some(v) => v.as_u64().ok_or("Invalid denominator")?,
+                None => 1,
+            };
             let rate = crate::timeline_edl::Rational::checked_new(
                 i64::try_from(fps).map_err(|_| "Invalid fps")?,
                 i64::try_from(den).map_err(|_| "Invalid denominator")?,
@@ -772,7 +906,11 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 let timeline = sequence_timeline(name, text, rate)?;
                 library.insert(name, timeline).map_err(|e| e.to_string())?;
             }
-            let placements = x["placements"].as_array().ok_or("Provide the placements")?;
+            let empty_placements = Vec::new();
+            let placements = match x.get("placements") {
+                Some(v) => v.as_array().ok_or("Provide the placements")?,
+                None => &empty_placements,
+            };
             for placement in placements {
                 let parent = placement["parent"]
                     .as_str()
@@ -780,7 +918,10 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 let sequence = placement["sequence"]
                     .as_str()
                     .ok_or("A placement names the sequence it holds")?;
-                let track = placement["track"].as_u64().unwrap_or(0);
+                let track = match placement.get("track") {
+                    Some(v) => v.as_u64().ok_or("Invalid track")?,
+                    None => 0,
+                };
                 let track = usize::try_from(track).map_err(|_| "Invalid track")?;
                 let at = request_time(&base, placement, "at")?;
                 let source_in = match placement.get("source_in") {
@@ -791,12 +932,19 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                     Some(_) => Some(request_time(&base, placement, "source_out")?),
                     None => None,
                 };
+                let transition = match placement.get("transition") {
+                    Some(v) => v.as_str().ok_or("Invalid transition")?,
+                    None => "C",
+                };
                 library
-                    .place(parent, track, sequence, at, source_in, source_out)
+                    .place_with_transition(
+                        parent, track, sequence, at, source_in, source_out, transition,
+                    )
                     .map_err(|e| e.to_string())?;
             }
             let mut updated = Vec::new();
-            if let Some(changes) = x.get("changes").and_then(Value::as_object) {
+            if let Some(changes_val) = x.get("changes") {
+                let changes = changes_val.as_object().ok_or("Invalid changes")?;
                 for (name, text) in changes {
                     let timeline = sequence_timeline(name, text, rate)?;
                     let touched = library.update(name, timeline).map_err(|e| e.to_string())?;
@@ -812,19 +960,29 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 }
             }
             let root = field(x, "root")?;
+            let preview_path = match x.get("preview") {
+                Some(v) => {
+                    let path = v.as_str().ok_or("Invalid preview")?;
+                    if !Path::new(path)
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+                    {
+                        return Err("The preview must be a png file".into());
+                    }
+                    Some(path)
+                }
+                None => None,
+            };
             let options = nested_options(x)?;
             let flat = library.flatten(root, &options).map_err(|e| e.to_string())?;
-            let primary = media_source(x)?;
-            let mut sources = std::collections::BTreeMap::new();
-            if let Some(reels) = x.get("sources").and_then(Value::as_object) {
-                for (reel, path) in reels {
-                    let path = path.as_str().ok_or("Invalid reel path")?;
-                    sources.insert(reel.clone(), crate::footage::read(Path::new(path))?);
-                }
-            }
+            let mut sources = read_reel_sources(x)?;
+            let primary = primary_cut_media(x, &sources)?;
             let (result, clips) = render_cut(&flat.timeline, &mut sources, &primary, &flat.sound)?;
+            if preview_path.is_some() && result.frames.is_empty() {
+                return Err("The cut holds no picture to preview".into());
+            }
             let mut receipt = media_output(x, &result)?;
-            if let Some(preview) = x.get("preview").and_then(Value::as_str) {
+            if let Some(preview) = preview_path {
                 write_preview(Path::new(preview), &result)?;
                 receipt["preview"] = json!(preview);
             }

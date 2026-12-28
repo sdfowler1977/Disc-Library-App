@@ -17,7 +17,7 @@
 //! in every place it is held, and the resolution reports the instances that
 //! changed with it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::timeline_edl::{
     AudioChannel, Clip, Curve, Marker, Rational, Timeline, TimelineError, TrackKind,
@@ -110,6 +110,91 @@ impl SequenceLibrary {
         self.sequences.get(name).map(|sequence| sequence.length())
     }
 
+    /// The resolved length of the sequence of that name, accounting for
+    /// nested instances inside it.
+    pub fn resolved_length(
+        &self,
+        name: &str,
+        follow_source_length: bool,
+    ) -> Result<Rational, SequenceError> {
+        let mut visiting = BTreeSet::new();
+        self.resolved_length_inner(name, follow_source_length, &mut visiting)
+    }
+
+    fn resolved_length_inner(
+        &self,
+        name: &str,
+        follow_source_length: bool,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<Rational, SequenceError> {
+        if !visiting.insert(name.to_owned()) {
+            if let Some(path) = self.circle() {
+                return Err(SequenceError::CircularNesting { path });
+            }
+            return Err(SequenceError::CircularNesting {
+                path: vec![name.to_owned(), name.to_owned()],
+            });
+        }
+        let timeline = self
+            .sequences
+            .get(name)
+            .ok_or_else(|| SequenceError::UnknownSequence(name.to_owned()))?;
+        let mut end = Rational::from_int(0);
+        for track in timeline
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Video)
+        {
+            for clip in &track.clips {
+                let out = self.clip_resolved_out(clip, follow_source_length, visiting)?;
+                if out > end {
+                    end = out;
+                }
+            }
+        }
+        if end == Rational::from_int(0) {
+            for track in &timeline.tracks {
+                for clip in &track.clips {
+                    let out = self.clip_resolved_out(clip, follow_source_length, visiting)?;
+                    if out > end {
+                        end = out;
+                    }
+                }
+            }
+        }
+        visiting.remove(name);
+        Ok(end)
+    }
+
+    fn clip_resolved_out(
+        &self,
+        clip: &Clip,
+        follow_source_length: bool,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<Rational, SequenceError> {
+        let Some(held) = &clip.sequence else {
+            return Ok(clip.timeline_out());
+        };
+        let length = self.resolved_length_inner(held, follow_source_length, visiting)?;
+        let window_in = clip.source_in.min(length);
+        let window_out = if follow_source_length {
+            length
+        } else {
+            clip.source_out.min(length)
+        };
+        let duration = if window_out > window_in {
+            window_out
+                .checked_sub(&window_in)
+                .unwrap_or_else(|| Rational::from_int(0))
+        } else {
+            Rational::from_int(0)
+        };
+        Ok(clip
+            .timeline_in
+            .checked_add(&duration)
+            .unwrap_or(clip.timeline_in))
+    }
+
     /// Puts a sequence into the library.
     ///
     /// A name the library already holds is refused, and so is a sequence
@@ -160,19 +245,43 @@ impl SequenceLibrary {
         source_in: Rational,
         source_out: Option<Rational>,
     ) -> Result<Instance, SequenceError> {
-        let held = self
-            .sequences
-            .get(sequence)
-            .ok_or_else(|| SequenceError::UnknownSequence(sequence.to_owned()))?;
-        let length = held.length();
-        let window_in = if source_in > length {
-            length
-        } else {
-            source_in
-        };
+        self.place_with_transition(parent, track, sequence, at, source_in, source_out, "C")
+    }
+
+    /// Puts a sequence inside another as one clip with the given transition
+    /// (`"C"` for a cut or `"D"` for a dissolve).
+    pub fn place_with_transition(
+        &mut self,
+        parent: &str,
+        track: usize,
+        sequence: &str,
+        at: Rational,
+        source_in: Rational,
+        source_out: Option<Rational>,
+        transition: &str,
+    ) -> Result<Instance, SequenceError> {
+        if !matches!(transition, "C" | "D") {
+            return Err(SequenceError::InvalidWindow(format!(
+                "unsupported transition {transition:?}"
+            )));
+        }
+        if source_in < Rational::from_int(0) {
+            return Err(SequenceError::InvalidWindow(format!(
+                "the window start {source_in:?} reaches before the start of the sequence"
+            )));
+        }
+        let length = self.resolved_length(sequence, true)?;
+        let window_in = source_in.min(length);
         let window_out = match source_out {
-            Some(out) if out > window_in => out.min(length),
-            _ => length,
+            Some(out) => {
+                if out <= window_in {
+                    return Err(SequenceError::InvalidWindow(format!(
+                        "the window {window_in:?}..{out:?} holds nothing"
+                    )));
+                }
+                out.min(length)
+            }
+            None => length,
         };
         if window_out <= window_in {
             return Err(SequenceError::InvalidWindow(format!(
@@ -198,13 +307,8 @@ impl SequenceLibrary {
             return Err(SequenceError::NotAPictureTrack(track));
         }
         let name = format!("{sequence} instance");
-        let clip = Clip::nested(
-            &name,
-            sequence,
-            window_in,
-            window_out,
-            at,
-        );
+        let clip = Clip::nested(&name, sequence, window_in, window_out, at)
+            .with_transition(transition);
         let index = timeline.add_clip(track, clip)?;
         let duration = window_out
             .checked_sub(&window_in)
@@ -301,11 +405,14 @@ impl SequenceLibrary {
                 flat.add_clip(index, piece.clone())?;
             }
         }
-        // Every instance of the published cut is opened.
-        let mut jobs: Vec<Job> = Vec::new();
+        // Every instance of the published cut is opened in timeline order.
+        let mut jobs: VecDeque<Job> = VecDeque::new();
         for (index, lane) in timeline.tracks.iter().enumerate() {
             for (place, piece) in lane.clips.iter().enumerate() {
                 if let Some(sequence) = &piece.sequence {
+                    if !matches!(lane.kind, TrackKind::Video) {
+                        return Err(SequenceError::NotAPictureTrack(index));
+                    }
                     let window = self.window(sequence, piece, options)?;
                     instances.push(Instance {
                         parent: root.to_owned(),
@@ -320,7 +427,7 @@ impl SequenceLibrary {
                             .checked_sub(&window.0)
                             .unwrap_or_else(|| Rational::from_int(0)),
                     });
-                    jobs.push(Job {
+                    jobs.push_back(Job {
                         sequence: sequence.clone(),
                         window_in: window.0,
                         window_out: window.1,
@@ -333,56 +440,110 @@ impl SequenceLibrary {
                                 )
                             })?,
                         picture: index,
+                        transition: piece.transition.clone(),
                     });
                 }
             }
         }
-        while let Some(job) = jobs.pop() {
+        while let Some(job) = jobs.pop_front() {
             let sequence = self
                 .sequences
                 .get(&job.sequence)
                 .ok_or_else(|| SequenceError::UnknownSequence(job.sequence.clone()))?;
+            let job_flat_start = job.window_in.checked_add(&job.offset).ok_or_else(|| {
+                SequenceError::InvalidWindow("the window does not fit in the cut".to_owned())
+            })?;
             for (index, lane) in sequence.tracks.iter().enumerate() {
                 match lane.kind {
                     TrackKind::Video => {
                         for (place, piece) in lane.clips.iter().enumerate() {
                             if let Some(held) = &piece.sequence {
                                 let window = self.window(held, piece, options)?;
-                                let offset = piece
-                                    .timeline_in
-                                    .checked_sub(&window.0)
-                                    .ok_or_else(|| {
-                                        SequenceError::InvalidWindow(
-                                            "the window does not fit in the cut".to_owned(),
-                                        )
-                                    })?
+                                let duration = window.1.checked_sub(&window.0).ok_or_else(|| {
+                                    SequenceError::InvalidWindow(
+                                        "the window does not fit in the cut".to_owned(),
+                                    )
+                                })?;
+                                let start = piece.timeline_in;
+                                let end = start.checked_add(&duration).ok_or_else(|| {
+                                    SequenceError::InvalidWindow(
+                                        "the window does not fit in the cut".to_owned(),
+                                    )
+                                })?;
+                                let from = if start > job.window_in {
+                                    start
+                                } else {
+                                    job.window_in
+                                };
+                                let to = if end < job.window_out {
+                                    end
+                                } else {
+                                    job.window_out
+                                };
+                                if to <= from {
+                                    continue;
+                                }
+                                let head = from.checked_sub(&start).ok_or_else(|| {
+                                    SequenceError::InvalidWindow(
+                                        "the window does not fit in the cut".to_owned(),
+                                    )
+                                })?;
+                                let tail = end.checked_sub(&to).ok_or_else(|| {
+                                    SequenceError::InvalidWindow(
+                                        "the window does not fit in the cut".to_owned(),
+                                    )
+                                })?;
+                                let clipped_in = window.0.checked_add(&head).ok_or_else(|| {
+                                    SequenceError::InvalidWindow(
+                                        "the window does not fit in the cut".to_owned(),
+                                    )
+                                })?;
+                                let clipped_out = window.1.checked_sub(&tail).ok_or_else(|| {
+                                    SequenceError::InvalidWindow(
+                                        "the window does not fit in the cut".to_owned(),
+                                    )
+                                })?;
+                                let offset = from
                                     .checked_add(&job.offset)
+                                    .and_then(|flat_in| flat_in.checked_sub(&clipped_in))
                                     .ok_or_else(|| {
                                         SequenceError::InvalidWindow(
                                             "the window does not fit in the cut".to_owned(),
                                         )
                                     })?;
+                                let child_transition =
+                                    if from == job.window_in && piece.transition == "C" {
+                                        job.transition.clone()
+                                    } else {
+                                        piece.transition.clone()
+                                    };
                                 instances.push(Instance {
                                     parent: job.sequence.clone(),
                                     track: index,
                                     clip: place,
                                     sequence: held.clone(),
-                                    source_in: window.0,
-                                    source_out: window.1,
-                                    timeline_in: piece.timeline_in,
-                                    duration: window
-                                        .1
-                                        .checked_sub(&window.0)
+                                    source_in: clipped_in,
+                                    source_out: clipped_out,
+                                    timeline_in: from,
+                                    duration: clipped_out
+                                        .checked_sub(&clipped_in)
                                         .unwrap_or_else(|| Rational::from_int(0)),
                                 });
-                                jobs.push(Job {
+                                jobs.push_back(Job {
                                     sequence: held.clone(),
-                                    window_in: window.0,
-                                    window_out: window.1,
+                                    window_in: clipped_in,
+                                    window_out: clipped_out,
                                     offset,
                                     picture: job.picture,
+                                    transition: child_transition,
                                 });
-                            } else if let Some(mapped) = map_piece(piece, &job) {
+                            } else if let Some(mut mapped) = map_piece(piece, &job) {
+                                if job.transition != "C"
+                                    && mapped.timeline_in == job_flat_start
+                                    && mapped.transition == "C"
+                                {
+                                    mapped.transition = job.transition.clone();
+                                }
                                 flat.add_clip(job.picture, mapped)?;
                             }
                         }
@@ -485,22 +646,12 @@ impl SequenceLibrary {
         piece: &Clip,
         options: &FlattenOptions,
     ) -> Result<(Rational, Rational), SequenceError> {
-        let held = self
-            .sequences
-            .get(sequence)
-            .ok_or_else(|| SequenceError::UnknownSequence(sequence.to_owned()))?;
-        let length = held.length();
-        let window_in = if piece.source_in > length {
-            length
-        } else {
-            piece.source_in
-        };
+        let length = self.resolved_length(sequence, options.follow_source_length)?;
+        let window_in = piece.source_in.min(length);
         let window_out = if options.follow_source_length {
             length
-        } else if piece.source_out > length {
-            length
         } else {
-            piece.source_out
+            piece.source_out.min(length)
         };
         if window_out < window_in {
             return Err(SequenceError::InvalidWindow(format!(
@@ -618,6 +769,8 @@ struct Job {
     offset: Rational,
     /// The track of the flat cut that holds the picture.
     picture: usize,
+    /// The transition the instance opens with.
+    transition: String,
 }
 
 /// The sequences a cut holds.
@@ -709,9 +862,23 @@ fn map_marker(marker: &Marker, job: &Job) -> Option<Marker> {
     let mut mapped = marker.clone();
     mapped.position = marker.position.checked_add(&job.offset)?;
     if let Some((start, end)) = marker.range {
-        let start = start.checked_add(&job.offset)?;
-        let end = end.checked_add(&job.offset)?;
-        mapped.range = Some((start, end));
+        let clamped_start = if start > job.window_in {
+            start
+        } else {
+            job.window_in
+        };
+        let clamped_end = if end < job.window_out {
+            end
+        } else {
+            job.window_out
+        };
+        if clamped_end >= clamped_start {
+            let start = clamped_start.checked_add(&job.offset)?;
+            let end = clamped_end.checked_add(&job.offset)?;
+            mapped.range = Some((start, end));
+        } else {
+            mapped.range = None;
+        }
     }
     Some(mapped)
 }

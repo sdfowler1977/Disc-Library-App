@@ -451,3 +451,139 @@ fn the_length_of_a_sequence_is_the_end_of_its_last_clip() {
     assert_eq!(library.length("Source"), Some(seconds(2)));
     assert_eq!(library.length("Nothing"), None);
 }
+
+#[test]
+fn reversed_or_empty_explicit_window_is_refused() {
+    let mut library = SequenceLibrary::new();
+    library
+        .insert("Source", cut(SOURCE_CUT))
+        .expect("the source is taken");
+    library.sequences.insert("Root".to_owned(), stage());
+
+    // Equal in/out must fail rather than falling back to the full source length.
+    let eq_err = library
+        .place("Root", 0, "Source", seconds(4), seconds(1), Some(seconds(1)))
+        .expect_err("zero-length window must be refused");
+    assert!(eq_err.to_string().contains("window"), "{eq_err}");
+
+    // Reversed in/out must fail rather than falling back to the full source length.
+    let rev_err = library
+        .place("Root", 0, "Source", seconds(4), seconds(2), Some(seconds(1)))
+        .expect_err("reversed window must be refused");
+    assert!(rev_err.to_string().contains("window"), "{rev_err}");
+
+    // Negative source_in must fail.
+    let neg_err = library
+        .place("Root", 0, "Source", seconds(4), seconds(-1), Some(seconds(1)))
+        .expect_err("negative window start must be refused");
+    assert!(neg_err.to_string().contains("window"), "{neg_err}");
+}
+
+#[test]
+fn multi_level_window_clips_grandchild_sequences_and_markers() {
+    let mut library = SequenceLibrary::new();
+    let leaf_cut = "TITLE: Leaf\nFCM: NON-DROP FRAME\n\n\
+001  REEL04   V     C      01:00:00:00 01:00:03:00 00:00:00:00 00:00:03:00\n";
+    let mut leaf = cut(leaf_cut);
+    let mut ranged = Marker::new("Span", seconds(0), MarkerColor::Green);
+    ranged.range = Some((seconds(0), seconds(3)));
+    leaf.add_marker(ranged);
+    library.insert("Leaf", leaf).expect("leaf inserts");
+
+    let extra_cut = "TITLE: Extra\nFCM: NON-DROP FRAME\n\n\
+001  REEL05   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n";
+    library.insert("Extra", cut(extra_cut)).expect("extra inserts");
+
+    // Mid holds a 1s clip, then Leaf at 1..4s, then Extra at 4..6s.
+    let mid_cut = "TITLE: Mid\nFCM: NON-DROP FRAME\n\n\
+001  REEL02   V     C      01:00:00:00 01:00:01:00 00:00:00:00 00:00:01:00\n";
+    let mut mid = cut(mid_cut);
+    mid.add_clip(0, Clip::nested("LeafInst", "Leaf", seconds(0), seconds(3), seconds(1)))
+        .expect("leaf fits");
+    mid.add_clip(0, Clip::nested("ExtraInst", "Extra", seconds(0), seconds(2), seconds(4)))
+        .expect("extra fits");
+    library.insert("Mid", mid).expect("mid inserts");
+
+    // Root shows only 0..2s of Mid (with follow_source_length = false).
+    library.sequences.insert("Root".to_owned(), stage());
+    library
+        .place("Root", 0, "Mid", seconds(4), seconds(0), Some(seconds(2)))
+        .expect("mid placed");
+
+    let options = FlattenOptions {
+        follow_source_length: false,
+        ..FlattenOptions::default()
+    };
+    let flat = library.flatten("Root", &options).expect("flattens");
+    let picture = flat.timeline.track(0).expect("picture track");
+    let reels: Vec<&str> = picture.clips.iter().map(|c| c.reel.as_str()).collect();
+    assert_eq!(reels, vec!["REEL01", "REEL02", "REEL04"]);
+    // Leaf was clipped from 3s down to 1s (5s..6s in Root).
+    assert_eq!(picture.clips[2].timeline_in, seconds(5));
+    assert_eq!(picture.clips[2].duration(), seconds(1));
+    // Extra (at 4..6s in Mid) was completely outside 0..2s and omitted.
+    assert!(!reels.contains(&"REEL05"));
+    // Leaf's marker range was clamped to the 1s visible window (5s..6s in Root).
+    assert_eq!(flat.markers.len(), 1);
+    assert_eq!(flat.markers[0].marker.position, seconds(5));
+    assert_eq!(flat.markers[0].marker.range, Some((seconds(5), seconds(6))));
+}
+
+#[test]
+fn multi_level_source_update_propagates_length_through_intermediate_sequence() {
+    let mut library = SequenceLibrary::new();
+    library
+        .insert("Leaf", cut(SOURCE_CUT))
+        .expect("leaf inserts");
+
+    let mut mid = Timeline::new("Mid", rate());
+    mid.add_track(TrackKind::Video, "Picture", Timebase::new(rate()));
+    mid.add_clip(0, Clip::nested("LeafInst", "Leaf", seconds(0), seconds(2), seconds(0)))
+        .expect("leaf fits");
+    library.insert("Mid", mid).expect("mid inserts");
+
+    library.sequences.insert("Root".to_owned(), stage());
+    library
+        .place("Root", 0, "Mid", seconds(4), seconds(0), None)
+        .expect("mid placed");
+
+    // Grow Leaf from 2s to 4s.
+    let longer = "TITLE: Leaf\nFCM: NON-DROP FRAME\n\n\
+001  REEL02   V     C      01:00:00:00 01:00:04:00 00:00:00:00 00:00:04:00\n";
+    library.update("Leaf", cut(longer)).expect("leaf updates");
+
+    let flat = library
+        .flatten("Root", &FlattenOptions::default())
+        .expect("flattens");
+    let picture = flat.timeline.track(0).expect("picture track");
+    assert_eq!(picture.clips.len(), 2);
+    assert_eq!(picture.clips[1].reel, "REEL02");
+    assert_eq!(picture.clips[1].timeline_in, seconds(4));
+    assert_eq!(picture.clips[1].duration(), seconds(4));
+}
+
+#[test]
+fn nested_instance_dissolve_transition_propagates_to_opening_clip() {
+    let mut library = SequenceLibrary::new();
+    let two_clips = "TITLE: Inner\nFCM: NON-DROP FRAME\n\n\
+001  REEL02   V     C      01:00:00:00 01:00:01:00 00:00:00:00 00:00:01:00\n\
+002  REEL03   V     C      01:00:00:00 01:00:01:00 00:00:01:00 00:00:02:00\n";
+    library.insert("Inner", cut(two_clips)).expect("inner inserts");
+    library.sequences.insert("Root".to_owned(), stage());
+    library
+        .place_with_transition("Root", 0, "Inner", seconds(3), seconds(0), None, "D")
+        .expect("dissolve placement succeeds");
+
+    let flat = library
+        .flatten("Root", &FlattenOptions::default())
+        .expect("flattens");
+    let picture = flat.timeline.track(0).expect("picture track");
+    assert_eq!(picture.clips.len(), 3);
+    assert_eq!(picture.clips[0].transition, "C");
+    assert_eq!(picture.clips[1].reel, "REEL02");
+    assert_eq!(picture.clips[1].timeline_in, seconds(3));
+    assert_eq!(picture.clips[1].transition, "D");
+    assert_eq!(picture.clips[2].reel, "REEL03");
+    assert_eq!(picture.clips[2].timeline_in, seconds(4));
+    assert_eq!(picture.clips[2].transition, "C");
+}

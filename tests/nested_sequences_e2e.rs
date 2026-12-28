@@ -508,3 +508,225 @@ fn the_runtime_settings_carry_the_nested_cut() {
     let receipt = work.cli("nested_sequences", request);
     assert_eq!(receipt["audio_tracks"], json!(1), "the request wins: {receipt}");
 }
+
+#[test]
+fn root_audio_track_and_nested_audio_mix_on_real_media() {
+    let work = Work::new("root-audio-mix");
+    let dark = flat_movie(&work, "dark.mp4", 40);
+    let bright = flat_movie(&work, "bright.mp4", 200);
+    let root_tone = tone(&work, "root_tone.wav");
+    let inner_tone = tone(&work, "inner_tone.wav");
+    let output_both = work.file("both.mp4");
+    let output_root_only = work.file("root_only.mp4");
+
+    let root_with_audio = "TITLE: Root\nFCM: NON-DROP FRAME\n\n\
+        001  REEL01   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n\
+        002  REEL04   AA    C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n";
+
+    // Both Root's own audio (0..2s) and Inner's carried audio (2..4s) must be heard.
+    let receipt_both = work.cli(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": output_both,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "sequences": {"Root": root_with_audio, "Inner": INNER},
+            "placements": [{"parent": "Root", "track": 0, "sequence": "Inner", "at": 2.0}],
+            "sources": {
+                "REEL01": dark,
+                "REEL02": inner_tone,
+                "REEL03": bright,
+                "REEL04": root_tone,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+    assert_eq!(receipt_both["audio_tracks"], json!(1), "{receipt_both}");
+    let rendered_both = footage::read(&output_both).unwrap();
+    let samples = &rendered_both.audio[0].samples;
+    let energy = |slice: &[f32]| -> f32 { slice.iter().map(|s| s.abs()).sum() };
+    assert!(
+        energy(&samples[10_000..70_000]) > 1.0,
+        "root audio track must not be dropped"
+    );
+    assert!(
+        energy(&samples[120_000..180_000]) > 1.0,
+        "nested sequence audio must also be mixed"
+    );
+
+    // With mix_audio=false, Root's own audio stays while Inner's audio is omitted.
+    let receipt_root = work.cli(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": output_root_only,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "mix_audio": false,
+            "sequences": {"Root": root_with_audio, "Inner": INNER},
+            "placements": [{"parent": "Root", "track": 0, "sequence": "Inner", "at": 2.0}],
+            "sources": {
+                "REEL01": dark,
+                "REEL02": inner_tone,
+                "REEL03": bright,
+                "REEL04": root_tone,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+    assert_eq!(receipt_root["audio_tracks"], json!(1), "{receipt_root}");
+    let rendered_root = footage::read(&output_root_only).unwrap();
+    let root_samples = &rendered_root.audio[0].samples;
+    assert!(
+        energy(&root_samples[10_000..70_000]) > 1.0,
+        "root audio track stays when mix_audio=false"
+    );
+    let tail_start = 120_000.min(root_samples.len());
+    assert!(
+        energy(&root_samples[tail_start..]) < 1.0,
+        "nested audio stays behind when mix_audio=false"
+    );
+}
+
+#[test]
+fn t_prefixed_edl_path_omitted_placements_array_sources_and_dissolve_work_on_real_media() {
+    let work = Work::new("wiring-e2e");
+    let dark = flat_movie(&work, "dark.mp4", 40);
+    let bright = flat_movie(&work, "bright.mp4", 200);
+    let sound = tone(&work, "tone.wav");
+
+    // 1. EDL files whose relative paths start with 'T' (previously misclassified as inline EDL)
+    //    and Root already references Inner via * SEQUENCE: Inner with NO placements array,
+    //    using array-form sources and omitting source/source_path.
+    let root_with_seq = "TITLE: Root\nFCM: NON-DROP FRAME\n\n\
+        001  REEL01   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n\
+        002  INNER    V     C      01:00:00:00 01:00:02:00 00:00:02:00 00:00:04:00\n\
+        * SEQUENCE: Inner\n";
+    fs::write(work.file("TimelineRoot.edl"), root_with_seq).unwrap();
+    fs::write(work.file("TimelineInner.edl"), INNER).unwrap();
+    let output_no_placements = work.file("from_edl_files.mp4");
+
+    let receipt = work.cli(
+        "nested_sequences",
+        json!({
+            "output": output_no_placements,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "sequences": {
+                "Root": "TimelineRoot.edl",
+                "Inner": "TimelineInner.edl",
+            },
+            "sources": [
+                {"reel": "REEL01", "path": dark},
+                {"reel": "REEL02", "path": sound},
+                {"reel": "REEL03", "path": bright},
+            ],
+            "bitrate_kbps": 600,
+        }),
+    );
+    assert_eq!(receipt["instances"], json!(1), "{receipt}");
+    assert_eq!(receipt["frames"], json!(100), "{receipt}");
+    let rendered = footage::read(&output_no_placements).unwrap();
+    assert_eq!(rendered.frames.len(), 100);
+
+    // 2. Nested sequence placed with a 1-second dissolve transition ("D") overlapping Root.
+    let output_dissolve = work.file("dissolve.mp4");
+    let receipt_d = work.cli(
+        "nested_sequences",
+        json!({
+            "source": dark,
+            "output": output_dissolve,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "sequences": {"Root": ROOT, "Inner": INNER},
+            "placements": [{
+                "parent": "Root",
+                "track": 0,
+                "sequence": "Inner",
+                "at": 1.0,
+                "transition": "D",
+            }],
+            "sources": [
+                {"reel": "REEL01", "path": dark},
+                {"reel": "REEL02", "path": sound},
+                {"reel": "REEL03", "path": bright},
+            ],
+            "bitrate_kbps": 600,
+        }),
+    );
+    // 2s root + 2s inner with 1s overlap = 3s = 75 frames.
+    assert_eq!(receipt_d["frames"], json!(75), "{receipt_d}");
+    let rendered_d = footage::read(&output_dissolve).unwrap();
+    assert_eq!(rendered_d.frames.len(), 75);
+    let mean = |frame: &Vec<u8>| -> f64 {
+        frame.iter().map(|v| *v as f64).sum::<f64>() / frame.len() as f64
+    };
+    let start_mean = mean(&rendered_d.frames[5]);
+    let mid_dissolve_mean = mean(&rendered_d.frames[37]);
+    let end_mean = mean(&rendered_d.frames[65]);
+    assert!(start_mean < 80.0, "before dissolve should be dark: {start_mean}");
+    assert!(
+        (80.0..170.0).contains(&mid_dissolve_mean),
+        "mid-dissolve frame should blend dark and bright: {mid_dissolve_mean}"
+    );
+    assert!(end_mean > 160.0, "after dissolve should be bright: {end_mean}");
+}
+
+#[test]
+fn invalid_preview_and_env_precedence_over_saved_defaults_are_enforced() {
+    let work = Work::new("precedence-and-preview");
+    let dark = flat_movie(&work, "dark.mp4", 40);
+    let bright = flat_movie(&work, "bright.mp4", 200);
+    let sound = tone(&work, "tone.wav");
+
+    // Invalid preview extension must fail BEFORE creating output MP4.
+    let bad_output = work.file("should_not_exist.mp4");
+    let bad_preview = work.file("bad.jpg");
+    let err = work.cli_fail(
+        "nested_sequences",
+        &request(&dark, &bright, &sound, &bad_output, &bad_preview).to_string(),
+    );
+    assert!(err.contains("png"), "expected png refusal: {err}");
+    assert!(
+        !bad_output.exists(),
+        "invalid preview must not leave an exported mp4 behind"
+    );
+
+    // Conflicting source and source_path must be refused.
+    let conflict_out = work.file("conflict.mp4");
+    let mut conflict_req = request(&dark, &bright, &sound, &conflict_out, &work.file("c.png"));
+    conflict_req["source"] = json!(bright);
+    let conflict_err = work.cli_fail("nested_sequences", &conflict_req.to_string());
+    assert!(
+        conflict_err.contains("Conflicting source"),
+        "expected conflicting source error: {conflict_err}"
+    );
+
+    // Environment override must beat saved nested_sequences operation defaults.
+    let _ = work.settings_json(&[
+        "--settings-set",
+        r#"nested_sequences={"fps":25,"denominator":1,"mix_audio":true}"#,
+    ]);
+    let env_out = work.file("env_override.mp4");
+    let env_preview = work.file("env_override.png");
+    let mut cmd = work.command();
+    cmd.env("DISC_LIBRARY_NESTED_SEQUENCES_MIX_AUDIO", "false");
+    let req_str = request(&dark, &bright, &sound, &env_out, &env_preview).to_string();
+    let out = cmd.args(["--nested-sequences", &req_str]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        receipt["audio_tracks"],
+        json!(0),
+        "env var must beat saved operation default: {receipt}"
+    );
+}
