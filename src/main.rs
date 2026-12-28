@@ -19,6 +19,7 @@ mod autopilot;
 mod bridge;
 mod capture;
 mod capture_select;
+mod universal_auto_capture;
 mod audio_sub_widgets;
 #[allow(dead_code)] mod capture_widgets;
 mod capture_studio_widgets;

@@ -1023,12 +1023,14 @@ fn the_served_surface_exports_the_sequence_and_refuses_bad_requests() {
         "number_digits",
         "number_start",
         "background",
+        "overwrite",
     ] {
         assert!(
             properties.get(field).is_some(),
             "the {field} field is published"
         );
     }
+    assert_eq!(properties["overwrite"]["type"], json!("boolean"));
     assert_eq!(
         properties["compression"]["enum"],
         json!(["rle", "none"])
@@ -1064,6 +1066,67 @@ fn the_served_surface_exports_the_sequence_and_refuses_bad_requests() {
     let decoded = read_exported(&output_dir.join("frame0000.hdr"));
     let (_, _, light) = expected_light(&source, 0, 1.0);
     assert_matches_light(&decoded, WIDTH, HEIGHT, &light, true);
+
+    // Re-running into the same directory without overwrite is refused and leaves
+    // the existing files untouched while keeping the server healthy.
+    let original_bytes = fs::read(output_dir.join("frame0000.hdr")).expect("frame0000 exists");
+    let collision = server.call(
+        "radiance_hdr_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": output_dir.to_string_lossy(),
+            "exposure": 2.0,
+        }),
+    );
+    assert_eq!(
+        collision["isError"],
+        json!(true),
+        "existing output files must be refused by default over RPC: {collision}"
+    );
+    let collision_msg = collision["content"]
+        .as_array()
+        .expect("the collision refusal carries content")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    assert!(
+        collision_msg.contains("already exists") && collision_msg.contains("overwrite"),
+        "the RPC collision refusal must cite already exists and overwrite: {collision_msg}"
+    );
+    assert_eq!(
+        fs::read(output_dir.join("frame0000.hdr")).expect("frame0000 still exists"),
+        original_bytes,
+        "refused RPC export must not overwrite existing files"
+    );
+
+    // Explicit overwrite=true over RPC replaces the existing files cleanly.
+    let replaced = server.call(
+        "radiance_hdr_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": output_dir.to_string_lossy(),
+            "exposure": 2.0,
+            "overwrite": true,
+        }),
+    );
+    assert!(
+        replaced.get("isError").is_none_or(|err| err == false),
+        "explicit overwrite=true over RPC must succeed: {replaced}"
+    );
+    let replaced_text = replaced["content"]
+        .as_array()
+        .expect("the overwrite answer carries content")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    let replaced_result: Value = serde_json::from_str(&replaced_text)
+        .unwrap_or_else(|e| panic!("the overwrite answer is JSON: {e}: {replaced_text}"));
+    assert_eq!(replaced_result["overwrite"], json!(true));
+    assert_eq!(replaced_result["exposure"], json!(2.0));
+    let decoded_replaced = read_exported(&output_dir.join("frame0000.hdr"));
+    assert!((decoded_replaced.exposure - 2.0).abs() < 1e-9);
+    let (_, _, light_double) = expected_light(&source, 0, 2.0);
+    assert_matches_light(&decoded_replaced, WIDTH, HEIGHT, &light_double, true);
 
     // A bad choice is refused by content, and the server stays alive.
     let bad = server.call(
@@ -1701,4 +1764,188 @@ fn r16_memory_budget_and_yolo_replace_fixed_pixel_ceiling() {
         "hardcoded pixel limit must be gone: {err}"
     );
     assert!(!huge_out.exists(), "budget-refused export writes nothing");
+}
+
+#[test]
+fn existing_output_files_are_refused_by_default_and_replaced_with_explicit_overwrite() {
+    let scratch = Scratch::new("overwrite");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_pq_prores(&source, &fixture_pictures());
+
+    // Partial collision: a single pre-existing file at frame0002.hdr prevents
+    // writing any earlier frame (no partial clobber or stray frame0000.hdr).
+    let partial_dir = root.join("partial");
+    fs::create_dir_all(&partial_dir).expect("partial dir created");
+    let sentinel = b"existing-sentinel-frame";
+    fs::write(partial_dir.join("frame0002.hdr"), sentinel).expect("sentinel written");
+    let err = cli_fails(
+        &data,
+        &[
+            "--radiance-hdr-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output_dir": partial_dir.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("already exists") && err.contains("overwrite"),
+        "partial collision refusal must cite already exists and overwrite: {err}"
+    );
+    assert_eq!(
+        fs::read(partial_dir.join("frame0002.hdr")).unwrap(),
+        sentinel,
+        "sentinel must remain untouched"
+    );
+    assert!(
+        !partial_dir.join("frame0000.hdr").exists(),
+        "upfront collision check must prevent writing earlier frames"
+    );
+
+    // Ordinary first export writes all frames with overwrite=false reported.
+    let out_dir = root.join("hdr");
+    let first = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "exposure": 1.0,
+        }),
+    );
+    assert_eq!(first["overwrite"], json!(false));
+    let original_bytes = fs::read(out_dir.join("frame0000.hdr")).expect("frame0000 exists");
+
+    // Re-running without overwrite (and with explicit overwrite=false) refuses
+    // without modifying any existing file.
+    for request in [
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "exposure": 2.0,
+        }),
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "exposure": 2.0,
+            "overwrite": false,
+        }),
+    ] {
+        let err = cli_fails(&data, &["--radiance-hdr-export", &request.to_string()]);
+        assert!(
+            err.contains("already exists") && err.contains("overwrite"),
+            "default/false overwrite refusal must be scoped: {err}"
+        );
+        assert_eq!(
+            fs::read(out_dir.join("frame0000.hdr")).unwrap(),
+            original_bytes,
+            "refused rerun must preserve existing bytes"
+        );
+    }
+
+    // Explicit overwrite=true replaces the sequence with the new exposure.
+    let replaced = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "exposure": 2.0,
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(replaced["overwrite"], json!(true));
+    assert_eq!(replaced["exposure"], json!(2.0));
+    let decoded = read_exported(&out_dir.join("frame0000.hdr"));
+    assert!((decoded.exposure - 2.0).abs() < 1e-9);
+    let (_, _, light_double) = expected_light(&source, 0, 2.0);
+    assert_matches_light(&decoded, WIDTH, HEIGHT, &light_double, true);
+
+    // Persisted setting radiance_hdr_export.overwrite=true enables overwrite
+    // when the request omits the field, and setting it back to false refuses again.
+    let saved_true = cli_ok(&data, &["--settings-set", "radiance_hdr_export.overwrite=true"]);
+    assert_eq!(saved_true["value"], json!(true));
+    let from_setting = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "exposure": 0.5,
+        }),
+    );
+    assert_eq!(from_setting["overwrite"], json!(true));
+    let decoded_dim = read_exported(&out_dir.join("frame0000.hdr"));
+    assert!((decoded_dim.exposure - 0.5).abs() < 1e-9);
+
+    let saved_false = cli_ok(&data, &["--settings-set", "radiance_hdr_export.overwrite=false"]);
+    assert_eq!(saved_false["value"], json!(false));
+    let err = cli_fails(
+        &data,
+        &[
+            "--radiance-hdr-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output_dir": out_dir.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("already exists"), "{err}");
+}
+
+#[test]
+fn saved_number_start_above_u32_max_matches_direct_operation_request() {
+    let scratch = Scratch::new("number-start-u64");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_pq_prores(&source, &fixture_pictures());
+
+    let large_start: u64 = u64::from(u32::MAX) + 705_032_705; // 5_000_000_000
+    let saved = cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            &format!("radiance_hdr_export.number_start={large_start}"),
+        ],
+    );
+    assert_eq!(saved["key"], json!("radiance_hdr_export.number_start"));
+    assert_eq!(saved["value"], json!(large_start));
+
+    let from_settings_dir = root.join("from_settings");
+    let answer = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": from_settings_dir.to_string_lossy(),
+            "start_frame": 0,
+            "end_frame": 1,
+        }),
+    );
+    assert_eq!(
+        answer["files"],
+        json!([
+            format!("frame{large_start}.hdr"),
+            format!("frame{}.hdr", large_start + 1),
+        ])
+    );
+    assert!(from_settings_dir.join(format!("frame{large_start}.hdr")).is_file());
+
+    // Direct request with the same value above u32::MAX matches identically.
+    let direct_dir = root.join("direct");
+    let direct = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": direct_dir.to_string_lossy(),
+            "start_frame": 0,
+            "end_frame": 1,
+            "number_start": large_start,
+        }),
+    );
+    assert_eq!(direct["files"], answer["files"]);
+    let decoded = read_exported(&direct_dir.join(format!("frame{large_start}.hdr")));
+    let (_, _, light) = expected_light(&source, 0, 1.0);
+    assert_matches_light(&decoded, WIDTH, HEIGHT, &light, true);
 }

@@ -34,7 +34,8 @@
 //! success.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -80,7 +81,7 @@ pub const DISPLAY_P3_PRIMARIES: Primaries = Primaries {
 };
 
 /// The field names a request, a saved default, or a dotted setting may carry.
-const FIELDS: [&str; 12] = [
+const FIELDS: [&str; 13] = [
     "source",
     "output_dir",
     "compression",
@@ -93,6 +94,7 @@ const FIELDS: [&str; 12] = [
     "number_digits",
     "number_start",
     "background",
+    "overwrite",
 ];
 
 /// One decoded Radiance HDR picture, paired with its active R16 host memory
@@ -127,6 +129,45 @@ impl DecodedHdr {
     /// decoded pixel buffer.
     pub fn leased_bytes(&self) -> u64 {
         self.memory_lease.bytes()
+    }
+}
+
+/// One encoded Radiance HDR picture, paired with its active R16 host memory
+/// reservation so the returned bytes remain accounted in the shared memory
+/// ledger until released.
+#[derive(Debug)]
+pub struct EncodedHdr {
+    /// The encoded Radiance HDR picture bytes.
+    bytes: Vec<u8>,
+    /// Live R16 memory reservation for `bytes`; declared after `bytes` so
+    /// heap storage is released before the ledger reservation drops.
+    memory_lease: HostMemoryLease,
+}
+
+impl EncodedHdr {
+    /// The encoded Radiance HDR picture bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Bytes currently reserved in the shared R16 memory ledger for the
+    /// encoded byte buffer.
+    pub fn leased_bytes(&self) -> u64 {
+        self.memory_lease.bytes()
+    }
+}
+
+impl Deref for EncodedHdr {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl AsRef<[u8]> for EncodedHdr {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -297,29 +338,17 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
         }
     }
     if let Some(value) = values.get("number_start") {
-        let number = number(value, "number_start")?;
-        if !number.is_finite() || number.fract() != 0.0 || number < 0.0 || number > u64::MAX as f64
-        {
-            return Err(format!(
-                "number_start must be a whole number of 0 or more, found {number}"
-            ));
-        }
+        whole_u64(value, "number_start")?;
     }
     if let Some(value) = values.get("background") {
         choice(value, "background", &["black", "white"])?;
     }
+    if let Some(value) = values.get("overwrite") {
+        boolean(value, "overwrite")?;
+    }
     for key in ["start_frame", "end_frame"] {
         if let Some(value) = values.get(key) {
-            let number = number(value, key)?;
-            if !number.is_finite()
-                || number.fract() != 0.0
-                || number < 0.0
-                || number > u64::MAX as f64
-            {
-                return Err(format!(
-                    "{key} must be a whole number of 0 or more, found {number}"
-                ));
-            }
+            whole_u64(value, key)?;
         }
     }
     for key in ["source", "output_dir"] {
@@ -370,6 +399,34 @@ fn number(value: &Value, key: &str) -> Result<f64, String> {
     value
         .as_f64()
         .ok_or_else(|| format!("{key} must be a number, found {}", kind(value)))
+}
+
+fn boolean(value: &Value, key: &str) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("{key} must be a boolean, found {}", kind(value)))
+}
+
+fn whole_u64(value: &Value, key: &str) -> Result<u64, String> {
+    if let Some(n) = value.as_u64() {
+        return Ok(n);
+    }
+    if let Some(n) = value.as_i64() {
+        return Err(format!(
+            "{key} must be a whole number of 0 or more, found {n}"
+        ));
+    }
+    let number = number(value, key)?;
+    if !number.is_finite()
+        || number.fract() != 0.0
+        || number < 0.0
+        || number >= 18_446_744_073_709_551_616.0
+    {
+        return Err(format!(
+            "{key} must be a whole number of 0 or more, found {number}"
+        ));
+    }
+    Ok(number as u64)
 }
 
 fn required_text(values: &Map<String, Value>, key: &str) -> Result<PathBuf, String> {
@@ -669,10 +726,12 @@ fn decode_scanline(
     Ok(used_rle)
 }
 
-/// Encode `pixels` as one standard conforming Radiance HDR picture while
-/// reserving all intermediate and output buffers in the shared R16 memory
-/// ledger. Returns the owned byte buffer together with its live reservation.
-fn try_encode_frame_leased(
+/// Encode `pixels` as one standard conforming Radiance HDR picture with
+/// optional CIE 1931 `PRIMARIES`, reserving all intermediate and output
+/// buffers in the shared R16 memory ledger. Returns the encoded bytes paired
+/// with their live memory reservation so the buffer stays accounted in the
+/// ledger until released.
+pub fn try_encode_frame(
     pixels: &[[f64; 3]],
     width: u32,
     height: u32,
@@ -680,7 +739,7 @@ fn try_encode_frame_leased(
     exposure: f64,
     top_down: bool,
     primaries: Option<Primaries>,
-) -> Result<LeasedBytes, String> {
+) -> Result<EncodedHdr, String> {
     let columns = width as usize;
     let rows = height as usize;
     let expected_pixels = columns
@@ -772,31 +831,17 @@ fn try_encode_frame_leased(
     if retained < lease.bytes() {
         lease.shrink(retained);
     }
-    Ok(LeasedBytes {
+    Ok(EncodedHdr {
         bytes: out,
-        _lease: lease,
+        memory_lease: lease,
     })
 }
 
-/// Encode `pixels` as one standard conforming Radiance HDR picture with
-/// optional CIE 1931 `PRIMARIES`, accounting for memory in the R16 ledger.
-pub fn try_encode_frame(
-    pixels: &[[f64; 3]],
-    width: u32,
-    height: u32,
-    rle: bool,
-    exposure: f64,
-    top_down: bool,
-    primaries: Option<Primaries>,
-) -> Result<Vec<u8>, String> {
-    try_encode_frame_leased(pixels, width, height, rle, exposure, top_down, primaries)
-        .map(|leased| leased.bytes)
-}
-
-/// Encode `pixels` as one Radiance HDR picture. `exposure` is recorded in the
-/// header; the caller has already applied it to the light values. `top_down`
-/// selects whether the first stored row is the top (`-Y`) or the bottom (`+Y`)
-/// row.
+/// Encode `pixels` as one Radiance HDR picture, retaining its R16 memory
+/// reservation until the returned `EncodedHdr` is dropped. `exposure` is
+/// recorded in the header; the caller has already applied it to the light
+/// values. `top_down` selects whether the first stored row is the top (`-Y`)
+/// or the bottom (`+Y`) row.
 pub fn encode_frame(
     pixels: &[[f64; 3]],
     width: u32,
@@ -804,7 +849,7 @@ pub fn encode_frame(
     rle: bool,
     exposure: f64,
     top_down: bool,
-) -> Vec<u8> {
+) -> EncodedHdr {
     try_encode_frame(pixels, width, height, rle, exposure, top_down, None)
         .expect("Radiance HDR frame encoding fits in memory")
 }
@@ -1182,6 +1227,7 @@ struct ExportPlan {
     number_digits: usize,
     number_start: u64,
     background: [f64; 3],
+    overwrite: bool,
     start: u64,
     end: u64,
     source_fps: f64,
@@ -1277,7 +1323,7 @@ fn export_frame(plan: &ExportPlan, k: usize) -> Result<FrameOutcome, String> {
     // allocating the encoded output buffer.
     drop(frame);
 
-    let encoded = try_encode_frame_leased(
+    let encoded = try_encode_frame(
         &light.pixels,
         plan.width,
         plan.height,
@@ -1288,8 +1334,27 @@ fn export_frame(plan: &ExportPlan, k: usize) -> Result<FrameOutcome, String> {
     )?;
     let name = plan.file_name(k)?;
     let path = plan.output_dir.join(&name);
-    fs::write(&path, &encoded.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    let bytes = u64::try_from(encoded.bytes.len()).unwrap_or(u64::MAX);
+    if plan.overwrite {
+        fs::write(&path, encoded.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "radiance_hdr_export: {} already exists; set overwrite to true to replace existing files",
+                        path.display()
+                    )
+                } else {
+                    format!("{}: {e}", path.display())
+                }
+            })?;
+        file.write_all(encoded.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
     // Release the encoded buffer and its ledger lease before re-reading.
     drop(encoded);
 
@@ -1378,11 +1443,21 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         .unwrap_or("frame")
         .to_owned();
     let number_digits = optional_number(values, "number_digits", 4.0)? as usize;
-    let number_start = optional_number(values, "number_start", 0.0)? as u64;
+    let number_start = match values.get("number_start") {
+        Some(value) => whole_u64(value, "number_start")?,
+        None => 0,
+    };
     let background = optional_choice(values, "background", &["black", "white"], "black")?;
-    let start_frame = optional_number(values, "start_frame", 0.0)? as u64;
+    let overwrite = match values.get("overwrite") {
+        Some(value) => boolean(value, "overwrite")?,
+        None => false,
+    };
+    let start_frame = match values.get("start_frame") {
+        Some(value) => whole_u64(value, "start_frame")?,
+        None => 0,
+    };
     let end_frame = match values.get("end_frame") {
-        Some(value) => Some(number(value, "end_frame")? as u64),
+        Some(value) => Some(whole_u64(value, "end_frame")?),
         None => None,
     };
 
@@ -1444,6 +1519,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         number_digits,
         number_start,
         background: [if background == "white" { 1.0 } else { 0.0 }; 3],
+        overwrite,
         start,
         end,
         source_fps,
@@ -1452,6 +1528,21 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         height,
         default_primaries,
     };
+
+    // Validate all output filenames upfront and refuse collisions before
+    // creating or modifying any files when overwrite is false.
+    for k in 0..frame_total {
+        let name = plan.file_name(k)?;
+        if !plan.overwrite {
+            let path = plan.output_dir.join(&name);
+            if fs::symlink_metadata(&path).is_ok() {
+                return Err(format!(
+                    "radiance_hdr_export: {} already exists; set overwrite to true to replace existing files",
+                    path.display()
+                ));
+            }
+        }
+    }
 
     // Scale concurrent worker count against the active R16 memory headroom so
     // multiple workers never oversubscribe the budget in Standard/Performance
@@ -1544,6 +1635,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         "row_order": row_order,
         "exposure": exposure,
         "background": background,
+        "overwrite": overwrite,
         "source_has_alpha": probe_has_alpha,
         "alpha_composited": probe_has_alpha,
         "start_frame": start,
@@ -1588,21 +1680,36 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
     use crate::memory_budget::{
         apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
         ResourceMode,
     };
 
+    /// Serialises unit tests in this module that share the process-global R16
+    /// memory budget and ledger so tight-ceiling tests cannot starve sibling
+    /// tests running in parallel.
+    static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_budget() -> MutexGuard<'static, ()> {
+        BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Guard that restores the shared R16 memory configuration when dropped.
     struct BudgetGuard {
         previous: BudgetConfig,
+        _lock: MutexGuard<'static, ()>,
     }
 
     impl BudgetGuard {
         fn set(config: BudgetConfig) -> Self {
+            let lock = lock_budget();
             let previous = shared_config();
             apply_shared_config(config);
-            Self { previous }
+            Self {
+                previous,
+                _lock: lock,
+            }
         }
     }
 
@@ -1614,6 +1721,7 @@ mod tests {
 
     #[test]
     fn encoder_writes_standard_format_blank_line_adaptive_rle_and_primaries() {
+        let _lock = lock_budget();
         let width = 16u32;
         let height = 4u32;
         let mut pixels = vec![[0.0f64; 3]; (width * height) as usize];
@@ -1660,6 +1768,7 @@ mod tests {
 
     #[test]
     fn decoder_accepts_external_standard_32bit_rle_rgbe_uncompressed_and_old_rle() {
+        let _lock = lock_budget();
         // 1x1 standard Radiance picture with uncompressed scanline (the exact
         // form used by external Radiance tools for narrow images).
         let mut raw_1x1 = Vec::new();
@@ -1748,5 +1857,141 @@ mod tests {
             shared_reserved_host_bytes() <= before,
             "dropping DecodedHdr must release its shared-ledger reservation"
         );
+    }
+
+    #[test]
+    fn public_encoder_retains_r16_memory_lease_until_dropped() {
+        let pixels = vec![[2.0, 4.0, 8.0]; 32 * 32];
+
+        // Tight Standard ceiling refuses encoding via the R16 ledger.
+        let _guard = BudgetGuard::set(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(1024),
+            reserve: None,
+        });
+        let err = try_encode_frame(&pixels, 32, 32, true, 1.0, true, None).unwrap_err();
+        assert!(
+            err.contains("memory budget"),
+            "tight ceiling refusal must cite memory budget: {err}"
+        );
+
+        // Switching to YOLO lifts the ceiling while keeping live accounting.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1024),
+            reserve: None,
+        });
+        let before = shared_reserved_host_bytes();
+        let encoded =
+            try_encode_frame(&pixels, 32, 32, true, 1.0, true, None).expect("encodes in YOLO");
+        assert!(
+            encoded.leased_bytes() >= encoded.len() as u64 && encoded.leased_bytes() > 0,
+            "EncodedHdr must track its buffer bytes in the ledger"
+        );
+        assert!(
+            shared_reserved_host_bytes() >= before + encoded.leased_bytes(),
+            "try_encode_frame result must remain reserved in shared ledger until dropped"
+        );
+        drop(encoded);
+        assert!(
+            shared_reserved_host_bytes() <= before,
+            "dropping try_encode_frame result must release its ledger reservation"
+        );
+
+        let before_sync = shared_reserved_host_bytes();
+        let encoded_sync = encode_frame(&pixels, 32, 32, false, 1.0, true);
+        assert!(encoded_sync.leased_bytes() >= encoded_sync.len() as u64);
+        assert!(
+            shared_reserved_host_bytes() >= before_sync + encoded_sync.leased_bytes(),
+            "encode_frame result must remain reserved in shared ledger until dropped"
+        );
+        drop(encoded_sync);
+        assert!(
+            shared_reserved_host_bytes() <= before_sync,
+            "dropping encode_frame result must release its ledger reservation"
+        );
+    }
+
+    #[test]
+    fn validate_defaults_accepts_overwrite_and_large_u64_number_start() {
+        let mut valid = Map::new();
+        valid.insert("overwrite".into(), json!(false));
+        valid.insert("number_start".into(), json!(u64::from(u32::MAX) + 1));
+        validate_defaults(&valid).expect("accepts overwrite=false and number_start > u32::MAX");
+
+        valid.insert("overwrite".into(), json!(true));
+        valid.insert("number_start".into(), json!(i64::MAX));
+        validate_defaults(&valid).expect("accepts overwrite=true and number_start = i64::MAX");
+
+        valid.insert("number_start".into(), json!(u64::MAX));
+        validate_defaults(&valid).expect("accepts number_start = u64::MAX");
+
+        let mut bad_overwrite = Map::new();
+        bad_overwrite.insert("overwrite".into(), json!("yes"));
+        assert!(validate_defaults(&bad_overwrite).is_err());
+
+        let mut bad_start = Map::new();
+        bad_start.insert("number_start".into(), json!(-1));
+        assert!(validate_defaults(&bad_start).is_err());
+    }
+
+    #[test]
+    fn export_refuses_existing_output_by_default_and_replaces_when_overwrite_is_true() {
+        let _lock = lock_budget();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("radiance-unit-overwrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let source = root.join("src.hdr");
+        let pixels = vec![[12.0, 6.0, 3.0]; 16 * 4];
+        let encoded = try_encode_frame(
+            &pixels,
+            16,
+            4,
+            true,
+            1.0,
+            true,
+            Some(ColourSpace::WideGamut.primaries()),
+        )
+        .unwrap();
+        fs::write(&source, encoded.as_bytes()).unwrap();
+        drop(encoded);
+
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let existing = out_dir.join("frame0000.hdr");
+        let sentinel = b"do-not-clobber-existing-hdr";
+        fs::write(&existing, sentinel).unwrap();
+
+        // Default (overwrite omitted) refuses and keeps sentinel intact.
+        let err = operation(&json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("already exists") && err.contains("overwrite"),
+            "unexpected refusal: {err}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), sentinel);
+
+        // Explicit overwrite=true replaces the file and verifies it.
+        let ok = operation(&json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "overwrite": true,
+        }))
+        .expect("explicit overwrite=true succeeds");
+        assert_eq!(ok["overwrite"], json!(true));
+        assert_eq!(ok["verified"], json!(true));
+        let replaced = fs::read(&existing).unwrap();
+        assert_ne!(replaced, sentinel);
+        let decoded = decode(&replaced).expect("replaced file is a valid Radiance HDR");
+        assert_eq!((decoded.width, decoded.height), (16, 4));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

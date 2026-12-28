@@ -2136,7 +2136,36 @@ fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
         );
     }
 
-    // Valid dotted values persist, audit cleanly, and round-trip through JSON.
+    // Valid dotted values persist, audit cleanly, and round-trip through JSON,
+    // including number_start values above u32::MAX (matching validate_defaults)
+    // and the overwrite boolean switch.
+    assert!(
+        registry
+            .set_user("radiance_hdr_export.number_start", SettingValue::Int(-1))
+            .is_err(),
+        "number_start must reject negative values"
+    );
+    let above_u32_max = i64::from(u32::MAX) + 1;
+    for valid_start in [0i64, 100, above_u32_max, 5_000_000_000, i64::MAX] {
+        registry
+            .set_user(
+                "radiance_hdr_export.number_start",
+                SettingValue::Int(valid_start),
+            )
+            .unwrap_or_else(|e| {
+                panic!("registry must accept radiance_hdr_export.number_start={valid_start}: {e}")
+            });
+    }
+    assert_eq!(
+        registry.get_bool("radiance_hdr_export.overwrite").unwrap(),
+        false,
+        "overwrite must default to false"
+    );
+    assert!(
+        SettingsRegistry::from_json(r#"{"overrides":{"radiance_hdr_export.overwrite":"yes"}}"#)
+            .is_err(),
+        "overwrite must reject non-boolean values"
+    );
     registry
         .set_user(
             "radiance_hdr_export.compression",
@@ -2156,14 +2185,27 @@ fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
         )
         .unwrap();
     registry
-        .set_user("radiance_hdr_export.number_start", SettingValue::Int(100))
+        .set_user(
+            "radiance_hdr_export.number_start",
+            SettingValue::Int(above_u32_max),
+        )
+        .unwrap();
+    registry
+        .set_user("radiance_hdr_export.overwrite", SettingValue::Bool(true))
         .unwrap();
     assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
     let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
     assert_eq!(reloaded.get_text("radiance_hdr_export.compression").unwrap(), "none");
     assert_eq!(reloaded.get_text("radiance_hdr_export.row_order").unwrap(), "bottom_up");
     assert_eq!(reloaded.get_text("radiance_hdr_export.name_prefix").unwrap(), "radiance");
-    assert_eq!(reloaded.get_int("radiance_hdr_export.number_start").unwrap(), 100);
+    assert_eq!(
+        reloaded.get_int("radiance_hdr_export.number_start").unwrap(),
+        above_u32_max
+    );
+    assert_eq!(
+        reloaded.get_bool("radiance_hdr_export.overwrite").unwrap(),
+        true
+    );
 }
 
 #[test]
