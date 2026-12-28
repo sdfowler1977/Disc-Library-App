@@ -1678,12 +1678,25 @@ mod platform {
             return false;
         };
         let trimmed = disp.trim();
+        if trimmed.starts_with('/') {
+            return std::path::Path::new(trimmed).exists();
+        }
         let Some(rest) = trimmed.strip_prefix(':') else {
             return false;
         };
         let num = rest.split('.').next().unwrap_or("");
         if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
             return false;
+        }
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            if !tmpdir.is_empty() {
+                let base = std::path::Path::new(&tmpdir);
+                if base.join(format!(".X11-unix/X{num}")).exists()
+                    || base.join(format!(".X{num}-lock")).exists()
+                {
+                    return true;
+                }
+            }
         }
         std::path::Path::new(&format!("/tmp/.X11-unix/X{num}")).exists()
             || std::path::Path::new(&format!("/tmp/.X{num}-lock")).exists()

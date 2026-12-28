@@ -41,9 +41,12 @@ const BUILT_IN: [(&str, &str); 6] = [
 
 #[cfg(target_os = "linux")]
 mod test_x11_fixture {
+    use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::path::Path;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -57,6 +60,159 @@ mod test_x11_fixture {
 
     pub const PRIMARY_TITLE: &str = "Arena Game Window";
     pub const NOPID_TITLE: &str = "Utility Overlay";
+
+    /// Resolve the lane-local temporary root (`$TMPDIR`, or `<cwd>/bloat/tmp`)
+    /// so every X11 socket, lock file, and helper artifact lives strictly
+    /// inside bloat instead of `/tmp`.
+    pub fn x11_tmp_root() -> PathBuf {
+        let root = std::env::var_os("TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap().join("bloat/tmp"));
+        let _ = fs::create_dir_all(root.join(".X11-unix"));
+        root
+    }
+
+    fn bind_unix_listener(sock: &Path) -> std::io::Result<UnixListener> {
+        let s = sock.to_string_lossy();
+        if s.len() < 100 {
+            return UnixListener::bind(sock);
+        }
+        let parent = sock
+            .parent()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))?;
+        let name = sock
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no name"))?;
+        let dir = fs::File::open(parent)?;
+        UnixListener::bind(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
+    }
+
+    fn connect_unix_stream(sock: &Path) -> std::io::Result<UnixStream> {
+        let s = sock.to_string_lossy();
+        if s.len() < 100 {
+            return UnixStream::connect(sock);
+        }
+        let parent = sock
+            .parent()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))?;
+        let name = sock
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no name"))?;
+        let dir = fs::File::open(parent)?;
+        UnixStream::connect(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
+    }
+
+    /// Build a small pure-Rust `cdylib` inside `TMPDIR` that redirects
+    /// `Xvfb`'s compiled-in `/tmp/.X*` and `/tmp/.tX*` lock paths to
+    /// `$X11_TEST_TMPDIR`. Combined with systemd socket activation
+    /// (`LISTEN_FDS=1` + `-nolisten tcp -nolisten local`), neither X11 sockets
+    /// nor X11 lock files ever touch `/tmp`.
+    fn lock_redirect_so(tmp_root: &Path) -> Option<PathBuf> {
+        static SO_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+        SO_PATH
+            .get_or_init(|| {
+                let dir = tmp_root.join(format!("x11-lock-redir-{}", std::process::id()));
+                fs::create_dir_all(&dir).ok()?;
+                let src_path = dir.join("x11_lock_redir.rs");
+                let so_path = dir.join("libx11_lock_redir.so");
+                let src = r#"#![allow(non_camel_case_types)]
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+
+const RTLD_NEXT: *mut c_void = (-1isize) as *mut c_void;
+
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn getenv(name: *const c_char) -> *const c_char;
+}
+
+unsafe fn rewrite_path(path: *const c_char) -> Option<CString> {
+    if path.is_null() {
+        return None;
+    }
+    let bytes = CStr::from_ptr(path).to_bytes();
+    let (prefix, rest) = if let Some(r) = bytes.strip_prefix(b"/tmp/.X") {
+        (b".X".as_slice(), r)
+    } else if let Some(r) = bytes.strip_prefix(b"/tmp/.tX") {
+        (b".tX".as_slice(), r)
+    } else {
+        return None;
+    };
+    let base_ptr = getenv(c"X11_TEST_TMPDIR".as_ptr());
+    if base_ptr.is_null() {
+        return None;
+    }
+    let base = CStr::from_ptr(base_ptr).to_bytes();
+    if base.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(base.len() + 1 + prefix.len() + rest.len());
+    out.extend_from_slice(base);
+    if !out.ends_with(b"/") {
+        out.push(b'/');
+    }
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(rest);
+    CString::new(out).ok()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    type OpenFn = unsafe extern "C" fn(*const c_char, c_int, c_uint) -> c_int;
+    let real: OpenFn = std::mem::transmute(dlsym(RTLD_NEXT, c"open".as_ptr()));
+    match rewrite_path(path) {
+        Some(rewritten) => real(rewritten.as_ptr(), flags, mode),
+        None => real(path, flags, mode),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    type OpenFn = unsafe extern "C" fn(*const c_char, c_int, c_uint) -> c_int;
+    let real: OpenFn = std::mem::transmute(dlsym(RTLD_NEXT, c"open64".as_ptr()));
+    match rewrite_path(path) {
+        Some(rewritten) => real(rewritten.as_ptr(), flags, mode),
+        None => real(path, flags, mode),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int {
+    type LinkFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+    let real: LinkFn = std::mem::transmute(dlsym(RTLD_NEXT, c"link".as_ptr()));
+    let r_old = rewrite_path(oldpath);
+    let r_new = rewrite_path(newpath);
+    real(
+        r_old.as_ref().map_or(oldpath, |s| s.as_ptr()),
+        r_new.as_ref().map_or(newpath, |s| s.as_ptr()),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    type UnlinkFn = unsafe extern "C" fn(*const c_char) -> c_int;
+    let real: UnlinkFn = std::mem::transmute(dlsym(RTLD_NEXT, c"unlink".as_ptr()));
+    match rewrite_path(path) {
+        Some(rewritten) => real(rewritten.as_ptr()),
+        None => real(path),
+    }
+}
+"#;
+                fs::write(&src_path, src).ok()?;
+                let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+                let status = Command::new(rustc)
+                    .args(["--edition", "2021", "--crate-type=cdylib"])
+                    .arg(&src_path)
+                    .arg("-o")
+                    .arg(&so_path)
+                    .status()
+                    .ok()?;
+                status.success().then_some(so_path)
+            })
+            .clone()
+    }
 
     fn push_u16(buf: &mut Vec<u8>, v: u16) {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -148,6 +304,8 @@ mod test_x11_fixture {
 
     pub struct IsolatedTestDisplay {
         pub display: String,
+        pub lock_path: PathBuf,
+        pub display_num: u32,
         xvfb_guard: Child,
         stop: Arc<AtomicBool>,
         worker: Option<std::thread::JoinHandle<()>>,
@@ -155,8 +313,21 @@ mod test_x11_fixture {
 
     impl IsolatedTestDisplay {
         pub fn start() -> Option<Self> {
+            extern "C" {
+                fn dup2(oldfd: i32, newfd: i32) -> i32;
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            const F_SETFD: i32 = 2;
+
+            let tmp_root = x11_tmp_root();
+            let unix_dir = tmp_root.join(".X11-unix");
+            fs::create_dir_all(&unix_dir).ok()?;
+            let so_path = lock_redirect_so(&tmp_root)?;
+
             let mut chosen_display = None;
-            let mut chosen_sock = None;
+            let mut chosen_sock: Option<PathBuf> = None;
+            let mut chosen_lock: Option<PathBuf> = None;
+            let mut chosen_num = 0u32;
             let mut guard_child = None;
             {
                 let _alloc_guard = DISPLAY_ALLOC_LOCK
@@ -166,36 +337,84 @@ mod test_x11_fixture {
                     let seq = NEXT_DISPLAY_NUM.fetch_add(1, Ordering::SeqCst);
                     let num =
                         DISPLAY_RANGE_START + ((seq - DISPLAY_RANGE_START) % DISPLAY_RANGE_LEN);
-                    let sock = format!("/tmp/.X11-unix/X{num}");
-                    let lock = format!("/tmp/.X{num}-lock");
-                    if Path::new(&sock).exists() || Path::new(&lock).exists() {
+                    let sock = unix_dir.join(format!("X{num}"));
+                    let lock = tmp_root.join(format!(".X{num}-lock"));
+                    if sock.exists() || lock.exists() {
                         continue;
                     }
-                    let disp = format!(":{num}");
-                    let script = format!(
-                        "Xvfb {disp} -screen 0 1920x1080x24 -nolisten tcp -ac >/dev/null 2>&1 & \
-                         pid=$!; \
-                         trap 'kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true' EXIT INT TERM; \
-                         i=0; \
-                         while [ $i -lt 60 ]; do \
-                           if ! kill -0 $pid 2>/dev/null; then echo FAIL; exit 1; fi; \
-                           if [ -S {sock} ]; then \
-                             sleep 0.05; \
-                             if kill -0 $pid 2>/dev/null; then echo READY; break; else echo FAIL; exit 1; fi; \
-                           fi; \
-                           sleep 0.025; \
-                           i=$((i + 1)); \
-                         done; \
-                         if ! kill -0 $pid 2>/dev/null || [ ! -S {sock} ]; then echo FAIL; exit 1; fi; \
-                         cat >/dev/null"
-                    );
-                    if let Ok(mut child) = Command::new("sh")
-                        .args(["-c", &script])
+                    let Ok(listener) = bind_unix_listener(&sock) else {
+                        continue;
+                    };
+                    let listener_fd = listener.as_raw_fd();
+                    let redir_dir = so_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| tmp_root.clone());
+                    let disp_arg = format!(":{num}");
+                    let script = r#"
+so="$1"
+x11_tmp="$2"
+disp="$3"
+sock="$4"
+lock="$5"
+redir_dir="$6"
+cleanup() {
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  rm -f "$sock" "$lock" 2>/dev/null || true
+  rm -rf "$redir_dir" 2>/dev/null || true
+}
+(
+  exec sh -c 'LISTEN_FDS=1 LISTEN_PID=$$ LD_PRELOAD="$1" X11_TEST_TMPDIR="$2" exec Xvfb "$3" -screen 0 1920x1080x24 -nolisten tcp -nolisten local -ac >/dev/null 2>&1' _ "$so" "$x11_tmp" "$disp"
+) &
+pid=$!
+exec 3>&-
+trap cleanup EXIT INT TERM HUP
+i=0
+while [ $i -lt 80 ]; do
+  if ! kill -0 "$pid" 2>/dev/null; then echo FAIL; exit 1; fi
+  if [ -S "$sock" ] && [ -f "$lock" ]; then
+    sleep 0.05
+    if kill -0 "$pid" 2>/dev/null; then echo READY; break; else echo FAIL; exit 1; fi
+  fi
+  sleep 0.025
+  i=$((i + 1))
+done
+if ! kill -0 "$pid" 2>/dev/null || [ ! -S "$sock" ] || [ ! -f "$lock" ]; then echo FAIL; exit 1; fi
+cat >/dev/null
+cleanup
+trap - EXIT INT TERM HUP
+"#;
+                    let mut cmd = Command::new("sh");
+                    cmd.args(["-c", script, "_"])
+                        .arg(&so_path)
+                        .arg(&tmp_root)
+                        .arg(&disp_arg)
+                        .arg(&sock)
+                        .arg(&lock)
+                        .arg(&redir_dir)
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
+                        .stderr(Stdio::null());
+                    // SAFETY: Only async-signal-safe `dup2`/`fcntl` are invoked
+                    // between `fork` and `exec` to pass the bound Unix socket
+                    // as FD 3 for systemd socket activation (`LISTEN_FDS=1`).
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            if listener_fd != 3 {
+                                if dup2(listener_fd, 3) < 0 {
+                                    return Err(std::io::Error::last_os_error());
+                                }
+                            }
+                            if fcntl(3, F_SETFD, 0) < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+                    let spawned = cmd.spawn();
+                    drop(listener);
+                    if let Ok(mut child) = spawned {
                         let ready = child
                             .stdout
                             .take()
@@ -206,27 +425,35 @@ mod test_x11_fixture {
                             })
                             .unwrap_or(false);
                         let alive = matches!(child.try_wait(), Ok(None));
-                        if ready && alive && Path::new(&sock).exists() {
-                            chosen_display = Some(disp);
+                        if ready && alive && sock.exists() && lock.exists() {
+                            chosen_display = Some(sock.to_string_lossy().into_owned());
                             chosen_sock = Some(sock);
+                            chosen_lock = Some(lock);
+                            chosen_num = num;
                             guard_child = Some(child);
                             break;
                         } else {
                             drop(child.stdin.take());
                             let _ = child.kill();
                             let _ = child.wait();
+                            let _ = fs::remove_file(&sock);
+                            let _ = fs::remove_file(&lock);
                         }
+                    } else {
+                        let _ = fs::remove_file(&sock);
+                        let _ = fs::remove_file(&lock);
                     }
                 }
             }
             let display = chosen_display?;
             let sock_path = chosen_sock?;
+            let lock_path = chosen_lock?;
             let mut guard = guard_child?;
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
             let (tx, rx) = mpsc::channel();
             let worker = std::thread::spawn(move || {
-                let Ok(mut sock) = UnixStream::connect(&sock_path) else {
+                let Ok(mut sock) = connect_unix_stream(&sock_path) else {
                     let _ = tx.send(false);
                     return;
                 };
@@ -485,6 +712,8 @@ mod test_x11_fixture {
             match rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(true) => Some(Self {
                     display,
+                    lock_path,
+                    display_num: chosen_num,
                     xvfb_guard: guard,
                     stop,
                     worker: Some(worker),
@@ -511,26 +740,29 @@ mod test_x11_fixture {
         }
     }
 
-    pub fn shared_display() -> Option<&'static str> {
+    pub fn shared_fixture() -> Option<&'static IsolatedTestDisplay> {
         static CTX: OnceLock<Option<IsolatedTestDisplay>> = OnceLock::new();
-        CTX.get_or_init(IsolatedTestDisplay::start)
-            .as_ref()
-            .map(|ctx| ctx.display.as_str())
+        CTX.get_or_init(IsolatedTestDisplay::start).as_ref()
+    }
+
+    pub fn shared_display() -> Option<&'static str> {
+        shared_fixture().map(|ctx| ctx.display.as_str())
     }
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::current_dir()
-        .unwrap()
-        .join("bloat/tmp")
-        .join(format!(
-            "{name}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    let base = std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap().join("bloat/tmp"));
+    let root = base.join(format!(
+        "{name}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     fs::create_dir_all(&root).unwrap();
     root
 }
@@ -1216,7 +1448,11 @@ fn a_missing_window_is_reported_by_the_game_capture_alone() {
     // unrelated operations.
     #[cfg(target_os = "linux")]
     {
-        let empty = Scratch::with_display("game-capture-empty-display", ":253");
+        let unbacked = test_x11_fixture::x11_tmp_root()
+            .join(".X11-unix/X253-unbacked")
+            .to_string_lossy()
+            .into_owned();
+        let empty = Scratch::with_display("game-capture-empty-display", &unbacked);
         let empty_status = empty.run(json!({"action": "status"})).ok();
         assert_eq!(empty_status["available"], json!(false));
         assert_scoped_unavailable(empty_status["reason"].as_str().unwrap_or_default());
@@ -1232,7 +1468,7 @@ fn a_missing_window_is_reported_by_the_game_capture_alone() {
     let other = data
         .command()
         .arg("--per_app_audio")
-        .arg(r#"{"action":"list_sessions"}"#)
+        .arg(r#"{"action":"status"}"#)
         .output()
         .expect("the shipped binary runs");
     assert!(
@@ -1240,6 +1476,8 @@ fn a_missing_window_is_reported_by_the_game_capture_alone() {
         "another operation still runs: {}",
         String::from_utf8_lossy(&other.stderr)
     );
+    let other_json: Value = serde_json::from_slice(&other.stdout).expect("per_app_audio status json");
+    assert_eq!(other_json["status"], json!("idle"));
 }
 
 #[test]
@@ -1629,6 +1867,11 @@ fn the_served_surface_carries_the_game_capture_tool() {
             json!(1),
             "{key} the tool advertises is the one the engine enforces"
         );
+        assert_eq!(
+            props[key]["maximum"],
+            json!(disc_library::projector_limits::MAX_PICTURE_EDGE),
+            "{key} the tool advertises carries the maximum picture edge bound"
+        );
     }
 
     let listed = server.call(json!({"action": "list_targets"}));
@@ -1686,5 +1929,76 @@ fn the_served_surface_carries_the_game_capture_tool() {
         message.contains("Unknown"),
         "the refusal says what was refused: {message}"
     );
+
+    // Oversized dimensions that would overflow u32 must fail explicitly on both
+    // CLI and MCP without writing a truncated PNG, and must not poison the session.
+    let overflow_cli_out = data.path().join("overflow-cli.png");
+    let overflow_cli_err = data
+        .run(json!({
+            "action": "capture",
+            "target": id,
+            "width": 4_294_967_296u64,
+            "height": 400,
+            "output": overflow_cli_out.to_str().expect("the output path"),
+        }))
+        .error();
+    assert!(
+        overflow_cli_err.contains("width") && overflow_cli_err.contains("4294967296"),
+        "oversized CLI width must return an explicit bounds error: {overflow_cli_err}"
+    );
+    assert!(
+        !overflow_cli_out.exists(),
+        "oversized CLI width must not write an output file"
+    );
+
+    let overflow_mcp_out = data.path().join("overflow-mcp.png");
+    let overflow_mcp = server.rpc(
+        "tools/call",
+        json!({
+            "name": OPERATION,
+            "arguments": {
+                "action": "capture",
+                "target": id,
+                "width": 4_294_967_296u64,
+                "height": 400,
+                "output": overflow_mcp_out.to_str().expect("the output path"),
+            }
+        }),
+    );
+    assert_eq!(
+        overflow_mcp["isError"],
+        json!(true),
+        "oversized MCP width must be refused: {overflow_mcp}"
+    );
+    assert!(
+        !overflow_mcp_out.exists(),
+        "oversized MCP width must not write an output file"
+    );
+
+    #[cfg(target_os = "linux")]
+    if let Some(fixture) = test_x11_fixture::shared_fixture() {
+        let tmp_root = test_x11_fixture::x11_tmp_root();
+        assert!(
+            Path::new(&fixture.display).starts_with(&tmp_root),
+            "X11 socket must live under TMPDIR ({}): {}",
+            tmp_root.display(),
+            fixture.display
+        );
+        assert!(
+            fixture.lock_path.starts_with(&tmp_root) && fixture.lock_path.exists(),
+            "X11 lock file must live under TMPDIR ({}): {}",
+            tmp_root.display(),
+            fixture.lock_path.display()
+        );
+        assert!(
+            !Path::new(&format!("/tmp/.X11-unix/X{}", fixture.display_num)).exists(),
+            "test fixture must not create a socket under /tmp"
+        );
+        assert!(
+            !Path::new(&format!("/tmp/.X{}-lock", fixture.display_num)).exists(),
+            "test fixture must not create a lock file under /tmp"
+        );
+    }
+
     server.call(json!({"action": "list_targets"}));
 }

@@ -8043,6 +8043,15 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "game_capture" {
+            if self.action != "capture" {
+                fields.retain(|field| {
+                    !matches!(
+                        field.split(':').next().unwrap_or(""),
+                        "output" | "width" | "height"
+                    )
+                });
+            }
         } else if self.kind == "recording_recovery_prompt" {
             // The list action scans everything; the decision actions name one
             // recording.
@@ -8813,6 +8822,7 @@ impl OperationPanel {
                 | "library_catalog"
                 | "preview_viewport"
                 | "per_app_audio"
+                | "game_capture"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "spectral_audio_editor"
@@ -10800,6 +10810,10 @@ impl App {
                 self.operation.bool_defaults.insert("mute_speakers".into(), mute);
             }
             if value == "game_capture" {
+                // Clear shared output/height fields so values typed in another
+                // operation never leak into game_capture.
+                self.operation.output.clear();
+                self.operation.height.clear();
                 // The panel opens with the saved capture preferences, so what
                 // the operator sees is what the engine will use, and every
                 // setting stays runtime-configurable from here.

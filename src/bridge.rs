@@ -7397,6 +7397,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "duration_ms": {"type": "integer", "minimum": 1}
                 });
             } else if name == "game_capture" {
+                let max_edge = disc_library::projector_limits::MAX_PICTURE_EDGE;
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -7408,8 +7409,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "follow": {"type": "boolean"},
                     "poll_ms": {"type": "integer", "minimum": 1},
                     "output": {"type": "string", "minLength": 1},
-                    "width": {"type": "integer", "minimum": 1},
-                    "height": {"type": "integer", "minimum": 1}
+                    "width": {"type": "integer", "minimum": 1, "maximum": max_edge},
+                    "height": {"type": "integer", "minimum": 1, "maximum": max_edge}
                 });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the

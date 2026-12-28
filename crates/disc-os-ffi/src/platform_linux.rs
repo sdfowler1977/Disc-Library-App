@@ -322,6 +322,21 @@ fn connect_unix_socket(addr: &DisplayAddress) -> Option<UnixStream> {
     if let Ok(stream) = UnixStream::connect(&addr.socket_path) {
         return Some(stream);
     }
+    // Support Unix socket paths longer than Linux's 107-byte sun_path limit
+    // (for example redirected X11 sockets under nested worktree TMPDIRs) via
+    // `/proc/self/fd/<dirfd>/<name>`.
+    if addr.socket_path.len() >= 100 {
+        use std::os::unix::io::AsRawFd;
+        let path = std::path::Path::new(&addr.socket_path);
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let proc_path = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+                if let Ok(stream) = UnixStream::connect(&proc_path) {
+                    return Some(stream);
+                }
+            }
+        }
+    }
     if let Some(ref abs) = addr.abstract_name {
         if let Ok(sock_addr) = SocketAddr::from_abstract_name(abs.as_bytes()) {
             if let Ok(stream) = UnixStream::connect_addr(&sock_addr) {

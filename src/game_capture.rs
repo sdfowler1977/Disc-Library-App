@@ -31,6 +31,9 @@ use crate::screen_capture::frame::Frame;
 /// The name the operation, the settings and the served catalog use.
 pub const OPERATION: &str = "game_capture";
 
+/// The widest or tallest picture a game capture request may ask for.
+pub const MAX_DIMENSION: u32 = disc_library::projector_limits::MAX_PICTURE_EDGE as u32;
+
 /// The settings a game capture reads at runtime.
 pub const METHOD_SETTING: &str = "capture.game_capture_method";
 pub const TARGET_SETTING: &str = "capture.game_capture_target";
@@ -764,16 +767,45 @@ pub fn status(preferences: &Preferences) -> Value {
     }
 }
 
+/// Validate an optional capture dimension (`width` or `height`) without
+/// truncating or wrapping oversized integer values.
+fn requested_dimension(x: &Value, key: &str) -> R<Option<u32>> {
+    let Some(raw) = x.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(value) = raw.as_u64() else {
+        return Err(format!(
+            "The game capture {key} must be a whole number between 1 and {MAX_DIMENSION}"
+        ));
+    };
+    if value == 0 {
+        return Err(format!(
+            "The game capture {key} must be between 1 and {MAX_DIMENSION}, got 0"
+        ));
+    }
+    if value > u64::from(MAX_DIMENSION) {
+        return Err(format!(
+            "The game capture {key} ({value}) exceeds the maximum supported size of {MAX_DIMENSION} pixels"
+        ));
+    }
+    u32::try_from(value).map(Some).map_err(|_| {
+        format!(
+            "The game capture {key} ({value}) exceeds the maximum supported size of {MAX_DIMENSION} pixels"
+        )
+    })
+}
+
 /// The `capture` report: one frame written to the requested destination.
 pub fn capture(preferences: &Preferences, x: &Value) -> R<Value> {
+    let requested_width = requested_dimension(x, "width")?;
+    let requested_height = requested_dimension(x, "height")?;
     let found = targets();
     let target = resolve(&found, preferences)?;
     let (method, route_fallback, route_note) = choose_route(preferences, &target)?;
-    let size = picture_size(
-        &target,
-        x.get("width").and_then(Value::as_u64).map(|v| v as u32),
-        x.get("height").and_then(Value::as_u64).map(|v| v as u32),
-    );
+    let size = picture_size(&target, requested_width, requested_height);
     let (mut frame, used, runtime_note) = grab(preferences, &target, method)?;
     if size != (frame.width, frame.height) {
         frame = resize(&frame, size.0, size.1)?;
