@@ -6061,6 +6061,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "netpbm_sequence",
+        "Netpbm image sequence export and import (action, source, output, format, storage, depth, channels, alpha, source_alpha, pfm_scale, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite, timeline, timeline_text, fps, denominator, sources)",
+        "{}",
+    ),
+    (
         "jpeg_sequence",
         "JPEG image sequence export (source, output, mode, subsampling, color_range, quality, restart_interval, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
@@ -7201,6 +7206,84 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "pcx_sequence.overwrite", "Replace a file the operation wrote before", ValueType::Bool, Unit::None,
         SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.format", "Netpbm family the written pictures carry", ValueType::Text, Unit::Choice,
+        SettingValue::Text("ppm".into()),
+        Rule::Choice(&["pbm", "pgm", "ppm", "pam", "pfm"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.storage", "Way the written Netpbm picture data is stored", ValueType::Text, Unit::Choice,
+        SettingValue::Text("binary".into()),
+        Rule::Choice(&["ascii", "binary"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.depth", "Sample depth of the written Netpbm pictures", ValueType::Text, Unit::Choice,
+        SettingValue::Text("8".into()),
+        Rule::Choice(&["8", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.channels", "Channel layout of the written Netpbm pictures", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rgb".into()),
+        Rule::Choice(&["gray", "grayalpha", "rgb", "rgba"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.alpha", "Alpha channel of the Netpbm sequence", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "premultiplied", "straight", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.source_alpha", "How the Netpbm sequence source stores colour against its alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "straight", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.pfm_scale", "Scale a written PFM picture carries; its sign names the endianness of the floats", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.frame_start", "First picture of the Netpbm sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.frame_count", "Pictures of the Netpbm sequence (zero writes every picture that follows)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.frame_rate", "Rate the Netpbm sequence runs at (empty keeps the rate of the source)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.prefix", "Prefix of the written Netpbm file names", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.start_number", "Number the first written Netpbm file name carries", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.digits", "Digits the written Netpbm file names carry", ValueType::Int, Unit::None,
+        SettingValue::Int(4), Rule::BoundedInt { min: 1, max: 250 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.overwrite", "What happens to a file that is already there", ValueType::Text, Unit::Choice,
+        SettingValue::Text("refuse".into()),
+        Rule::Choice(&["refuse", "replace", "unique"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.fps", "Rate the Netpbm sequence timeline is measured on, zero for the source's own rate", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "netpbm_sequence.denominator", "Denominator of the Netpbm sequence timeline rate", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "jpeg_sequence.mode", "JPEG sequence stream kind", ValueType::Text, Unit::Choice,
@@ -11905,6 +11988,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("webp_sequence.")
         || key == "pcx_sequence"
         || key.starts_with("pcx_sequence.")
+        || key == "netpbm_sequence"
+        || key.starts_with("netpbm_sequence.")
         || key == "jpeg_sequence"
         || key.starts_with("jpeg_sequence.")
         || key == "qoi_sequence"

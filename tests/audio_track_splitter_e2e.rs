@@ -1906,8 +1906,8 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
         .expect("operations widget carries controls object");
 
     assert!(
-        controls.len() >= 47,
-        "expected all 46 master controls plus audio_track_splitter, got {}",
+        controls.len() >= 48,
+        "expected all 46 master controls plus audio_track_splitter and netpbm_sequence, got {}",
         controls.len()
     );
     for expected in [
@@ -1915,6 +1915,7 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
         "network_delivery",
         "memory_budget",
         "library_catalog",
+        "netpbm_sequence",
         "layout_scaling",
         "scene_collections",
         "vhs_calibration",

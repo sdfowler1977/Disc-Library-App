@@ -1469,8 +1469,8 @@ fn operations_ui_formatter_and_widget_control() {
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
     assert!(
-        controls.len() >= 48,
-        "44 existing controls plus recording_pause, captions, scene_collections, streaming_outputs, disc_mastering, live_chapter_markers, whep_studio, and color_scopes, got {}",
+        controls.len() >= 49,
+        "44 existing controls plus recording_pause, captions, scene_collections, streaming_outputs, disc_mastering, live_chapter_markers, whep_studio, color_scopes, and netpbm_sequence, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1482,6 +1482,7 @@ fn operations_ui_formatter_and_widget_control() {
         "restore_presets",
         "captions",
         "streaming_outputs",
+        "netpbm_sequence",
         "scene_collections",
         "disc_mastering",
         "live_chapter_markers",

@@ -126,6 +126,19 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
         }
+        "netpbm_sequence" => {
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            for key in ["frame_start", "frame_count"] {
+                props[key] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            }
+            for key in ["start_number", "digits"] {
+                let max = if key == "digits" { 250u32 } else { u32::MAX };
+                props[key] = json!({"type":"integer","minimum":1,"maximum":max});
+            }
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
+                "items":record(json!({"reel":text,"path":text}))});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+        }
         "bmp_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
             props["sources"] = json!({"type":"object","additionalProperties":text});

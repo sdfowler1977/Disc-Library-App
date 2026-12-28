@@ -3147,8 +3147,8 @@ fn operations_widget_preserves_output_projector_and_scene_collections_with_valid
     let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let controls = doc["controls"].as_object().unwrap();
     assert!(
-        controls.len() >= 48,
-        "expected >= 48 merged controls (including output_projector, scene_collections, and whep_studio), got {}",
+        controls.len() >= 49,
+        "expected >= 49 merged controls (including output_projector, scene_collections, whep_studio, and netpbm_sequence), got {}",
         controls.len()
     );
     for key in [
@@ -3162,6 +3162,7 @@ fn operations_widget_preserves_output_projector_and_scene_collections_with_valid
         "legacy_intake",
         "restore_presets",
         "memory_budget",
+        "netpbm_sequence",
     ] {
         assert!(controls.contains_key(key), "operations.dzv3 missing control {key}");
     }

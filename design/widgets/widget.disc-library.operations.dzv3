@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3ee3a71230fc4bfaa0a2ec7d4cdac02b227156f60d1109ae998e418f546765c6",
+  "content_digest": "sha256:a98acf80955b0eaeb577fddb28d62cb3ddbc8221f088bcbc6dc75532eee9337f",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -439,6 +439,33 @@
         "start_number:uint",
         "digits:uint",
         "overwrite:bool"
+      ]
+    },
+    "netpbm_sequence": {
+      "label": "Netpbm image sequence",
+      "fields": [
+        "action:choice:export|import",
+        "source:path",
+        "output:path",
+        "format:choice:pbm|pgm|ppm|pam|pfm",
+        "storage:choice:ascii|binary",
+        "depth:choice:8|16",
+        "channels:choice:gray|grayalpha|rgb|rgba",
+        "alpha:choice:keep|premultiplied|straight|discard",
+        "source_alpha:choice:auto|straight|premultiplied",
+        "pfm_scale:float",
+        "frame_start:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:choice:refuse|replace|unique",
+        "timeline:path",
+        "timeline_text:text",
+        "fps:uint",
+        "denominator:uint",
+        "sources:list:reel.text|path.path"
       ]
     },
     "qoi_sequence": {
