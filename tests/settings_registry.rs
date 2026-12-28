@@ -1,6 +1,7 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
+pub use disc_library::audials_autotag;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
@@ -1352,6 +1353,28 @@ fn output_projector_settings_bounds_match_projector_limits() {
             SettingValue::Int(0)
         )
         .is_err());
+}
+
+#[test]
+fn desktop_audio_loopback_ships_a_valid_saved_default() {
+    let (_, _, default) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "desktop_audio_loopback")
+        .expect("the desktop audio loopback operation is registered");
+    let saved: serde_json::Map<String, Value> =
+        serde_json::from_str(default).expect("the saved default is a JSON object");
+    // Request fields are supplied per call and are never persisted.
+    for request_field in ["action", "source", "source_path", "output", "second", "id"] {
+        assert!(
+            !saved.contains_key(request_field),
+            "the saved default carries the request field {request_field}"
+        );
+    }
+    // The capture defaults the operation documents.
+    assert_eq!(saved["sample_rate"].as_u64(), Some(48000));
+    assert_eq!(saved["channels"].as_u64(), Some(2));
+    assert_eq!(saved["bit_depth"].as_u64(), Some(16));
+    assert_eq!(saved["sync_offset_ms"].as_u64(), Some(0));
 }
 
 #[test]
