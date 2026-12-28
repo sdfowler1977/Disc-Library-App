@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:11f5474004caa543a5459e2cbcc43c56f9ca1f8c4110a051db88307197d5764f",
+  "content_digest": "sha256:199b62c4654e574a156a9f270ade237ae55d6d6e0b632c6aab1ea4f273565dea",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1560,6 +1560,11 @@
         "now_utc:text",
         "recurrence:choice:once|daily|weekly|weekdays|weekends"
       ]
+    },
+    "clip_color_match": {
+      "label": "Clip colour match",
+      "actions": ["analyze", "preview", "match", "export_lut"],
+      "fields": ["reference:path", "targets:list:path.path", "output:path", "output_dir:path", "report:path", "match_strength:float", "attributes:text", "consistency:choice:off|sequence|smoothed", "consistency_window:uint", "distribution_bins:uint", "analysis_frames:uint", "iterations:uint", "damping:float", "contrast_damping:float", "lut_edge:uint", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "alpha:choice:preserve|black", "output_depth:choice:8|16"]
     },
     "timecode_slate": {
       "label": "Timecode burn-in, slate and safe areas",
