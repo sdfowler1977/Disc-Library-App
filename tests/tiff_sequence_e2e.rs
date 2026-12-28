@@ -1638,7 +1638,10 @@ fn the_timestamp_index_is_charged_against_a_tight_memory_budget() {
     assert_eq!(answer["verified"], json!(true));
 
     // Over the served RPC surface the same tight budget refuses the export
-    // with an isError answer naming the timestamp-index scope.
+    // with an isError answer naming the timestamp-index scope, while leaving
+    // the server healthy and unrelated operations untouched.
+    let small_source = scratch.path().join("small.mov");
+    write_source(&small_source);
     let server = Server::start_with_envs(data, &tight_envs);
     let answer = server.call("tiff_sequence_export", request);
     let result = answer.get("result").expect("the call answers with a result");
@@ -1658,4 +1661,304 @@ fn the_timestamp_index_is_charged_against_a_tight_memory_budget() {
         text.contains("preview_media_io:timestamp_index"),
         "the served refusal names the timestamp-index scope: {text}"
     );
+
+    // Scoped-failure isolation: an unrelated RPC (`tools/list`) and a small
+    // export that fits the tight budget both succeed on the same server.
+    let (list_status, list_body) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    }));
+    assert_eq!(list_status, 200, "tools/list stays available after refusal");
+    assert!(
+        list_body["result"]["tools"].is_array(),
+        "tools/list returns the catalog after refusal: {list_body}"
+    );
+    let small_answer = server.call(
+        "tiff_sequence_export",
+        json!({
+            "source": small_source.to_string_lossy(),
+            "output": format!("{}/small_ok/%02d.tif", scratch.path().display()),
+            "start_time_ms": 40,
+            "end_time_ms": 130,
+            "bits_per_sample": 8,
+        }),
+    );
+    assert_ne!(
+        small_answer["result"]["isError"],
+        json!(true),
+        "a small export fitting the tight budget succeeds on the same server: {small_answer}"
+    );
+}
+
+/// Write a large real Matroska `.mkv` (`V_UNCOMPRESSED` RGB24) carrying
+/// `frames` frames spaced 40 ms apart with deterministic per-frame solid RGB
+/// colours so time-window exports can verify exact frame selection and pixels.
+fn write_large_mkv_source(path: &Path, frames: usize) {
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_UNCOMPRESSED".to_owned(),
+        codec_private: Vec::new(),
+        language: *b"und",
+        name: "large-mkv".to_owned(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: WIDTH,
+            height: HEIGHT,
+            default_duration_ns: 40_000_000,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut writer = MkvWriter::create(path, "Large MKV Timestamp Fixture", &[track])
+        .expect("large mkv opens");
+    let pixels = WIDTH as usize * HEIGHT as usize;
+    let mut palette: Vec<Vec<u8>> = Vec::with_capacity(16);
+    for bucket in 0..16u8 {
+        let mut rgb = Vec::with_capacity(pixels * 3);
+        let r = bucket.wrapping_mul(15).wrapping_add(11);
+        let g = bucket.wrapping_mul(11).wrapping_add(37);
+        let b = bucket.wrapping_mul(7).wrapping_add(73);
+        for _ in 0..pixels {
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+        palette.push(rgb);
+    }
+    for frame in 0..frames {
+        writer
+            .write_block(1, (frame as u64) * 40, true, &palette[frame % 16])
+            .expect("mkv block writes");
+    }
+    writer.finish(None).expect("large mkv closes");
+}
+
+/// Write a large real WebM `.webm` (`DocType = "webm"`, `V_VP8`) carrying
+/// `frames` real VP8 keyframes spaced 40 ms apart encoded by `Vp8Encoder`.
+fn write_large_webm_source(path: &Path, frames: usize) {
+    let mut enc = disc_library::media_pipeline::vp8::Vp8Encoder::new(16, 16, 12, 0);
+    let mut palette: Vec<Vec<u8>> = Vec::with_capacity(8);
+    for bucket in 0..8usize {
+        let luma = (32 + bucket * 28) as u8;
+        let cb = (80 + bucket * 12) as u8;
+        let cr = (176 - bucket * 12) as u8;
+        let y = vec![luma; 16 * 16];
+        let u = vec![cb; 8 * 8];
+        let v = vec![cr; 8 * 8];
+        palette.push(enc.encode_keyframe(&y, &u, &v));
+    }
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_VP8".to_owned(),
+        codec_private: Vec::new(),
+        language: *b"und",
+        name: "large-webm".to_owned(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: 16,
+            height: 16,
+            default_duration_ns: 40_000_000,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut writer = MkvWriter::create_webm(path, "Large WebM Timestamp Fixture", &[track])
+        .expect("large webm opens");
+    for frame in 0..frames {
+        writer
+            .write_block(1, (frame as u64) * 40, true, &palette[frame % 8])
+            .expect("webm block writes");
+    }
+    writer.finish(None).expect("large webm closes");
+}
+
+#[test]
+fn matroska_and_webm_timestamp_index_is_charged_against_a_tight_memory_budget() {
+    let scratch = Scratch::new("mkv-webm-timestamp-budget");
+    let frames = 32_768usize;
+    let mkv_source = scratch.path().join("clip.mkv");
+    let webm_source = scratch.path().join("clip.webm");
+    write_large_mkv_source(&mkv_source, frames);
+    write_large_webm_source(&webm_source, frames);
+
+    let small_mkv = scratch.path().join("small.mkv");
+    write_vfr_mkv_source(&small_mkv, &[0, 40, 80, 120, 160, 200]);
+
+    let data = scratch.data();
+    let order_bytes = frames as u64 * std::mem::size_of::<(u64, usize)>() as u64;
+    let index_bytes = frames as u64 * std::mem::size_of::<u64>() as u64;
+
+    for (label, source, is_mkv) in [
+        ("mkv", &mkv_source, true),
+        ("webm", &webm_source, false),
+    ] {
+        let held = disc_library::media_pipeline::mkv::index_mkv_video_streaming_budgeted(
+            source, false,
+        )
+        .expect("budgeted MKV/WebM parse succeeds under default ceiling")
+        .expect("MKV/WebM carries a video track");
+        let tables = held.reserved_bytes();
+        assert!(tables > 0, "{label}: packet table must reserve memory");
+        drop(held);
+
+        // 40 ms per frame: frames 1000 and 1001 land at 40,000 ms and
+        // 40,040 ms, inside [39,990, 40,050]; frames 999 (39,960 ms) and
+        // 1002 (40,080 ms) fall outside.
+        let out_dir = scratch.path().join(format!("{label}_win"));
+        let request = json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/%04d.tif", out_dir.display()),
+            "start_time_ms": 39_990,
+            "end_time_ms": 40_050,
+            "bits_per_sample": 8,
+        });
+
+        // 1. Tight Standard ceiling fitting mkv_reader + order but only half
+        //    of timestamp_index refuses over CLI at preview_media_io:timestamp_index.
+        let tight = tables + order_bytes + index_bytes / 2;
+        let tight_ceiling = tight.to_string();
+        let tight_envs: Vec<(&str, &str)> = vec![
+            ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "standard"),
+            ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", &tight_ceiling),
+        ];
+        let refusal = cli_fails_with_envs(
+            data,
+            &["--tiff-sequence-export", &request.to_string()],
+            &tight_envs,
+        );
+        assert!(
+            refusal.contains("preview_media_io:timestamp_index"),
+            "{label}: tight ceiling must refuse at timestamp_index: {refusal}"
+        );
+        assert!(
+            refusal.contains("resident memory"),
+            "{label}: refusal must be a scoped memory-budget error: {refusal}"
+        );
+        assert!(
+            !out_dir.exists(),
+            "{label}: refused export must leave no output directory"
+        );
+
+        // 2. Generous Standard ceiling succeeds, selects frames 1000 & 1001,
+        //    and produces pixel-verified TIFF pictures.
+        let generous = tables + order_bytes + index_bytes + (2 << 20);
+        let generous_ceiling = generous.to_string();
+        let generous_envs: Vec<(&str, &str)> = vec![
+            ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "standard"),
+            ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", &generous_ceiling),
+        ];
+        let answer = export_with_envs(data, request.clone(), &generous_envs);
+        assert_eq!(answer["frames"], json!(2), "{label}: exports 2 frames");
+        assert_eq!(answer["verified"], json!(true), "{label}: verified readback");
+        let indices: Vec<u64> = answer["files"]
+            .as_array()
+            .expect("receipt lists files")
+            .iter()
+            .map(|f| f["index"].as_u64().expect("frame index"))
+            .collect();
+        assert_eq!(
+            indices,
+            vec![1000, 1001],
+            "{label}: timestamps select frames 1000 and 1001"
+        );
+        let pic_1000 = read_back(&out_dir.join("1000.tif"));
+        let pic_1001 = read_back(&out_dir.join("1001.tif"));
+        if is_mkv {
+            let bucket0 = (1000usize % 16) as u8;
+            let bucket1 = (1001usize % 16) as u8;
+            assert_eq!(
+                &pic_1000.samples[0..3],
+                &[
+                    bucket0.wrapping_mul(15).wrapping_add(11),
+                    bucket0.wrapping_mul(11).wrapping_add(37),
+                    bucket0.wrapping_mul(7).wrapping_add(73),
+                ],
+                "mkv frame 1000 preserves exact source RGB pixels"
+            );
+            assert_eq!(
+                &pic_1001.samples[0..3],
+                &[
+                    bucket1.wrapping_mul(15).wrapping_add(11),
+                    bucket1.wrapping_mul(11).wrapping_add(37),
+                    bucket1.wrapping_mul(7).wrapping_add(73),
+                ],
+                "mkv frame 1001 preserves exact source RGB pixels"
+            );
+        } else {
+            assert_eq!(pic_1000.width, 16);
+            assert_eq!(pic_1000.height, 16);
+            assert_ne!(
+                pic_1000.samples, pic_1001.samples,
+                "webm frames 1000 and 1001 decode to distinct VP8 pictures"
+            );
+        }
+
+        // 3. YOLO mode lifts the ceiling without an artificial cap.
+        let yolo_ceiling = "4096".to_string();
+        let yolo_envs: Vec<(&str, &str)> = vec![
+            ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "yolo"),
+            ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", &yolo_ceiling),
+        ];
+        let yolo_request = json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/{label}_yolo/%04d.tif", scratch.path().display()),
+            "start_time_ms": 39_990,
+            "end_time_ms": 40_050,
+            "bits_per_sample": 8,
+        });
+        let yolo_answer = export_with_envs(data, yolo_request, &yolo_envs);
+        assert_eq!(yolo_answer["frames"], json!(2), "{label}: YOLO lifts cap");
+        assert_eq!(yolo_answer["verified"], json!(true));
+
+        // 4. Served RPC refuses under tight budget and preserves server health
+        //    for unrelated RPCs and small exports that fit the budget.
+        let server = Server::start_with_envs(data, &tight_envs);
+        let rpc_answer = server.call("tiff_sequence_export", request);
+        let rpc_result = rpc_answer
+            .get("result")
+            .expect("served call answers with result");
+        assert_eq!(
+            rpc_result["isError"],
+            json!(true),
+            "{label}: served export refuses under tight budget: {rpc_answer}"
+        );
+        let text = rpc_result["content"]
+            .as_array()
+            .and_then(|c| c.first())
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            text.contains("preview_media_io:timestamp_index"),
+            "{label}: served refusal names timestamp_index scope: {text}"
+        );
+
+        let (list_status, list_body) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }));
+        assert_eq!(list_status, 200, "{label}: tools/list stays available");
+        assert!(list_body["result"]["tools"].is_array());
+
+        let small_out = scratch.path().join(format!("{label}_small_ok/%02d.tif"));
+        let small_rpc = server.call(
+            "tiff_sequence_export",
+            json!({
+                "source": small_mkv.to_string_lossy(),
+                "output": small_out.to_string_lossy(),
+                "start_time_ms": 40,
+                "end_time_ms": 120,
+                "bits_per_sample": 8,
+            }),
+        );
+        assert_ne!(
+            small_rpc["result"]["isError"],
+            json!(true),
+            "{label}: small MKV export succeeds on the same server after refusal: {small_rpc}"
+        );
+    }
 }
