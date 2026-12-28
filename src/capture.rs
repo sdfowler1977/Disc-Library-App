@@ -1070,7 +1070,7 @@ pub fn start_capture_with_container(
         .collect();
 
     let out_c = crate::container_recording::with_container_extension(&out, container);
-    let mut sink = crate::container_recording::ContainerMediaSink::create(&out_c, opts)?;
+    let mut sink = crate::recording_recovery_prompt::open_container(&out_c, opts)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
@@ -1337,33 +1337,8 @@ pub fn start_capture_with_framing_and_container(
     };
     let out = crate::container_recording::with_container_extension(&out, container);
 
-    let needs_owned_container_sink = container
-        != crate::container_recording::RecordingContainer::Mp4
-        || registry.is_some_and(|reg| {
-            reg.get_bool("audio.app_capture_enabled").unwrap_or(false)
-                || ["2", "3", "4", "5", "6"].iter().any(|n| {
-                    reg.get_int(&format!("audio.track_{n}_app_pid"))
-                        .unwrap_or(0)
-                        > 0
-                        || !reg
-                            .get_text(&format!("audio.track_{n}_app_name"))
-                            .unwrap_or_default()
-                            .trim()
-                            .is_empty()
-                })
-                || matches!(
-                    reg.get_text("output.multipass").unwrap_or_default().as_str(),
-                    "quarter_res" | "full_res"
-                )
-                || reg
-                    .get_text("output.video_encoder")
-                    .map(|c| {
-                        let lc = c.to_ascii_lowercase();
-                        lc.starts_with("prores") || lc.starts_with("dnx")
-                    })
-                    .unwrap_or(false)
-        });
-    if needs_owned_container_sink {
+    let use_owned_container = true;
+    if use_owned_container {
         let fps = video.fps.max(1);
         let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
         let a_fmt = audio
@@ -1382,13 +1357,18 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
+        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+        opts.rate_control = video.rate_control.as_str().to_owned();
+        if video.keyframe_interval_frames > 0 {
+            opts.keyframe_interval_frames = video.keyframe_interval_frames;
+        }
         let extra_audio_sources: Vec<crate::container_recording::AudioTrackSource> = opts
             .extra_audio_tracks
             .iter()
             .map(|t| t.source.clone())
             .collect();
         let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
-        let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
+        let mut sink = crate::recording_recovery_prompt::open_container(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let pause = Arc::new(Mutex::new(PauseController::new()));
@@ -1733,6 +1713,7 @@ pub fn start_capture_with_framing_and_container(
         sink.configure_video(&video)?;
         sink.configure_audio_tracks(&audio)?;
         sink.begin_writing()?;
+        let mut journal = crate::recording_recovery_prompt::Recording::start(&out_c, container.key());
 
         let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
         let mut bgra = vec![0u8; w * h * 4];
@@ -1892,6 +1873,7 @@ pub fn start_capture_with_framing_and_container(
         sink.finalize()?;
         // Tag audio track with ISO 639-2 language code via mp4_mux
         tag_captured_mp4(&out_c);
+        journal.finish();
         let duration_ms = pause_c
             .lock()
             .map(|controller| controller.recorded_duration().as_millis() as u64)

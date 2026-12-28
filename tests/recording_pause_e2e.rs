@@ -93,6 +93,8 @@ pub mod media_pipeline {
     pub mod profile;
     #[path = "../../src/media_pipeline/prores.rs"]
     pub mod prores;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/source.rs"]

@@ -17,6 +17,7 @@ fn shipped_widget_declarations() {
     disc_library::studio_shell::validate_shipped_studio_shell().unwrap();
     disc_library::hdr_replay_widgets::validate_shipped_declarations().unwrap();
     crate::codec_widgets::validate_shipped_codec_declarations().unwrap();
+    crate::jpeg2000_widgets::validate_shipped_declaration().unwrap();
     crate::monitor_picker::validate_shipped_declaration().unwrap();
     crate::restore_widgets::validate_shipped_restore_declarations().unwrap();
     crate::scaling_widgets::validate_shipped_scaling_declarations().unwrap();
@@ -365,4 +366,137 @@ fn valid_and_incomplete_handoff() {
         }
     }
     fs::remove_dir_all(root).unwrap()
+}
+
+// The control-surface panel runs the commands the widget declaration
+// carries, so the panel and the design never drift apart.
+#[test]
+fn the_control_surface_panel_runs_every_declared_command() {
+    let declared = crate::catalog_widgets::midi_control_actions();
+    assert!(!declared.is_empty(), "the widget declares its commands");
+    for command in declared {
+        let request = crate::ui::midi_request_for(
+            command,
+            "Live",
+            "note:36",
+            "toggle_recording",
+            true,
+        )
+        .unwrap_or_else(|| panic!("the panel has no request for {command}"));
+        let action = request["action"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the request for {command} names no action"));
+        assert!(!action.is_empty(), "{command} names an empty action");
+        assert!(
+            !crate::ui::midi_command_note(command).is_empty(),
+            "{command} prints no line"
+        );
+    }
+    // A command the declaration does not carry runs nothing.
+    assert!(crate::ui::midi_request_for(
+        "midi_not_declared",
+        "Live",
+        "note:36",
+        "toggle_recording",
+        true
+    )
+    .is_none());
+}
+
+// The window's requests reach the operation through the same argument merge
+// the served surface uses, so a pad bound in the window is a pad the
+// surface sends.
+#[test]
+fn the_window_request_reaches_the_control_surface_operation() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("midi-window-request");
+    // The host names the port the surface sends from.
+    std::fs::write(
+        data.path.join("studio.json"),
+        r#"{"mode":"basic","overrides":{"midi.input_device":"/dev/snd/midiC0D0"},"profile":{},"proposals":{}}"#,
+    )
+    .expect("the host settings are written");
+    let request = crate::engine_cli::operation_input(
+        "midi_control",
+        r#"{"action":"bind","profile":"Live","trigger":"note:36","target":"toggle_recording"}"#,
+        true,
+    )
+    .expect("the window request is accepted");
+    assert_eq!(request["action"], "bind");
+    assert_eq!(request["profile"], "Live");
+    assert_eq!(request["trigger"], "note:36");
+    assert_eq!(request["target"], "toggle_recording");
+    // The host's own settings ride along with the request.
+    assert_eq!(request["input_device"], "/dev/snd/midiC0D0");
+    // A field the operation does not take is refused.
+    let refused = crate::engine_cli::operation_input(
+        "midi_control",
+        r#"{"action":"bind","profile":"Live","trigger":"note:36","target":"toggle_recording","colour":"red"}"#,
+        true,
+    );
+    assert!(refused.is_err(), "an unknown field is refused");
+}
+
+#[test]
+fn midi_panel_port_formatting_and_profile_save_preserve_bindings() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("midi-panel-regression");
+    let inputs = vec![("0".to_owned(), "Pad Controller (0)".to_owned())];
+    let outputs = vec![("0".to_owned(), "Synth Output (0)".to_owned())];
+    assert_eq!(
+        crate::ui::midi_port_label(&inputs, "0"),
+        "Pad Controller (0)"
+    );
+    assert_eq!(
+        crate::ui::midi_port_label(&inputs, ""),
+        "Pad Controller (0) (auto)"
+    );
+    assert_eq!(crate::ui::midi_port_label(&[], ""), "None detected");
+    let summary = crate::ui::midi_ports_summary(&inputs, &outputs);
+    assert!(summary.contains("Pad Controller (0)"), "{summary}");
+    assert!(summary.contains("Synth Output (0)"), "{summary}");
+
+    // Exercise GUI profile_save -> bind -> profile_save via the exact request builder
+    // and host operation path: existing bindings must be preserved.
+    let save_req = crate::ui::midi_request_for("midi_profile_save", "Live", "", "", true)
+        .expect("save request");
+    let bind_req = crate::ui::midi_request_for(
+        "midi_bind",
+        "Live",
+        "note:36",
+        "toggle_recording",
+        true,
+    )
+    .expect("bind request");
+    crate::midi_control_operation::operation(&save_req).expect("create profile");
+    crate::midi_control_operation::operation(&bind_req).expect("bind trigger");
+    let resaved = crate::midi_control_operation::operation(&save_req).expect("resave profile");
+    assert_eq!(
+        resaved["profile"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .len(),
+        1,
+        "GUI profile save must preserve existing bindings: {resaved}"
+    );
+
+    // Exercise the GUI catalog request and parser through the host operation path.
+    let actions_req =
+        crate::ui::midi_request_for("midi_actions", "Live", "", "", true).expect("actions request");
+    assert_eq!(actions_req["action"], "actions");
+    let catalog = crate::midi_control_operation::operation(&actions_req).expect("actions catalog");
+    assert_eq!(
+        catalog["actions"],
+        disc_library::midi_control::action_catalog()
+    );
+    assert_eq!(
+        catalog["triggers"],
+        disc_library::midi_control::trigger_catalog()
+    );
+    let (actions, triggers) = crate::ui::parse_midi_catalog(&catalog);
+    assert_eq!(actions.len(), disc_library::midi_control::MidiAction::catalog().len());
+    assert_eq!(triggers.len(), 6);
+    assert!(actions.iter().any(|(kind, _)| kind == "toggle_recording"));
+    assert!(actions.iter().any(|(kind, _)| kind == "library_report"));
+    assert!(actions.iter().any(|(kind, _)| kind == "activate_profile"));
 }
