@@ -1531,7 +1531,7 @@ fn deflate_dynamic(raw: &[u8]) -> R<Vec<u8>> {
     // The end-of-block code closes every block, so it counts once in the
     // frequencies the literal tree is built over.
     lit_freq[256] += 1;
-    let mut litlen_lengths = huffman_lengths(&lit_freq, 15);
+    let litlen_lengths = huffman_lengths(&lit_freq, 15);
     let mut dist_lengths = huffman_lengths(&dist_freq, 15);
     // A stream with no match still carries a distance tree.
     if dist_freq.iter().all(|&f| f == 0) {
