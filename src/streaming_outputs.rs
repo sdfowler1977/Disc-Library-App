@@ -2371,32 +2371,44 @@ impl CameraConfig {
         preferred_format: PixelFormat,
         supported_formats: Vec<PixelFormat>,
     ) -> R<Self> {
-        if width == 0 || height == 0 {
-            return Err("the picture size must be larger than zero".into());
-        }
-        if width % 2 != 0 || height % 2 != 0 {
-            return Err("the picture size must be even because the frame is carried on a 4:2:0 grid".into());
-        }
-        if fps == 0 {
-            return Err("the frame rate must be larger than zero".into());
-        }
-        if buffer_frames == 0 {
-            return Err("the ring must hold at least one picture".into());
-        }
-        if supported_formats.is_empty() {
-            return Err("the camera must be able to take at least one layout".into());
-        }
-        if !supported_formats.contains(&preferred_format) {
-            return Err("the camera cannot take the layout it would rather use".into());
-        }
-        Ok(Self {
+        let config = Self {
             width,
             height,
             fps,
             buffer_frames,
             preferred_format,
             supported_formats,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> R<()> {
+        let (width, height) = (self.width, self.height);
+        if width == 0 || height == 0 {
+            return Err("the picture size must be larger than zero".into());
+        }
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err(
+                "the picture size must be even because the frame is carried on a 4:2:0 grid".into(),
+            );
+        }
+        if self.fps == 0 {
+            return Err("the frame rate must be larger than zero".into());
+        }
+        if self.buffer_frames == 0 {
+            return Err("the ring must hold at least one picture".into());
+        }
+        if self.supported_formats.is_empty() {
+            return Err("the camera must be able to take at least one layout".into());
+        }
+        if !self.supported_formats.contains(&self.preferred_format) {
+            return Err("the camera cannot take the layout it would rather use".into());
+        }
+        self.preferred_format
+            .frame_size(width, height)
+            .ok_or("Camera picture exceeds address space")?;
+        Ok(())
     }
 
     /// The milliseconds between two pictures.
@@ -2433,6 +2445,9 @@ pub struct VirtualCamera {
 impl VirtualCamera {
     /// A camera with the given setup.
     pub fn new(config: CameraConfig) -> R<Self> {
+        // CameraConfig has public fields. Also check callers that constructed
+        // or edited a config directly before entering the ring eviction loop.
+        config.validate()?;
         Ok(Self {
             config,
             state: CameraState::Stopped,
@@ -2533,6 +2548,11 @@ impl VirtualCamera {
                 });
             }
         }
+        if self.ring.len() < self.config.buffer_frames {
+            self.ring
+                .try_reserve(1)
+                .map_err(|_| "Camera ring allocation failed")?;
+        }
         self.last_at_ms = Some(at_ms);
 
         let mut overwrote = false;
@@ -2579,15 +2599,56 @@ pub struct LiveVcamPublishReceipt {
 struct SharedLiveVcamState {
     camera: VirtualCamera,
     config: CameraConfig,
+    recorder_clock: bool,
+    memory: crate::memory_budget::BudgetLease,
     #[cfg(windows)]
-    win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
+    win_vcam: Option<(
+        disc_os_ffi::vcam_win::WindowsVirtualCamera,
+        crate::memory_budget::BudgetLease,
+    )>,
     last_receipt: Option<LiveVcamPublishReceipt>,
 }
 
-fn shared_live_vcam_slot() -> &'static std::sync::Mutex<Option<SharedLiveVcamState>> {
-    static LIVE_VCAM_RING: std::sync::OnceLock<std::sync::Mutex<Option<SharedLiveVcamState>>> =
-        std::sync::OnceLock::new();
-    LIVE_VCAM_RING.get_or_init(|| std::sync::Mutex::new(None))
+#[derive(Default)]
+struct CameraSlot {
+    ring: Option<SharedLiveVcamState>,
+    program_owners: usize,
+}
+
+fn shared_live_vcam_slot() -> &'static std::sync::Mutex<CameraSlot> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<CameraSlot>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(Default::default)
+}
+
+/// A continuous Studio feed takes priority over one-shot publications.
+/// Keep the queued pictures, but relinquish the named device before Studio
+/// opens it. The next accepted picture can reopen it after Studio exits.
+pub struct ProgramCameraLease(());
+
+impl ProgramCameraLease {
+    pub fn acquire() -> Self {
+        let mut slot = shared_live_vcam_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.program_owners += 1;
+        #[cfg(windows)]
+        if let Some(ring) = &mut slot.ring {
+            ring.win_vcam = None;
+        }
+        Self(())
+    }
+}
+
+impl Drop for ProgramCameraLease {
+    fn drop(&mut self) {
+        let mut slot = shared_live_vcam_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.program_owners -= 1;
+        if slot.program_owners == 0 && slot.ring.as_ref().is_some_and(|s| s.recorder_clock) {
+            slot.ring = None;
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -2615,6 +2676,16 @@ pub fn publish_live_vcam_frame_with_config(
     frame_pixels: Vec<u8>,
     bgra_bytes: &[u8],
 ) -> R<LiveVcamPublishReceipt> {
+    publish_camera_frame(config, at_ms, frame_pixels, bgra_bytes, None)
+}
+
+fn publish_camera_frame(
+    config: &CameraConfig,
+    at_ms: u64,
+    frame_pixels: Vec<u8>,
+    bgra_bytes: &[u8],
+    recorder_sequence: Option<u64>,
+) -> R<LiveVcamPublishReceipt> {
     let expected_bgra = (config.width as usize)
         .checked_mul(config.height as usize)
         .and_then(|px| px.checked_mul(4))
@@ -2627,95 +2698,144 @@ pub fn publish_live_vcam_frame_with_config(
             config.height
         ));
     }
-    let mut guard = shared_live_vcam_slot()
+    if config
+        .preferred_format
+        .frame_size(config.width, config.height)
+        != Some(frame_pixels.len())
+    {
+        return Err("Camera picture length does not match its configured layout".into());
+    }
+    let mut slot = shared_live_vcam_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let studio_owns_device = slot.program_owners != 0;
+    let guard = &mut slot.ring;
     let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
     if needs_reinit {
         let mut cam = VirtualCamera::new(config.clone())?;
         cam.start()?;
+        // Release our old named device before opening the replacement.
+        // Otherwise a resize competes with this very producer.
+        drop(guard.take());
         *guard = Some(SharedLiveVcamState {
             camera: cam,
             config: config.clone(),
+            recorder_clock: recorder_sequence.is_some(),
+            memory: crate::memory_budget::BudgetLease::empty(),
             #[cfg(windows)]
-            win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
-                config.width,
-                config.height,
-            )
-            .ok(),
+            win_vcam: None,
             last_receipt: None,
         });
     }
     let st = guard
         .as_mut()
         .ok_or_else(|| "virtual camera ring failed to initialize".to_string())?;
-    let seq = st.camera.published_frames();
-    let frame = Frame::new(seq, config.width, config.height, config.preferred_format, frame_pixels);
+    // A one-shot uses wall time. A new recording starts at its own PTS.
+    // Don't compare these clocks or starve the next recording indefinitely.
+    if st.recorder_clock != recorder_sequence.is_some() || recorder_sequence == Some(0) {
+        st.camera.last_at_ms = None;
+        st.recorder_clock = recorder_sequence.is_some();
+    }
+    let seq = recorder_sequence.unwrap_or_else(|| st.camera.published_frames());
+    let due = st
+        .camera
+        .last_at_ms
+        .is_none_or(|last| at_ms.saturating_sub(last) >= config.frame_interval_ms());
+    let retained = frame_pixels
+        .len()
+        .checked_mul((st.camera.queued_frames() + usize::from(due)).min(config.buffer_frames))
+        .ok_or("Camera ring size overflow")?;
+    st.memory
+        .resize("studio.recorder_camera", retained as u64, false)?;
+    let frame = Frame::new(
+        seq,
+        config.width,
+        config.height,
+        config.preferred_format,
+        frame_pixels,
+    );
     let outcome = st.camera.publish(&frame, at_ms)?;
     let frames_published = st.camera.published_frames();
     let ring_depth = st.camera.queued_frames();
 
-    #[cfg(windows)]
-    let (sink_kind, os_device, os_sink_active, sink_status) = match st.win_vcam.as_mut() {
-        Some(wvc) => match wvc.publish_bgra(
-            config.width,
-            config.height,
-            config.fps,
-            at_ms,
-            bgra_bytes,
-        ) {
-            Ok(()) => (
-                "windows_virtual_camera".to_string(),
-                Some("Windows Virtual Camera".to_string()),
-                true,
-                wvc.status_label(),
-            ),
-            Err(err) => (
+    let (sink_kind, os_device, os_sink_active, sink_status) = if !outcome.accepted
+        || studio_owns_device
+    {
+        let message = if !outcome.accepted {
+            "Picture dropped before device delivery"
+        } else {
+            "Picture queued internally. Studio owns the camera device."
+        };
+        ("studio_ring".to_string(), None, false, message.to_owned())
+    } else {
+        #[cfg(windows)]
+        {
+            let publish = (|| -> R<(bool, String)> {
+                if st.win_vcam.is_none() {
+                    let bytes = u64::from(config.width.max(64))
+                        .checked_mul(u64::from(config.height.max(64)))
+                        .and_then(|n| n.checked_mul(8))
+                        .and_then(|n| n.checked_add(64))
+                        .ok_or("Camera mapping size overflow")?;
+                    let memory = crate::memory_budget::BudgetLease::reserve(
+                        "studio.camera_mapping",
+                        bytes,
+                        false,
+                    )?;
+                    let device = disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
+                        config.width,
+                        config.height,
+                    )?;
+                    st.win_vcam = Some((device, memory));
+                }
+                let (wvc, _) = st.win_vcam.as_mut().unwrap();
+                wvc.publish_bgra(config.width, config.height, config.fps, at_ms, bgra_bytes)?;
+                Ok((wvc.device_active(), wvc.status_label()))
+            })();
+            match publish {
+                Ok((true, label)) => (
+                    "windows_virtual_camera".to_string(),
+                    Some("Windows Virtual Camera".to_string()),
+                    true,
+                    label,
+                ),
+                Ok((false, label)) => ("studio_ring".to_string(), None, false, label),
+                Err(err) => (
+                    "studio_ring".to_string(),
+                    None,
+                    false,
+                    format!("Internal virtual camera ring active (Windows IPC: {err})"),
+                ),
+            }
+        }
+
+        #[cfg(not(windows))]
+        match detect_v4l2_loopback_device() {
+            Some(dev_path) => match write_loopback_picture(&dev_path, config, bgra_bytes) {
+                Ok(()) => (
+                    "v4l2loopback".to_string(),
+                    Some(dev_path.display().to_string()),
+                    true,
+                    format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
+                ),
+                Err(err) => (
+                    "studio_ring".to_string(),
+                    Some(dev_path.display().to_string()),
+                    false,
+                    format!(
+                        "Internal virtual camera ring active (OS device {} write refused: {err})",
+                        dev_path.display()
+                    ),
+                ),
+            },
+            None => (
                 "studio_ring".to_string(),
                 None,
                 false,
-                format!("Internal virtual camera ring active (Windows IPC: {err})"),
+                "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
+                    .to_string(),
             ),
-        },
-        None => (
-            "studio_ring".to_string(),
-            None,
-            false,
-            "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)"
-                .to_string(),
-        ),
-    };
-
-    #[cfg(not(windows))]
-    let (sink_kind, os_device, os_sink_active, sink_status) = match detect_v4l2_loopback_device() {
-        Some(dev_path) => match std::fs::OpenOptions::new()
-            .write(true)
-            .open(&dev_path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, bgra_bytes))
-        {
-            Ok(()) => (
-                "v4l2loopback".to_string(),
-                Some(dev_path.display().to_string()),
-                true,
-                format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
-            ),
-            Err(err) => (
-                "studio_ring".to_string(),
-                Some(dev_path.display().to_string()),
-                false,
-                format!(
-                    "Internal virtual camera ring active (OS device {} write refused: {err})",
-                    dev_path.display()
-                ),
-            ),
-        },
-        None => (
-            "studio_ring".to_string(),
-            None,
-            false,
-            "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
-                .to_string(),
-        ),
+        }
     };
 
     let receipt = LiveVcamPublishReceipt {
@@ -2737,48 +2857,24 @@ pub fn publish_live_vcam_frame_with_config(
     Ok(receipt)
 }
 
-/// Publish a live compositor BGRA frame from the capture recorder into the
-/// shared process-wide production virtual camera ring, validating inputs and
-/// returning a measured publish receipt.
-pub fn publish_live_recorder_vcam_frame(
-    _sequence: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    pts_ms: u64,
-    bgra: &[u8],
-) -> R<LiveVcamPublishReceipt> {
-    if width == 0 || height == 0 || fps == 0 {
-        return Err(format!(
-            "virtual camera requires positive width, height, and fps (got {width}x{height} @ {fps} fps)"
-        ));
+#[cfg(target_os = "linux")]
+fn write_loopback_picture(path: &std::path::Path, config: &CameraConfig, bytes: &[u8]) -> R<()> {
+    use std::io::Write;
+    let mut device = disc_os_ffi::camera_output::open(path, config.width, config.height)?;
+    if device.write(bytes).map_err(|e| e.to_string())? != bytes.len() {
+        return Err("Incomplete camera picture".into());
     }
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "virtual camera frame size overflow".to_string())?;
-    if bgra.len() != expected {
-        return Err(format!(
-            "virtual camera BGRA payload length {} does not match {}x{}x4 ({expected})",
-            bgra.len(),
-            width,
-            height
-        ));
-    }
-    let config = CameraConfig::new(
-        width,
-        height,
-        fps,
-        4,
-        PixelFormat::Rgba,
-        vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
-    )?;
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    publish_live_vcam_frame_with_config(&config, pts_ms, rgba, bgra)
+    Ok(())
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn write_loopback_picture(_: &std::path::Path, _: &CameraConfig, _: &[u8]) -> R<()> {
+    Err("No video output driver for this platform".into())
+}
+
+#[path = "recording_camera.rs"]
+mod recording_camera;
+pub use recording_camera::{publish_live_recorder_vcam_frame, publish_recorder_frame};
 
 /// Inspect the last measured publish receipt from the shared production
 /// virtual camera ring, if any frame has been published.
@@ -2786,6 +2882,7 @@ pub fn live_recorder_vcam_last_receipt() -> Option<LiveVcamPublishReceipt> {
     shared_live_vcam_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .ring
         .as_ref()
         .and_then(|st| st.last_receipt.clone())
 }
@@ -2795,7 +2892,7 @@ pub fn reset_live_vcam_ring() {
     let mut guard = shared_live_vcam_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    *guard = None;
+    guard.ring = None;
 }
 
 // ---------------------------------------------------------------------------
@@ -3531,11 +3628,104 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const MAX_DIMENSION: u32 = 16_384;
-pub const MAX_BITRATE_KBPS: u32 = 1_000_000;
+// The encoder's picture dimensions are 16-bit and 4:2:0 uses even extents.
+// The driver takes an unsigned 32-bit bit rate in bits per second.
+pub const MAX_DIMENSION: u32 = u16::MAX as u32 - 1;
+pub const MAX_BITRATE_KBPS: u32 = u32::MAX / 1_000;
+// The streaming clock represents distinct presentation times in milliseconds.
 pub const MAX_FRAME_RATE: u32 = 1_000;
-pub const MAX_BUFFER_FRAMES: u32 = 1_024;
-pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 60;
+pub const DEFAULT_MAX_BUFFER_FRAMES: u32 = 1_024;
+pub const MAX_BUFFER_FRAMES: u32 = DEFAULT_MAX_BUFFER_FRAMES;
+pub const DEFAULT_MAX_FANOUT_FRAMES: u32 = 10_000;
+pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = u32::MAX;
+
+/// Runtime-configurable safety ceilings for connected streaming operations.
+///
+/// Defaults keep safe bounds (`DEFAULT_MAX_BUFFER_FRAMES = 1_024`,
+/// `DEFAULT_MAX_FANOUT_FRAMES = 10_000`). Setting either ceiling to `0` or
+/// enabling R16 YOLO resource mode removes the software ceiling (`None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamingLimits {
+    pub max_buffer_frames: u32,
+    pub max_fanout_frames: u32,
+    pub yolo: bool,
+}
+
+impl Default for StreamingLimits {
+    fn default() -> Self {
+        Self {
+            max_buffer_frames: DEFAULT_MAX_BUFFER_FRAMES,
+            max_fanout_frames: DEFAULT_MAX_FANOUT_FRAMES,
+            yolo: false,
+        }
+    }
+}
+
+impl StreamingLimits {
+    /// Uncapped runtime limits (used for YOLO mode or reading existing
+    /// persisted state without locking out values saved under higher limits).
+    pub const fn uncapped() -> Self {
+        Self {
+            max_buffer_frames: 0,
+            max_fanout_frames: 0,
+            yolo: true,
+        }
+    }
+
+    /// Resolve active ceilings from the settings registry and live R16 memory
+    /// budget mode.
+    pub fn from_registry(registry: &crate::settings_registry::SettingsRegistry) -> Self {
+        let max_buffer_frames = registry
+            .get_int("stream.max_buffer_frames")
+            .ok()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(DEFAULT_MAX_BUFFER_FRAMES);
+        let max_fanout_frames = registry
+            .get_int("stream.max_fanout_frames")
+            .ok()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(DEFAULT_MAX_FANOUT_FRAMES);
+        let registry_yolo = registry
+            .get_text("memory_budget.mode")
+            .ok()
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("yolo"));
+        let yolo = registry_yolo || crate::memory_budget::shared_config().mode.is_yolo();
+        Self {
+            max_buffer_frames,
+            max_fanout_frames,
+            yolo,
+        }
+    }
+
+    /// Effective virtual camera ring buffer ceiling (`None` when uncapped).
+    pub fn effective_max_buffer_frames(&self) -> Option<u32> {
+        if self.yolo || self.max_buffer_frames == 0 {
+            None
+        } else {
+            Some(self.max_buffer_frames)
+        }
+    }
+
+    /// Effective fan-out frames ceiling (`None` when uncapped).
+    pub fn effective_max_fanout_frames(&self) -> Option<u32> {
+        if self.yolo || self.max_fanout_frames == 0 {
+            None
+        } else {
+            Some(self.max_fanout_frames)
+        }
+    }
+
+    /// Public JSON summary of configured and effective ceilings.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "max_buffer_frames": self.max_buffer_frames,
+            "effective_max_buffer_frames": self.effective_max_buffer_frames(),
+            "max_fanout_frames": self.max_fanout_frames,
+            "effective_max_fanout_frames": self.effective_max_fanout_frames(),
+            "yolo": self.yolo,
+        })
+    }
+}
 /// RTMP carries a one-byte track ID. The live packet transport uses
 /// the high bit to signal audio, leaving seven bits for its track ID.
 pub const MAX_AUDIO_TRACKS: u32 = u8::MAX as u32 + 1;
@@ -3789,10 +3979,8 @@ fn validate_codec(value: &str) -> R<String> {
 }
 
 fn validate_keyframe_interval(value: u32) -> R<u32> {
-    if value == 0 || value > MAX_KEYFRAME_INTERVAL_SECONDS {
-        return Err(format!(
-            "the streaming_outputs field 'keyframe_interval_seconds' must be between 1 and {MAX_KEYFRAME_INTERVAL_SECONDS}"
-        ));
+    if value == 0 {
+        return Err("the streaming_outputs field 'keyframe_interval_seconds' must be positive".into());
     }
     Ok(value)
 }
@@ -4392,7 +4580,7 @@ impl Default for VcamRecord {
 }
 
 impl VcamRecord {
-    fn from_value(value: &Value) -> R<Self> {
+    fn from_value_with_limits(value: &Value, limits: StreamingLimits) -> R<Self> {
         let object = value
             .as_object()
             .ok_or("the virtual camera must be given as an object")?;
@@ -4470,10 +4658,15 @@ impl VcamRecord {
         let height = validate_dimension(get_u32("height", defaults.height)?, "height")?;
         let frame_rate = validate_frame_rate(get_u32("frame_rate", defaults.frame_rate)?)?;
         let buffer_raw = get_u32("buffer_frames", defaults.buffer_frames as u32)?;
-        if buffer_raw == 0 || buffer_raw > MAX_BUFFER_FRAMES {
-            return Err(format!(
-                "the virtual camera field 'buffer_frames' must be between 1 and {MAX_BUFFER_FRAMES}"
-            ));
+        if buffer_raw == 0 {
+            return Err("the virtual camera field 'buffer_frames' must be at least 1".into());
+        }
+        if let Some(limit) = limits.effective_max_buffer_frames() {
+            if buffer_raw > limit {
+                return Err(format!(
+                    "the virtual camera field 'buffer_frames' must be between 1 and {limit}"
+                ));
+            }
         }
         let published = match object.get("published") {
             None => defaults.published,
@@ -5193,10 +5386,15 @@ impl Default for OperationState {
 }
 
 impl OperationState {
-    /// Read the persisted state. Every section is optional and a missing
-    /// section falls back to its default; a section the program does not know
-    /// is refused.
+    /// Read the persisted state using default safety ceilings.
     pub fn from_value(value: &Value) -> R<Self> {
+        Self::from_value_with_limits(value, StreamingLimits::default())
+    }
+
+    /// Read the persisted state using the supplied runtime limits. Every
+    /// section is optional and a missing section falls back to its default;
+    /// a section the program does not know is refused.
+    pub fn from_value_with_limits(value: &Value, limits: StreamingLimits) -> R<Self> {
         let object = value
             .as_object()
             .ok_or("the streaming_outputs state must be an object")?;
@@ -5308,7 +5506,7 @@ impl OperationState {
         };
         let vcam = match object.get("vcam") {
             None => VcamRecord::default(),
-            Some(value) => VcamRecord::from_value(value)?,
+            Some(value) => VcamRecord::from_value_with_limits(value, limits)?,
         };
         let ladder = match object.get("ladder") {
             None => LadderRecord::default(),
@@ -5339,12 +5537,18 @@ impl OperationState {
         })
     }
 
-    /// Read the persisted state from its stored JSON text.
+    /// Read the persisted state from its stored JSON text using default limits.
     pub fn from_text(text: &str) -> R<Self> {
+        Self::from_text_with_limits(text, StreamingLimits::default())
+    }
+
+    /// Read the persisted state from its stored JSON text using the supplied
+    /// runtime limits.
+    pub fn from_text_with_limits(text: &str, limits: StreamingLimits) -> R<Self> {
         let trimmed = text.trim();
         let value: Value = serde_json::from_str(trimmed)
             .map_err(|reason| format!("the streaming_outputs state cannot be read: {reason}"))?;
-        Self::from_value(&value)
+        Self::from_value_with_limits(&value, limits)
     }
 
     /// The state as it is stored in `studio.json` — strictly free of plaintext
@@ -5532,15 +5736,27 @@ pub struct FanoutExecution {
 }
 
 /// Run one action of the operation over the persisted state using the supplied
-/// product runtime. Every secret known to the state is redacted from the
-/// response.
+/// product runtime and default safety limits. Every secret known to the state
+/// is redacted from the response.
 pub fn operation_with_runtime(
     input: &Value,
     state: &OperationState,
     runtime: &dyn StreamingRuntime,
 ) -> R<OperationOutput> {
+    operation_with_runtime_and_limits(input, state, runtime, StreamingLimits::default())
+}
+
+/// Run one action of the operation over the persisted state using the supplied
+/// product runtime and runtime-configurable limits. Every secret known to the
+/// state is redacted from the response.
+pub fn operation_with_runtime_and_limits(
+    input: &Value,
+    state: &OperationState,
+    runtime: &dyn StreamingRuntime,
+    limits: StreamingLimits,
+) -> R<OperationOutput> {
     let mut next_state = state.clone();
-    let response = operation_with_runtime_mut(input, &mut next_state, runtime)?;
+    let response = operation_with_runtime_mut_and_limits(input, &mut next_state, runtime, limits)?;
     Ok(OperationOutput {
         response,
         state: next_state,
@@ -5554,6 +5770,17 @@ pub fn operation_with_runtime_mut(
     input: &Value,
     state: &mut OperationState,
     runtime: &dyn StreamingRuntime,
+) -> R<Value> {
+    operation_with_runtime_mut_and_limits(input, state, runtime, StreamingLimits::default())
+}
+
+/// Run one action of the operation in place on `state` with explicit
+/// runtime-configurable limits.
+pub fn operation_with_runtime_mut_and_limits(
+    input: &Value,
+    state: &mut OperationState,
+    runtime: &dyn StreamingRuntime,
+    limits: StreamingLimits,
 ) -> R<Value> {
     let object = input
         .as_object()
@@ -5573,9 +5800,14 @@ pub fn operation_with_runtime_mut(
         "add" => action_add(object, state, runtime.default_failover_policy())?,
         "remove" => action_remove(object, state)?,
         "list" => action_list(state),
-        "status" => action_status(object, state)?,
+        "status" => action_status(object, state, limits)?,
         "fanout" => {
-            let plan = prepare_fanout(input, state)?;
+            let plan = prepare_fanout_with_health_and_limits(
+                input,
+                state,
+                &crate::stream_health::StreamHealthState::default(),
+                limits,
+            )?;
             let execution = execute_fanout_all(&plan, runtime)?;
             let response = commit_fanout(state, &execution);
             if let Some(err) = execution.delivery_error {
@@ -5586,7 +5818,7 @@ pub fn operation_with_runtime_mut(
         "rate_step" => action_rate_step(object, state)?,
         "reconnect" => action_reconnect(object, state)?,
         "record_template" => action_record_template(object, state)?,
-        "vcam" => action_vcam(object, state, runtime)?,
+        "vcam" => action_vcam(object, state, runtime, limits)?,
         "hotkey" => action_hotkey(object, state, runtime)?,
         "failover" => action_failover(object, state)?,
         _ => return Err(format!("the streaming_outputs action '{action}' is not known")),
@@ -6248,7 +6480,11 @@ fn action_list(state: &OperationState) -> Value {
 }
 
 /// Report where the destinations stand.
-fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value> {
+fn action_status(
+    object: &Map<String, Value>,
+    state: &OperationState,
+    limits: StreamingLimits,
+) -> R<Value> {
     let id = match optional_nonempty_text(object, "id")? {
         None => None,
         Some(text) => Some(validate_identifier_token(&text, "destination id")?),
@@ -6262,6 +6498,7 @@ fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value
             "action": "status",
             "target": public_target(target, &redactor),
             "count": state.targets.len(),
+            "limits": limits.to_value(),
         }));
     }
     Ok(json!({
@@ -6277,6 +6514,7 @@ fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value
         "ladder": state.ladder.to_public_value(),
         "reconnect": state.reconnect.to_public_value(),
         "fanout": state.fanout.to_value(),
+        "limits": limits.to_value(),
         "encoder_sharing": encoder_share_plan(&state.targets).to_value(),
     }))
 }
@@ -6284,16 +6522,16 @@ fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value
 /// Validate a `fanout` request and snapshot the selected targets with their
 /// hydrated secrets so network I/O runs cleanly outside `studio.lock`.
 pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
-    prepare_fanout_with_health(
+    prepare_fanout_with_health_and_limits(
         input,
         state,
         &crate::stream_health::StreamHealthState::default(),
+        StreamingLimits::default(),
     )
 }
 
 /// Validate a `fanout` request and snapshot the selected targets alongside the
-/// active `stream_health` monitors so live transport telemetry drives real ABR
-/// bitrate adaptation during the publish run.
+/// active `stream_health` monitors using default limits.
 pub fn prepare_fanout_with_health(
     input: &Value,
     state: &OperationState,
@@ -6303,11 +6541,29 @@ pub fn prepare_fanout_with_health(
     prepare_fanout_with_policy(input, state, health, None, global_yolo)
 }
 
+/// Validate a `fanout` request and snapshot the selected targets alongside the
+/// active `stream_health` monitors and runtime-configurable limits so live
+/// transport telemetry drives real ABR bitrate adaptation during the publish run.
+pub fn prepare_fanout_with_health_and_limits(
+    input: &Value,
+    state: &OperationState,
+    health: &crate::stream_health::StreamHealthState,
+    limits: StreamingLimits,
+) -> R<FanoutPlan> {
+    prepare_fanout_with_policy(
+        input,
+        state,
+        health,
+        limits.effective_max_fanout_frames(),
+        limits.yolo,
+    )
+}
+
 /// Validate a `fanout` request with explicit runtime frame-limit and YOLO
-/// policy. A configured positive limit (`stream.fanout_max_frames` or
-/// per-request `max_frames`) bounds `frames` outside YOLO mode; setting either
-/// to `0` or enabling YOLO (`yolo: true` or `memory_budget.mode=yolo`) lifts
-/// the frame ceiling completely.
+/// policy. A configured positive limit (`stream.fanout_max_frames`,
+/// `stream.max_fanout_frames`, or per-request `max_frames`) bounds `frames`
+/// outside YOLO mode; setting it to `0` or enabling YOLO (`yolo: true` or
+/// `memory_budget.mode=yolo`) lifts the frame ceiling completely.
 pub fn prepare_fanout_with_policy(
     input: &Value,
     state: &OperationState,
@@ -6391,7 +6647,7 @@ pub fn prepare_fanout_with_policy(
     if let Some(limit) = effective_max_frames {
         if frames > limit {
             return Err(format!(
-                "the streaming_outputs fan-out 'frames' ({frames}) exceeds the configured frame limit ({limit}); raise stream.fanout_max_frames, pass max_frames: 0, or enable YOLO mode"
+                "the streaming_outputs fan-out 'frames' ({frames}) exceeds the configured frame limit ({limit}); must be between 1 and {limit}; raise stream.fanout_max_frames or stream.max_fanout_frames, pass max_frames: 0, or enable YOLO mode"
             ));
         }
     }
@@ -7611,6 +7867,7 @@ fn action_vcam(
     object: &Map<String, Value>,
     state: &mut OperationState,
     runtime: &dyn StreamingRuntime,
+    limits: StreamingLimits,
 ) -> R<Value> {
     let publish = optional_bool(object, "publish")?.unwrap_or(false);
     let allow_test_pattern = optional_bool(object, "test_pattern")?.unwrap_or(false);
@@ -7638,10 +7895,17 @@ fn action_vcam(
     let buffer_frames = match optional_u32(object, "buffer_frames")? {
         None => None,
         Some(v) => {
-            if v == 0 || v > MAX_BUFFER_FRAMES {
-                return Err(format!(
-                    "the streaming_outputs field 'buffer_frames' must be between 1 and {MAX_BUFFER_FRAMES}"
-                ));
+            if v == 0 {
+                return Err(
+                    "the streaming_outputs field 'buffer_frames' must be at least 1".into(),
+                );
+            }
+            if let Some(limit) = limits.effective_max_buffer_frames() {
+                if v > limit {
+                    return Err(format!(
+                        "the streaming_outputs field 'buffer_frames' must be between 1 and {limit}"
+                    ));
+                }
             }
             Some(v)
         }
@@ -7733,9 +7997,19 @@ fn action_vcam(
         }
         state.vcam.preferred_format = format;
     }
+    let request_yolo = optional_bool(object, "yolo")?.unwrap_or(false);
     let media_source = parse_media_source(object)?;
     let config = state.vcam.to_camera_config()?;
     if publish {
+        if !request_yolo {
+            if let Some(limit) = limits.effective_max_buffer_frames() {
+                if config.buffer_frames > limit as usize {
+                    return Err(format!(
+                        "Camera buffer_frames exceeds the configured maximum of {limit}"
+                    ));
+                }
+            }
+        }
         let report = runtime.publish_vcam_with_source(&config, &media_source)?;
         state.vcam.published = report.accepted;
         Ok(json!({
@@ -8004,4 +8278,251 @@ fn parse_hotkey_action(text: &str) -> R<HotkeyAction> {
             action.id().eq_ignore_ascii_case(text) || action.label().eq_ignore_ascii_case(text)
         })
         .ok_or_else(|| format!("the streaming_outputs action '{text}' is not known"))
+}
+
+#[cfg(test)]
+mod streaming_limits_tests {
+    use super::*;
+    use crate::settings_registry::{SettingValue, SettingsRegistry};
+
+    struct NoopRuntime;
+    impl StreamingRuntime for NoopRuntime {
+        fn connect_target(
+            &self,
+            _target: &TargetRecord,
+            _bitrate_kbps: u32,
+            _fps: u32,
+        ) -> R<Box<dyn FrameSink>> {
+            Err("noop runtime".into())
+        }
+
+        fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
+            let len = PixelFormat::frame_size(PixelFormat::I420, width, height)
+                .ok_or("frame size overflow")?;
+            Ok(Frame::new(
+                sequence,
+                width,
+                height,
+                PixelFormat::I420,
+                vec![0u8; len],
+            ))
+        }
+
+        fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport> {
+            Ok(VcamPublishReport {
+                accepted: true,
+                overwrote: false,
+                dropped_frames: 0,
+                frames_published: 1,
+                ring_depth: 1.min(config.buffer_frames),
+                sink_kind: "studio_ring".into(),
+                os_device: None,
+                os_sink_active: false,
+                sink_status: "ok".into(),
+                source: "test_pattern".into(),
+            })
+        }
+
+        fn dispatch_hotkey(
+            &self,
+            _dispatch: &Dispatch,
+            _state: &mut OperationState,
+        ) -> R<HotkeyDispatchReport> {
+            Err("noop runtime".into())
+        }
+    }
+
+    fn state_with_target() -> OperationState {
+        let state = OperationState::default();
+        let out = operation_with_runtime(
+            &json!({
+                "action": "add",
+                "id": "main",
+                "name": "Main",
+                "url": "rtmp://127.0.0.1:1935/live"
+            }),
+            &state,
+            &NoopRuntime,
+        )
+        .expect("add target");
+        out.state
+    }
+
+    #[test]
+    fn camera_configuration_and_dropped_pictures_preserve_the_last_valid_ring() {
+        let _owner = ProgramCameraLease::acquire();
+        reset_live_vcam_ring();
+        let config = CameraConfig::new(4, 2, 25, 2, PixelFormat::Rgba, vec![PixelFormat::Rgba]).unwrap();
+        let publish = |config: &CameraConfig, at| {
+            publish_live_vcam_frame_with_config(config, at, vec![128; 32], &[128; 32])
+        };
+        let first = publish(&config, 20).unwrap();
+        assert!(first.accepted && !first.os_sink_active);
+        assert_eq!(first.ring_depth, 1);
+        for invalid in [
+            CameraConfig { buffer_frames: 0, ..config.clone() },
+            CameraConfig { fps: 0, ..config.clone() },
+            CameraConfig { supported_formats: vec![PixelFormat::Nv12], ..config.clone() },
+        ] {
+            assert!(publish(&invalid, 60).is_err());
+            assert_eq!(live_recorder_vcam_last_receipt().unwrap().pts_ms, 20);
+        }
+        let dropped = publish(&config, 22).unwrap();
+        assert!(!dropped.accepted && !dropped.os_sink_active);
+        assert_eq!((dropped.ring_depth, dropped.dropped_frames), (1, 1));
+        let resumed = publish(&config, 60).unwrap();
+        assert_eq!((resumed.ring_depth, resumed.frames_published), (2, 2));
+        let bgra = [3, 14, 92, 255].repeat(8);
+        let live = publish_recorder_frame(0, 4, 2, 25, 0, &bgra, 2).unwrap();
+        assert!(live.accepted && !live.os_sink_active);
+        let config = {
+            let slot = shared_live_vcam_slot().lock().unwrap();
+            let ring = slot.ring.as_ref().unwrap();
+            assert_eq!(ring.camera.ring.back().unwrap().as_slice(), [92, 14, 3, 255].repeat(8));
+            ring.config.clone()
+        };
+        assert!(publish(&config, 1_000_000).unwrap().accepted);
+        assert!(publish_recorder_frame(1, 4, 2, 25, 40, &bgra, 2).unwrap().accepted);
+        drop(_owner);
+        assert!(live_recorder_vcam_last_receipt().is_none());
+    }
+
+    #[test]
+    fn limits_default_safe_and_configurable_and_uncapped_in_yolo() {
+        let mut reg = SettingsRegistry::new();
+        let def = StreamingLimits::from_registry(&reg);
+        assert_eq!(def.max_buffer_frames, DEFAULT_MAX_BUFFER_FRAMES);
+        assert_eq!(def.max_fanout_frames, DEFAULT_MAX_FANOUT_FRAMES);
+        assert_eq!(def.effective_max_buffer_frames(), Some(1_024));
+        assert_eq!(def.effective_max_fanout_frames(), Some(10_000));
+
+        reg.set_user("stream.max_buffer_frames", SettingValue::Int(4_096))
+            .unwrap();
+        reg.set_user("stream.max_fanout_frames", SettingValue::Int(25_000))
+            .unwrap();
+        let raised = StreamingLimits::from_registry(&reg);
+        assert_eq!(raised.effective_max_buffer_frames(), Some(4_096));
+        assert_eq!(raised.effective_max_fanout_frames(), Some(25_000));
+
+        reg.set_user("stream.max_buffer_frames", SettingValue::Int(0))
+            .unwrap();
+        reg.set_user("stream.max_fanout_frames", SettingValue::Int(0))
+            .unwrap();
+        let zero_uncapped = StreamingLimits::from_registry(&reg);
+        assert_eq!(zero_uncapped.effective_max_buffer_frames(), None);
+        assert_eq!(zero_uncapped.effective_max_fanout_frames(), None);
+
+        reg.set_user("stream.max_buffer_frames", SettingValue::Int(16))
+            .unwrap();
+        reg.set_user("stream.max_fanout_frames", SettingValue::Int(2))
+            .unwrap();
+        reg.set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+            .unwrap();
+        let yolo = StreamingLimits::from_registry(&reg);
+        assert!(yolo.yolo);
+        assert_eq!(yolo.effective_max_buffer_frames(), None);
+        assert_eq!(yolo.effective_max_fanout_frames(), None);
+    }
+
+    #[test]
+    fn fanout_and_vcam_validation_follow_runtime_limits_and_yolo() {
+        let state = state_with_target();
+        let health = crate::stream_health::StreamHealthState::default();
+
+        // Default rejects above 10,000 frames and above 1,024 buffer_frames.
+        assert!(prepare_fanout_with_health_and_limits(
+            &json!({"action": "fanout", "targets": ["main"], "frames": 15_000}),
+            &state,
+            &health,
+            StreamingLimits::default(),
+        )
+        .is_err());
+        assert!(operation_with_runtime_and_limits(
+            &json!({"action": "vcam", "buffer_frames": 2_048}),
+            &state,
+            &NoopRuntime,
+            StreamingLimits::default(),
+        )
+        .is_err());
+
+        // Raised limits accept values up to the configured cap.
+        let raised = StreamingLimits {
+            max_buffer_frames: 4_096,
+            max_fanout_frames: 25_000,
+            yolo: false,
+        };
+        let plan = prepare_fanout_with_health_and_limits(
+            &json!({"action": "fanout", "targets": ["main"], "frames": 15_000}),
+            &state,
+            &health,
+            raised,
+        )
+        .expect("raised fanout limit accepts 15,000");
+        assert_eq!(plan.frames, 15_000);
+        let vcam_out = operation_with_runtime_and_limits(
+            &json!({"action": "vcam", "buffer_frames": 2_048, "publish": true}),
+            &state,
+            &NoopRuntime,
+            raised,
+        )
+        .expect("raised buffer limit accepts 2,048");
+        assert_eq!(vcam_out.state.vcam.buffer_frames, 2_048);
+
+        // YOLO lifts caps even when small numeric limits are configured.
+        let yolo = StreamingLimits {
+            max_buffer_frames: 4,
+            max_fanout_frames: 2,
+            yolo: true,
+        };
+        let yolo_plan = prepare_fanout_with_health_and_limits(
+            &json!({"action": "fanout", "targets": ["main"], "frames": 100_000}),
+            &state,
+            &health,
+            yolo,
+        )
+        .expect("YOLO lifts fanout ceiling");
+        assert_eq!(yolo_plan.frames, 100_000);
+        let yolo_vcam = operation_with_runtime_and_limits(
+            &json!({"action": "vcam", "buffer_frames": 50_000}),
+            &state,
+            &NoopRuntime,
+            yolo,
+        )
+        .expect("YOLO lifts buffer_frames ceiling");
+        assert_eq!(yolo_vcam.state.vcam.buffer_frames, 50_000);
+
+        // Zero is still refused even in YOLO mode.
+        assert!(prepare_fanout_with_health_and_limits(
+            &json!({"action": "fanout", "targets": ["main"], "frames": 0}),
+            &state,
+            &health,
+            yolo,
+        )
+        .is_err());
+        assert!(operation_with_runtime_and_limits(
+            &json!({"action": "vcam", "buffer_frames": 0}),
+            &state,
+            &NoopRuntime,
+            yolo,
+        )
+        .is_err());
+
+        // OperationState::from_text_with_limits enforces active ceilings and allows YOLO.
+        let doc = r#"{"vcam":{"buffer_frames":2048}}"#;
+        assert!(OperationState::from_text_with_limits(doc, StreamingLimits::default()).is_err());
+        assert_eq!(
+            OperationState::from_text_with_limits(doc, raised)
+                .unwrap()
+                .vcam
+                .buffer_frames,
+            2_048
+        );
+        assert_eq!(
+            OperationState::from_text_with_limits(doc, yolo)
+                .unwrap()
+                .vcam
+                .buffer_frames,
+            2_048
+        );
+    }
 }

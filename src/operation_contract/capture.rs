@@ -31,15 +31,18 @@ fn command(
     closed(Value::Object(props), &required_fields)
 }
 
+// Both the widget commands and the state they persist accept the same
+// mode spellings as ProductMode::parse, including previously saved aliases.
+fn product_mode() -> Value {
+    json!({"type":"string","enum":["standard","professional","basic","advanced"]})
+}
+
 fn variants(widget: Option<&str>) -> Vec<Value> {
     let mut result = Vec::new();
     let text = json!({"type":"string"});
     let count = json!({"type":"integer", "minimum":0});
     let required_text = [
-        (
-            "set_mode",
-            json!({"type":"string","enum":["basic","professional"]}),
-        ),
+        ("set_mode", product_mode()),
         ("set_frame_rate", text.clone()),
         ("set_bitrate_kbps", text.clone()),
         ("select_source", text.clone()),
@@ -113,7 +116,7 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
         result.push(command(
             widget,
             "set_mode",
-            Some(json!({"type":"string","enum":["basic","professional"]})),
+            Some(product_mode()),
             json!({}),
             &["parameter"],
         ));
@@ -179,7 +182,7 @@ pub(super) fn properties(props: &mut Value) {
     );
     let studio = closed(
         json!({
-            "mode":{"type":"string","enum":["basic","professional"]},
+            "mode":product_mode(),
             "sources":{"type":"array","items":source},
             "source":{"type":"string"}, "frame_rate":{"type":"integer"},
             "bitrate_kbps":{"type":"integer"},
@@ -199,7 +202,7 @@ pub(super) fn properties(props: &mut Value) {
     );
     let pad = closed(
         json!({
-            "mode":{"type":"string","enum":["basic","professional"]},
+            "mode":product_mode(),
             "rows":{"type":"integer"}, "columns":{"type":"integer"},
             "keys":{"type":"array","items":key},
             "playbooks":{"type":"array","items":{"type":"string"}},
