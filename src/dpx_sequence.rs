@@ -23,7 +23,8 @@ use serde_json::{json, Value};
 
 use crate::footage::{PrecisionFrame, PrecisionVideoReader};
 use crate::memory_budget::{
-    self, BudgetConfig, BudgetLease, BudgetPolicy, Ceiling, ResourceMode, UNBOUNDED_CEILING,
+    self, BudgetConfig, BudgetLease, BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode,
+    UNBOUNDED_CEILING,
 };
 use crate::time_remap::Picture;
 use disc_library::preview_media_io::{read_source_frame, FrameData, FrameSelector};
@@ -58,14 +59,18 @@ const TRANSFER_LINEAR: u8 = 2;
 const TRANSFER_BT709: u8 = 6;
 /// The colorimetric specification code for BT.709.
 const COLORIMETRIC_BT709: u8 = 6;
-/// Default reader frame cache capacities per R16 resource mode.
+/// Default reader frame cache capacities for Standard and Performance modes.
+/// Automatic YOLO mode derives cache capacity from measured available host
+/// memory rather than a fixed software frame cap.
 const STANDARD_READ_CACHE_FRAMES: usize = 4;
 const PERFORMANCE_READ_CACHE_FRAMES: usize = 8;
-const YOLO_READ_CACHE_FRAMES: usize = 16;
-/// Default probe frame cache capacities per R16 resource mode.
+/// Default probe frame cache capacities for Standard and Performance modes.
 const STANDARD_PROBE_CACHE_FRAMES: usize = 2;
 const PERFORMANCE_PROBE_CACHE_FRAMES: usize = 4;
-const YOLO_PROBE_CACHE_FRAMES: usize = 8;
+/// Reference decoded RGBA16 1080p frame footprint used to size automatic YOLO
+/// cache capacity from measured available memory before source frame
+/// dimensions are known (1920 x 1080 x 4 channels x 2 bytes).
+const YOLO_REFERENCE_FRAME_BYTES: u64 = 1920 * 1080 * 8;
 /// Bytes per mebibyte for `memory_budget_mb`.
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
@@ -238,39 +243,41 @@ struct ResolvedResources {
     explicit_read_cache: bool,
 }
 
-/// RAII guard that applies a per-request R16 `BudgetConfig` override across
-/// connected decode/probe/encode calls and restores the prior process budget
-/// when the export finishes.
-struct ScopedBudgetGuard {
-    previous: Option<BudgetConfig>,
-}
-
-impl ScopedBudgetGuard {
-    fn enter(resources: &ResolvedResources) -> Self {
-        if !resources.overrides_shared {
-            return Self { previous: None };
-        }
-        let previous = memory_budget::shared_config();
-        if previous == resources.config {
-            return Self { previous: None };
-        }
-        let _ = memory_budget::apply_shared_config(resources.config);
-        Self {
-            previous: Some(previous),
-        }
+/// Measured available host system memory usable by automatic YOLO caching.
+fn yolo_available_memory_bytes(capacity: MemoryCapacity) -> u64 {
+    if capacity.system_available > 0 {
+        capacity.system_available
+    } else {
+        capacity.system_total
     }
 }
 
-impl Drop for ScopedBudgetGuard {
-    fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            let _ = memory_budget::apply_shared_config(previous);
-        }
+/// Compute automatic YOLO frame-cache capacity from measured available host
+/// memory and per-frame decoded byte footprint without fixed software caps.
+fn yolo_cache_frames_from_memory(
+    available_bytes: u64,
+    frame_bytes: u64,
+    workers: usize,
+    encoded_reserve_bytes: u64,
+    unmeasured_fallback: usize,
+) -> usize {
+    if available_bytes == 0 {
+        return unmeasured_fallback.max(2);
     }
+    let per_worker = available_bytes
+        .checked_div(workers.max(1) as u64)
+        .unwrap_or(available_bytes)
+        .saturating_sub(encoded_reserve_bytes);
+    let fit = per_worker / frame_bytes.max(1);
+    usize::try_from(fit).unwrap_or(usize::MAX).max(2)
 }
 
 impl ResolvedResources {
     fn resolve(options: &ExportOptions) -> Self {
+        Self::resolve_with_capacity(options, memory_budget::measure_system())
+    }
+
+    fn resolve_with_capacity(options: &ExportOptions, capacity: MemoryCapacity) -> Self {
         let shared = memory_budget::shared_config();
         let mode = options.resource_mode.unwrap_or(shared.mode);
         let ceiling = if options.memory_budget_mb > 0 {
@@ -285,7 +292,7 @@ impl ResolvedResources {
         };
         let overrides_shared = options.resource_mode.is_some() || options.memory_budget_mb > 0;
         // CPU-only measurement of host system RAM; never probes GPUs/NPUs.
-        let policy = config.to_policy(memory_budget::measure_system());
+        let policy = config.to_policy(capacity);
         let cores = memory_budget::host_cpu_cores();
         let total_workers = if options.workers > 0 {
             if mode.is_yolo() {
@@ -300,13 +307,20 @@ impl ResolvedResources {
                 ResourceMode::Yolo => cores,
             }
         };
+        let yolo_available = yolo_available_memory_bytes(capacity);
         let read_cache_frames = if options.read_cache_frames > 0 {
             options.read_cache_frames
         } else {
             match mode {
                 ResourceMode::Standard => STANDARD_READ_CACHE_FRAMES,
                 ResourceMode::Performance => PERFORMANCE_READ_CACHE_FRAMES,
-                ResourceMode::Yolo => YOLO_READ_CACHE_FRAMES,
+                ResourceMode::Yolo => yolo_cache_frames_from_memory(
+                    yolo_available,
+                    YOLO_REFERENCE_FRAME_BYTES,
+                    total_workers,
+                    0,
+                    PERFORMANCE_READ_CACHE_FRAMES,
+                ),
             }
         };
         let probe_cache_frames = if options.probe_cache_frames > 0 {
@@ -315,7 +329,13 @@ impl ResolvedResources {
             match mode {
                 ResourceMode::Standard => STANDARD_PROBE_CACHE_FRAMES,
                 ResourceMode::Performance => PERFORMANCE_PROBE_CACHE_FRAMES,
-                ResourceMode::Yolo => YOLO_PROBE_CACHE_FRAMES,
+                ResourceMode::Yolo => yolo_cache_frames_from_memory(
+                    yolo_available,
+                    YOLO_REFERENCE_FRAME_BYTES,
+                    1,
+                    0,
+                    PERFORMANCE_PROBE_CACHE_FRAMES,
+                ),
             }
         };
         Self {
@@ -1347,7 +1367,12 @@ struct WrittenFile {
 /// collect what was written.
 pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
     let resources = ResolvedResources::resolve(options);
-    let _budget_guard = ScopedBudgetGuard::enter(&resources);
+    // Keep any per-request resource_mode or memory_budget_mb override strictly
+    // thread-local so overlapping RPC/CLI requests never mutate process-wide
+    // memory_budget state.
+    let _local_budget = resources
+        .overrides_shared
+        .then(|| memory_budget::enter_local_config(resources.config));
     let plan = build_plan(options, resources.probe_cache_frames)?;
     checked_sequence_number(options.name_start, plan.len() - 1)?;
     let naming = build_naming(options, &plan[0].source)?;
@@ -1408,10 +1433,19 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
     let row_workers = (resources.total_workers / frame_workers)
         .max(1)
         .min((expected_height as usize).max(1));
-    let effective_read_cache = if !resources.explicit_read_cache
-        && !resources.is_yolo()
-        && ceiling != UNBOUNDED_CEILING
-    {
+    let effective_read_cache = if resources.explicit_read_cache {
+        resources.read_cache_frames
+    } else if resources.is_yolo() {
+        let available = yolo_available_memory_bytes(resources.policy.capacity);
+        let decoded_bytes = first_samples.resident_bytes().max(1);
+        yolo_cache_frames_from_memory(
+            available,
+            decoded_bytes,
+            frame_workers,
+            encoded_frame_bytes,
+            plan.len().max(PERFORMANCE_READ_CACHE_FRAMES),
+        )
+    } else if ceiling != UNBOUNDED_CEILING {
         let per_worker_budget = (ceiling / frame_workers as u64).saturating_sub(encoded_frame_bytes);
         let decoded_bytes = first_samples.resident_bytes().max(1);
         let budget_cache_cap = (per_worker_budget / decoded_bytes).max(1) as usize;
@@ -1470,6 +1504,9 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         let chunk_size = plan.len().div_ceil(frame_workers);
         for chunk in plan.chunks(chunk_size) {
             scope.spawn(move || {
+                let _worker_budget = resources_ref
+                    .overrides_shared
+                    .then(|| memory_budget::enter_local_config(resources_ref.config));
                 let mut readers: HashMap<PathBuf, PrecisionVideoReader> = HashMap::new();
                 for frame in chunk {
                     if failure_ref.lock().unwrap().is_some() {
@@ -1805,4 +1842,128 @@ pub fn operation(request: &Value) -> Result<Value, String> {
     let options = options_from_request(request)?;
     let report = export(&options)?;
     Ok(report.to_json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn yolo_cache_frames_scale_from_available_memory_without_fixed_caps() {
+        let mut opts = ExportOptions::default();
+        opts.resource_mode = Some(ResourceMode::Yolo);
+        opts.workers = 4;
+
+        let cap_512m = MemoryCapacity::new(1 * GIB, 512 * MIB, 0, 0, false);
+        let cap_16g = MemoryCapacity::new(32 * GIB, 16 * GIB, 0, 0, false);
+        let cap_64g = MemoryCapacity::new(128 * GIB, 64 * GIB, 0, 0, false);
+        let cap_unmeasured = MemoryCapacity::unmeasured();
+
+        let res_512m = ResolvedResources::resolve_with_capacity(&opts, cap_512m);
+        let res_16g = ResolvedResources::resolve_with_capacity(&opts, cap_16g);
+        let res_64g = ResolvedResources::resolve_with_capacity(&opts, cap_64g);
+        let res_unmeasured = ResolvedResources::resolve_with_capacity(&opts, cap_unmeasured);
+
+        // Automatic YOLO probe and read caches scale monotonically with available memory
+        // and lift the old fixed 8 / 16 frame caps.
+        assert_eq!(
+            res_512m.probe_cache_frames,
+            (512 * MIB / YOLO_REFERENCE_FRAME_BYTES) as usize
+        );
+        assert_eq!(
+            res_16g.probe_cache_frames,
+            (16 * GIB / YOLO_REFERENCE_FRAME_BYTES) as usize
+        );
+        assert_eq!(
+            res_64g.probe_cache_frames,
+            (64 * GIB / YOLO_REFERENCE_FRAME_BYTES) as usize
+        );
+        assert!(res_16g.probe_cache_frames > 8);
+        assert!(res_64g.probe_cache_frames > res_16g.probe_cache_frames);
+        assert!(res_16g.read_cache_frames > 16);
+        assert!(res_64g.read_cache_frames > res_16g.read_cache_frames);
+
+        // Per-frame YOLO read cache sizing scales inversely with decoded frame size and worker count.
+        let small_frame_bytes = 32u64 * 24 * 8;
+        let hd_frame_bytes = 1920u64 * 1080 * 8;
+        let small_fit = yolo_cache_frames_from_memory(16 * GIB, small_frame_bytes, 4, 8192, 8);
+        let hd_fit = yolo_cache_frames_from_memory(16 * GIB, hd_frame_bytes, 4, 16 * MIB, 8);
+        assert!(small_fit > hd_fit);
+        assert!(hd_fit > 16);
+
+        // Unmeasured host capacity falls back safely without panicking or inventing RAM.
+        assert_eq!(res_unmeasured.read_cache_frames, PERFORMANCE_READ_CACHE_FRAMES);
+        assert_eq!(res_unmeasured.probe_cache_frames, PERFORMANCE_PROBE_CACHE_FRAMES);
+
+        // Explicit user overrides in YOLO mode remain respected verbatim.
+        let mut explicit = opts.clone();
+        explicit.read_cache_frames = 11;
+        explicit.probe_cache_frames = 5;
+        let res_explicit = ResolvedResources::resolve_with_capacity(&explicit, cap_64g);
+        assert_eq!(res_explicit.read_cache_frames, 11);
+        assert_eq!(res_explicit.probe_cache_frames, 5);
+    }
+
+    #[test]
+    fn per_request_resource_override_never_mutates_shared_budget_config() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dpx-local-budget-isolation");
+        let ppm = data.path.join("primaries.ppm");
+        fs::write(&ppm, b"P6\n4 4\n255\n".iter().copied().chain(std::iter::repeat_n(0x80u8, 4 * 4 * 3)).collect::<Vec<_>>())
+            .expect("write ppm");
+
+        let saved = memory_budget::shared_config();
+        let tight = BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(1024),
+            reserve: None,
+        };
+        memory_budget::apply_shared_config(tight);
+        let epoch_before = memory_budget::budget_config_epoch();
+
+        // Request with local YOLO override succeeds despite tight shared ceiling,
+        // without changing shared_config or policy epoch.
+        let yolo_out = data.path.join("local-yolo");
+        let mut yolo_opts = ExportOptions::default();
+        yolo_opts.source = Some(ppm.clone());
+        yolo_opts.output = yolo_out.clone();
+        yolo_opts.resource_mode = Some(ResourceMode::Yolo);
+        let yolo_report = export(&yolo_opts).expect("local YOLO override succeeds");
+        assert_eq!(yolo_report.resource_mode, ResourceMode::Yolo);
+        assert_eq!(yolo_report.frames, 1);
+        assert_eq!(memory_budget::shared_config(), tight);
+        assert_eq!(memory_budget::budget_config_epoch(), epoch_before);
+        assert_eq!(memory_budget::local_config(), None);
+
+        // Request with local Standard + memory_budget_mb override also succeeds
+        // without mutating shared_config or policy epoch.
+        let mb_out = data.path.join("local-mb");
+        let mut mb_opts = ExportOptions::default();
+        mb_opts.source = Some(ppm.clone());
+        mb_opts.output = mb_out.clone();
+        mb_opts.resource_mode = Some(ResourceMode::Standard);
+        mb_opts.memory_budget_mb = 64;
+        let mb_report = export(&mb_opts).expect("local memory_budget_mb override succeeds");
+        assert_eq!(mb_report.resource_mode, ResourceMode::Standard);
+        assert_eq!(mb_report.frames, 1);
+        assert_eq!(memory_budget::shared_config(), tight);
+        assert_eq!(memory_budget::budget_config_epoch(), epoch_before);
+        assert_eq!(memory_budget::local_config(), None);
+
+        // Auto request still sees the untouched 1024-byte process-wide ceiling and refuses cleanly.
+        let auto_out = data.path.join("auto-tight");
+        let mut auto_opts = ExportOptions::default();
+        auto_opts.source = Some(ppm);
+        auto_opts.output = auto_out;
+        let err = export(&auto_opts).expect_err("auto request must still enforce tight shared ceiling");
+        assert!(
+            err.contains("memory budget") || err.contains("resident memory"),
+            "unexpected error: {err}"
+        );
+
+        memory_budget::apply_shared_config(saved);
+    }
 }

@@ -1982,13 +1982,96 @@ fn runtime_resource_settings_and_memory_budget_govern_dpx_export() {
     );
     assert_eq!(yolo_report["resource_mode"], json!("yolo"));
     assert_eq!(yolo_report["yolo"], json!(true));
-    assert_eq!(yolo_report["read_cache_frames"], json!(16));
-    assert_eq!(yolo_report["probe_cache_frames"], json!(8));
+    let yolo_read_cache = yolo_report["read_cache_frames"].as_u64().unwrap_or(0);
+    let yolo_probe_cache = yolo_report["probe_cache_frames"].as_u64().unwrap_or(0);
+    let host_mem = disc_library::memory_budget::measure_system();
+    let host_avail = if host_mem.system_available > 0 {
+        host_mem.system_available
+    } else {
+        host_mem.system_total
+    };
+    if host_avail > 512 * 1024 * 1024 {
+        assert!(
+            yolo_read_cache > 16,
+            "automatic YOLO read_cache_frames must scale from available memory beyond fixed 16: {yolo_report}"
+        );
+        assert!(
+            yolo_probe_cache > 8,
+            "automatic YOLO probe_cache_frames must scale from available memory beyond fixed 8: {yolo_report}"
+        );
+    } else {
+        assert!(yolo_read_cache >= 2 && yolo_probe_cache >= 2);
+    }
     assert_eq!(yolo_report["memory_ceiling_bytes"], Value::Null);
     assert!(
         yolo_report["workers"].as_u64().unwrap_or(0) >= std_report["workers"].as_u64().unwrap_or(0),
         "YOLO worker budget must be at least Standard worker budget"
     );
+
+    // Automatic YOLO read_cache_frames scales inversely with decoded frame footprint
+    // from live available host memory (not a fixed constant).
+    let still_small = root.join("yolo-small-32x24.png");
+    write_png_still(&still_small);
+    let still_large = root.join("yolo-large-128x128.png");
+    let large_rgba = vec![32_768u16; 128 * 128 * 4];
+    let large_frame = FrameData::from_rgba16(
+        128,
+        128,
+        large_rgba,
+        16,
+        true,
+        ColorMetadata::default(),
+        MediaMetadata {
+            container: "png".into(),
+            bit_depth: 16,
+            channels: 4,
+            has_alpha: true,
+            ..Default::default()
+        },
+    )
+    .expect("the 128x128 still builds");
+    fs::write(&still_large, encode_png_rgba(&large_frame, 16)).expect("the 128x128 still writes");
+
+    let yolo_small = export(
+        &data,
+        json!({
+            "source": still_small.to_string_lossy(),
+            "output": root.join("yolo-scale-small").to_string_lossy(),
+            "resource_mode": "yolo",
+            "workers": 1,
+        }),
+    );
+    let yolo_large = export(
+        &data,
+        json!({
+            "source": still_large.to_string_lossy(),
+            "output": root.join("yolo-scale-large").to_string_lossy(),
+            "resource_mode": "yolo",
+            "workers": 1,
+        }),
+    );
+    if host_avail > 512 * 1024 * 1024 {
+        let small_cache = yolo_small["read_cache_frames"].as_u64().unwrap_or(0);
+        let large_cache = yolo_large["read_cache_frames"].as_u64().unwrap_or(0);
+        assert!(
+            small_cache > large_cache * 10,
+            "automatic YOLO read_cache_frames must scale with available memory / frame size (32x24={small_cache}, 128x128={large_cache})"
+        );
+    }
+
+    // Explicit cache overrides in YOLO mode remain respected verbatim.
+    let yolo_explicit = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": root.join("mode-yolo-explicit").to_string_lossy(),
+            "resource_mode": "yolo",
+            "read_cache_frames": 12,
+            "probe_cache_frames": 5,
+        }),
+    );
+    assert_eq!(yolo_explicit["read_cache_frames"], json!(12));
+    assert_eq!(yolo_explicit["probe_cache_frames"], json!(5));
 
     // 2. Explicit dpx_sequence_export.* settings drive workers, cache sizes, and resource mode.
     cli_ok(&data, &["--settings-set", "dpx_sequence_export.resource_mode=performance"]);
@@ -2359,4 +2442,332 @@ fn name_start_overflow_returns_scoped_error_without_panic_or_partial_output() {
     assert_eq!(two_ok["frames"], json!(2));
     assert!(max_two_dir.join(format!("f_{}.dpx", i64::MAX - 1)).is_file());
     assert!(max_two_dir.join(format!("f_{}.dpx", i64::MAX)).is_file());
+}
+
+/// Write a real multi-frame ProRes 4444 movie of arbitrary dimensions so
+/// concurrent RPC exports run substantial overlapping decode/encode work.
+fn write_prores_4444_sized(path: &Path, width: u32, height: u32, frames: u32) {
+    let mut writer = Mp4Writer::create(path, width, height, FPS, &MediaTags::default(), &[])
+        .expect("the sized ProRes writer starts");
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+    let pixels = (width * height) as usize;
+    for frame in 0..frames {
+        let mut rgba = Vec::with_capacity(pixels * 4);
+        for p in 0..pixels {
+            let r = (4_096 + frame * 2_048 + (p as u32 % 256) * 128).min(60_000) as u16;
+            let g = (16_000 + ((p as u32 / 16) % 256) * 128).min(60_000) as u16;
+            let b = (40_000 + frame * 1_024 + (p as u32 % 64) * 64).min(60_000) as u16;
+            let a = (50_000 + frame * 512).min(65_535) as u16;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        let sample = encode_prores_rgba16(
+            &rgba,
+            width as usize,
+            height as usize,
+            true,
+            ProResProfile::Yuv4444,
+            1,
+            1,
+            1,
+        )
+        .expect("the sized ProRes frame encodes");
+        writer
+            .write_video_sample(&sample, true)
+            .expect("the sized ProRes frame writes");
+    }
+    writer.finish().expect("the sized ProRes movie finishes");
+}
+
+#[test]
+fn concurrent_rpc_requests_isolate_per_request_resource_mode_and_memory_overrides() {
+    use std::sync::{Arc, Barrier};
+
+    // Part 1: Tight process-wide Standard budget (1024 bytes) on one served process.
+    // Overlapping YOLO and explicit memory_budget_mb requests MUST succeed locally
+    // while simultaneous "auto" requests MUST continue observing the untouched
+    // 1024-byte process-wide ceiling and refuse cleanly with zero partial output.
+    {
+        let scratch = Scratch::new("rpc-concurrent-tight");
+        let root = scratch.path();
+        let data = scratch.data();
+        let source = root.join("overlap.mov");
+        write_prores_4444_sized(&source, 64, 48, 12);
+
+        cli_ok(&data, &["--settings-set", "dpx_sequence_export.resource_mode=auto"]);
+        cli_ok(&data, &["--settings-set", "dpx_sequence_export.memory_budget_mb=0"]);
+        cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+        cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=1024"]);
+
+        let server = Arc::new(Server::start(&data));
+        let rounds = 3usize;
+        let workers_per_round = 6usize; // 2 yolo + 2 explicit-mb + 2 auto
+
+        for round in 0..rounds {
+            let barrier = Arc::new(Barrier::new(workers_per_round));
+            std::thread::scope(|scope| {
+                for slot in 0..workers_per_round {
+                    let server = Arc::clone(&server);
+                    let barrier = Arc::clone(&barrier);
+                    let source = source.clone();
+                    let root = root.to_path_buf();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        match slot % 3 {
+                            0 => {
+                                let out = root.join(format!("r{round}-yolo-{slot}"));
+                                let result = server.call(
+                                    "dpx_sequence_export",
+                                    json!({
+                                        "source": source.to_string_lossy(),
+                                        "output": out.to_string_lossy(),
+                                        "bit_depth": "16",
+                                        "descriptor": "rgba",
+                                        "resource_mode": "yolo",
+                                    }),
+                                );
+                                assert_ne!(
+                                    result["isError"],
+                                    json!(true),
+                                    "concurrent YOLO request r{round}/{slot} must succeed: {result}"
+                                );
+                                let report: Value = serde_json::from_str(
+                                    result["content"][0]["text"].as_str().unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(report["resource_mode"], json!("yolo"));
+                                assert_eq!(report["yolo"], json!(true));
+                                assert_eq!(report["memory_ceiling_bytes"], Value::Null);
+                                assert_eq!(report["frames"], json!(12));
+                                let first_file =
+                                    out.with_file_name(format!("r{round}-yolo-{slot}_0000.dpx"));
+                                assert!(first_file.is_file());
+                                let decoded = decode_dpx(&first_file);
+                                assert_eq!((decoded.width, decoded.height), (64, 48));
+                            }
+                            1 => {
+                                let out = root.join(format!("r{round}-mb-{slot}"));
+                                let result = server.call(
+                                    "dpx_sequence_export",
+                                    json!({
+                                        "source": source.to_string_lossy(),
+                                        "output": out.to_string_lossy(),
+                                        "bit_depth": "10",
+                                        "descriptor": "rgb",
+                                        "resource_mode": "standard",
+                                        "memory_budget_mb": 64,
+                                    }),
+                                );
+                                assert_ne!(
+                                    result["isError"],
+                                    json!(true),
+                                    "concurrent memory_budget_mb request r{round}/{slot} must succeed: {result}"
+                                );
+                                let report: Value = serde_json::from_str(
+                                    result["content"][0]["text"].as_str().unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(report["resource_mode"], json!("standard"));
+                                assert_eq!(report["yolo"], json!(false));
+                                assert!(
+                                    report["memory_ceiling_bytes"].as_u64().unwrap_or(u64::MAX)
+                                        <= 64 * 1024 * 1024,
+                                    "per-request 64 MiB override must stay bounded: {report}"
+                                );
+                                assert_eq!(report["frames"], json!(12));
+                                let first_file =
+                                    out.with_file_name(format!("r{round}-mb-{slot}_0000.dpx"));
+                                assert!(first_file.is_file());
+                            }
+                            _ => {
+                                let out = root.join(format!("r{round}-auto-{slot}"));
+                                let result = server.call(
+                                    "dpx_sequence_export",
+                                    json!({
+                                        "source": source.to_string_lossy(),
+                                        "output": out.to_string_lossy(),
+                                        "resource_mode": "auto",
+                                    }),
+                                );
+                                assert_eq!(
+                                    result["isError"],
+                                    json!(true),
+                                    "concurrent auto request r{round}/{slot} must still observe untouched 1024-byte process ceiling: {result}"
+                                );
+                                let text = result["content"][0]["text"].as_str().unwrap_or("");
+                                assert!(
+                                    text.contains("memory budget")
+                                        || text.contains("resident memory")
+                                        || text.contains("ceiling"),
+                                    "auto refusal must explain memory budget: {text}"
+                                );
+                                assert!(
+                                    !out.with_file_name(format!("r{round}-auto-{slot}_0000.dpx"))
+                                        .exists(),
+                                    "refused auto request must write no output files"
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        // Post-concurrency sanity check: untouched 1024-byte process ceiling still enforces on auto.
+        let after_out = root.join("after-auto");
+        let after = server.call(
+            "dpx_sequence_export",
+            json!({
+                "source": source.to_string_lossy(),
+                "output": after_out.to_string_lossy(),
+            }),
+        );
+        assert_eq!(
+            after["isError"],
+            json!(true),
+            "process-wide 1024-byte ceiling must remain intact after concurrent overrides: {after}"
+        );
+    }
+
+    // Part 2: Default automatic Standard mode on one served process.
+    // Concurrent YOLO, Performance+128MiB, and auto requests MUST each report
+    // their own isolated resource_mode, caches, and memory_ceiling_bytes without
+    // cross-request bleed.
+    {
+        let scratch = Scratch::new("rpc-concurrent-mixed");
+        let root = scratch.path();
+        let data = scratch.data();
+        let source = root.join("mixed.mov");
+        write_prores_4444_sized(&source, 64, 48, 8);
+        let expected_frame0 = source_frame(&source, 0);
+
+        let server = Arc::new(Server::start(&data));
+
+        // Capture the baseline automatic Standard ceiling before launching concurrent requests.
+        let baseline_res = server.call(
+            "dpx_sequence_export",
+            json!({
+                "source": source.to_string_lossy(),
+                "output": root.join("baseline").to_string_lossy(),
+                "first": 0,
+                "count": 1,
+            }),
+        );
+        assert_ne!(baseline_res["isError"], json!(true), "{baseline_res}");
+        let baseline: Value =
+            serde_json::from_str(baseline_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(baseline["resource_mode"], json!("standard"));
+        let baseline_ceiling = baseline["memory_ceiling_bytes"].clone();
+
+        let workers = 6usize;
+        for round in 0..3usize {
+            let barrier = Arc::new(Barrier::new(workers));
+            std::thread::scope(|scope| {
+                for slot in 0..workers {
+                    let server = Arc::clone(&server);
+                    let barrier = Arc::clone(&barrier);
+                    let source = source.clone();
+                    let root = root.to_path_buf();
+                    let baseline_ceiling = baseline_ceiling.clone();
+                    let expected_rgba = expected_frame0.rgba16.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        match slot % 3 {
+                            0 => {
+                                let out = root.join(format!("m{round}-yolo-{slot}"));
+                                let res = server.call(
+                                    "dpx_sequence_export",
+                                    json!({
+                                        "source": source.to_string_lossy(),
+                                        "output": out.to_string_lossy(),
+                                        "bit_depth": "16",
+                                        "descriptor": "rgba",
+                                        "resource_mode": "yolo",
+                                    }),
+                                );
+                                assert_ne!(res["isError"], json!(true), "{res}");
+                                let report: Value = serde_json::from_str(
+                                    res["content"][0]["text"].as_str().unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(report["resource_mode"], json!("yolo"));
+                                assert_eq!(report["yolo"], json!(true));
+                                assert_eq!(report["memory_ceiling_bytes"], Value::Null);
+                                let decoded = decode_dpx(
+                                    &out.with_file_name(format!("m{round}-yolo-{slot}_0000.dpx")),
+                                );
+                                assert_round_trip(&decoded, &expected_rgba, 0, "concurrent yolo");
+                            }
+                            1 => {
+                                let out = root.join(format!("m{round}-perf-{slot}"));
+                                let res = server.call(
+                                    "dpx_sequence_export",
+                                    json!({
+                                        "source": source.to_string_lossy(),
+                                        "output": out.to_string_lossy(),
+                                        "bit_depth": "16",
+                                        "descriptor": "rgba",
+                                        "resource_mode": "performance",
+                                        "memory_budget_mb": 128,
+                                    }),
+                                );
+                                assert_ne!(res["isError"], json!(true), "{res}");
+                                let report: Value = serde_json::from_str(
+                                    res["content"][0]["text"].as_str().unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(report["resource_mode"], json!("performance"));
+                                assert_eq!(report["yolo"], json!(false));
+                                assert_eq!(report["read_cache_frames"], json!(8));
+                                assert_eq!(report["probe_cache_frames"], json!(4));
+                                assert!(
+                                    report["memory_ceiling_bytes"].as_u64().unwrap_or(u64::MAX)
+                                        <= 128 * 1024 * 1024,
+                                    "concurrent perf+128MiB must keep its own ceiling: {report}"
+                                );
+                                let decoded = decode_dpx(
+                                    &out.with_file_name(format!("m{round}-perf-{slot}_0000.dpx")),
+                                );
+                                assert_round_trip(&decoded, &expected_rgba, 0, "concurrent perf");
+                            }
+                            _ => {
+                                let out = root.join(format!("m{round}-auto-{slot}"));
+                                let res = server.call(
+                                    "dpx_sequence_export",
+                                    json!({
+                                        "source": source.to_string_lossy(),
+                                        "output": out.to_string_lossy(),
+                                        "bit_depth": "16",
+                                        "descriptor": "rgba",
+                                    }),
+                                );
+                                assert_ne!(res["isError"], json!(true), "{res}");
+                                let report: Value = serde_json::from_str(
+                                    res["content"][0]["text"].as_str().unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(
+                                    report["resource_mode"],
+                                    json!("standard"),
+                                    "concurrent auto request must never observe YOLO/Performance bleed: {report}"
+                                );
+                                assert_eq!(report["yolo"], json!(false));
+                                assert_eq!(report["read_cache_frames"], json!(4));
+                                assert_eq!(report["probe_cache_frames"], json!(2));
+                                assert_eq!(
+                                    report["memory_ceiling_bytes"],
+                                    baseline_ceiling,
+                                    "concurrent auto request must keep process-wide Standard ceiling: {report}"
+                                );
+                                let decoded = decode_dpx(
+                                    &out.with_file_name(format!("m{round}-auto-{slot}_0000.dpx")),
+                                );
+                                assert_round_trip(&decoded, &expected_rgba, 0, "concurrent auto");
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
 }
