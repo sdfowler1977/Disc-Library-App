@@ -5137,6 +5137,40 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let shape = response["shape"].as_str().unwrap_or("Vertical");
+    let aspect = response["aspect"].as_str().unwrap_or("9:16");
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let container = response["container"]
+        .as_str()
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| "MP4".to_owned());
+    lines.push(format!(
+        "Reframed to {shape} ({aspect})  ·  {container}  ·  {width}x{height}  ·  {frames} pictures"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines.push(format!(
+        "Scene changes: {}  ·  Cut tightness: {:.2}",
+        response["cuts"].as_u64().unwrap_or(0),
+        response["average_tightness"].as_f64().unwrap_or(0.0),
+    ));
+    let sound = response["audio_tracks"].as_u64();
+    let markers = response["chapters"].as_u64();
+    if sound.is_some() || markers.is_some() {
+        lines.push(format!(
+            "Sound tracks kept: {}  ·  Chapters kept: {}",
+            sound.unwrap_or(0),
+            markers.unwrap_or(0),
+        ));
+    }
+    lines
+}
+
 fn format_video_stabilizer_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -9022,6 +9056,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "auto_reframe" {
+            let lines = format_auto_reframe_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "legacy_intake" {
             let lines = format_legacy_intake_lines(resp);
             if !lines.is_empty() {
@@ -9308,6 +9348,7 @@ fn operation_result_lines(
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
+                | "auto_reframe"
                 | "legacy_intake"
                 | "radio_podcast"
                 | "restore_presets"
@@ -10852,7 +10893,7 @@ impl OperationPanel {
             values.insert("role".into(), self.role.into());
         }
         for spec in self.visible_fields() {
-            let mut parts = spec.split(':');
+            let mut parts = spec.splitn(3, ':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
             if self.kind == "photo_slideshow" && key == "controls" {
@@ -13110,6 +13151,39 @@ impl App {
                         configured[key].as_bool().unwrap_or(default_on),
                     );
                 }
+            }
+            if value == "auto_reframe" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in crate::auto_reframe::DEFAULT_FIELDS {
+                    if key == "keyframes" {
+                        continue;
+                    }
+                    let text = match configured.get(key) {
+                        Some(OperationValue::String(raw)) => Some(raw.clone()),
+                        Some(OperationValue::Number(raw)) => Some(raw.to_string()),
+                        _ => None,
+                    };
+                    if let Some(text) = text {
+                        self.operation.fields.insert(key.into(), text);
+                    }
+                }
+                // The one-click choices carry their own defaults, so the
+                // panel is ready to run without a single choice being made.
+                self.operation
+                    .fields
+                    .entry("aspect".into())
+                    .or_insert_with(|| "9:16".into());
+                self.operation
+                    .fields
+                    .entry("fill".into())
+                    .or_insert_with(|| "crop".into());
+                self.operation
+                    .fields
+                    .entry("container".into())
+                    .or_insert_with(|| "auto".into());
             }
             if value == "video_stabilizer" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -15586,7 +15660,7 @@ impl App {
         let start = self.operation.field_page * 9;
         let visible = fields.len().saturating_sub(start).min(9);
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
-            let parts: Vec<_> = spec.split(':').collect();
+            let parts: Vec<_> = spec.splitn(3, ':').collect();
             let key = parts[0];
             let kind = parts.get(1).copied().unwrap_or("text");
             let fx = x + 24 + (i % 3) as i32 * (col + 8);
@@ -16829,6 +16903,7 @@ impl App {
                                     | "layout_scaling"
                                     | "vhs_calibration"
                                     | "vhs_restore"
+                                    | "auto_reframe"
                                     | "legacy_intake"
                                     | "radio_podcast"
                                     | "restore_presets"
@@ -27408,6 +27483,97 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+    #[test]
+    fn the_reframe_panel_keeps_the_ratio_in_its_shape_choices() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("auto-reframe-choices");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:auto_reframe").unwrap();
+        app.draw(&mut canvas);
+        // A shape is named by its ratio, so the choice keeps the colon that
+        // names it.
+        assert!(
+            app.hits
+                .iter()
+                .any(|hit| hit.action == "op:choice:aspect:1:1"),
+            "the shape choices keep their ratio: {:?}",
+            app.hits
+                .iter()
+                .map(|hit| hit.action.clone())
+                .collect::<Vec<_>>()
+        );
+        app.action("op:choice:aspect:1:1").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["aspect"], "1:1");
+        assert_eq!(payload["fill"], "crop");
+        assert_eq!(payload["container"], "auto");
+        // Verify detector parameters and container are exposed across field pages
+        // and serialize into a payload that passes strict CLI validation.
+        let mut discovered = std::collections::BTreeSet::new();
+        for page in 0..8 {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                if let Some(rest) = hit.action.strip_prefix("op:field:") {
+                    discovered.insert(rest.to_owned());
+                } else if let Some(rest) = hit.action.strip_prefix("op:choice:") {
+                    if let Some((field, _)) = rest.split_once(':') {
+                        discovered.insert(field.to_owned());
+                    }
+                }
+            }
+        }
+        for required in [
+            "container",
+            "tightest_share",
+            "subject_share",
+            "grid_columns",
+            "grid_cell_min",
+            "grid_cell_max",
+            "skin_cb_min",
+            "skin_cb_max",
+            "skin_cr_min",
+            "skin_cr_max",
+            "histogram_bins",
+            "histogram_sample_limit",
+            "motion_weight",
+            "saliency_weight",
+            "person_weight",
+            "center_prior",
+            "cut_distance_percent",
+            "cut_change_percent",
+            "cut_block_level",
+            "blur_radius",
+            "bitrate_kbps",
+        ] {
+            assert!(
+                discovered.contains(required),
+                "auto_reframe UI must expose {required}; saw {discovered:?}"
+            );
+        }
+        let src_path = _data.path.join("in.mp4");
+        std::fs::write(&src_path, b"placeholder").unwrap();
+        let out_path = _data.path.join("out.mkv");
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:source").unwrap();
+        app.input(&src_path.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&out_path.to_string_lossy());
+        app.action("op:choice:container:mkv").unwrap();
+        app.operation.fields.insert("output_width".into(), "10000".into());
+        app.operation.fields.insert("tightest_share".into(), "0.35".into());
+        app.operation.fields.insert("motion_weight".into(), "2.0".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let parsed = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect("UI auto_reframe payload with detector params must validate");
+        assert_eq!(parsed["container"], "mkv");
+        assert_eq!(parsed["output_width"], 10000);
+        assert_eq!(parsed["tightest_share"], 0.35);
+        assert_eq!(parsed["motion_weight"], 2.0);
     }
 
     #[test]

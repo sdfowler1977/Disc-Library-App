@@ -8816,6 +8816,60 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
             ) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "auto_reframe" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert("source".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("output".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("aspect".into(), json!({"type": "string", "enum": crate::auto_reframe::ASPECT_CHOICES}));
+                props.insert("fill".into(), json!({"type": "string", "enum": crate::auto_reframe::FILL_CHOICES}));
+                props.insert("container".into(), json!({"type": "string", "enum": crate::auto_reframe::CONTAINER_CHOICES}));
+                props.insert("tracking_speed".into(), json!({"type": "number", "minimum": 0.0, "maximum": 1.0}));
+                props.insert("smoothing".into(), json!({"type": "number", "minimum": 0.0, "maximum": 1.0}));
+                props.insert("safe_margin".into(), json!({"type": "number", "minimum": 0.0, "maximum": 0.45}));
+                props.insert("output_width".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("output_height".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("blur_radius".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("tightest_share".into(), json!({"type": "number", "minimum": 0.05, "maximum": 1.0}));
+                props.insert("subject_share".into(), json!({"type": "number", "minimum": 0.05, "maximum": 1.0}));
+                props.insert("grid_columns".into(), json!({"type": "integer", "minimum": 2}));
+                props.insert("grid_cell_min".into(), json!({"type": "integer", "minimum": 2}));
+                props.insert("grid_cell_max".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("skin_cb_min".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert("skin_cb_max".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert("skin_cr_min".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert("skin_cr_max".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert("histogram_bins".into(), json!({"type": "integer", "minimum": 2, "maximum": 256}));
+                props.insert("histogram_sample_limit".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("motion_weight".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert("saliency_weight".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert("person_weight".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert("center_prior".into(), json!({"type": "number", "minimum": 0.0, "maximum": 1.0}));
+                props.insert("cut_distance_percent".into(), json!({"type": "integer", "minimum": 0, "maximum": 100}));
+                props.insert("cut_change_percent".into(), json!({"type": "integer", "minimum": 0, "maximum": 100}));
+                props.insert("cut_block_level".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert(
+                    "keyframes".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["time_ms", "center_x", "center_y", "width", "height"],
+                            "properties": {
+                                "time_ms": {"type": "integer", "minimum": 0},
+                                "center_x": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                                "center_y": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                                "width": {"type": "number", "minimum": 0.01, "maximum": 1.0},
+                                "height": {"type": "number", "minimum": 0.01, "maximum": 1.0}
+                            }
+                        }
+                    }),
+                );
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
             } else if name == "recording_pause" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

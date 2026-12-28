@@ -12,6 +12,7 @@ mod guided;
 mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
+mod auto_reframe;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
