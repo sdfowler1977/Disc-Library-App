@@ -118,6 +118,7 @@ mod grain_dither;
 mod footage;
 mod legacy_footage;
 mod alpha_channel;
+mod cineon_sequence;
 mod webp;
 mod webp_sequence;
 mod qoi_sequence;
