@@ -26,8 +26,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use disc_os_ffi::capture_devices::{
-    active_window_info, capture_region_bgra, enumerate_monitors, enumerate_windows, CaptureRect,
-    MonitorInfo, WindowInfo,
+    active_window_info, capture_region_bgra_with_options, capture_window_bgra_with_options,
+    enumerate_monitors, enumerate_windows, CaptureRect, MonitorInfo, WindowCaptureMethod,
+    WindowCaptureOptions, WindowInfo,
 };
 
 use super::super::frame::{Frame, R};
@@ -5163,6 +5164,7 @@ pub enum GameCaptureMode {
 pub struct GameCaptureConfig {
     pub mode: GameCaptureMode,
     pub target: String,
+    pub window_method: WindowCaptureMethod,
     pub capture_cursor: bool,
     pub allow_transparency: bool,
     pub force_srgb: bool,
@@ -5176,6 +5178,7 @@ impl Default for GameCaptureConfig {
         Self {
             mode: GameCaptureMode::AnyFullscreen,
             target: String::new(),
+            window_method: WindowCaptureMethod::Auto,
             capture_cursor: true,
             allow_transparency: false,
             force_srgb: false,
@@ -5217,6 +5220,10 @@ impl GameCaptureConfig {
                 cfg.target = v.trim().to_owned();
             } else if let Some(v) = part.strip_prefix("cursor=") {
                 cfg.capture_cursor = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+            } else if let Some(v) = part.strip_prefix("method=").or_else(|| part.strip_prefix("window_method=")) {
+                if let Ok(method) = WindowCaptureMethod::parse(v) {
+                    cfg.window_method = method;
+                }
             } else if let Some(v) = part.strip_prefix("transparency=") {
                 cfg.allow_transparency = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
             } else if let Some(v) = part.strip_prefix("srgb=") {
@@ -5244,13 +5251,14 @@ impl GameCaptureConfig {
     }
 }
 
-/// Resolve the active game window capture rect against live monitors & windows.
-pub fn resolve_game_capture_rect(
+/// Resolve the active game window capture rect, label, and optional OS window ID
+/// against live monitors & windows.
+pub fn resolve_game_capture_target(
     cfg: &GameCaptureConfig,
     monitors: &[MonitorInfo],
     windows: &[WindowInfo],
     foreground_title: Option<&str>,
-) -> Option<(CaptureRect, String)> {
+) -> Option<(CaptureRect, String, Option<u64>)> {
     match cfg.mode {
         GameCaptureMode::SpecificWindow => {
             let needle = cfg.target.trim().to_ascii_lowercase();
@@ -5262,7 +5270,7 @@ pub fn resolve_game_capture_rect(
                     && (id_target.is_some_and(|id| w.id == id)
                         || (!needle.is_empty() && w.title.to_ascii_lowercase().contains(&needle)))
             })?;
-            Some((matched.bounds.even(), matched.title.clone()))
+            Some((matched.bounds.even(), matched.title.clone(), Some(matched.id)))
         }
         GameCaptureMode::Foreground => {
             if let Some(title) = foreground_title {
@@ -5271,14 +5279,14 @@ pub fn resolve_game_capture_rect(
                     .iter()
                     .find(|w| w.visible && w.title.to_ascii_lowercase() == needle && w.bounds.width >= 16)
                 {
-                    return Some((w.bounds.even(), w.title.clone()));
+                    return Some((w.bounds.even(), w.title.clone(), Some(w.id)));
                 }
             }
             let primary = monitors
                 .iter()
                 .find(|m| m.primary)
                 .or_else(|| monitors.first())?;
-            Some((primary.bounds.even(), primary.name.clone()))
+            Some((primary.bounds.even(), primary.name.clone(), None))
         }
         GameCaptureMode::AnyFullscreen => {
             // Find any visible window covering a monitor's fullscreen bounds (±16 px borderless tolerance).
@@ -5289,7 +5297,7 @@ pub fn resolve_game_capture_rect(
                     let dx = w.bounds.x.abs_diff(m.bounds.x);
                     let dy = w.bounds.y.abs_diff(m.bounds.y);
                     if dw <= 16 && dh <= 16 && dx <= 16 && dy <= 16 {
-                        return Some((w.bounds.even(), w.title.clone()));
+                        return Some((w.bounds.even(), w.title.clone(), Some(w.id)));
                     }
                 }
             }
@@ -5298,9 +5306,20 @@ pub fn resolve_game_capture_rect(
                 .iter()
                 .find(|m| m.primary)
                 .or_else(|| monitors.first())?;
-            Some((primary.bounds.even(), primary.name.clone()))
+            Some((primary.bounds.even(), primary.name.clone(), None))
         }
     }
+}
+
+/// Resolve the active game window capture rect against live monitors & windows.
+pub fn resolve_game_capture_rect(
+    cfg: &GameCaptureConfig,
+    monitors: &[MonitorInfo],
+    windows: &[WindowInfo],
+    foreground_title: Option<&str>,
+) -> Option<(CaptureRect, String)> {
+    resolve_game_capture_target(cfg, monitors, windows, foreground_title)
+        .map(|(rect, title, _)| (rect, title))
 }
 
 /// First-class OBS-parity Game Capture scene source.
@@ -5372,12 +5391,22 @@ impl FrameSource for GameCaptureFrameSource {
         let monitors = enumerate_monitors();
         let windows = enumerate_windows();
         let fg = active_window_info().map(|(t, _)| t);
-        let Some((rect, _title)) =
-            resolve_game_capture_rect(&self.cfg, &monitors, &windows, fg.as_deref())
+        let Some((rect, _title, window_id)) =
+            resolve_game_capture_target(&self.cfg, &monitors, &windows, fg.as_deref())
         else {
             return Ok(self.last_frame.clone());
         };
-        let (w, h, mut bgra) = capture_region_bgra(rect)?;
+        let options = WindowCaptureOptions {
+            method: self.cfg.window_method,
+            capture_cursor: self.cfg.capture_cursor,
+        };
+        let captured = if let Some(win_id) = window_id {
+            capture_window_bgra_with_options(win_id, Some(rect), options)
+                .or_else(|_| capture_region_bgra_with_options(rect, options))?
+        } else {
+            capture_region_bgra_with_options(rect, options)?
+        };
+        let (w, h, mut bgra) = (captured.width, captured.height, captured.bgra);
         if !self.cfg.allow_transparency {
             for px in bgra.chunks_exact_mut(4) {
                 px[3] = 255;

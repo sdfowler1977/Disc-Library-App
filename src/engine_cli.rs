@@ -3071,6 +3071,130 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "universal_auto_capture" => {
+            let action = match fields.get("action") {
+                None => "plan",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The universal auto capture action must be text")?,
+            };
+            // The allowlist is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed = crate::universal_auto_capture::allowed_fields(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown universal_auto_capture field {key:?}"));
+                }
+            }
+        }
+        "speech_boost" => {
+            const ALLOWED: &[&str] = &[
+                "source",
+                "output",
+                "format",
+                "track",
+                "bitrate_kbps",
+                "enabled",
+                "name",
+                "language",
+                "boost_db",
+                "band_center_hz",
+                "band_width_hz",
+                "reduction_db",
+                "band_low_hz",
+                "band_high_hz",
+                "gate_floor_db",
+                "gate_ceiling_db",
+                "analysis_ms",
+                "modulation_window_ms",
+                "modulation_floor",
+                "modulation_ceiling",
+                "attack_ms",
+                "release_ms",
+                "rumble_cutoff_hz",
+                "hum_frequency_hz",
+                "hum_harmonics",
+                "hum_resonance",
+                "presence_frequency_hz",
+                "presence_gain_db",
+                "trim_db",
+                "limit",
+                "ceiling_db",
+                "limiter_attack_ms",
+                "limiter_release_ms",
+                "limiter_lookahead_ms",
+            ];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown speech_boost action {value}"));
+                }
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown speech_boost field {key:?}"));
+                }
+            }
+        }
+        "audio_ducking" => {
+            const ALLOWED: &[&str] = &[
+                "action",
+                "sources",
+                "output",
+                "tracks_dir",
+                "monitor",
+                "format",
+                "bitrate_kbps",
+                "threshold_db",
+                "ratio",
+                "amount_db",
+                "attack_ms",
+                "release_ms",
+                "hold_ms",
+                "max_output_tracks",
+            ];
+            const ALLOWED_SOURCE: &[&str] = &[
+                "source",
+                "role",
+                "track",
+                "monitor",
+                "gain_db",
+                "mute",
+                "audio_track",
+            ];
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio_ducking action must be text")?,
+            };
+            if !matches!(action, "duck" | "route" | "status") {
+                return Err(format!(
+                    "Unknown audio_ducking action {action:?}: expected duck, route or status"
+                ));
+            }
+            for key in fields.keys() {
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_ducking field {key:?}"));
+                }
+            }
+            if let Some(sources) = fields.get("sources") {
+                let items = sources
+                    .as_array()
+                    .ok_or("audio_ducking sources must be an array")?;
+                for (index, item) in items.iter().enumerate() {
+                    let obj = item.as_object().ok_or_else(|| {
+                        format!("audio_ducking sources[{index}] must be a JSON object")
+                    })?;
+                    for key in obj.keys() {
+                        if !ALLOWED_SOURCE.contains(&key.as_str()) {
+                            return Err(format!(
+                                "Unknown audio_ducking sources[{index}] field {key:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         "web_page" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
@@ -4470,10 +4594,12 @@ fn hdr_json(levels: &crate::hevc_av1::HdrMetadata) -> Value {
 pub fn audio_master_check(a: &[String]) -> R<String> {
     let path = first_path(a, "--audio-master-check FILE")?;
     crate::audio_io::refuse_parent_dir_segments(path, "source")?;
-    let program = crate::audio_io::read_media(path)?;
+    let (program, defaults) = crate::audio_io::read_media_container_order(path)?;
+    let default_idx = defaults.iter().position(|&d| d).unwrap_or(0);
     let track = program
         .audio
-        .first()
+        .get(default_idx)
+        .or_else(|| program.audio.first())
         .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
     let report = crate::audio_mastering::measure(track);
     let track_reports: Vec<Value> = program
@@ -4485,7 +4611,7 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
             let lang = std::str::from_utf8(&tr.language).unwrap_or("und");
             json!({
                 "index": idx,
-                "default": idx == 0,
+                "default": defaults.get(idx).copied().unwrap_or(idx == 0),
                 "language": lang,
                 "name": tr.name,
                 "sample_rate": tr.sample_rate,
@@ -6993,6 +7119,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "output_projector"
             | "audio_track_splitter"
             | "music_video_rip"
+            | "audio_ducking"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -7033,6 +7160,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "motion_tracking_masks"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
+            | "pcx_sequence"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -7489,7 +7617,10 @@ fn operation_defaults_inner(
             ));
         }
     }
-    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
+    if matches!(
+        name,
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+    ) {
         if values.is_empty() {
             return Err(format!(
                 "The {name} saved default must set at least one field"
@@ -7535,6 +7666,9 @@ fn operation_defaults_inner(
     if name == "music_video_rip" {
         crate::music_video_rip::validate_defaults(&values)?;
     }
+    if name == "audio_ducking" {
+        crate::audio_ducking::validate_defaults(&values)?;
+    }
     if name == "motion_tracking_masks" {
         crate::motion_tracking_masks::validate_defaults(&values)?;
     }
@@ -7546,6 +7680,9 @@ fn operation_defaults_inner(
     }
     if name == "webp_sequence" {
         crate::webp_sequence::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "pcx_sequence" {
+        crate::pcx_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "audials_autotag" {
         crate::audials_autotag::validate_defaults(&values)?;
@@ -7714,6 +7851,9 @@ pub(crate) fn validate_dotted_operation_setting(
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
     }
+    if let Some(field) = key.strip_prefix("audio_ducking.") {
+        crate::audio_ducking::validate_default_field(field, value.to_json())?;
+    }
     if let Some(field) = key.strip_prefix("caption_burn_in.") {
         crate::caption_burn_in::validate_default_field(field, value.to_json())?;
     }
@@ -7734,6 +7874,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("webp_sequence.") {
         crate::webp_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
+    }
+    if let Some(field) = key.strip_prefix("pcx_sequence.") {
+        crate::pcx_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
     }
     if let Some(field) = key.strip_prefix("jpeg_sequence.") {
         crate::jpeg_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
@@ -8001,7 +8144,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" =>
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain" =>
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
@@ -8187,6 +8330,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "universal_auto_capture"
+            | "speech_boost"
+            | "audio_ducking"
             | "web_page"
             | "motion_tracking_masks"
             | "game_capture"
@@ -8287,6 +8433,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         let allowed = crate::timecode_slate::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
+    } else {
+        None
+    };
+    // A Targa sequence reads one picture source or one timeline edit, so a
+    // saved path of the kind the request does not name is dropped rather than
+    // carried into a request that would refuse both at once.
+    let tga_sequence_excluded = if name == "tga_sequence_export" {
+        let named = |key: &str| {
+            explicit
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if named("timeline") {
+            Some(vec!["source".to_owned()])
+        } else if named("source") {
+            Some(vec!["timeline".to_owned()])
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -8441,6 +8607,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "per_app_audio"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "audio_ducking"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "spectral_audio_editor"
@@ -8465,6 +8632,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
                 "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
+                "audio_ducking" => crate::audio_ducking::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
@@ -8483,6 +8651,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "music_video_rip" {
                 crate::music_video_rip::validate_defaults(&saved_map)?;
+            } else if name == "audio_ducking" {
+                crate::audio_ducking::validate_defaults(&saved_map)?;
             }
             if name == "motion_tracking_masks" {
                 crate::motion_tracking_masks::validate_defaults(&saved_map)?;
@@ -8499,11 +8669,17 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if name == "audials_autotag" {
                 crate::audials_autotag::validate_defaults(&saved_map)?;
             }
-        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+        } else if matches!(
+            name,
+            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+        ) {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         } else if name == "premiere_ingest" {
             crate::premiere_ingest::validate_defaults(&saved_map)
+                .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        } else if name == "png_sequence" {
+            crate::png_sequence::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
         if let Some(allowed) = action_allowed.or(library_export_allowed) {
@@ -8573,14 +8749,18 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "dpx_sequence_export" => Some("dpx_sequence_export."),
+        "png_sequence" => Some("png_sequence."),
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
+        "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
+        "audio_ducking" => Some("audio_ducking."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -8595,6 +8775,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
         "timecode_slate" => Some("timecode_slate."),
+        "tga_sequence_export" => Some("tga_sequence_export."),
         "animated_gif" => Some("animated_gif."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
@@ -8609,6 +8790,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
+        // The extra speech-boost track carries its own band, gate and front-end
+        // settings, so its saved settings sit under the operation's own name.
+        "speech_boost" => Some("speech_boost."),
         "disc_mastering" => Some("burn."),
         "web_page" => Some("web_page."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
@@ -8736,6 +8920,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if let Some(excluded) = &tga_sequence_excluded {
+                if excluded.iter().any(|key| key == field) {
+                    continue;
+                }
+            }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
             let value = match overrides::studio_environment(key)? {
                 Some((variable, raw)) => {
@@ -8764,13 +8953,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
-                None if name == "premiere_ingest"
+                None if matches!(name, "premiere_ingest" | "png_sequence")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // The Premiere ingest panel sends the values its own
-                    // dropdowns hold. The built-in defaults of those settings
-                    // are where the panel starts, not a choice the caller
-                    // made, so they do not ride into a request.
+                    // dropdowns hold, and the PNG sequence operation derives
+                    // its colour type and bit depth from the source. The
+                    // built-in defaults of those settings are where the panel
+                    // or the operation starts, not a choice the caller made,
+                    // so they do not ride into a request.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -9438,12 +9629,15 @@ fn run_operation_inner(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
+        "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
+        "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
@@ -9458,7 +9652,7 @@ fn run_operation_inner(
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" | "live_voice_chain" => sound::operation(name, &x),
+        | "audio_route" | "speech_boost" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
@@ -9466,6 +9660,7 @@ fn run_operation_inner(
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => capture_studio_widgets::operation(&x),
+        "universal_auto_capture" => crate::universal_auto_capture::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {
@@ -9667,6 +9862,7 @@ fn run_operation_inner(
         "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
+        "tga_sequence_export" => crate::tga_sequence::operation(&x),
         "animated_gif" => {
             sync_memory_budget_settings()?;
             crate::animated_gif::operation(&x)

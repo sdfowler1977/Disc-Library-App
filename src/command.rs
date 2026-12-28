@@ -841,6 +841,8 @@ pub fn cli(a: &[String]) -> R<String> {
  "--capture-region"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_KEY, a),
  "--capture-region-mode"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_MODE_KEY, a),
  "--capture-dpi-framing"=>crate::capture_select::cli_set_setting_args(crate::capture_select::DPI_FRAMING_KEY, a),
+ "--capture-window-method"=>crate::capture_select::cli_set_setting_args(crate::capture_select::WINDOW_METHOD_KEY, a),
+ "--capture-cursor"=>crate::capture_select::cli_set_setting_args(crate::capture_select::CAPTURE_CURSOR_KEY, a),
  "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
  "--upscale"=>{
      let cfg=Config::load();let ex=&cfg.extra;

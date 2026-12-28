@@ -2099,6 +2099,7 @@ impl PrecisionVideoReader {
                 decode_to_display[dec] = disp;
             }
             let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let initial_cap = cap.min(header.frame_count.max(2)).min(256);
             return Ok(Self {
                 header: header.clone(),
                 backend: PrecisionReaderBackend::Mp4 {
@@ -2110,8 +2111,8 @@ impl PrecisionVideoReader {
                     color: header.color,
                     avc_state: None,
                 },
-                cache: std::collections::HashMap::with_capacity(cap),
-                lru: std::collections::VecDeque::with_capacity(cap + 1),
+                cache: std::collections::HashMap::with_capacity(initial_cap),
+                lru: std::collections::VecDeque::with_capacity(initial_cap + 1),
                 max_cached_frames: cap,
                 bytes_read: 0,
                 cache_bytes: 0,
@@ -2143,6 +2144,7 @@ impl PrecisionVideoReader {
                 presentation_ns: Some(index.video_presentation_ns.clone()),
             };
             let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let initial_cap = cap.min(header.frame_count.max(2)).min(256);
             return Ok(Self {
                 header,
                 backend: PrecisionReaderBackend::Matroska {
@@ -2152,8 +2154,8 @@ impl PrecisionVideoReader {
                     decode_to_display,
                     avc_state: None,
                 },
-                cache: std::collections::HashMap::with_capacity(cap),
-                lru: std::collections::VecDeque::with_capacity(cap + 1),
+                cache: std::collections::HashMap::with_capacity(initial_cap),
+                lru: std::collections::VecDeque::with_capacity(initial_cap + 1),
                 max_cached_frames: cap,
                 bytes_read: 0,
                 cache_bytes: 0,
@@ -2187,6 +2189,7 @@ impl PrecisionVideoReader {
                     presentation_ns: None,
                 };
                 let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                let initial_cap = cap.min(header.frame_count.max(2)).min(256);
                 return Ok(Self {
                     header,
                     backend: PrecisionReaderBackend::Avi {
@@ -2195,8 +2198,8 @@ impl PrecisionVideoReader {
                         index,
                         avc_state: None,
                     },
-                    cache: std::collections::HashMap::with_capacity(cap),
-                    lru: std::collections::VecDeque::with_capacity(cap + 1),
+                    cache: std::collections::HashMap::with_capacity(initial_cap),
+                    lru: std::collections::VecDeque::with_capacity(initial_cap + 1),
                     max_cached_frames: cap,
                     bytes_read: 0,
                     cache_bytes: 0,
@@ -2315,6 +2318,11 @@ impl PrecisionVideoReader {
         self.clear_cache();
         self.max_cached_frames = frames.max(2);
         self
+    }
+
+    /// The maximum number of decoded frames this reader caches.
+    pub fn cache_capacity(&self) -> usize {
+        self.max_cached_frames
     }
 
     pub fn frames_decoded(&self) -> usize {

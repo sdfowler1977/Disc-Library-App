@@ -33,6 +33,20 @@ pub fn file_uri_from_path(path: &std::path::Path) -> String {
     out
 }
 
+/// `org.freedesktop.portal.ScreenCast` `cursor_mode` bitflag:
+/// `1` = Hidden (cursor omitted), `2` = Embedded (cursor composited in video).
+pub const PORTAL_CURSOR_MODE_HIDDEN: u32 = 1;
+pub const PORTAL_CURSOR_MODE_EMBEDDED: u32 = 2;
+
+/// Map runtime cursor capture boolean to the portal `cursor_mode` u32 value.
+pub fn portal_cursor_mode(capture_cursor: bool) -> u32 {
+    if capture_cursor {
+        PORTAL_CURSOR_MODE_EMBEDDED
+    } else {
+        PORTAL_CURSOR_MODE_HIDDEN
+    }
+}
+
 /// Returns `true` when the active desktop environment advertises Wayland.
 pub fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -1815,7 +1829,7 @@ mod linux_impl {
         }
     }
 
-    fn request_portal_screencast() -> R<PortalGrant> {
+    fn request_portal_screencast(capture_cursor: bool) -> R<PortalGrant> {
         let mut dbus = DbusClient::connect_session()?;
         let pid = std::process::id();
         // Subscribe to org.freedesktop.portal.Request.Response signals.
@@ -1851,7 +1865,7 @@ mod linux_impl {
             .session_handle
             .ok_or("ScreenCast CreateSession returned no session_handle")?;
 
-        // 2. SelectSources (MONITOR | WINDOW = 3, cursor EMBEDDED = 2)
+        // 2. SelectSources (MONITOR | WINDOW = 3, cursor_mode = Embedded(2) or Hidden(1))
         let ss_tok = format!("disc_ss_{pid}");
         let ss_req_path = dbus::portal_request_path(&dbus.unique_name, &ss_tok);
         let mut ss_body = Writer::new();
@@ -1860,7 +1874,7 @@ mod linux_impl {
             ("handle_token", VarVal::Str(&ss_tok)),
             ("types", VarVal::U32(3)),
             ("multiple", VarVal::Bool(false)),
-            ("cursor_mode", VarVal::U32(2)),
+            ("cursor_mode", VarVal::U32(super::portal_cursor_mode(capture_cursor))),
         ]);
         let _ = dbus.call(PORTAL_DEST, PORTAL_PATH, SC_IFACE, "SelectSources", "oa{sv}", &ss_body.buf)?;
         let _ = dbus.wait_portal_response(&ss_req_path)?;
@@ -1971,10 +1985,11 @@ mod linux_impl {
         rx_buf: Vec<u8>,
         rx_fds: Vec<RawFd>,
         last_bounds: CaptureRect,
+        capture_cursor: bool,
     }
 
     impl WlrScreencopyClient {
-        fn open() -> R<Self> {
+        fn open(capture_cursor: bool) -> R<Self> {
             let display = std::env::var("WAYLAND_DISPLAY")
                 .map_err(|_| "WAYLAND_DISPLAY is unset".to_owned())?;
             let sock_path = if display.starts_with('/') {
@@ -1994,6 +2009,7 @@ mod linux_impl {
                 rx_buf: Vec::new(),
                 rx_fds: Vec::new(),
                 last_bounds: CaptureRect::new(0, 0, 1920, 1080),
+                capture_cursor,
             };
             let registry_id = client.alloc_id();
             let sync_id = client.alloc_id();
@@ -2111,7 +2127,7 @@ mod linux_impl {
                 &wl_wire::encode_screencopy_capture_output(
                     self.manager_id,
                     frame_id,
-                    1,
+                    i32::from(self.capture_cursor),
                     self.output_id,
                 ),
                 &[],
@@ -2289,8 +2305,8 @@ mod linux_impl {
     }
 
     impl PortalPipeWireClient {
-        fn open() -> R<Self> {
-            let grant = request_portal_screencast()?;
+        fn open(capture_cursor: bool) -> R<Self> {
+            let grant = request_portal_screencast(capture_cursor)?;
             let pw_fd = OwnedFd(grant.pw_fd);
             let mut client = Self {
                 grant,
@@ -2412,16 +2428,23 @@ mod linux_impl {
         /// Open a Wayland capture session using pure-Rust wire protocols:
         /// prefers direct `zwlr_screencopy_manager_v1` over `WAYLAND_DISPLAY`,
         /// falling back to `xdg-desktop-portal` ScreenCast + pure-Rust PipeWire
-        /// socket wire framing.
+        /// socket wire framing, with cursor capture enabled by default.
         pub fn open() -> R<Self> {
+            Self::open_with_cursor(true)
+        }
+
+        /// Open a Wayland capture session honoring runtime cursor capture
+        /// (`overlay_cursor` for `zwlr_screencopy_manager_v1`, or
+        /// `cursor_mode = Embedded` vs `Hidden` for `xdg-desktop-portal` PipeWire).
+        pub fn open_with_cursor(capture_cursor: bool) -> R<Self> {
             if !super::is_wayland_session() {
                 return Err("Not running inside a Wayland session".into());
             }
-            match WlrScreencopyClient::open() {
+            match WlrScreencopyClient::open(capture_cursor) {
                 Ok(client) => Ok(Self {
                     backend: WaylandBackend::WlrScreencopy(client),
                 }),
-                Err(wl_err) => match PortalPipeWireClient::open() {
+                Err(wl_err) => match PortalPipeWireClient::open(capture_cursor) {
                     Ok(client) => Ok(Self {
                         backend: WaylandBackend::PortalPipeWire(client),
                     }),
