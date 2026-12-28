@@ -1848,3 +1848,160 @@ fn explicit_workers_are_honored_and_yolo_auto_uses_available_cores() {
     assert_eq!(yolo_auto["workers"], json!(expected_auto));
     assert_eq!(yolo_auto["frames"], json!(FRAMES as u64));
 }
+
+#[test]
+fn rle_export_and_probe_enforce_exact_memory_budgets_and_report_true_peaks() {
+    let scratch = Scratch::new("rle-exact-budgets");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 1. Create a solid-color 130x4 source SGI so RLE output compresses tiny compared to its
+    //    pre-allocated single encode buffer, proving the worker reports true encode peak.
+    let w = 130usize;
+    let h = 4usize;
+    let mut raw_sgi = vec![0u8; 512];
+    raw_sgi[0..2].copy_from_slice(&474u16.to_be_bytes());
+    raw_sgi[2] = 0; // VERBATIM
+    raw_sgi[3] = 1; // BPC = 1
+    raw_sgi[4..6].copy_from_slice(&3u16.to_be_bytes());
+    raw_sgi[6..8].copy_from_slice(&(w as u16).to_be_bytes());
+    raw_sgi[8..10].copy_from_slice(&(h as u16).to_be_bytes());
+    raw_sgi[10..12].copy_from_slice(&3u16.to_be_bytes());
+    raw_sgi[16..20].copy_from_slice(&255u32.to_be_bytes());
+    raw_sgi.resize(512 + w * h * 3, 0x5a);
+    let solid_src = root.join("solid-130x4.sgi");
+    fs::write(&solid_src, &raw_sgi).expect("write solid source");
+
+    // Old underestimated budget used raw_payload = w*h*3 instead of max RLE scanline + row scratch.
+    let old_encoded_est = 512u64 + (h as u64 * 3 * 8) + (w as u64 * h as u64 * 3);
+    let max_rle_row = (w as u64 + (w as u64).div_ceil(127) + 1) * 1;
+    let true_encoded_peak =
+        512u64 + (h as u64 * 3 * 8) + (h as u64 * 3 * max_rle_row) + (w as u64);
+    let decoded_rgb = (w as u64) * (h as u64) * 6;
+    let ledger = std::mem::size_of::<(u64, u64)>() as u64;
+    let under_budget = decoded_rgb + old_encoded_est + ledger;
+    let exact_budget = decoded_rgb + true_encoded_peak + ledger;
+
+    // Under-budget Standard RLE export fails cleanly without creating output_dir.
+    let refused = root.join("rle-refused");
+    let err = cli_fails(
+        &data,
+        &[
+            "--sgi-rgb-sequence",
+            &json!({
+                "source": solid_src.to_string_lossy(),
+                "output_dir": refused.to_string_lossy(),
+                "compression": "rle",
+                "bit_depth": "8",
+                "channels": "3",
+                "resource_mode": "standard",
+                "memory_budget_bytes": under_budget,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("exceeding"), "under-budget RLE export must fail: {err}");
+    assert!(!refused.exists(), "refused RLE export must not create output_dir");
+
+    // Exact-budget Standard RLE export succeeds and reports true peak during encode.
+    let ok_dir = root.join("rle-exact");
+    let rle_ok = export(
+        &data,
+        json!({
+            "source": solid_src.to_string_lossy(),
+            "output_dir": ok_dir.to_string_lossy(),
+            "compression": "rle",
+            "bit_depth": "8",
+            "channels": "3",
+            "resource_mode": "standard",
+            "memory_budget_bytes": exact_budget,
+        }),
+    );
+    assert_eq!(rle_ok["frames"], json!(1));
+    assert_eq!(rle_ok["compression"], json!("rle"));
+    let written_bytes = rle_ok["bytes"].as_u64().expect("bytes");
+    let peak_bytes = rle_ok["peak_resident_bytes"].as_u64().expect("peak");
+    assert!(written_bytes < true_encoded_peak, "solid RLE compresses smaller than working buffer");
+    assert_eq!(peak_bytes, exact_budget, "reported peak must match true working peak");
+    let out_sgi = PathBuf::from(rle_ok["files"][0]["path"].as_str().unwrap());
+    let decoded = independent_decode_standard_sgi(&out_sgi);
+    assert_eq!(decoded.len(), w * h * 3);
+    assert!(decoded.iter().all(|&s| s == 0x5a * 257));
+
+    // 2. Headered RLE file with an oversized padded scanline entry tests pre-allocation
+    //    table + row buffer verification over both CLI and served RPC.
+    let padded_sgi = root.join("padded-rle.sgi");
+    let pad_len = 2_048usize;
+    let mut padded = vec![0u8; 512];
+    padded[0..2].copy_from_slice(&474u16.to_be_bytes());
+    padded[2] = 1; // RLE
+    padded[3] = 1; // BPC = 1
+    padded[4..6].copy_from_slice(&2u16.to_be_bytes());
+    padded[6..8].copy_from_slice(&2u16.to_be_bytes());
+    padded[8..10].copy_from_slice(&1u16.to_be_bytes());
+    padded[10..12].copy_from_slice(&1u16.to_be_bytes());
+    padded[16..20].copy_from_slice(&255u32.to_be_bytes());
+    let data_base = 520u32;
+    let mut scanline = vec![0x82u8, 0x22, 0x88, 0x00];
+    scanline.resize(pad_len, 0x00);
+    padded.extend_from_slice(&data_base.to_be_bytes());
+    padded.extend_from_slice(&(scanline.len() as u32).to_be_bytes());
+    padded.extend_from_slice(&scanline);
+    fs::write(&padded_sgi, &padded).expect("write padded RLE SGI");
+
+    // CLI refuses when budget is below actual raw_tables + max_row_len + decode + samples.
+    let err = cli_fails(
+        &data,
+        &[
+            "--sgi-rgb-sequence",
+            &json!({
+                "action": "probe",
+                "source": padded_sgi.to_string_lossy(),
+                "resource_mode": "standard",
+                "memory_budget_bytes": 512,
+                "sample_limit": 2,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("exceeding"), "padded RLE probe must fail under tight budget: {err}");
+
+    // Served RPC enforces the same pre-allocation check as a scoped failure and stays healthy.
+    let server = Server::start(&data);
+    let (status, bad_rpc) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "tools/call",
+        "params": {
+            "name": "sgi_rgb_sequence",
+            "arguments": {
+                "action": "probe",
+                "source": padded_sgi.to_string_lossy(),
+                "resource_mode": "standard",
+                "memory_budget_bytes": 512,
+                "sample_limit": 2,
+            }
+        }
+    }));
+    assert_eq!(status, 200);
+    assert!(
+        bad_rpc.get("error").is_some() || bad_rpc["result"]["isError"] == json!(true),
+        "RPC over-budget padded RLE probe must return a scoped error: {bad_rpc}"
+    );
+
+    let exact_pad_peak = 8u64 + (pad_len as u64) + 4 + 4 + 2 * (std::mem::size_of::<Value>() as u64);
+    let ok_rpc = server.call(
+        "sgi_rgb_sequence",
+        json!({
+            "action": "probe",
+            "source": padded_sgi.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": exact_pad_peak,
+            "sample_limit": 2,
+        }),
+    );
+    let text = ok_rpc["content"][0]["text"].as_str().expect("RPC text");
+    let parsed: Value = serde_json::from_str(text).expect("RPC JSON");
+    assert_eq!(parsed["peak_resident_bytes"], json!(exact_pad_peak));
+    assert_samples(&parsed, &[0x22 * 257, 0x88 * 257], "RPC exact-budget padded RLE probe");
+}

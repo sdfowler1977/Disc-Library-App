@@ -559,6 +559,68 @@ fn estimate_manifest_entry_bytes(output: &Path, sample_name_len: usize) -> u64 {
 // Runtime-configurable R16 streaming memory budget
 // ===========================================================================
 
+/// Tight upper bound on bytes emitted by `rle_encode_scanline` for a scanline
+/// of `width` samples at `bpc` bytes per sample (`1` or `2`): every full
+/// 127-sample literal packet adds one control token, any shorter literal packet
+/// before a repeat of length >= 3 is offset by the repeat's savings, at most one
+/// trailing literal packet adds one control token, plus the `0` terminator token.
+fn max_rle_scanline_bytes(width: u32, bpc: usize) -> Option<u64> {
+    let samples = u64::from(width);
+    let max_literal_packets = samples.div_ceil(MAX_RLE_COUNT as u64);
+    samples
+        .checked_add(max_literal_packets)?
+        .checked_add(1)?
+        .checked_mul(bpc as u64)
+}
+
+/// Exact peak working allocation in bytes held inside `encode_frame` for a
+/// frame of `(width, height)` under `config` and `headerless`.
+///
+/// Headered RLE writes directly into a single pre-allocated output buffer
+/// (header + offset/length tables + scanlines) alongside one `width * bpc`
+/// scanline staging row, avoiding any concurrent `rle_data` + `file` overlap.
+fn encode_frame_peak_bytes(
+    width: u32,
+    height: u32,
+    config: &SequenceConfig,
+    headerless: bool,
+) -> R<u64> {
+    let bpc = config.sample_size();
+    let header_bytes = if headerless { 0u64 } else { HEADER_LEN as u64 };
+    let tablen = u64::from(height)
+        .checked_mul(u64::from(config.channels))
+        .ok_or("the image scanline count overflows memory accounting")?;
+    if !config.rle {
+        let raw_payload = u64::from(width)
+            .checked_mul(tablen)
+            .and_then(|samples| samples.checked_mul(bpc as u64))
+            .ok_or("the image data size overflows memory accounting")?;
+        return header_bytes
+            .checked_add(raw_payload)
+            .ok_or_else(|| "the encoded frame size overflows memory accounting".to_owned());
+    }
+    let rle_tables_bytes = if headerless {
+        0u64
+    } else {
+        tablen
+            .checked_mul(8)
+            .ok_or("the RLE table byte length overflows memory accounting")?
+    };
+    let max_row_bytes = max_rle_scanline_bytes(width, bpc)
+        .ok_or("the RLE scanline byte length overflows memory accounting")?;
+    let max_rle_payload = tablen
+        .checked_mul(max_row_bytes)
+        .ok_or("the RLE payload byte length overflows memory accounting")?;
+    let row_scratch_bytes = u64::from(width)
+        .checked_mul(bpc as u64)
+        .ok_or("the scanline scratch buffer overflows memory accounting")?;
+    header_bytes
+        .checked_add(rle_tables_bytes)
+        .and_then(|v| v.checked_add(max_rle_payload))
+        .and_then(|v| v.checked_add(row_scratch_bytes))
+        .ok_or_else(|| "the RLE encoded frame size overflows memory accounting".to_owned())
+}
+
 /// Effective streaming execution budget derived from R16 resource mode and
 /// runtime-configured memory limits.
 #[derive(Clone, Copy, Debug)]
@@ -634,19 +696,12 @@ impl StreamBudget {
         // Decoded Picture holds RGB16 (6 bytes/pixel) plus optional alpha16 (2 bytes/pixel).
         let bytes_per_pixel = if source_has_alpha { 8u64 } else { 6u64 };
         let decoded_frame_bytes = pixels.saturating_mul(bytes_per_pixel).max(1);
-        let raw_encoded_bytes = pixels
-            .saturating_mul(u64::from(config.channels))
-            .saturating_mul(config.sample_size() as u64);
-        let rle_tables_bytes = if config.rle {
-            u64::from(height)
-                .saturating_mul(u64::from(config.channels))
-                .saturating_mul(8)
-        } else {
-            0
-        };
-        let encoded_frame_bytes = (HEADER_LEN as u64)
-            .saturating_add(rle_tables_bytes)
-            .saturating_add(raw_encoded_bytes);
+        let encoded_frame_bytes = encode_frame_peak_bytes(
+            width,
+            height,
+            config,
+            headerless(&config.name_pattern),
+        )?;
         let per_frame_bytes = decoded_frame_bytes
             .saturating_add(encoded_frame_bytes)
             .max(1);
@@ -824,10 +879,17 @@ impl ProbeBudget {
         let decode_row_bytes = u64::from(width).saturating_mul(2);
         let scanline_io_bytes = if headered && rle {
             let table_bytes = u64::from(height)
-                .saturating_mul(u64::from(channels))
-                .saturating_mul(8);
-            // Offset + length tables plus one worst-case RLE scanline buffer.
-            let worst_rle_row = row_bytes.saturating_mul(2).saturating_add(4).min(file_size);
+                .checked_mul(u64::from(channels))
+                .and_then(|entries| entries.checked_mul(8))
+                .ok_or("probe RLE scanline table overflows memory accounting")?;
+            // Raw offset + length tables (8 bytes/entry, kept in place without
+            // duplicate starts/lengths vectors) plus one worst-case RLE scanline buffer.
+            let max_rle_data = file_size
+                .saturating_sub((HEADER_LEN as u64).saturating_add(table_bytes));
+            let worst_rle_row = max_rle_scanline_bytes(width, usize::from(bpc))
+                .unwrap_or(u64::MAX)
+                .max(row_bytes.saturating_mul(2).saturating_add(4))
+                .min(max_rle_data);
             table_bytes.saturating_add(worst_rle_row)
         } else if !headered && rle {
             file_size.min(16_384)
@@ -1223,10 +1285,15 @@ fn rle_encode_scanline(row: &[u8], bpc: usize, out: &mut Vec<u8>) {
     push_rle_control(out, bpc, 0);
 }
 
-/// Decodes one standard SGI RLE scanline, returning the expanded 16-bit samples
-/// and the number of bytes consumed from `data`.
-fn rle_decode_scanline(data: &[u8], bpc: usize, width: usize) -> R<(Vec<u16>, usize)> {
-    let mut out = Vec::with_capacity(width);
+/// Decodes one standard SGI RLE scanline into a reusable buffer `out`,
+/// returning the number of bytes consumed from `data`.
+fn rle_decode_scanline_into(
+    data: &[u8],
+    bpc: usize,
+    width: usize,
+    out: &mut Vec<u16>,
+) -> R<usize> {
+    out.clear();
     let mut pos = 0usize;
     while pos < data.len() {
         let pixel = if bpc == 2 {
@@ -1285,6 +1352,15 @@ fn rle_decode_scanline(data: &[u8], bpc: usize, width: usize) -> R<(Vec<u16>, us
             out.len()
         ));
     }
+    Ok(pos)
+}
+
+/// Decodes one standard SGI RLE scanline, returning the expanded 16-bit samples
+/// and the number of bytes consumed from `data`.
+#[cfg(test)]
+fn rle_decode_scanline(data: &[u8], bpc: usize, width: usize) -> R<(Vec<u16>, usize)> {
+    let mut out = Vec::with_capacity(width);
+    let pos = rle_decode_scanline_into(data, bpc, width, &mut out)?;
     Ok((out, pos))
 }
 
@@ -1362,6 +1438,50 @@ fn encode_frame(
     let pixels = picture.pixels();
     let alpha = picture.alpha();
 
+    if !config.rle {
+        let payload_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|area| area.checked_mul(usize::from(channels)))
+            .and_then(|samples| samples.checked_mul(bpc))
+            .ok_or("the image data size overflows")?;
+        let total_len = if headerless {
+            payload_len
+        } else {
+            HEADER_LEN
+                .checked_add(payload_len)
+                .ok_or("the image data size overflows")?
+        };
+        let mut file = Vec::with_capacity(total_len);
+        if !headerless {
+            let header = write_header(width, height, channels, config.bit_depth, false, image_name);
+            file.extend_from_slice(&header);
+        }
+        for plane in 0..channels {
+            let source_plane = plane_at(plane, channels, config.orientation);
+            for row_position in 0..height {
+                let source_row = row_at(row_position, height, config.orientation);
+                let row_offset = source_row as usize * width as usize;
+                for column in 0..width {
+                    let source_column = column_at(column, width, config.orientation) as usize;
+                    let value = pixel_channel_sample(
+                        pixels,
+                        alpha,
+                        row_offset + source_column,
+                        source_plane,
+                        channels,
+                        config.bit_depth,
+                    );
+                    if bpc == 2 {
+                        file.extend_from_slice(&value.to_be_bytes());
+                    } else {
+                        file.push((value >> 8) as u8);
+                    }
+                }
+            }
+        }
+        return Ok(file);
+    }
+
     let fill_row = |row: &mut Vec<u8>, source_plane: u8, source_row: u32| {
         row.clear();
         let row_offset = source_row as usize * width as usize;
@@ -1383,88 +1503,73 @@ fn encode_frame(
         }
     };
 
+    let tablen = (height as usize)
+        .checked_mul(usize::from(channels))
+        .ok_or("the RLE scanline table overflows")?;
+    let max_row_bytes = usize::try_from(
+        max_rle_scanline_bytes(width, bpc)
+            .ok_or("the RLE scanline byte length overflows")?,
+    )
+    .map_err(|_| "the RLE scanline byte length does not fit in memory")?;
+    let max_rle_payload = tablen
+        .checked_mul(max_row_bytes)
+        .ok_or("the RLE payload byte length overflows")?;
+    let mut row = Vec::with_capacity(width as usize * bpc);
+
     if headerless {
-        let mut data = Vec::new();
-        let mut row = Vec::with_capacity(width as usize * bpc);
+        let mut data = Vec::with_capacity(max_rle_payload);
         for plane in 0..channels {
             let source_plane = plane_at(plane, channels, config.orientation);
             for row_position in 0..height {
                 let source_row = row_at(row_position, height, config.orientation);
                 fill_row(&mut row, source_plane, source_row);
-                if config.rle {
-                    rle_encode_scanline(&row, bpc, &mut data);
-                } else {
-                    data.extend_from_slice(&row);
-                }
+                rle_encode_scanline(&row, bpc, &mut data);
             }
         }
         return Ok(data);
     }
 
-    let header = write_header(width, height, channels, config.bit_depth, config.rle, image_name);
-    let mut row = Vec::with_capacity(width as usize * bpc);
-
-    if !config.rle {
-        let payload_len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|area| area.checked_mul(usize::from(channels)))
-            .and_then(|samples| samples.checked_mul(bpc))
-            .ok_or("the image data size overflows")?;
-        let mut file = Vec::with_capacity(HEADER_LEN + payload_len);
-        file.extend_from_slice(&header);
-        for plane in 0..channels {
-            let source_plane = plane_at(plane, channels, config.orientation);
-            for row_position in 0..height {
-                let source_row = row_at(row_position, height, config.orientation);
-                fill_row(&mut row, source_plane, source_row);
-                file.extend_from_slice(&row);
-            }
-        }
-        return Ok(file);
-    }
-
     // Standard SGI RLE: 512-byte header + starttab (ysize*zsize u32 BE) +
-    // lengthtab (ysize*zsize u32 BE) + RLE scanlines.
-    let tablen = (height as usize)
-        .checked_mul(usize::from(channels))
-        .ok_or("the RLE scanline table overflows")?;
-    let tables_bytes = tablen
-        .checked_mul(8)
+    // lengthtab (ysize*zsize u32 BE) + RLE scanlines, written directly into a
+    // single pre-allocated output buffer so `rle_data` and `file` never overlap.
+    let starttab_bytes = tablen
+        .checked_mul(4)
+        .ok_or("the RLE table byte length overflows")?;
+    let tables_bytes = starttab_bytes
+        .checked_mul(2)
         .ok_or("the RLE table byte length overflows")?;
     let data_base = HEADER_LEN
         .checked_add(tables_bytes)
         .ok_or("the RLE data offset overflows")?;
+    let file_cap = data_base
+        .checked_add(max_rle_payload)
+        .ok_or("the RLE file size overflows")?;
 
-    let mut offsets = Vec::with_capacity(tablen);
-    let mut lengths = Vec::with_capacity(tablen);
-    let mut rle_data = Vec::new();
+    let header = write_header(width, height, channels, config.bit_depth, true, image_name);
+    let mut file = Vec::with_capacity(file_cap);
+    file.extend_from_slice(&header);
+    file.resize(data_base, 0);
 
     for plane in 0..channels {
         let source_plane = plane_at(plane, channels, config.orientation);
         for row_position in 0..height {
             let source_row = row_at(row_position, height, config.orientation);
             fill_row(&mut row, source_plane, source_row);
-            let scanline_start = rle_data.len();
-            rle_encode_scanline(&row, bpc, &mut rle_data);
-            let scanline_len = rle_data.len() - scanline_start;
-            let file_offset = u32::try_from(data_base + scanline_start)
+            let scanline_start = file.len();
+            rle_encode_scanline(&row, bpc, &mut file);
+            let scanline_len = file.len() - scanline_start;
+            debug_assert!(scanline_len <= max_row_bytes);
+            let file_offset = u32::try_from(scanline_start)
                 .map_err(|_| "RLE scanline offset exceeds 32-bit SGI offset table")?;
             let length_u32 = u32::try_from(scanline_len)
                 .map_err(|_| "RLE scanline length exceeds 32-bit SGI length table")?;
-            offsets.push(file_offset);
-            lengths.push(length_u32);
+            let entry = usize::from(plane) * height as usize + row_position as usize;
+            let start_pos = HEADER_LEN + entry * 4;
+            let len_pos = HEADER_LEN + starttab_bytes + entry * 4;
+            file[start_pos..start_pos + 4].copy_from_slice(&file_offset.to_be_bytes());
+            file[len_pos..len_pos + 4].copy_from_slice(&length_u32.to_be_bytes());
         }
     }
-
-    let mut file = Vec::with_capacity(data_base + rle_data.len());
-    file.extend_from_slice(&header);
-    for off in offsets {
-        file.extend_from_slice(&off.to_be_bytes());
-    }
-    for len in lengths {
-        file.extend_from_slice(&len.to_be_bytes());
-    }
-    file.extend_from_slice(&rle_data);
     Ok(file)
 }
 
@@ -1955,22 +2060,33 @@ fn stream_sgi_scanlines(
         let table_bytes = tablen
             .checked_mul(4)
             .ok_or("the RLE scanline table byte size overflows")?;
+        let raw_tables_len = table_bytes
+            .checked_mul(2)
+            .ok_or("the RLE scanline table byte size overflows")?;
         let data_base = HEADER_LEN
-            .checked_add(table_bytes)
-            .and_then(|v| v.checked_add(table_bytes))
+            .checked_add(raw_tables_len)
             .ok_or("the RLE scanline data offset overflows")?;
         if (data_base as u64) > meta.file_size {
             return Err(format!(
                 "{label} ends inside its RLE scanline offset and length tables"
             ));
         }
+
+        // Verify the table allocation against the active probe budget BEFORE
+        // allocating `raw_tables`. Keeping only `raw_tables` (8 bytes/entry)
+        // in memory avoids allocating duplicate `starts`/`lengths` vectors
+        // (which would triple peak table memory to 24 bytes/entry).
+        let raw_tables_bytes = raw_tables_len as u64;
+        if let Some(budget) = probe_budget {
+            budget.verify_rle_io_bytes(raw_tables_bytes, meta.width)?;
+        }
+
         file.seek(SeekFrom::Start(HEADER_LEN as u64))
             .map_err(|e| format!("{label}: {e}"))?;
-        let mut raw_tables = vec![0u8; table_bytes * 2];
+        let mut raw_tables = vec![0u8; raw_tables_len];
         file.read_exact(&mut raw_tables)
             .map_err(|e| format!("{label}: {e}"))?;
-        let mut starts = Vec::with_capacity(tablen);
-        let mut lengths = Vec::with_capacity(tablen);
+
         let mut min_offset = u64::MAX;
         let mut max_row_len = 0usize;
         for entry in 0..tablen {
@@ -1993,24 +2109,23 @@ fn stream_sgi_scanlines(
                 .map_err(|_| "the RLE scanline length does not fit in memory")?;
             min_offset = min_offset.min(start);
             max_row_len = max_row_len.max(len_usize);
-            starts.push(start);
-            lengths.push(len_usize);
         }
-        drop(raw_tables);
 
-        let tables_resident = (tablen as u64).saturating_mul((size_of::<u64>() + size_of::<usize>()) as u64);
-        let io_bytes = tables_resident.saturating_add(max_row_len as u64);
+        // Verify the true peak I/O allocation (`raw_tables` + `rle_buf`) BEFORE
+        // allocating `rle_buf`.
+        let io_bytes = raw_tables_bytes.saturating_add(max_row_len as u64);
         if let Some(budget) = probe_budget {
             budget.verify_rle_io_bytes(io_bytes, meta.width)?;
         }
 
         let mut rle_buf = Vec::with_capacity(max_row_len);
+        let mut row_samples = Vec::with_capacity(width);
         let mut cursor = data_base as u64;
         for plane in 0..meta.channels {
             for row in 0..meta.height {
                 let entry = usize::from(plane) * meta.height as usize + row as usize;
-                let start = starts[entry];
-                let len = lengths[entry];
+                let start = read_u32(&raw_tables, entry * 4)? as u64;
+                let len = read_u32(&raw_tables, table_bytes + entry * 4)? as usize;
                 if cursor != start {
                     file.seek(SeekFrom::Start(start))
                         .map_err(|e| format!("{label}: {e}"))?;
@@ -2020,8 +2135,8 @@ fn stream_sgi_scanlines(
                 file.read_exact(&mut rle_buf)
                     .map_err(|e| format!("{label}: {e}"))?;
                 cursor = cursor.saturating_add(len as u64);
-                let (decoded_row, _) = rle_decode_scanline(&rle_buf, bpc, width)?;
-                on_scanline(plane, row, &decoded_row);
+                rle_decode_scanline_into(&rle_buf, bpc, width, &mut row_samples)?;
+                on_scanline(plane, row, &row_samples);
             }
         }
         let effective_offset = if min_offset == u64::MAX {
@@ -2981,6 +3096,64 @@ fn record_peak(peak: &AtomicU64, candidate: u64) {
     }
 }
 
+/// RAII tracker that accounts for a worker's live working buffer in
+/// `inflight_bytes` and updates `peak_resident` before encoding allocates.
+struct InflightBytesGuard<'a> {
+    inflight: &'a AtomicU64,
+    cache_bytes: &'a AtomicU64,
+    peak: &'a AtomicU64,
+    planning_base: u64,
+    reserved: u64,
+}
+
+impl<'a> InflightBytesGuard<'a> {
+    fn acquire(
+        inflight: &'a AtomicU64,
+        cache_bytes: &'a AtomicU64,
+        peak: &'a AtomicU64,
+        planning_base: u64,
+        bytes: u64,
+    ) -> Self {
+        let live = inflight.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let cache = cache_bytes.load(Ordering::Relaxed);
+        record_peak(
+            peak,
+            planning_base.saturating_add(live).saturating_add(cache),
+        );
+        Self {
+            inflight,
+            cache_bytes,
+            peak,
+            planning_base,
+            reserved: bytes,
+        }
+    }
+
+    fn resize(&mut self, new_bytes: u64) {
+        if new_bytes > self.reserved {
+            let delta = new_bytes - self.reserved;
+            let live = self.inflight.fetch_add(delta, Ordering::Relaxed) + delta;
+            let cache = self.cache_bytes.load(Ordering::Relaxed);
+            record_peak(
+                self.peak,
+                self.planning_base.saturating_add(live).saturating_add(cache),
+            );
+        } else if new_bytes < self.reserved {
+            let delta = self.reserved - new_bytes;
+            self.inflight.fetch_sub(delta, Ordering::Relaxed);
+        }
+        self.reserved = new_bytes;
+    }
+}
+
+impl Drop for InflightBytesGuard<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.inflight.fetch_sub(self.reserved, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Validates output file containment, uniqueness across multi-frame exports,
 /// and overwrite safety in O(1) memory before creating `output_dir` or touching disk.
 fn validate_sequence_plan(
@@ -3078,6 +3251,7 @@ fn write_sequence(
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let failure = &failure;
     let inflight_bytes = AtomicU64::new(0);
+    let latest_cache_bytes = AtomicU64::new(0);
     let peak_resident = AtomicU64::new(budget.planning_bytes);
     let planning_base = budget.planning_bytes;
 
@@ -3087,6 +3261,7 @@ fn write_sequence(
             let failed = &failed;
             let written = &written;
             let inflight_bytes = &inflight_bytes;
+            let latest_cache_bytes = &latest_cache_bytes;
             let peak_resident = &peak_resident;
             scope.spawn(move || loop {
                 if failed.load(Ordering::Relaxed) {
@@ -3115,16 +3290,30 @@ fn write_sequence(
                             job.name
                         ));
                     }
+                    let is_headerless = headerless(&job.name);
+                    let working_bytes = encode_frame_peak_bytes(
+                        job.picture.width(),
+                        job.picture.height(),
+                        config,
+                        is_headerless,
+                    )?;
+                    let mut encode_guard = InflightBytesGuard::acquire(
+                        inflight_bytes,
+                        latest_cache_bytes,
+                        peak_resident,
+                        planning_base,
+                        working_bytes,
+                    );
                     let bytes =
-                        encode_frame(&job.picture, config, image_name, headerless(&job.name))?;
+                        encode_frame(&job.picture, config, image_name, is_headerless)?;
+                    // Any temporary scanline row buffer has dropped; track the exact
+                    // resident capacity of `bytes` while writing to disk.
+                    encode_guard.resize(bytes.capacity() as u64);
                     let encoded_len = bytes.len() as u64;
-                    let after_encode = inflight_bytes.fetch_add(encoded_len, Ordering::Relaxed)
-                        + encoded_len;
-                    record_peak(peak_resident, planning_base.saturating_add(after_encode));
                     let write_res = fs::write(&path, &bytes)
                         .map_err(|e| format!("writing {}: {e}", job.name));
                     drop(bytes);
-                    inflight_bytes.fetch_sub(encoded_len, Ordering::Relaxed);
+                    drop(encode_guard);
                     write_res?;
                     Ok(encoded_len)
                 })();
@@ -3175,6 +3364,7 @@ fn write_sequence(
                     break;
                 }
             };
+            latest_cache_bytes.store(cache_bytes, Ordering::Relaxed);
             let picture_bytes = picture_resident_bytes(&picture);
             let live = inflight_bytes.fetch_add(picture_bytes, Ordering::Relaxed) + picture_bytes;
             record_peak(
@@ -4587,6 +4777,289 @@ mod tests {
         assert_eq!(config.orientation, 3);
         assert_eq!(config.resource_mode, Some(ResourceMode::Performance));
         assert_eq!(config.memory_budget_bytes, 4_194_304);
+    }
+
+    #[test]
+    fn rle_export_avoids_buffer_overlap_budgets_true_working_set_and_reports_true_peak() {
+        let root = std::env::temp_dir().join(format!(
+            "sgi-rgb-rle-export-peak-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root dir");
+
+        // 1. Incompressible 130x4 alternating pixels (crosses 127-sample literal packet boundary)
+        //    and solid 130x4 pixels (highly compressible so encoded file len << allocated capacity).
+        let width = 130u32;
+        let height = 4u32;
+        let mut noisy_pixels = Vec::with_capacity((width * height) as usize);
+        let mut solid_pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let v = (((x * 13 + y * 29) & 0xff) as u16) * 257;
+                noisy_pixels.push(Colour::new(v, v.wrapping_add(1028), v.wrapping_add(2056)));
+                solid_pixels.push(Colour::new(0x4040, 0x8080, 0xc0c0));
+            }
+        }
+        let noisy = picture(width, height, noisy_pixels, None);
+        let solid = picture(width, height, solid_pixels, None);
+
+        for (bit_depth, channels) in [(8u8, 3u8), (16, 3), (8, 4), (16, 4)] {
+            let cfg = SequenceConfig {
+                bit_depth,
+                channels,
+                rle: true,
+                ..Default::default()
+            };
+            let expected_peak = encode_frame_peak_bytes(width, height, &cfg, false).expect("peak");
+            for pic in [&noisy, &solid] {
+                let encoded = encode_frame(pic, &cfg, "rle-peak", false).expect("encodes");
+                // Pre-allocated single output buffer never grows beyond its budgeted capacity.
+                assert!(
+                    (encoded.capacity() as u64) <= expected_peak,
+                    "capacity {} exceeded budgeted peak {expected_peak}",
+                    encoded.capacity()
+                );
+                assert!(encoded.len() <= encoded.capacity());
+                let (storage, _, _, w, h, z, _, parsed) = independent_parse_standard_sgi(&encoded);
+                assert_eq!((storage, w, h, z), (1, width as u16, height as u16, u16::from(channels)));
+                assert_eq!(parsed, channel_values(pic, channels, bit_depth));
+            }
+        }
+
+        // 2. Write solid source SGI (so RLE file output bytes are tiny, proving peak_resident_bytes
+        //    captures the live encode working allocation BEFORE encoding returns, not just bytes.len()).
+        let source_path = root.join("solid.sgi");
+        let verbatim_bytes = encode_frame(&solid, &SequenceConfig::default(), "solid", false)
+            .expect("source encodes");
+        fs::write(&source_path, &verbatim_bytes).expect("writes source");
+
+        let rle_cfg = SequenceConfig {
+            bit_depth: 8,
+            channels: 3,
+            rle: true,
+            ..Default::default()
+        };
+        let encode_working =
+            encode_frame_peak_bytes(width, height, &rle_cfg, false).expect("working");
+        let old_underestimated_encoded = (HEADER_LEN as u64)
+            + u64::from(height) * 3 * 8
+            + u64::from(width) * u64::from(height) * 3;
+        assert!(
+            encode_working > old_underestimated_encoded,
+            "true RLE working set ({encode_working}) must exceed raw payload estimate ({old_underestimated_encoded})"
+        );
+        let decoded_bytes = u64::from(width) * u64::from(height) * 6;
+        let ledger_bytes = size_of::<(u64, u64)>() as u64;
+        let under_budget = decoded_bytes + old_underestimated_encoded + ledger_bytes;
+        let exact_budget = decoded_bytes + encode_working + ledger_bytes;
+
+        // Under-budget Standard RLE export must be rejected before creating output_dir.
+        let refused_out = root.join("rle-refused");
+        let err = operation(&json!({
+            "action": "export",
+            "source": source_path.to_string_lossy(),
+            "output_dir": refused_out.to_string_lossy(),
+            "compression": "rle",
+            "bit_depth": "8",
+            "channels": "3",
+            "resource_mode": "standard",
+            "memory_budget_bytes": under_budget,
+        }))
+        .expect_err("under-budget RLE export must fail");
+        assert!(err.contains("exceeding"), "{err}");
+        assert!(!refused_out.exists(), "refused RLE export must not create output_dir");
+
+        // Exact-budget Standard RLE export succeeds and reports the true working peak during encode.
+        let ok_out = root.join("rle-ok");
+        let ok = operation(&json!({
+            "action": "export",
+            "source": source_path.to_string_lossy(),
+            "output_dir": ok_out.to_string_lossy(),
+            "compression": "rle",
+            "bit_depth": "8",
+            "channels": "3",
+            "resource_mode": "standard",
+            "memory_budget_bytes": exact_budget,
+        }))
+        .expect("exact-budget RLE export succeeds");
+        let reported_peak = ok["peak_resident_bytes"].as_u64().expect("peak_resident_bytes");
+        let written_bytes = ok["bytes"].as_u64().expect("bytes");
+        assert!(
+            written_bytes < encode_working,
+            "solid RLE output ({written_bytes}) should compress well below working buffer ({encode_working})"
+        );
+        assert!(
+            reported_peak >= exact_budget,
+            "reported peak ({reported_peak}) must include live encode working buffer ({exact_budget}), not just final bytes ({written_bytes})"
+        );
+        assert!(
+            reported_peak <= exact_budget,
+            "reported peak ({reported_peak}) must stay within configured budget ({exact_budget})"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rle_probe_budgets_exact_table_peak_and_checks_before_allocating() {
+        let root = std::env::temp_dir().join(format!(
+            "sgi-rgb-rle-probe-peak-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root dir");
+
+        // 1. Tall 2x512 3-channel 8-bit headered RLE image: 1536 scanline entries.
+        //    Raw tables = 1536 * 8 = 12_288 bytes (whereas old raw_tables + starts + lengths held 36_864 bytes).
+        let width = 2u32;
+        let height = 512u32;
+        let channels = 3u8;
+        let pixels: Vec<Colour> = (0..(width * height))
+            .map(|i| {
+                let r = ((i * 7) % 256) as u16 * 257;
+                let g = ((i * 13) % 256) as u16 * 257;
+                let b = ((i * 29) % 256) as u16 * 257;
+                Colour::new(r, g, b)
+            })
+            .collect();
+        let tall = picture(width, height, pixels, None);
+        let cfg = SequenceConfig {
+            bit_depth: 8,
+            channels,
+            rle: true,
+            ..Default::default()
+        };
+        let tall_bytes = encode_frame(&tall, &cfg, "tall-rle", false).expect("tall RLE encodes");
+        let tall_checksum = checksum(&tall_bytes);
+        let tall_path = root.join("tall.sgi");
+        fs::write(&tall_path, &tall_bytes).expect("writes tall.sgi");
+
+        let tablen = u64::from(height) * u64::from(channels);
+        let raw_tables_bytes = tablen * 8;
+        let sample_limit = 4u64;
+        let samples_bytes =
+            sample_limit * 2 + sample_limit * (size_of::<Value>() as u64);
+        let decode_row_bytes = u64::from(width) * 2;
+        let plan_budget = ProbeBudget::plan(
+            width,
+            height,
+            channels,
+            1,
+            true,
+            true,
+            tall_bytes.len() as u64,
+            sample_limit,
+            Some(ResourceMode::Standard),
+            u64::MAX / 2,
+            false,
+        )
+        .expect("plan succeeds");
+        let planned_required = plan_budget.required_bytes;
+        // Budget strictly below 24 bytes/entry (old triple-buffer peak) yet >= true 8 bytes/entry peak!
+        assert!(
+            planned_required < tablen * 24,
+            "true 8-byte/entry peak ({planned_required}) must be far below 24-byte/entry ({})",
+            tablen * 24
+        );
+
+        // One byte below planned_required must be rejected in Standard mode.
+        let err = operation(&json!({
+            "action": "probe",
+            "source": tall_path.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": planned_required - 1,
+            "sample_limit": sample_limit,
+        }))
+        .expect_err("probe below true peak must be rejected");
+        assert!(err.contains("exceeding"), "{err}");
+
+        // Exact planned_required budget succeeds and stays within budget.
+        let ok = operation(&json!({
+            "action": "probe",
+            "source": tall_path.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": planned_required,
+            "sample_limit": sample_limit,
+        }))
+        .expect("probe at true 8-byte/entry peak succeeds");
+        let peak = ok["peak_resident_bytes"].as_u64().expect("peak_resident_bytes");
+        assert!(peak >= raw_tables_bytes + decode_row_bytes + samples_bytes);
+        assert!(peak <= planned_required, "peak {peak} exceeded {planned_required}");
+        assert_eq!(ok["checksum"], json!(tall_checksum));
+
+        // 2. Direct pre-allocation check in `stream_sgi_scanlines` before allocating `raw_tables`.
+        let meta = inspect_sgi_file(&tall_path, &ProbeHints::default(), "tall.sgi")
+            .expect("inspects tall.sgi");
+        let too_small_for_tables = ProbeBudget {
+            mode: ResourceMode::Standard,
+            configured_bytes: raw_tables_bytes - 1,
+            effective_bytes: raw_tables_bytes - 1,
+            uncapped: false,
+            total_samples: u64::from(width) * u64::from(height) * u64::from(channels),
+            kept_samples: 0,
+            required_bytes: raw_tables_bytes - 1,
+        };
+        let mut f = File::open(&tall_path).expect("opens tall.sgi");
+        let table_err = stream_sgi_scanlines(
+            &mut f,
+            &meta,
+            "tall.sgi",
+            Some(&too_small_for_tables),
+            |_, _, _| {},
+        )
+        .expect_err("must reject before allocating raw_tables");
+        assert!(table_err.contains("exceeding"), "{table_err}");
+
+        // 3. Valid external-style headered RLE file with an oversized padded scanline entry
+        //    (valid packets + 0x00 terminator + trailing padding inside lengthtab[0]) so
+        //    `max_row_len` exceeds `ProbeBudget::plan`'s worst_rle_row estimate.
+        //    `stream_sgi_scanlines` must catch the oversized `rle_buf` BEFORE allocating it.
+        let padded_path = root.join("padded-rle.sgi");
+        let pad_len = 2_048usize;
+        let mut padded = vec![0u8; HEADER_LEN];
+        padded[0..2].copy_from_slice(&SGI_MAGIC.to_be_bytes());
+        padded[2] = STORAGE_RLE;
+        padded[3] = 1; // bpc = 1
+        padded[4..6].copy_from_slice(&2u16.to_be_bytes()); // dim = 2
+        padded[6..8].copy_from_slice(&2u16.to_be_bytes()); // xsize = 2
+        padded[8..10].copy_from_slice(&1u16.to_be_bytes()); // ysize = 1
+        padded[10..12].copy_from_slice(&1u16.to_be_bytes()); // zsize = 1
+        padded[16..20].copy_from_slice(&255u32.to_be_bytes());
+        let data_base = HEADER_LEN + 8; // 1 entry * 8 bytes
+        let mut scanline = vec![0x82u8, 0x33, 0x77, 0x00];
+        scanline.resize(pad_len, 0x00);
+        padded.extend_from_slice(&(data_base as u32).to_be_bytes());
+        padded.extend_from_slice(&(scanline.len() as u32).to_be_bytes());
+        padded.extend_from_slice(&scanline);
+        fs::write(&padded_path, &padded).expect("writes padded-rle.sgi");
+
+        // Budget fits ProbeBudget::plan's estimate (8 + 8 + 4 + 0 = 20 bytes) but NOT actual 8 + 2048 + 4 = 2060 bytes.
+        let mid_budget = 512u64;
+        let pad_err = operation(&json!({
+            "action": "probe",
+            "source": padded_path.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": mid_budget,
+            "sample_limit": 2,
+        }))
+        .expect_err("oversized scanline buffer must fail pre-allocation check");
+        assert!(pad_err.contains("exceeding"), "{pad_err}");
+
+        // Exact actual peak (8 + 2048 + 4 + 2*2 + 2*size_of::<Value>()) succeeds.
+        let exact_pad_peak = 8u64 + (pad_len as u64) + 4 + 4 + 2 * (size_of::<Value>() as u64);
+        let pad_ok = operation(&json!({
+            "action": "probe",
+            "source": padded_path.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": exact_pad_peak,
+            "sample_limit": 2,
+        }))
+        .expect("probe succeeds when budget covers actual padded scanline buffer");
+        assert_eq!(pad_ok["peak_resident_bytes"], json!(exact_pad_peak));
+        assert_eq!(pad_ok["samples"], json!([0x33 * 257, 0x77 * 257]));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
