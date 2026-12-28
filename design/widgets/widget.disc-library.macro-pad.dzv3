@@ -6,7 +6,7 @@
         "Each key carries its label and its live tally state.",
         "A grid resize keeps the keys that already exist and fills the new keys."
       ],
-      "id": "acceptance.widget.stream-deck-pad.grid",
+      "id": "acceptance.widget.macro-pad.grid",
       "statement": "The macro-key grid is configurable without a cap."
     },
     {
@@ -15,7 +15,7 @@
         "The instant-clip trigger saves the configured window and returns the clip receipt.",
         "A clip window outside thirty and eighty-six thousand four hundred seconds is refused with a clear message."
       ],
-      "id": "acceptance.widget.stream-deck-pad.triggers",
+      "id": "acceptance.widget.macro-pad.triggers",
       "statement": "The playbook trigger and the instant-clip trigger fire."
     },
     {
@@ -23,7 +23,7 @@
         "Basic mode reports that the engine holds the capture.",
         "Professional mode reports that the pad drives the studio workspace."
       ],
-      "id": "acceptance.widget.stream-deck-pad.modes",
+      "id": "acceptance.widget.macro-pad.modes",
       "statement": "The two product modes are carried."
     }
   ],
@@ -95,7 +95,7 @@
       "resource_budgets"
     ],
     "selection_rationale": "required_and_machine_readable",
-    "stable_template_identity": "widget.disc-library.stream-deck-pad"
+    "stable_template_identity": "widget.disc-library.macro-pad"
   },
   "capabilities": {
     "conditional_groups": [
@@ -141,10 +141,10 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:4a471c5784d9b2723a8e7c8d8dfd669ff896bf76696245dc72619bd721a0de97",
+  "content_digest": "sha256:8800b189544216b6f9c48ea21f4c521a318f418ea56089bbf523a0a84e450ea2",
   "data_contracts": [
-    "stream-deck.pad",
-    "stream-deck.pad.status",
+    "macro-pad",
+    "macro-pad.status",
     "product.mode"
   ],
   "declaration_kind": "widget",
@@ -178,7 +178,7 @@
       ],
       "stable_identity_required": true
     },
-    "surface_identity": "widget.disc-library.stream-deck-pad"
+    "surface_identity": "widget.disc-library.macro-pad"
   },
   "i18n_contract": {
     "bidi": true,
@@ -190,7 +190,7 @@
     "unicode": "17.0",
     "vertical_writing": "where_language_requires"
   },
-  "id": "widget.disc-library.stream-deck-pad",
+  "id": "widget.disc-library.macro-pad",
   "input_contract": {
     "clipboard": true,
     "drag_drop": true,
@@ -222,7 +222,7 @@
     "children": [
       {
         "children": [],
-        "id": "widget.disc-library.stream-deck-pad.decoration.panel",
+        "id": "widget.disc-library.macro-pad.decoration.panel",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 240,
@@ -262,7 +262,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.stream-deck-pad.content.mode-state.standard",
+                "id": "widget.disc-library.macro-pad.content.mode-state.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -299,7 +299,7 @@
               },
               {
                 "children": [],
-                "id": "widget.disc-library.stream-deck-pad.content.mode-state.professional",
+                "id": "widget.disc-library.macro-pad.content.mode-state.professional",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -335,7 +335,7 @@
                 "widget_class": "toggle"
               }
             ],
-            "id": "widget.disc-library.stream-deck-pad.content.mode-state",
+            "id": "widget.disc-library.macro-pad.content.mode-state",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 34,
@@ -379,7 +379,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.stream-deck-pad.content.key-grid.entry.label",
+                "id": "widget.disc-library.macro-pad.content.key-grid.entry.label",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 22,
@@ -392,7 +392,7 @@
                 },
                 "properties": {
                   "control": "readout",
-                  "data_contract": "stream-deck.pad",
+                  "data_contract": "macro-pad",
                   "enabled": true,
                   "field": "label",
                   "label": "Key",
@@ -420,7 +420,7 @@
               },
               {
                 "children": [],
-                "id": "widget.disc-library.stream-deck-pad.content.key-grid.entry.tally",
+                "id": "widget.disc-library.macro-pad.content.key-grid.entry.tally",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 22,
@@ -433,7 +433,7 @@
                 },
                 "properties": {
                   "control": "readout",
-                  "data_contract": "stream-deck.pad",
+                  "data_contract": "macro-pad",
                   "enabled": true,
                   "field": "tally",
                   "label": "Tally",
@@ -460,7 +460,7 @@
                 "widget_class": "readout"
               }
             ],
-            "id": "widget.disc-library.stream-deck-pad.content.key-grid",
+            "id": "widget.disc-library.macro-pad.content.key-grid",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 120,
@@ -474,7 +474,7 @@
             "properties": {
               "bounded_collection": true,
               "control": "bounded_collection",
-              "data_contract": "stream-deck.pad",
+              "data_contract": "macro-pad",
               "empty_state": "No key is configured.",
               "enabled": true,
               "grid_columns": 5,
@@ -503,7 +503,7 @@
           },
           {
             "children": [],
-            "id": "widget.disc-library.stream-deck-pad.content.playbook",
+            "id": "widget.disc-library.macro-pad.content.playbook",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 30,
@@ -519,7 +519,7 @@
               "choice_height_dip": 22,
               "command": "select_playbook",
               "control": "choice_list",
-              "data_contract": "stream-deck.pad",
+              "data_contract": "macro-pad",
               "empty_state": "No playbook is registered.",
               "label": "Playbook",
               "title": "Playbook"
@@ -542,7 +542,7 @@
           },
           {
             "children": [],
-            "id": "widget.disc-library.stream-deck-pad.content.clip-window",
+            "id": "widget.disc-library.macro-pad.content.clip-window",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 34,
@@ -578,7 +578,7 @@
             "widget_class": "stepper"
           }
         ],
-        "id": "widget.disc-library.stream-deck-pad.content",
+        "id": "widget.disc-library.macro-pad.content",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 320,
@@ -612,7 +612,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.stream-deck-pad.status",
+        "id": "widget.disc-library.macro-pad.status",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 18,
@@ -625,7 +625,7 @@
         },
         "properties": {
           "announcements": "required",
-          "data_contract": "stream-deck.pad.status",
+          "data_contract": "macro-pad.status",
           "empty_state": "No key carries a tally yet.",
           "enabled": true,
           "fields": [
@@ -654,7 +654,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.stream-deck-pad.actions.run-playbook",
+        "id": "widget.disc-library.macro-pad.actions.run-playbook",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -689,7 +689,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.stream-deck-pad.actions.instant-clip",
+        "id": "widget.disc-library.macro-pad.actions.instant-clip",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -723,7 +723,7 @@
         "widget_class": "button"
       }
     ],
-    "id": "widget.disc-library.stream-deck-pad",
+    "id": "widget.disc-library.macro-pad",
     "layout": {
       "container_queries": "required",
       "minimum_height_dip": 420,
