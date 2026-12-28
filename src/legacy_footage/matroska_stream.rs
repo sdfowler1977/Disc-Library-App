@@ -13,11 +13,16 @@ pub(crate) struct Stream {
     file: File,
     header: MatroskaHeader,
     _tracks: BudgetLease,
+    cursor: PacketCursor,
+    data: AccountedVec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct PacketCursor {
     pos: u64,
     cluster_end: u64,
     base: u64,
     block: Option<BlockPackets>,
-    data: AccountedVec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -28,6 +33,7 @@ pub(crate) struct Packet {
 }
 
 pub(crate) struct Timing {
+    pub pictures: usize,
     pub fps: (u32, u32),
     pub reordered: bool,
     pub largest: usize,
@@ -43,13 +49,10 @@ impl Stream {
             Some((&mut lease, yolo)),
         )?;
         Ok(Self {
-            pos: header.segment.start,
+            cursor: PacketCursor::new(&header),
             file,
             header,
             _tracks: lease,
-            cluster_end: 0,
-            base: 0,
-            block: None,
             data: AccountedVec::new("video_stabilizer:mkv_packet", yolo),
         })
     }
@@ -67,16 +70,26 @@ impl Stream {
     }
 
     fn advance(&mut self) -> R<Option<MkvPacket>> {
+        self.cursor.advance(&mut self.file, &self.header)
+    }
+}
+
+impl PacketCursor {
+    pub(super) fn new(header: &MatroskaHeader) -> Self {
+        Self { pos: header.segment.start, ..Self::default() }
+    }
+
+    pub(super) fn advance(&mut self, file: &mut File, header: &MatroskaHeader) -> R<Option<MkvPacket>> {
         loop {
             if let Some(packet) = self.block.as_mut().and_then(Iterator::next) {
                 return Ok(Some(packet));
             }
-            if self.pos >= self.header.segment.end {
+            if self.pos >= header.segment.end {
                 return Ok(None);
             }
             if self.pos >= self.cluster_end {
                 let (id, mut body, unknown) =
-                    ebml_field(&mut self.file, self.pos, self.header.segment.end)?;
+                    ebml_field(file, self.pos, header.segment.end)?;
                 if id == 0x1A45_DFA3 {
                     return Ok(None);
                 }
@@ -85,24 +98,29 @@ impl Stream {
                     continue;
                 }
                 if unknown {
-                    body = cluster_extent(&mut self.file, body)?;
+                    body = cluster_extent(file, body)?;
                 }
                 self.pos = body.start;
                 self.cluster_end = body.end;
                 self.base = 0;
                 continue;
             }
-            let (id, body, _) = ebml_field(&mut self.file, self.pos, self.cluster_end)?;
+            let (id, body, unknown) = ebml_field(file, self.pos, self.cluster_end)?;
+            if unknown {
+                return Err("Unexpected unknown-size Matroska child".into());
+            }
             self.pos = body.end;
             if id == 0xE7 {
-                self.base = ebml_integer(&mut self.file, body)?;
+                self.base = ebml_integer(file, body)?;
             } else if matches!(id, 0xA3 | 0xA0) {
-                self.block =
-                    matroska_block(&mut self.file, id, body, self.base, self.header.scale)?;
+                self.block = matroska_block(file, id, body, self.base, header.scale)?;
             }
         }
     }
 
+}
+
+impl Stream {
     pub fn next_video(&mut self) -> R<Option<Packet>> {
         let video = self.video()?;
         let (number, duration) = (video.number, video.default_duration);
@@ -168,9 +186,7 @@ impl Stream {
             largest = largest.max(p.span.len()?);
             count += 1;
         }
-        self.pos = self.header.segment.start;
-        self.cluster_end = 0;
-        self.block = None;
+        self.cursor = PacketCursor::new(&self.header);
         if count == 0 {
             return Err("Matroska video has no pictures".into());
         }
@@ -192,6 +208,7 @@ impl Stream {
                 .try_reserve_exact(largest, "Matroska video packet")?;
         }
         Ok(Timing {
+            pictures: count,
             fps,
             reordered,
             largest,

@@ -107,6 +107,18 @@ fn build_jitter_avi_fps(
     fps_den: u32,
     shifts: &[(i64, i64)],
 ) {
+    build_avi_with_audio(path, width, height, fps_num, fps_den, shifts, &[]);
+}
+
+fn build_avi_with_audio(
+    path: &Path,
+    width: usize,
+    height: usize,
+    fps_num: u32,
+    fps_den: u32,
+    shifts: &[(i64, i64)],
+    mono: &[i16],
+) {
     let texture = |x: usize, y: usize| -> u8 {
         ((x * 37 + y * 91 + x * y * 13) % 197) as u8
     };
@@ -138,13 +150,30 @@ fn build_jitter_avi_fps(
     strf[12..14].copy_from_slice(&1u16.to_le_bytes());
     strf[14..16].copy_from_slice(&24u16.to_le_bytes());
 
-    let hdrl = avi_list(
-        b"hdrl",
-        &avi_list(
-            b"strl",
-            &[avi_chunk(b"strh", &strh), avi_chunk(b"strf", &strf)].concat(),
-        ),
+    let mut streams = avi_list(
+        b"strl",
+        &[avi_chunk(b"strh", &strh), avi_chunk(b"strf", &strf)].concat(),
     );
+    if !mono.is_empty() {
+        let mut audio = [0u8; 56];
+        audio[..4].copy_from_slice(b"auds");
+        audio[20..24].copy_from_slice(&1u32.to_le_bytes());
+        audio[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        audio[32..36].copy_from_slice(&(mono.len() as u32).to_le_bytes());
+        audio[44..48].copy_from_slice(&2u32.to_le_bytes());
+        let mut wave = Vec::new();
+        wave.extend_from_slice(&1u16.to_le_bytes());
+        wave.extend_from_slice(&1u16.to_le_bytes());
+        wave.extend_from_slice(&48_000u32.to_le_bytes());
+        wave.extend_from_slice(&96_000u32.to_le_bytes());
+        wave.extend_from_slice(&2u16.to_le_bytes());
+        wave.extend_from_slice(&16u16.to_le_bytes());
+        streams.extend(avi_list(
+            b"strl",
+            &[avi_chunk(b"strh", &audio), avi_chunk(b"strf", &wave)].concat(),
+        ));
+    }
+    let hdrl = avi_list(b"hdrl", &streams);
     let stride = (width * 3 + 3) & !3;
     let mut movi_frames = Vec::new();
     for &(dx, dy) in shifts {
@@ -161,6 +190,10 @@ fn build_jitter_avi_fps(
             }
         }
         movi_frames.extend(avi_chunk(b"00db", &dib));
+    }
+    if !mono.is_empty() {
+        let pcm: Vec<_> = mono.iter().flat_map(|s| s.to_le_bytes()).collect();
+        movi_frames.extend(avi_chunk(b"01wb", &pcm));
     }
     let movi = avi_list(b"movi", &movi_frames);
     let mut avi = b"RIFF".to_vec();
@@ -705,6 +738,9 @@ fn the_served_surface_lists_and_runs_the_stabiliser() {
     let missing = request(&dir.join("missing.mkv"), &dir.join("missing.mp4"));
     assert!(server.call_err(missing).contains("readable file"));
     assert!(!dir.join("missing.mp4").exists());
+    let settings = server.call_tool("settings_get", json!({"key": "audio.bitrate_kbps"}));
+    assert_eq!(settings["isError"], false, "{settings}");
+    assert!(settings["structuredContent"]["value"].is_number(), "{settings}");
     let after = dir.join("after-error.mp4");
     assert_eq!(server.call_ok(request(&source, &after))["frames"], 16);
     let ready = server.raw_rpc(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}));
@@ -1077,6 +1113,43 @@ fn set_ceiling(dir: &Path, bytes: u64) {
 }
 
 #[test]
+fn pcm_audio_preserves_partial_packets_in_mov_and_mp4() {
+    use disc_library::{audio_codecs::alac::AlacStreamDecoder, media_pipeline::mp4};
+    let dir = ScratchDir::new("pcm");
+    let source = dir.join("sound.avi");
+    let pcm: Vec<i16> = (0..5760).map(|i| ((i * 31) % 20000 - 10000) as i16).collect();
+    build_avi_with_audio(&source, 64, 48, 25, 1, &alternating_jitter(3, 2, 1), &pcm);
+    for (extension, codec) in [("mov", "alac"), ("mp4", "mp4a")] {
+        let output = dir.join(format!("sound.{extension}"));
+        let mut req = request(&source, &output);
+        req["workers"] = json!(12);
+        let result = cli_ok(&dir, &req);
+        assert_eq!(result["audio_tracks"], 1);
+        assert_eq!(result["silent_audio"], false);
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let sound = tracks.iter().find(|t| &t.handler == b"soun").unwrap();
+        assert_eq!(sound.codec, codec);
+        assert_eq!(sound.sample_durations.iter().sum::<u32>(), pcm.len() as u32);
+        if codec == "alac" {
+            assert_eq!(sound.sample_durations, [4096, 1664]);
+            let decoder = AlacStreamDecoder::new(&sound.alac_cookie).unwrap();
+            let mut file = fs::File::open(&output).unwrap();
+            let mut decoded = Vec::new();
+            for i in 0..sound.sizes.len() {
+                let packet = mp4::read_sample(&mut file, sound, i).unwrap();
+                decoder.decode_packet(&packet, &mut decoded).unwrap();
+            }
+            assert_eq!(decoded.len(), pcm.len());
+            for (actual, original) in decoded.iter().zip(&pcm) {
+                assert!((*actual - f32::from(*original) / 32768.0).abs() < 1e-6);
+            }
+        } else {
+            assert_eq!(sound.sample_durations.last(), Some(&640));
+        }
+    }
+}
+
+#[test]
 fn long_matroska_streams_video_and_audio_below_the_compressed_file_size() {
     use disc_library::media_pipeline::{
         aac::{AacEncoder, AacPcmStream},
@@ -1204,4 +1277,19 @@ fn multi_slice_output_reserves_the_selected_topology_before_publication() {
     let picture = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap()
         .decode_avcc_sample(&sample).unwrap();
     assert_eq!((picture.width, picture.height), (w, h));
+
+    // Reuse the geometry that failed above, including the full slice count.
+    // A saved Standard ceiling must not constrain a subsequent YOLO job.
+    fs::write(
+        dir.join("studio.json"),
+        json!({"overrides": {
+            "memory_budget.mode": "yolo",
+            "memory_budget.ceiling_bytes": 262144
+        }}).to_string(),
+    ).unwrap();
+    req["output"] = json!(dir.join("unrestricted.mp4"));
+    let unrestricted = cli_ok(&dir, &req);
+    assert_eq!(unrestricted["yolo"], true);
+    assert_eq!(unrestricted["frames"], 3);
+    assert_eq!(unrestricted["workers"], 4);
 }

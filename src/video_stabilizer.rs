@@ -82,6 +82,12 @@ pub struct SourceStreamInfo {
 /// Sequential presentation-order RGB24 frame reader keeping only bounded
 /// decoder state in memory.
 pub trait FrameReader {
+    /// Number of pictures known from the container, when available. Used only
+    /// for sizing buffers. Decoded pictures remain the authority for both passes.
+    fn picture_count_hint(&self) -> Option<usize> {
+        None
+    }
+
     /// Returns the next RGB24 picture (`width * height * 3` bytes), or `Ok(None)` at EOF.
     fn next_frame(&mut self) -> R<Option<Vec<u8>>>;
 }
@@ -1743,6 +1749,12 @@ fn stabilize_core(
     fps: (u32, u32),
     params: &StabilizationParams,
 ) -> R<(Vec<Vec<u8>>, StabilizationEvidence)> {
+    if frames.is_empty() || width == 0 || height == 0 || fps.0 == 0 || fps.1 == 0 {
+        return Err("Stabilisation requires pictures with a positive size and frame rate".into());
+    }
+    if params.estimator_scale == 0 {
+        return Err("An estimator scale needs at least one".into());
+    }
     let working_width = width.div_ceil(params.estimator_scale);
     let working_height = height.div_ceil(params.estimator_scale);
     if working_width < MIN_WORKING_EDGE || working_height < MIN_WORKING_EDGE {
@@ -1755,6 +1767,9 @@ fn stabilize_core(
         .checked_mul(height as u64)
         .and_then(|p| p.checked_mul(3))
         .ok_or("Picture byte count overflows memory accounting")?;
+    if frames.iter().any(|frame| frame.len() as u64 != frame_bytes) {
+        return Err("A source picture carries the wrong byte count".into());
+    }
     let input_total_bytes = frame_bytes
         .checked_add(size_of::<Vec<u8>>() as u64)
         .and_then(|n| n.checked_mul(frames.len() as u64))
@@ -1975,6 +1990,12 @@ fn run_streaming(
     let mut frame_count = 0usize;
     {
         let mut reader = host.open_reader(&request.source)?;
+        // Keep the motion table resident while sizing the batch. Otherwise
+        // its first growth can fail after the batch consumes all headroom.
+        let pairs = reader.picture_count_hint().map(|n| n.saturating_sub(1));
+        if let Some(count) = pairs {
+            motions.try_reserve_exact(count, "motion vector table")?;
+        }
         let (batch_pairs, active_workers, _pass1_lease) = acquire_pass1_plan(
             width,
             height,
@@ -1982,7 +2003,7 @@ fn run_streaming(
             working_height,
             &request.params,
             desired_workers,
-            None,
+            pairs,
         )?;
         let mut planes: Vec<Vec<f64>> = Vec::with_capacity(batch_pairs + 1);
         loop {

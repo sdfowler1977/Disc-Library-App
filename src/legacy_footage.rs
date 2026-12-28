@@ -831,7 +831,6 @@ fn ebml_integer(file: &mut File, span: MediaSpan) -> Result<u64, String> {
 struct MatroskaHeader {
     segment: MediaSpan,
     tracks: Vec<MkvTrack>,
-    clusters: Vec<MediaSpan>,
     scale: u64,
     duration_ticks: Option<f64>,
 }
@@ -850,7 +849,7 @@ fn matroska_header(
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     let mut header = MatroskaHeader {
         segment: MediaSpan { start: 0, end: 0 },
-        tracks: Vec::new(), clusters: Vec::new(), scale: 1_000_000, duration_ticks: None,
+        tracks: Vec::new(), scale: 1_000_000, duration_ticks: None,
     };
     let mut top = 0;
     while top < file_len {
@@ -864,6 +863,7 @@ fn matroska_header(
         while pos < segment.end {
             let (id, mut body, unknown) = ebml_field(file, pos, segment.end)?;
             if streaming && id == 0x1A45_DFA3 {
+                header.segment.end = pos;
                 break;
             }
             match id {
@@ -907,9 +907,6 @@ fn matroska_header(
                 0x1F43_B675 => {
                     if unknown {
                         body = cluster_extent(file, body)?;
-                    }
-                    if streaming_lease.is_none() {
-                        budget.push(&mut header.clusters, body)?;
                     }
                 }
                 _ => {}
@@ -1064,20 +1061,9 @@ fn matroska_packets(
     file: &mut File, header: &MatroskaHeader,
     mut visit: impl FnMut(&mut File, MkvPacket) -> Result<(), String>,
 ) -> Result<(), String> {
-    for &cluster in &header.clusters {
-        let mut base = 0;
-        ebml_fields(file, cluster, |file, id, body| {
-            if id == 0xE7 {
-                base = ebml_integer(file, body)?;
-                return Ok(());
-            }
-            if let Some(block) = matroska_block(file, id, body, base, header.scale)? {
-                for packet in block {
-                    visit(file, packet)?;
-                }
-            }
-            Ok(())
-        })?;
+    let mut cursor = matroska_stream::PacketCursor::new(header);
+    while let Some(packet) = cursor.advance(file, header)? {
+        visit(file, packet)?;
     }
     Ok(())
 }
@@ -3673,6 +3659,40 @@ mod tests {
         data.extend(element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track)));
         data.extend_from_slice(clusters);
         data
+    }
+
+    #[test]
+    fn matroska_stream_skips_payloads_and_rewinds_when_tracks_follow_clusters() {
+        // More cluster descriptors than the whole header budget could hold.
+        let mut data = vec![0x18, 0x53, 0x80, 0x67, 0xff];
+        for i in 0..512u64 {
+            let mut body = element(&[0xe7], &(i * 41_666_666).to_be_bytes());
+            let mut block = vec![0x81, 0, 0, 0x80];
+            block.extend([i as u8; 8]);
+            body.extend(element(&[0xa3], &block));
+            data.extend(element(&[0x1f, 0x43, 0xb6, 0x75], &body));
+        }
+        data.extend_from_slice(&raw_matroska(&[])[5..]);
+        let path = media_path("late-tracks.mkv");
+        std::fs::write(&path, data).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let mut budget = ParseBudget::new(2048);
+        let header = scan_matroska_header_and_clusters(&mut file, &mut budget).unwrap();
+        let mut count = 0;
+        matroska_packets(&mut file, &header, |_, _| {
+            count += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(count, 512);
+
+        let mut stream = matroska_stream::Stream::open(&path, false).unwrap();
+        let timing = stream.timing(true).unwrap();
+        assert_eq!((timing.pictures, timing.largest), (512, 8));
+        for i in 0..512 {
+            let packet = stream.next_video().unwrap().unwrap();
+            assert_eq!(stream.read(packet).unwrap(), &[i as u8; 8]);
+        }
+        assert!(stream.next_video().unwrap().is_none());
     }
 
     #[test]

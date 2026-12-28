@@ -40,6 +40,21 @@ fn is_yolo() -> bool {
     memory_budget::shared_config().mode.is_yolo()
 }
 
+// Zero keeps compatible compressed audio intact. When AAC encoding is
+// actually needed, honour the studio setting unless this job overrides it.
+fn aac_bitrate(requested: u32) -> R<u32> {
+    if requested != 0 {
+        return Ok(requested);
+    }
+    let value = crate::engine_cli::runtime_settings()?
+        .get_int("audio.bitrate_kbps")
+        .map_err(|e| e.to_string())?;
+    u32::try_from(value)
+        .ok()
+        .filter(|&rate| rate != 0)
+        .ok_or_else(|| "The audio bitrate must be a positive integer".into())
+}
+
 fn clean_track_name(name: &str) -> String {
     let filtered: String = name.chars().filter(|c| !c.is_control()).collect();
     let trimmed = filtered.trim();
@@ -201,8 +216,7 @@ fn probe_mp4(path: &Path) -> R<SourceStreamInfo> {
         .iter()
         .find(|t| t.is_video())
         .ok_or_else(|| format!("The source at {} carries no video track", path.display()))?;
-    // Validate that the video codec is supported before Pass 1 starts.
-    let _ = open_mp4_decoder(video)?;
+    // Decoder construction belongs to the leased reader, before pass one.
     let width = video.width as usize;
     let height = video.height as usize;
     if video.timescale == 0
@@ -323,7 +337,7 @@ struct Mp4FrameReader {
     display_index: usize,
     next_decode: usize,
     sample_buf: Vec<u8>,
-    sample_buf_lease: BudgetLease,
+    _sample_buf_lease: BudgetLease,
     pending_avc: HashMap<usize, (Vec<u8>, BudgetLease)>,
     ready_hevc: VecDeque<(Vec<u8>, BudgetLease)>,
     yolo: bool,
@@ -341,18 +355,25 @@ impl Mp4FrameReader {
         let width = video.width as usize;
         let height = video.height as usize;
         let frame_count = video.sizes.len();
-        let decoder = open_mp4_decoder(video)?;
         let pixels = (width as u64)
             .checked_mul(height as u64)
             .ok_or("MP4 picture dimensions overflow")?;
         let decoder_bytes = pixels
-            .checked_mul(match decoder {
-                Mp4DecoderKind::Hevc(_) => 24,
-                Mp4DecoderKind::Avc(_) => 12,
+            .checked_mul(match video.codec.as_str() {
+                "hvc1" | "hev1" => 24,
+                "avc1" | "avc3" => 12,
                 _ => 8,
             })
             .ok_or("Decoder working-set byte count overflows")?;
         let decoder_lease = BudgetLease::reserve("video_stabilizer:mp4_decoder", decoder_bytes, yolo)?;
+        let decoder = open_mp4_decoder(video)?;
+        let largest = video.sizes.iter().copied().max().unwrap_or(0) as usize;
+        let sample_buf_lease = BudgetLease::reserve(
+            "video_stabilizer:mp4_sample_buf", largest as u64, yolo,
+        )?;
+        let mut sample_buf = Vec::new();
+        sample_buf.try_reserve_exact(largest)
+            .map_err(|e| format!("Cannot allocate movie sample: {e}"))?;
 
         let has_ctts = video.composition_offsets.iter().any(|&o| o != 0);
         let order = if has_ctts {
@@ -397,8 +418,8 @@ impl Mp4FrameReader {
             order,
             display_index: 0,
             next_decode: 0,
-            sample_buf: Vec::new(),
-            sample_buf_lease: BudgetLease::empty(),
+            sample_buf,
+            _sample_buf_lease: sample_buf_lease,
             pending_avc: HashMap::new(),
             ready_hevc: VecDeque::new(),
             yolo,
@@ -407,22 +428,15 @@ impl Mp4FrameReader {
 
     fn read_sample_leased(&mut self, sample_index: usize) -> R<()> {
         let video = &self.tracks[self.video_track_idx];
-        let needed = video.sizes.get(sample_index).copied().unwrap_or(0) as u64;
-        if needed > self.sample_buf.capacity() as u64 {
-            self.sample_buf_lease
-                .resize("video_stabilizer:mp4_sample_buf", needed, self.yolo)?;
-        }
-        mp4::read_sample_into(&mut self.file, video, sample_index, &mut self.sample_buf)?;
-        self.sample_buf_lease.resize(
-            "video_stabilizer:mp4_sample_buf",
-            self.sample_buf.capacity() as u64,
-            self.yolo,
-        )?;
-        Ok(())
+        mp4::read_sample_into(&mut self.file, video, sample_index, &mut self.sample_buf)
     }
 }
 
 impl FrameReader for Mp4FrameReader {
+    fn picture_count_hint(&self) -> Option<usize> {
+        Some(self.frame_count)
+    }
+
     fn next_frame(&mut self) -> R<Option<Vec<u8>>> {
         if self.display_index >= self.frame_count {
             return Ok(None);
@@ -933,17 +947,17 @@ impl AviFrameReader {
             spans.iter().map(|&(_, len)| len).max().unwrap_or(0),
             "video_stabilizer:avi_packet", "AVI packet", yolo,
         )?;
-        let avc_decoder = match &info.codec {
-            AviVideoCodec::Avcc(cfg) => Some(BaselineH264Decoder::from_avcc(cfg)?),
-            _ => None,
-        };
-        let decoder_bytes = if avc_decoder.is_some() {
+        let decoder_bytes = if matches!(info.codec, AviVideoCodec::Avcc(_)) {
             (info.width as u64).saturating_mul(info.height as u64).saturating_mul(12)
         } else {
             0
         };
         let decoder_lease =
             BudgetLease::reserve("video_stabilizer:avi_decoder", decoder_bytes, yolo)?;
+        let avc_decoder = match &info.codec {
+            AviVideoCodec::Avcc(cfg) => Some(BaselineH264Decoder::from_avcc(cfg)?),
+            _ => None,
+        };
 
         Ok(Self {
             file,
@@ -958,6 +972,10 @@ impl AviFrameReader {
 }
 
 impl FrameReader for AviFrameReader {
+    fn picture_count_hint(&self) -> Option<usize> {
+        Some(self.spans.len())
+    }
+
     fn next_frame(&mut self) -> R<Option<Vec<u8>>> {
         let Some(&(offset, len)) = self.spans.as_slice().get(self.cursor) else {
             return Ok(None);
@@ -1019,6 +1037,7 @@ impl FrameReader for AviFrameReader {
 // ---------------------------------------------------------------------------
 
 struct MkvFrameReader {
+    pictures: usize,
     stream: MkvStream,
     decoder: Mp4DecoderKind,
     _decoder_lease: BudgetLease,
@@ -1096,6 +1115,7 @@ impl MkvFrameReader {
             codec => return Err(format!("Unsupported Matroska video codec {codec}")),
         };
         Ok(Self {
+            pictures: timing.pictures,
             stream, decoder, _decoder_lease: lease, width, height, reorder,
             pending: Vec::with_capacity(reorder + 1), ended: false,
         })
@@ -1103,6 +1123,10 @@ impl MkvFrameReader {
 }
 
 impl FrameReader for MkvFrameReader {
+    fn picture_count_hint(&self) -> Option<usize> {
+        Some(self.pictures)
+    }
+
     fn next_frame(&mut self) -> R<Option<Vec<u8>>> {
         let (w, h) = (self.width, self.height);
         while !self.ended && self.pending.len() <= self.reorder {
@@ -1188,12 +1212,14 @@ impl BudgetedFallbackReader {
 }
 
 impl FrameReader for BudgetedFallbackReader {
+    fn picture_count_hint(&self) -> Option<usize> {
+        Some(self.frames.len())
+    }
+
     fn next_frame(&mut self) -> R<Option<Vec<u8>>> {
         let frame = self.frames.pop_front();
         let live_bytes: u64 = self.frames.iter().map(|f| f.capacity() as u64).sum();
-        let _ = self
-            .lease
-            .resize("video_stabilizer:fallback_frames", live_bytes, self.yolo);
+        self.lease.resize("video_stabilizer:fallback_frames", live_bytes, self.yolo)?;
         Ok(frame)
     }
 }
@@ -1202,24 +1228,32 @@ impl FrameReader for BudgetedFallbackReader {
 // Audio Loading (only when passthrough / streaming silence is not used)
 // ---------------------------------------------------------------------------
 
-fn read_source_audio_budgeted(path: &Path, yolo: bool) -> R<(Vec<Soundtrack>, BudgetLease)> {
+fn read_source_audio_budgeted(
+    path: &Path, count: usize, yolo: bool,
+) -> R<(Vec<Soundtrack>, BudgetLease)> {
     let matroska = is_mkv_path(path);
     let mut lease = BudgetLease::empty();
-    let mut tracks = if matroska {
+    let mut tracks = if matroska || is_avi_path(path) {
         // Transcoding may require PCM. Limit the audio-only decoder to the
         // remaining budget, including prior tracks, without touching pictures.
-        let count = MkvStream::open(path, yolo)?.audio().count();
+        let read_track = if matroska {
+            crate::legacy_footage::read_matroska_audio_track
+        } else {
+            crate::legacy_footage::read_avi_audio_track
+        };
+        let mut retained = (count as u64).checked_mul(size_of::<Soundtrack>() as u64)
+            .ok_or("Audio track storage overflow")?;
+        lease.resize("video_stabilizer:audio_read", retained, yolo)?;
         let mut tracks = Vec::with_capacity(count);
-        let mut retained = 0u64;
         for index in 0..count {
             let available = if yolo { None } else { Some(memory_budget::cached_shared_status().headroom_system) };
             if let Some(bytes) = available {
                 lease.resize("video_stabilizer:audio_read", retained.checked_add(bytes)
                     .ok_or("Audio reservation overflow")?, false)?;
             }
-            let (track, _, _) = crate::legacy_footage::read_matroska_audio_track(path, index, available)?;
+            let (track, _, _) = read_track(path, index, available)?;
             retained = retained.checked_add((track.samples.capacity() as u64) * 4)
-                .ok_or("Matroska audio storage overflow")?;
+                .ok_or("Audio storage overflow")?;
             lease.resize("video_stabilizer:audio_pcm", retained, yolo)?;
             tracks.push(track);
         }
@@ -1229,12 +1263,13 @@ fn read_source_audio_budgeted(path: &Path, yolo: bool) -> R<(Vec<Soundtrack>, Bu
         lease.resize("video_stabilizer:audio_read", file_len, yolo)?;
         if is_mp4_path(path) {
             read_mp4_audio_only(path, yolo)?
-        } else if is_avi_path(path) {
-            crate::legacy_footage::read_avi_audio_only(path)?
         } else {
             crate::footage::read(path)?.audio
         }
     };
+    if tracks.len() != count {
+        return Err("The source audio track count changed during stabilisation".into());
+    }
     if tracks.is_empty() || tracks.iter().any(|t| t.channels == 0 || t.samples.is_empty()) {
         return Err("The source audio track has no decodable samples".into());
     }
@@ -1247,10 +1282,12 @@ fn read_source_audio_budgeted(path: &Path, yolo: bool) -> R<(Vec<Soundtrack>, Bu
         |t| t.channels,
         |t| t.name.as_str(),
     );
-    let live_bytes: u64 = tracks
-        .iter()
-        .map(|t| (t.samples.capacity() as u64).saturating_mul(std::mem::size_of::<f32>() as u64))
-        .sum();
+    let live_bytes = tracks.iter().try_fold(
+        (tracks.capacity() * size_of::<Soundtrack>()) as u64,
+        |total, t| total.checked_add((t.samples.capacity() * size_of::<f32>()) as u64)
+            .and_then(|n| n.checked_add(t.name.capacity() as u64))
+            .ok_or("Audio storage overflow"),
+    )?;
     lease.resize("video_stabilizer:audio_pcm", live_bytes, yolo)?;
     Ok((tracks, lease))
 }
@@ -1458,6 +1495,7 @@ enum IsoAudioPlan {
     DecodedTracks {
         tracks: Vec<Soundtrack>,
         _pcm_lease: BudgetLease,
+        _encode_lease: BudgetLease,
         out_track_indices: Vec<usize>,
         prefer_alac: bool,
         audio_bitrate_kbps: u32,
@@ -1470,7 +1508,7 @@ fn streaming_encoder(
     workers: usize,
     yolo: bool,
 ) -> R<(RealH264Encoder, ComputeTopology, BudgetLease)> {
-    let mut topology = crate::media_pipeline::active_topology(false);
+    let mut topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     topology.default_workers = workers.max(1);
     let config = H264EncoderConfig::new_rational(
         info.width, info.height, info.fps.0, info.fps.1, bitrate_kbps,
@@ -1567,11 +1605,7 @@ impl IsoStreamingSink {
 
         let prefer_alac = audio_bitrate_kbps == 0 && matches!(brand, Mp4Brand::QuickTime);
         let audio_plan = if info.audio_track_count == 0 {
-            let br = if audio_bitrate_kbps == 0 {
-                192
-            } else {
-                audio_bitrate_kbps
-            };
+            let br = aac_bitrate(audio_bitrate_kbps)?;
             let aac = AacEncoder::new(SILENT_AUDIO_SAMPLE_RATE, SILENT_AUDIO_CHANNELS, br);
             let asc = aac.audio_specific_config();
             let track_index = writer.add_audio(AudioTrackSpec::aac(
@@ -1686,6 +1720,7 @@ impl IsoStreamingSink {
                 build_decoded_iso_audio_plan(
                     &mut writer,
                     source,
+                    info.audio_track_count,
                     prefer_alac,
                     audio_bitrate_kbps,
                     yolo,
@@ -1695,6 +1730,7 @@ impl IsoStreamingSink {
             build_decoded_iso_audio_plan(
                 &mut writer,
                 source,
+                info.audio_track_count,
                 prefer_alac,
                 audio_bitrate_kbps,
                 yolo,
@@ -1723,24 +1759,41 @@ impl IsoStreamingSink {
 fn build_decoded_iso_audio_plan(
     writer: &mut Mp4Writer,
     source: &Path,
+    count: usize,
     prefer_alac: bool,
     audio_bitrate_kbps: u32,
     yolo: bool,
 ) -> R<IsoAudioPlan> {
-    let (tracks, pcm_lease) = read_source_audio_budgeted(source, yolo)?;
+    let (tracks, pcm_lease) = read_source_audio_budgeted(source, count, yolo)?;
     let mut out_indices = Vec::with_capacity(tracks.len());
+    // Tracks are encoded serially. Only one codec workspace and, when
+    // necessary, one resampled track overlap the retained source samples.
+    let mut encode_lease = BudgetLease::empty();
+    let mut resolved_bitrate = audio_bitrate_kbps;
     for tr in &tracks {
         let name = clean_track_name(&tr.name);
         let use_alac = prefer_alac || !matches!(tr.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8);
+        if tr.sample_rate == 0 || tr.samples.len() % tr.channels != 0 {
+            return Err("Invalid source audio timing or channel alignment".into());
+        }
+        if use_alac && audio_bitrate_kbps != 0 {
+            return Err("The requested AAC bitrate requires a supported channel layout".into());
+        }
+        let rate = AacEncoder::nearest_sample_rate(tr.sample_rate);
+        let resampled = if use_alac || rate == tr.sample_rate {
+            0
+        } else {
+            (tr.samples.len() as u128 * u128::from(rate)).div_ceil(u128::from(tr.sample_rate))
+                + tr.channels as u128
+        };
+        let block = if use_alac { 4096 } else { 1024 };
+        let scratch = u64::try_from(4 * resampled + tr.channels as u128 * block * 32)
+            .map_err(|_| "Audio encoder workspace overflow")?;
+        encode_lease.resize(
+            "video_stabilizer:audio_encode", scratch.max(encode_lease.reserved_bytes()), yolo,
+        )?;
         if use_alac {
-            let probe_pcm = PcmTrack {
-                sample_rate: tr.sample_rate,
-                channels: tr.channels,
-                samples: Vec::new(),
-                language: tr.language,
-                name: name.clone(),
-            };
-            let (cookie, _) = alac::encode_alac_packets(&probe_pcm)?;
+            let cookie = alac::AlacStreamEncoder::new(tr.sample_rate, tr.channels)?.magic_cookie();
             let idx = writer.add_audio(AudioTrackSpec::alac(
                 &name,
                 tr.language,
@@ -1750,13 +1803,8 @@ fn build_decoded_iso_audio_plan(
             ));
             out_indices.push(idx);
         } else {
-            let rate = AacEncoder::nearest_sample_rate(tr.sample_rate);
-            let br = if audio_bitrate_kbps == 0 {
-                (tr.channels as u32 * 96).max(128)
-            } else {
-                audio_bitrate_kbps
-            };
-            let enc = AacEncoder::new(rate, tr.channels as u16, br);
+            resolved_bitrate = aac_bitrate(resolved_bitrate)?;
+            let enc = AacEncoder::new(rate, tr.channels as u16, resolved_bitrate);
             let asc = enc.audio_specific_config();
             let idx = writer.add_audio(AudioTrackSpec::aac(
                 &name,
@@ -1772,9 +1820,10 @@ fn build_decoded_iso_audio_plan(
     Ok(IsoAudioPlan::DecodedTracks {
         tracks,
         _pcm_lease: pcm_lease,
+        _encode_lease: encode_lease,
         out_track_indices: out_indices,
         prefer_alac,
-        audio_bitrate_kbps,
+        audio_bitrate_kbps: resolved_bitrate,
     })
 }
 
@@ -1877,6 +1926,7 @@ impl ProgramSink for IsoStreamingSink {
             IsoAudioPlan::DecodedTracks {
                 tracks,
                 _pcm_lease,
+                _encode_lease,
                 out_track_indices,
                 prefer_alac,
                 audio_bitrate_kbps,
@@ -1885,14 +1935,14 @@ impl ProgramSink for IsoStreamingSink {
                     let use_alac =
                         prefer_alac || !matches!(tr.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8);
                     if use_alac {
-                        let pcm = soundtrack_to_pcm(tr);
-                        let (_cookie, packets) = alac::encode_alac_packets(&pcm)?;
-                        for (pkt, frame_samples) in packets {
-                            self.writer.write_audio_sample_with_duration(
-                                out_idx,
-                                &pkt,
-                                frame_samples.max(1),
-                            )?;
+                        let mut encoder = alac::AlacStreamEncoder::new(tr.sample_rate, tr.channels)?;
+                        for chunk in tr.samples.chunks(4096 * tr.channels) {
+                            for (packet, duration) in encoder.push_f32(chunk)? {
+                                self.writer.write_audio_sample_with_duration(out_idx, &packet, duration)?;
+                            }
+                        }
+                        if let Some((packet, duration)) = encoder.finish()? {
+                            self.writer.write_audio_sample_with_duration(out_idx, &packet, duration)?;
                         }
                     } else {
                         let rate = AacEncoder::nearest_sample_rate(tr.sample_rate);
@@ -1901,12 +1951,7 @@ impl ProgramSink for IsoStreamingSink {
                         } else {
                             tr.samples
                         };
-                        let br = if audio_bitrate_kbps == 0 {
-                            (tr.channels as u32 * 96).max(128)
-                        } else {
-                            audio_bitrate_kbps
-                        };
-                        let enc = AacEncoder::new(rate, tr.channels as u16, br);
+                        let enc = AacEncoder::new(rate, tr.channels as u16, audio_bitrate_kbps);
                         let mut stream = AacPcmStream::new(enc);
                         let chunk_len = 1024 * tr.channels;
                         let mut i16_chunk = Vec::with_capacity(chunk_len);
@@ -1916,11 +1961,12 @@ impl ProgramSink for IsoStreamingSink {
                                 i16_chunk.push((f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16);
                             }
                             for frame in stream.push(&i16_chunk) {
-                                self.writer.write_audio_sample(out_idx, &frame.data)?;
+                                self.writer.write_audio_sample_with_duration(out_idx, &frame.data, 1024)?;
                             }
                         }
                         for frame in stream.finish() {
-                            self.writer.write_audio_sample(out_idx, &frame.data)?;
+                            let tail = (samples.len() / tr.channels) % 1024;
+                            self.writer.write_audio_sample_with_duration(out_idx, &frame.data, tail as u32)?;
                         }
                     }
                 }
@@ -2023,11 +2069,7 @@ impl MkvStreamingSink {
         }];
 
         let audio = if info.audio_track_count == 0 {
-            let br = if audio_bitrate_kbps == 0 {
-                192
-            } else {
-                audio_bitrate_kbps
-            };
+            let br = aac_bitrate(audio_bitrate_kbps)?;
             let aac = AacEncoder::new(SILENT_AUDIO_SAMPLE_RATE, SILENT_AUDIO_CHANNELS, br);
             let asc = aac.audio_specific_config().to_vec();
             specs.push(MkvTrackSpec {
@@ -2073,7 +2115,7 @@ impl MkvStreamingSink {
             }
             MkvAudioState::Matroska(Box::new(copy))
         } else if audio_bitrate_kbps != 0 {
-            let (tracks, pcm) = read_source_audio_budgeted(source, yolo)?;
+            let (tracks, pcm) = read_source_audio_budgeted(source, info.audio_track_count, yolo)?;
             let mut scratch = BudgetLease::empty();
             let mut encoded = Vec::with_capacity(tracks.len());
             for (i, tr) in tracks.into_iter().enumerate() {
@@ -2109,7 +2151,7 @@ impl MkvStreamingSink {
             }
             MkvAudioState::Aac { tracks: encoded, _pcm: pcm, _scratch: scratch }
         } else {
-            let (tracks, pcm_lease) = read_source_audio_budgeted(source, yolo)?;
+            let (tracks, pcm_lease) = read_source_audio_budgeted(source, info.audio_track_count, yolo)?;
             let mut pkt_lease = BudgetLease::empty();
             let mut prepared = Vec::with_capacity(tracks.len());
             let mut total_pkt_bytes = 0u64;
