@@ -1401,7 +1401,12 @@ fn diffusion_budget_refusal_is_scoped_on_cli_and_served_rpc() {
     let err = server.call_err(request.clone());
     assert!(err.contains("diffusion") && err.contains("ceiling"), "{err}");
     assert!(!output.exists());
-    assert!(server.tool_names().iter().any(|name| name == "color_scopes"));
+    let other = server.call_tool(
+        "color_scopes",
+        json!({"action": "measure", "source": source, "scopes": "histogram", "histogram_bins": 256}),
+    );
+    assert_eq!(other["isError"], false, "{other}");
+    assert_eq!(other["structuredContent"]["scopes"]["histogram"]["bins"], 256);
     request["dither"] = json!("ordered");
     let result = server.call_ok(request.clone());
     assert_eq!(result["halftone"]["pixels"], 8192 * 2);
@@ -1417,6 +1422,16 @@ fn diffusion_budget_refusal_is_scoped_on_cli_and_served_rpc() {
     let result: Value = serde_json::from_slice(&uncapped.stdout).unwrap();
     assert_eq!(result["halftone"]["pixels"], 8192 * 2);
     assert_eq!(result["halftone"]["dither"], "error_diffusion");
+
+    let tight = bin_cmd(&home)
+        .args(["--settings-set", "memory_budget.ceiling_bytes=1024"])
+        .output()
+        .unwrap();
+    assert!(tight.status.success(), "{}", String::from_utf8_lossy(&tight.stderr));
+    request["output"] = json!(home.join("too-small.ppm"));
+    let err = cli_err(&home, &request);
+    assert!(err.contains("Halftone") && err.contains("90112"), "{err}");
+    assert!(!home.join("too-small.ppm").exists());
 }
 
 /// Requests with `cell_size` and `workers` above 64 succeed end-to-end over
