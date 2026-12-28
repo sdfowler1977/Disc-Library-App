@@ -396,6 +396,10 @@ pub struct Mp4Writer {
     chapters: Vec<MarkerSpan>,
     quicktime_brand: bool,
     exclusive: bool,
+    /// The XMP document appended after the last sample payload, described by
+    /// an item location in the movie header.
+    xmp: Vec<u8>,
+    spherical_boxes: Vec<u8>,
     yolo: bool,
 }
 
@@ -533,8 +537,21 @@ impl Mp4Writer {
             chapters: chapters.to_vec(),
             quicktime_brand,
             exclusive,
+            xmp: Vec::new(),
+            spherical_boxes: Vec::new(),
             yolo: false,
         })
+    }
+
+    /// Supply the XMP document stored as one metadata item at the end of the
+    /// media payload. The writer describes its location in the movie header.
+    pub fn set_xmp(&mut self, xmp: Vec<u8>) {
+        self.xmp = xmp;
+    }
+
+    /// Stereoscopic and spherical boxes belonging to this visual sample entry.
+    pub fn set_spherical_boxes(&mut self, boxes: Vec<u8>) {
+        self.spherical_boxes = boxes;
     }
 
     /// Configure whether this writer lifts software R16 memory budget caps
@@ -1062,6 +1079,10 @@ impl Mp4Writer {
             sub_rel.push(cursor);
             cursor += state.len_rel;
         }
+        // The XMP document, when there is one, is the last thing in the media
+        // payload, after every sample of every track.
+        let xmp_rel = cursor;
+        cursor += self.xmp.len() as u64;
         let payload_len = cursor;
 
         let large_mdat = payload_len + 16 > u64::from(u32::MAX);
@@ -1074,12 +1095,19 @@ impl Mp4Writer {
         // `mdat_data_start` is known. This avoids duplicating `moov` and keeps
         // every final sample table (`stts`, `ctts`, `stss`, `stsz`) inside the
         // active memory budget (uncapped in YOLO mode).
-        let mut moov = self.build_moov(&order, &audio_rel, &sub_rel, 0, use_co64)?;
+        let mut moov = self.build_moov(&order, &audio_rel, &sub_rel, 0, use_co64, 0)?;
         let mut mdat_data_start = ftyp.len() as u64 + moov.len() as u64 + mdat_header_len;
         if !use_co64 && mdat_data_start.saturating_add(payload_len) > u64::from(u32::MAX) {
             drop(moov);
-            moov = self.build_moov(&order, &audio_rel, &sub_rel, 0, true)?;
+            moov = self.build_moov(&order, &audio_rel, &sub_rel, 0, true, 0)?;
             mdat_data_start = ftyp.len() as u64 + moov.len() as u64 + mdat_header_len;
+        }
+        // The XMP item's location is the one header field that depends on the
+        // media layout. Its offset field is a fixed eight bytes wide, so the
+        // header size - and therefore `mdat_data_start` - does not move when
+        // the absolute position is written in place.
+        if !self.xmp.is_empty() {
+            patch_xmp_item_offset(moov.as_mut_slice(), mdat_data_start + xmp_rel)?;
         }
         let shift = i64::try_from(mdat_data_start)
             .map_err(|_| "MP4 mdat start offset exceeds 64-bit range".to_string())?;
@@ -1193,6 +1221,10 @@ impl Mp4Writer {
         for scratch in &self.subtitle_scratch {
             copy(scratch, &mut out)?;
         }
+        if !self.xmp.is_empty() {
+            out.write_all(&self.xmp)
+                .map_err(|e| format!("Cannot write the XMP metadata: {e}"))?;
+        }
         drop(buffer);
         out.flush()
             .map_err(|e| format!("Cannot flush the output file: {e}"))?;
@@ -1241,6 +1273,7 @@ impl Mp4Writer {
         subtitle_offsets: &[u64],
         video_offset: u64,
         use_co64: bool,
+        xmp_offset: u64,
     ) -> R<AccountedVec<u8>> {
         let has_video = !self.video.sizes.is_empty() || (self.width > 0 && self.height > 0);
         let movie_dur_ms = if has_video {
@@ -1255,7 +1288,7 @@ impl Mp4Writer {
         };
         let first_audio_id: u32 = if has_video { 2 } else { 1 };
         let active_subs = self.subtitles.iter().filter(|s| !s.sizes.is_empty()).count();
-        let next_track_id = (2 + order.len() + active_subs) as u32;
+        let next_track_id = first_audio_id + (order.len() + active_subs) as u32;
 
         let mut mvhd_body = Vec::with_capacity(96);
         mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation time
@@ -1306,7 +1339,7 @@ impl Mp4Writer {
             )?;
             sub_track_id += 1;
         }
-        if let Some(udta) = self.build_udta() {
+        if let Some(udta) = self.build_udta(xmp_offset) {
             out.extend_from_slice(&udta)?;
         }
         end_box_into(&mut out, moov_pos)?;
@@ -1437,7 +1470,7 @@ impl Mp4Writer {
         let cfg_box = if has_cfg
             && !matches!(
                 &self.video_fourcc,
-                b"apch" | b"apcn" | b"apcs" | b"apco" | b"png "
+                b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" | b"png "
             )
         {
             box_wrap(&self.video_config_fourcc, &self.avcc_record)
@@ -1464,6 +1497,7 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&visual_depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
+        vis_body.extend_from_slice(&self.spherical_boxes);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
             let mut colr_body = Vec::with_capacity(11);
             colr_body.extend_from_slice(b"nclx");
@@ -1787,13 +1821,14 @@ impl Mp4Writer {
         end_box_into(out, trak_pos)
     }
 
-    /// Build the user data box: chapters first, then the playback-only tags.
-    fn build_udta(&self) -> Option<Vec<u8>> {
+    /// Build the user data box: chapters first, then the playback-only tags
+    /// and the XMP metadata item.
+    fn build_udta(&self, xmp_offset: u64) -> Option<Vec<u8>> {
         let mut children: Vec<Vec<u8>> = Vec::new();
         if let Some(chpl) = self.build_chapters() {
             children.push(chpl);
         }
-        if let Some(ilst) = self.build_item_list() {
+        if let Some(ilst) = self.build_item_list(xmp_offset) {
             children.push(ilst);
         }
         if children.is_empty() {
@@ -1831,13 +1866,15 @@ impl Mp4Writer {
         Some(full_box(b"chpl", 1, 0, &body))
     }
 
-    /// The item list, holding only the tags a player shows.
-    fn build_item_list(&self) -> Option<Vec<u8>> {
+    /// The item list, holding only the tags a player shows, plus the XMP
+    /// metadata item when one was supplied.
+    fn build_item_list(&self, xmp_offset: u64) -> Option<Vec<u8>> {
         let ilst_body = if let Some(custom) = self.custom_ilst_body.as_ref() {
             if custom.is_empty() {
-                return None;
+                None
+            } else {
+                Some(custom.clone())
             }
-            custom.clone()
         } else {
             let mut items: Vec<Vec<u8>> = Vec::new();
             let title = super::metadata::sanitize_text(&self.tags.title);
@@ -1857,15 +1894,19 @@ impl Mp4Writer {
                 }
             }
             if items.is_empty() {
-                return None;
+                None
+            } else {
+                let mut body = Vec::new();
+                for item in items {
+                    body.extend_from_slice(&item);
+                }
+                Some(body)
             }
-            let mut body = Vec::new();
-            for item in items {
-                body.extend_from_slice(&item);
-            }
-            body
         };
-        let ilst = box_wrap(b"ilst", &ilst_body);
+        let has_xmp = !self.xmp.is_empty();
+        if ilst_body.is_none() && !has_xmp {
+            return None;
+        }
 
         let mut hdlr_body = Vec::with_capacity(24);
         hdlr_body.extend_from_slice(&0u32.to_be_bytes());
@@ -1876,8 +1917,47 @@ impl Mp4Writer {
 
         let mut meta_body = Vec::new();
         meta_body.extend_from_slice(&hdlr);
-        meta_body.extend_from_slice(&ilst);
+        if let Some(body) = ilst_body {
+            let ilst = box_wrap(b"ilst", &body);
+            meta_body.extend_from_slice(&ilst);
+        }
+        if has_xmp {
+            meta_body.extend_from_slice(&self.build_xmp_item(xmp_offset));
+        }
         Some(full_box(b"meta", 0, 0, &meta_body))
+    }
+
+    /// The description of the XMP item: one item entry, and its location as
+    /// one extent at the absolute offset given. The offset is held in 64 bits
+    /// so the item can sit past the 4 GiB boundary of a large media payload.
+    fn build_xmp_item(&self, xmp_offset: u64) -> Vec<u8> {
+        let mut infe_body = Vec::new();
+        infe_body.extend_from_slice(&1u16.to_be_bytes());
+        infe_body.extend_from_slice(&0u16.to_be_bytes());
+        infe_body.extend_from_slice(b"mime");
+        infe_body.extend_from_slice(b"XMP\0application/rdf+xml\0");
+        let infe = full_box(b"infe", 2, 0, &infe_body);
+
+        let mut iinf_body = Vec::new();
+        iinf_body.extend_from_slice(&1u16.to_be_bytes());
+        iinf_body.extend_from_slice(&infe);
+        let iinf = full_box(b"iinf", 0, 0, &iinf_body);
+
+        let mut iloc_body = Vec::new();
+        // Version zero, 8-byte extent offset and length, no base offset.
+        iloc_body.extend_from_slice(&[0x88, 0]);
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item count
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item ID
+        iloc_body.extend_from_slice(&0u16.to_be_bytes()); // same file
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // extent count
+        iloc_body.extend_from_slice(&xmp_offset.to_be_bytes());
+        iloc_body.extend_from_slice(&(self.xmp.len() as u64).to_be_bytes());
+        let iloc = full_box(b"iloc", 0, 0, &iloc_body);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&iinf);
+        body.extend_from_slice(&iloc);
+        body
     }
 }
 
@@ -2278,6 +2358,10 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: Option<bool>,
     pub color_nclx: Option<(u16, u16, u16, bool)>,
     /// Container colour description from a `colr` (`nclx`/`nclc`) box:
     /// `(primaries, transfer, matrix_coefficients, full_range)`.
@@ -2288,6 +2372,7 @@ pub struct Mp4Track {
     pub pcm: Option<PcmFormat>,
     pub is_ac3: bool,
     pub timescale: u32,
+    pub pcm_little_endian: bool,
     pub sample_delta: u32,
     /// Decode duration of each sample, expanded from the `stts` runs.
     pub sample_durations: Vec<u32>,
@@ -2499,7 +2584,7 @@ pub fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
 
 /// Read one top-level box without loading the rest of the file, accounting for
 /// its heap allocation against the active R16 memory budget (uncapped in YOLO).
-pub(crate) fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<AccountedVec<u8>> {
+pub fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<AccountedVec<u8>> {
     let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
     let len = file
         .metadata()
@@ -2778,8 +2863,29 @@ fn replace_moov_udta(moov_body: &[u8], new_udta: &[u8]) -> Vec<u8> {
     box_wrap(b"moov", &out)
 }
 
-/// Shift every `stco` / `co64` chunk offset inside `moov_body` by signed `delta`
-/// bytes (used only when a faststart `moov` has to grow and shift `mdat`).
+/// Rewrite the XMP item's single extent offset to its absolute file
+/// position. The item is built at its position inside the media payload and
+/// the movie header is serialized before that position is known; the offset
+/// field is a fixed eight bytes wide, so writing it in place leaves the
+/// header size, and every other offset, in place.
+fn patch_xmp_item_offset(moov_box: &mut [u8], xmp_offset: u64) -> R<()> {
+    let mut body = moov_box;
+    for code in [b"moov", b"udta", b"meta", b"iloc"] {
+        let (_, (start, end)) = boxes(body).into_iter().find(|(tag, _)| tag == code)
+            .ok_or("The movie header carries no XMP item location")?;
+        body = &mut body[start..end];
+        if code == b"meta" {
+            body = body.get_mut(4..).ok_or("Truncated metadata box")?;
+        }
+    }
+    if body.len() != 30 || body[..14] != [0,0,0,0,0x88,0,0,1,0,1,0,0,0,1] {
+        return Err("Invalid XMP item extent".into());
+    }
+    body[14..22].copy_from_slice(&xmp_offset.to_be_bytes());
+    Ok(())
+}
+
+/// Shift chunk offsets when a faststart movie header grows.
 fn shift_moov_chunk_offsets(moov_box: &mut [u8], delta: i64) -> R<()> {
     fn patch_recursive(buf: &mut [u8], delta: i64) -> R<()> {
         let mut pos = 0usize;
@@ -3248,6 +3354,7 @@ fn inspect_single_track_streaming(
             | b"apcs"
             | b"apco"
             | b"ap4h"
+            | b"ap4x"
             | b"jpeg"
             | b"mjpa"
             | b"mjpg"
@@ -3366,7 +3473,14 @@ fn inspect_single_track_streaming(
 /// returned [`BudgetedMp4Tracks`].
 pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
     let moov_data = top_level_box_budgeted(path, b"moov", yolo)?;
-    let moov = moov_data.as_slice();
+    let budgeted = tracks_from_header_budgeted(moov_data.as_slice(), yolo)?;
+    drop(moov_data);
+    Ok(budgeted)
+}
+
+/// Parse the exact `moov` header that a bounded reader has already admitted,
+/// preserving R16 budget leases for every parsed per-sample table.
+pub fn tracks_from_header_budgeted(moov: &[u8], yolo: bool) -> R<BudgetedMp4Tracks> {
     let movie_clock = find_box(moov, b"mvhd").and_then(|header| {
         let at = if *header.first()? == 1 { 20 } else { 12 };
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
@@ -3404,7 +3518,6 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
             leases.extend(track_leases);
         }
     }
-    drop(moov_data);
     if tracks.is_empty() {
         return Err("The MP4 file has no tracks".into());
     }
@@ -3412,6 +3525,12 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
         tracks,
         _leases: leases,
     })
+}
+
+/// Parse the exact header that a bounded reader has already admitted. Do
+/// not reopen a path whose contents could change after that admission.
+pub fn tracks_from_header(moov: &[u8]) -> R<Vec<Mp4Track>> {
+    Ok(tracks_from_header_budgeted(moov, true)?.tracks)
 }
 
 /// Read the track tables of an existing MP4 file.
@@ -3674,6 +3793,20 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
     else {
         return Ok(None);
     };
+    // The byte order belongs to the sound sample entry, so it is read from
+    // the format description rather than from a second scan of the boxes.
+    let pcm_little_endian = pcm.is_some_and(|fmt| fmt.order == PcmOrder::Little);
+    // ISO BMFF / QuickTime stsd AudioSampleEntry v0/v1 stores sample rate as
+    // 16.16 fixed-point, which wraps modulo 65536 above 65535 Hz; mdhd.timescale
+    // holds the exact 32-bit sample rate in those cases.
+    let sample_rate = if &handler == b"soun"
+        && timescale > u32::from(u16::MAX)
+        && (sample_rate == 0 || sample_rate == (timescale & 0xFFFF))
+    {
+        timescale
+    } else {
+        sample_rate
+    };
 
     let config_bytes = (avcc_record.capacity()
         + audio_specific_config_raw.capacity()
@@ -3891,6 +4024,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         name,
         enabled: flags & 1 != 0,
         alternate_group,
+        pcm_little_endian,
         codec,
         width,
         height,
@@ -3898,6 +4032,10 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         channels,
         avcc_record,
         field_order,
+        color_primaries: color_description.and_then(|(p, _, _, _)| u8::try_from(p).ok()),
+        transfer_characteristics: color_description.and_then(|(_, t, _, _)| u8::try_from(t).ok()),
+        matrix_coefficients: color_description.and_then(|(_, _, m, _)| u8::try_from(m).ok()),
+        full_range: color_description.and_then(|(_, _, _, fr)| fr),
         color_nclx,
         color_description,
         audio_specific_config,
@@ -3964,7 +4102,9 @@ fn sample_offsets_budgeted(
                     break;
                 }
                 offsets.push(offset)?;
-                offset += u64::from(sizes[sample_index]);
+                offset = offset
+                    .checked_add(u64::from(sizes[sample_index]))
+                    .ok_or_else(|| "MP4 sample offset overflow".to_owned())?;
                 sample_index += 1;
             }
             chunk += 1;
@@ -4036,7 +4176,9 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             | b"apch"
             | b"ap4h"
             | b"ap4x"
+            | b"AVdh"
             | b"AVdn"
+            | b"FFV1"
             | b"jpeg"
             | b"mjpa"
             | b"mjpg"
@@ -4061,6 +4203,9 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             if let Some(config) = find_child_box(body, 78, cfg_tag) {
                 avcc_record = config.to_vec();
             }
+        }
+        if &code == b"FFV1" {
+            avcc_record = find_child_box(body, 78, b"glbl").unwrap_or_default().to_vec();
         }
         if let Some(fiel) = find_child_box(body, 78, b"fiel") {
             if fiel.len() >= 2 {
@@ -4088,6 +4233,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             | b".mp2"
             | b".mp3"
             | b"alac"
+            | b"fLaC"
             | b"lpcm"
             | b"sowt"
             | b"twos"
@@ -4132,7 +4278,27 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             };
             pcm_frame_bytes = bps.saturating_mul(u32::from(channels.max(1)));
         }
-        if &code == b"alac" {
+        if &code == b"fLaC" {
+            let found = find_child_box(body, child_offset, b"dfLa")
+                .or_else(|| find_child_box(body, 28, b"dfLa"));
+            if let Some(raw) = found {
+                let blocks = if raw.len() > 4 { &raw[4..] } else { raw };
+                avcc_record = Vec::with_capacity(4 + blocks.len());
+                avcc_record.extend_from_slice(b"fLaC");
+                avcc_record.extend_from_slice(blocks);
+                if blocks.len() >= 22 {
+                    let sr_ch_bps = u32::from_be_bytes([blocks[14], blocks[15], blocks[16], blocks[17]]);
+                    let flac_sr = sr_ch_bps >> 12;
+                    let flac_ch = ((sr_ch_bps >> 9) & 0x7) + 1;
+                    if flac_sr > 0 {
+                        sample_rate = flac_sr;
+                    }
+                    if flac_ch > 0 {
+                        channels = flac_ch as u16;
+                    }
+                }
+            }
+        } else if &code == b"alac" {
             let found = find_child_box(body, child_offset, b"alac")
                 .or_else(|| {
                     find_child_box(body, child_offset, b"wave")
@@ -4374,6 +4540,33 @@ pub fn clean_aac_sample(sample: &mut [u8]) -> R<()> {
         at = end;
     }
     Ok(())
+}
+
+/// Read consecutive samples, coalescing adjacent byte ranges. PCM has one
+/// entry per sample frame, so seeking separately for each entry is costly.
+pub fn read_sample_range(file: &mut File, track: &Mp4Track, range: std::ops::Range<usize>) -> R<Vec<u8>> {
+    let sizes = track.sizes.get(range.clone()).ok_or("Missing sample sizes")?;
+    let offsets = track.offsets.get(range).ok_or("Missing sample offsets")?;
+    let total = sizes.iter().try_fold(0usize, |n, &s| n.checked_add(s as usize))
+        .ok_or("Sample data size overflow")?;
+    if total as u64 > file.metadata().map_err(|e| e.to_string())?.len() {
+        return Err("Sample data exceeds movie size".into());
+    }
+    let mut out = vec![0; total];
+    let (mut dst, mut i) = (0, 0);
+    while i < sizes.len() {
+        let start = offsets[i];
+        let mut len = sizes[i] as usize;
+        i += 1;
+        while i < sizes.len() && start.checked_add(len as u64) == Some(offsets[i]) {
+            len += sizes[i] as usize;
+            i += 1;
+        }
+        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut out[dst..dst + len]).map_err(|e| e.to_string())?;
+        dst += len;
+    }
+    Ok(out)
 }
 
 /// Read one sample of a track into a caller-owned buffer, so a long

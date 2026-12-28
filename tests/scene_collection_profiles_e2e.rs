@@ -627,7 +627,7 @@ fn missing_file_detector_and_relinker_repair_and_report() {
     );
     assert_eq!(after["all_present"], true);
     assert_eq!(after["count"], 0);
-    let stored = fs::read_to_string(dir.join("collections/Show.json")).unwrap();
+    let stored = fs::read_to_string(dir.join("collections").join("Show.json")).unwrap();
     for path in [nested.join("show-clip.mp4"), replacement_lut] {
         assert!(stored.contains(&serde_json::to_string(&path_text(&path)).unwrap()));
     }
@@ -1369,7 +1369,7 @@ fn obs_xshm_group_switch_hotkeys_roundtrip_and_lut_image_path_relink() {
     let dir = scratch("xshm-group-lut");
     let collection_dir = dir.join("collections");
     fs::create_dir_all(&collection_dir).unwrap();
-    let missing_lut = dir.join("missing/grade.cube");
+    let missing_lut = dir.join("missing").join("grade.cube");
     let found_lut = dir.join("found").join("grade.cube");
     fs::create_dir_all(found_lut.parent().unwrap()).unwrap();
     fs::write(&found_lut, b"TITLE \"Grade\"\n").unwrap();

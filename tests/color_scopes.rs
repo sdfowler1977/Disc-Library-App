@@ -2008,8 +2008,8 @@ fn huge_histogram_bins_and_vectorscope_cells_are_refused_cleanly_and_budget_is_e
         json!({"action": "measure", "source": source, "scopes": "histogram", "histogram_bins": 20_000_000}),
         json!({"action": "measure", "source": source, "scopes": "vectorscope", "vectorscope_cells": 4_000}),
         json!({"action": "measure", "source": source, "scopes": "vectorscope", "vectorscope_cells": u64::MAX}),
-        json!({"action": "export_lut", "output": dir.path().join("huge.cube"), "lut_edge": 1_000}),
-        json!({"action": "measure", "source": source, "workers": u64::MAX}),
+        json!({"action": "export_lut", "output": dir.path().join("huge.cube"), "lut_edge": usize::MAX}),
+        json!({"action": "measure", "source": source, "workers": -1}),
     ] {
         assert!(color_scopes::validate_request(&bad_req).is_err(), "{bad_req}");
         assert!(color_scopes::operation(&bad_req).is_err(), "{bad_req}");
@@ -2020,11 +2020,19 @@ fn huge_histogram_bins_and_vectorscope_cells_are_refused_cleanly_and_budget_is_e
         json!({"histogram_bins": 99_999}),
         json!({"vectorscope_cells": 4_000}),
         json!({"vectorscope_cells": u64::MAX}),
-        json!({"lut_edge": 512}),
-        json!({"workers": u64::MAX}),
+        json!({"lut_edge": usize::MAX}),
+        json!({"workers": -1}),
     ] {
         assert!(color_scopes::validate_defaults(&bad_default).is_err(), "{bad_default}");
     }
+
+    // A valid grid is constrained by addressability and the active memory
+    // policy at execution. Worker requests use the actual host topology.
+    color_scopes::validate_defaults(&json!({"lut_edge":512,"workers":usize::MAX})).unwrap();
+    color_scopes::validate_request(&json!({
+        "action":"export_lut", "output":dir.path().join("large.cube"), "lut_edge":1_000
+    })).unwrap();
+    assert_eq!(color_scopes::worker_count(usize::MAX), memory_budget::host_cpu_cores());
 
     // R16 memory budget charging refuses allocations exceeding the active ceiling cleanly.
     let policy = memory_budget::BudgetPolicy::with_ceiling(
