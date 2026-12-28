@@ -965,3 +965,360 @@ fn a_real_clip_is_screened_frame_by_frame() {
     assert!(measured["angle_step"].as_f64().expect("the turn") > 0.0);
     assert!(output.is_file(), "the screened clip was not written");
 }
+
+// ---------------------------------------------------------------------------
+// Real 16-bit and 8-bit PNG fixture helpers for precision verification
+// ---------------------------------------------------------------------------
+
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let len = (raw.len() - pos).min(65535);
+        let is_final = pos + len == raw.len();
+        out.push(if is_final { 1 } else { 0 });
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+        out.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        out.extend_from_slice(&raw[pos..pos + len]);
+        pos += len;
+    }
+    out.extend_from_slice(&png_adler32(raw).to_be_bytes());
+    out
+}
+
+fn write_png_raw(path: &Path, width: u32, height: u32, bit_depth: u8, color_type: u8, scanlines: &[u8]) {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    let idat = zlib_stored(scanlines);
+    push_png_chunk(&mut out, b"IDAT", &idat);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    fs::write(path, out).unwrap();
+}
+
+fn write_rgb16_png(path: &Path, width: usize, height: usize, pixels: &[[u16; 3]]) {
+    assert_eq!(pixels.len(), width * height);
+    let mut raw = Vec::with_capacity(height * (1 + width * 6));
+    for y in 0..height {
+        raw.push(0); // filter None
+        for x in 0..width {
+            let [r, g, b] = pixels[y * width + x];
+            raw.extend_from_slice(&r.to_be_bytes());
+            raw.extend_from_slice(&g.to_be_bytes());
+            raw.extend_from_slice(&b.to_be_bytes());
+        }
+    }
+    write_png_raw(path, width as u32, height as u32, 16, 2, &raw);
+}
+
+fn write_rgba16_png(path: &Path, width: usize, height: usize, pixels: &[[u16; 4]]) {
+    assert_eq!(pixels.len(), width * height);
+    let mut raw = Vec::with_capacity(height * (1 + width * 8));
+    for y in 0..height {
+        raw.push(0); // filter None
+        for x in 0..width {
+            let [r, g, b, a] = pixels[y * width + x];
+            raw.extend_from_slice(&r.to_be_bytes());
+            raw.extend_from_slice(&g.to_be_bytes());
+            raw.extend_from_slice(&b.to_be_bytes());
+            raw.extend_from_slice(&a.to_be_bytes());
+        }
+    }
+    write_png_raw(path, width as u32, height as u32, 16, 6, &raw);
+}
+
+fn write_rgb8_png(path: &Path, width: usize, height: usize, pixels: &[[u8; 3]]) {
+    assert_eq!(pixels.len(), width * height);
+    let mut raw = Vec::with_capacity(height * (1 + width * 3));
+    for y in 0..height {
+        raw.push(0); // filter None
+        for x in 0..width {
+            raw.extend_from_slice(&pixels[y * width + x]);
+        }
+    }
+    write_png_raw(path, width as u32, height as u32, 8, 2, &raw);
+}
+
+/// Inspect the PNG IHDR chunk directly to confirm width, height, bit depth,
+/// and color type from the serialized file header.
+fn read_png_ihdr(bytes: &[u8]) -> (u32, u32, u8, u8) {
+    assert!(bytes.len() >= 33 && &bytes[..8] == b"\x89PNG\r\n\x1a\n", "invalid PNG signature");
+    assert_eq!(&bytes[12..16], b"IHDR", "first PNG chunk must be IHDR");
+    let ihdr = &bytes[16..29];
+    let width = u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]);
+    let height = u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
+    let bit_depth = ihdr[8];
+    let color_type = ihdr[9];
+    (width, height, bit_depth, color_type)
+}
+
+/// Reference 16-bit halftone computation matching the published screen
+/// geometry and subtractive paper/ink composition at full 16-bit precision.
+fn reference_monochrome_16(
+    pixel: [u16; 4],
+    x: usize,
+    y: usize,
+    shape: &str,
+    angle: f64,
+    cell: f64,
+    ink: [u8; 3],
+    paper: [u8; 3],
+) -> [u16; 4] {
+    let r = f64::from(pixel[0]) / 65535.0;
+    let g = f64::from(pixel[1]) / 65535.0;
+    let b = f64::from(pixel[2]) / 65535.0;
+    let a = f64::from(pixel[3]) / 65535.0;
+    let tone = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let (du, dv) = cell_local(x, y, angle, cell);
+    let area = shape_area(shape, du, dv);
+    let coverage = if tone > 0.0 && area <= tone { a } else { 0.0 };
+    let mut out = [0u16; 4];
+    for c in 0..3 {
+        let mut value = f64::from(paper[c]) / 255.0;
+        value *= 1.0 - coverage * (1.0 - f64::from(ink[c]) / 255.0);
+        out[c] = (value * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    }
+    out[3] = pixel[3];
+    out
+}
+
+/// A real 16-bit PNG preserves bit depth 16 and exact 16-bit sample values
+/// end-to-end across both 16-bit RGB and 16-bit RGBA inputs, while 8-bit PNG
+/// inputs continue to emit 8-bit PNGs.
+#[test]
+fn a_sixteen_bit_png_preserves_sixteen_bit_sample_precision_end_to_end() {
+    let home = ScratchDir::new("png16");
+
+    // 1. 16-bit RGB PNG (16/2) with custom ink & paper whose subtractive
+    // product yields exact non-8-bit-quantized 16-bit sample values.
+    let width = 8usize;
+    let height = 4usize;
+    let mut rgb16_pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        for x in 0..width {
+            let level: u16 = match y {
+                0 => 0,
+                1 => 32768,
+                2 => 49152,
+                _ => 65535,
+            };
+            let tweak = ((x as u16) * 137).min(65535 - level);
+            rgb16_pixels.push([level + tweak, level, level]);
+        }
+    }
+    let src_rgb16 = home.join("source-rgb16.png");
+    let out_rgb16 = home.join("screened-rgb16.png");
+    write_rgb16_png(&src_rgb16, width, height, &rgb16_pixels);
+
+    let res_rgb16 = cli_ok(
+        &home,
+        &json!({
+            "source": src_rgb16,
+            "output": out_rgb16,
+            "cell_size": 4,
+            "angle": 0.0,
+            "shape": "circle",
+            "mode": "monochrome",
+            "dither": "none",
+            "ink": "#804020",
+            "paper": "#c0a080",
+        }),
+    );
+    assert_eq!(res_rgb16["format"], json!("png"));
+    assert_eq!(res_rgb16["bit_depth"], json!(16));
+    assert_eq!(res_rgb16["alpha"], json!(false));
+
+    let out_bytes = fs::read(&out_rgb16).expect("read 16-bit RGB PNG output");
+    assert_eq!(
+        read_png_ihdr(&out_bytes),
+        (width as u32, height as u32, 16, 2),
+        "16-bit RGB PNG must preserve IHDR bit_depth=16 and color_type=2"
+    );
+    let decoded = disc_library::jpeg2000::image_io::decode_png(&out_bytes)
+        .expect("decode 16-bit RGB PNG output");
+    assert_eq!((decoded.width, decoded.height), (width, height));
+    assert_eq!(decoded.components.len(), 3);
+    for comp in &decoded.components {
+        assert_eq!(comp.bit_depth, 16, "every decoded component must be 16-bit");
+    }
+
+    let mut saw_non_8bit_quantized_ink = false;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            let src = rgb16_pixels[idx];
+            let expected = reference_monochrome_16(
+                [src[0], src[1], src[2], 65535],
+                x,
+                y,
+                "circle",
+                0.0,
+                4.0,
+                [0x80, 0x40, 0x20],
+                [0xc0, 0xa0, 0x80],
+            );
+            let actual = [
+                decoded.components[0].samples[idx] as u16,
+                decoded.components[1].samples[idx] as u16,
+                decoded.components[2].samples[idx] as u16,
+            ];
+            assert_eq!(
+                actual,
+                [expected[0], expected[1], expected[2]],
+                "16-bit RGB sample mismatch at ({x}, {y})"
+            );
+            if actual[0] == 24769 && actual[1] == 10320 && actual[2] == 4128 {
+                assert_ne!(actual[0] % 257, 0);
+                assert_ne!(actual[1] % 257, 0);
+                assert_ne!(actual[2] % 257, 0);
+                saw_non_8bit_quantized_ink = true;
+            }
+        }
+    }
+    assert!(
+        saw_non_8bit_quantized_ink,
+        "regression test must verify true non-8-bit-quantized 16-bit inked RGB samples"
+    );
+
+    // 2. 16-bit RGBA PNG (16/6) with a non-8-bit-quantized 16-bit alpha value
+    // (40123, where 40123 % 257 = 31) verifies exact 16-bit alpha preservation
+    // and exact 16-bit subtractive blending (65535 - 40123 = 25412).
+    let alpha16: u16 = 40123;
+    assert_ne!(alpha16 % 257, 0);
+    let mut rgba16_pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        for _x in 0..width {
+            let level: u16 = if y < 2 { 0 } else { 65535 };
+            rgba16_pixels.push([level, level, level, alpha16]);
+        }
+    }
+    let src_rgba16 = home.join("source-rgba16.png");
+    let out_rgba16 = home.join("screened-rgba16.png");
+    write_rgba16_png(&src_rgba16, width, height, &rgba16_pixels);
+
+    let res_rgba16 = cli_ok(
+        &home,
+        &json!({
+            "source": src_rgba16,
+            "output": out_rgba16,
+            "cell_size": 4,
+            "angle": 0.0,
+            "shape": "circle",
+            "mode": "monochrome",
+            "dither": "none",
+            "ink": "#000000",
+            "paper": "#ffffff",
+        }),
+    );
+    assert_eq!(res_rgba16["format"], json!("png"));
+    assert_eq!(res_rgba16["bit_depth"], json!(16));
+    assert_eq!(res_rgba16["alpha"], json!(true));
+
+    let out_rgba_bytes = fs::read(&out_rgba16).expect("read 16-bit RGBA PNG output");
+    assert_eq!(
+        read_png_ihdr(&out_rgba_bytes),
+        (width as u32, height as u32, 16, 6),
+        "16-bit RGBA PNG must preserve IHDR bit_depth=16 and color_type=6"
+    );
+    let decoded_rgba = disc_library::jpeg2000::image_io::decode_png(&out_rgba_bytes)
+        .expect("decode 16-bit RGBA PNG output");
+    assert_eq!((decoded_rgba.width, decoded_rgba.height), (width, height));
+    assert_eq!(decoded_rgba.components.len(), 4);
+    for comp in &decoded_rgba.components {
+        assert_eq!(comp.bit_depth, 16);
+    }
+
+    let mut saw_blended_16bit_ink = false;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            let expected = reference_monochrome_16(
+                rgba16_pixels[idx],
+                x,
+                y,
+                "circle",
+                0.0,
+                4.0,
+                [0, 0, 0],
+                [255, 255, 255],
+            );
+            let actual = [
+                decoded_rgba.components[0].samples[idx] as u16,
+                decoded_rgba.components[1].samples[idx] as u16,
+                decoded_rgba.components[2].samples[idx] as u16,
+                decoded_rgba.components[3].samples[idx] as u16,
+            ];
+            assert_eq!(actual, expected, "16-bit RGBA sample mismatch at ({x}, {y})");
+            assert_eq!(actual[3], alpha16, "16-bit alpha must be preserved verbatim");
+            if actual[0] == 25412 {
+                assert_ne!(actual[0] % 257, 0);
+                saw_blended_16bit_ink = true;
+            }
+        }
+    }
+    assert!(
+        saw_blended_16bit_ink,
+        "regression test must verify exact 16-bit alpha-blended RGB sample 25412"
+    );
+
+    // 3. Existing 8-bit PNG behavior remains intact (emits bit_depth=8 PNG).
+    let rgb8_pixels = vec![[128u8, 128, 128]; width * height];
+    let src_rgb8 = home.join("source-rgb8.png");
+    let out_rgb8 = home.join("screened-rgb8.png");
+    write_rgb8_png(&src_rgb8, width, height, &rgb8_pixels);
+    let res_rgb8 = cli_ok(
+        &home,
+        &json!({
+            "source": src_rgb8,
+            "output": out_rgb8,
+            "cell_size": 4,
+            "angle": 0.0,
+            "shape": "circle",
+        }),
+    );
+    assert_eq!(res_rgb8["format"], json!("png"));
+    assert_eq!(res_rgb8["bit_depth"], json!(8));
+    let out_rgb8_bytes = fs::read(&out_rgb8).expect("read 8-bit PNG output");
+    assert_eq!(
+        read_png_ihdr(&out_rgb8_bytes),
+        (width as u32, height as u32, 8, 6),
+        "8-bit PNG input must keep emitting 8-bit RGBA PNG"
+    );
+}

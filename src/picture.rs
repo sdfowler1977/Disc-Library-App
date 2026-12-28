@@ -805,6 +805,57 @@ fn write_samples_as_ppm_streaming(
     Ok(())
 }
 
+/// Stream a 16-bit RGBA sample buffer to a newly created 16-bit P6 PPM file
+/// (`maxval = 65535`) using one reserved row buffer.
+fn write_samples16_as_ppm_streaming(
+    output: &Path,
+    w: u32,
+    h: u32,
+    samples: &[crate::video_filters::Sample16],
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<()> {
+    let width = w as usize;
+    let height = h as usize;
+    let row_bytes = width.checked_mul(6).ok_or("16-bit PPM row width overflows")?;
+    let _row_lease = reserve_key_memory(policy, row_bytes as u64, "16-bit PPM output row buffer")?;
+    let mut row_rgb = Vec::new();
+    row_rgb
+        .try_reserve_exact(row_bytes)
+        .map_err(|e| format!("Halftone could not allocate 16-bit PPM row buffer: {e}"))?;
+    row_rgb.resize(row_bytes, 0);
+
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| e.to_string())?;
+    let mut cleanup = OutputCleanup::new(output);
+    let mut writer = std::io::BufWriter::new(file);
+    write!(writer, "P6\n{w} {h}\n65535\n").map_err(|e| e.to_string())?;
+    for y in 0..height {
+        let src_row = &samples[y * width..(y + 1) * width];
+        for (px, dst) in src_row.iter().zip(row_rgb.chunks_exact_mut(6)) {
+            let (r, g, b) = if px.a == 65535 {
+                (px.r, px.g, px.b)
+            } else {
+                let level = f64::from(px.a) / 65535.0;
+                (
+                    (f64::from(px.r) * level).round().clamp(0.0, 65535.0) as u16,
+                    (f64::from(px.g) * level).round().clamp(0.0, 65535.0) as u16,
+                    (f64::from(px.b) * level).round().clamp(0.0, 65535.0) as u16,
+                )
+            };
+            dst[0..2].copy_from_slice(&r.to_be_bytes());
+            dst[2..4].copy_from_slice(&g.to_be_bytes());
+            dst[4..6].copy_from_slice(&b.to_be_bytes());
+        }
+        writer.write_all(&row_rgb).map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    cleanup.disarm();
+    Ok(())
+}
+
 fn is_still_source(path: &Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         None => true,
@@ -1232,7 +1283,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
         // the read, convert to 16-bit samples under a reserved lease, and drop
         // the source bytes and the decoded planes as soon as they are read.
         let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
-        let (w, h, mut samples, samples_lease) = {
+        let (w, h, source_depth, has_alpha, primaries, transfer, mut samples, samples_lease) = {
             let _file_lease = reserve_key_memory(&policy, file_len, "source picture file")?;
             let bytes = fs::read(source).map_err(|e| e.to_string())?;
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
@@ -1242,6 +1293,10 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
                 .map_err(|_| "Picture width exceeds renderer range")?;
             let h = u32::try_from(frame.height)
                 .map_err(|_| "Picture height exceeds renderer range")?;
+            let source_depth = frame.depth;
+            let has_alpha = frame.alpha.is_some();
+            let primaries = frame.primaries;
+            let transfer = frame.transfer;
             let count = frame
                 .width
                 .checked_mul(frame.height)
@@ -1266,7 +1321,16 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
                     a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
                 });
             }
-            (w, h, samples, samples_lease)
+            (
+                w,
+                h,
+                source_depth,
+                has_alpha,
+                primaries,
+                transfer,
+                samples,
+                samples_lease,
+            )
         };
         let report = crate::halftone_print::screen_samples(
             &mut samples,
@@ -1277,6 +1341,32 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
             &policy,
         );
         if format == "png" {
+            if source_depth > 8 {
+                let png_bytes = crate::color_scopes::encode_samples16_png(
+                    w,
+                    h,
+                    |i| {
+                        let s = samples[i];
+                        [s.r, s.g, s.b, s.a]
+                    },
+                    has_alpha,
+                    primaries,
+                    transfer,
+                )?;
+                drop(samples);
+                drop(samples_lease);
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 16,
+                    "frames": 1,
+                    "alpha": has_alpha,
+                    "halftone": report.to_json(&settings),
+                }));
+            }
             let count = (w as usize) * (h as usize);
             let rgba_bytes = count
                 .checked_mul(4)
@@ -1298,15 +1388,21 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
                 "width": w,
                 "height": h,
                 "format": "png",
+                "bit_depth": 8,
                 "frames": 1,
                 "alpha": true,
                 "halftone": report.to_json(&settings),
             }));
         }
-        write_samples_as_ppm_streaming(output, w, h, &samples, &policy)?;
+        if source_depth > 8 {
+            write_samples16_as_ppm_streaming(output, w, h, &samples, &policy)?;
+        } else {
+            write_samples_as_ppm_streaming(output, w, h, &samples, &policy)?;
+        }
         drop(samples);
         drop(samples_lease);
         let mut result = ppm_result(output, w, h);
+        result["bit_depth"] = json!(if source_depth > 8 { 16 } else { 8 });
         result["alpha"] = json!(false);
         result["halftone"] = report.to_json(&settings);
         return Ok(result);
