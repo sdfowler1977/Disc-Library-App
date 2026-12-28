@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d8f8ffb55630dc64fe6f9337f1f1c5b14eea87510e23dafa76b87ad8bf6ea6c6",
+  "content_digest": "sha256:f0c82b297dc0427077f4f752175d132319c648d5796bdb3aedcf134f99f37bb7",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1150,7 +1150,7 @@
         "input:path",
         "output_dir:path",
         "output:path",
-        "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff",
+        "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|m4b|alac|aiff",
         "name_template:text",
         "write_tags:bool",
         "track_sheet:bool",
@@ -1481,14 +1481,19 @@
         "scheduler_stop",
         "wishlist_add",
         "wishlist_list",
-        "wishlist_remove"
+        "wishlist_remove",
+        "stations_list",
+        "station_add",
+        "station_remove",
+        "record_station",
+        "history"
       ],
       "fields": [
         "store_path:path",
         "stream_url:text",
         "station_name:text",
         "output_dir:path",
-        "output_format:choice:flac|mp3|m4a|alac|ogg|opus|wav|aiff|source",
+        "output_format:choice:flac|mp3|m4a|alac|ogg|opus|wav|aiff|source|mp2|m4b",
         "duration_secs:uint",
         "max_bytes:uint",
         "max_tracks:uint",
@@ -1506,7 +1511,19 @@
         "artist:text",
         "title:text",
         "genre:text",
-        "stations:list:stream_url.text|station_name.text|output_dir.path|output_format.text|duration_secs.uint|split_songs.bool|wishlist_only.bool|write_tags.bool|bitrate_kbps.uint"
+        "stations:list:stream_url.text|station_name.text|output_dir.path|output_format.text|duration_secs.uint|split_songs.bool|wishlist_only.bool|write_tags.bool|bitrate_kbps.uint",
+        "station_id:text",
+        "station_ids:text",
+        "max_parallel_stations:uint",
+        "name:text",
+        "url:text",
+        "country:text",
+        "query:text",
+        "duration_seconds:uint",
+        "split_on_metadata:bool",
+        "start_utc:text",
+        "now_utc:text",
+        "recurrence:choice:once|daily|weekly|weekdays|weekends"
       ]
     },
     "timecode_slate": {
@@ -1735,6 +1752,50 @@
         "enabled:bool",
         "lights:bool",
         "bytes:text"
+
+      ]
+    },
+    "recording_recovery_prompt": {
+      "label": "Crash recovery prompt",
+      "actions": [
+        "list",
+        "recover",
+        "keep_partial",
+        "discard",
+        "restore"
+      ],
+      "fields": [
+        "path:path"
+      ]
+    },
+    "podcast_manager": {
+      "label": "Podcast manager",
+      "actions": [
+        "status",
+        "list_subscriptions",
+        "subscribe",
+        "unsubscribe",
+        "refresh",
+        "episodes",
+        "download_episode",
+        "schedule_set",
+        "schedule_run_due"
+      ],
+      "fields": [
+        "subscription_id:text",
+        "feed_url:text",
+        "guid:text",
+        "episode_index:uint",
+        "output_dir:path",
+        "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|m4b|alac|aiff",
+        "write_tags:bool",
+        "poll_interval_minutes:uint",
+        "auto_download:bool",
+        "auto_download_limit:uint",
+        "max_episodes_retained:uint",
+        "schedule_enabled:bool",
+        "now_utc:text",
+        "downloaded_only:bool"
       ]
     },
     "premiere_ingest": {
