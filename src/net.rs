@@ -443,6 +443,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "library_export"
                 | "live_voice_chain"

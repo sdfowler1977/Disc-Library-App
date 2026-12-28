@@ -5372,6 +5372,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
     (
+        "motion_tracking_masks",
+        "Motion tracking masks: track points and planar regions forward and backward, draw bezier and shape masks with rotation, feathering, expansion, inversion and keyframes, and apply the tracked masks to blur, colour correction, sharpening and compositing with precision preservation (status, track, save_masks, load_masks, apply; source, output, points, regions, masks, masks_file, track_file, path, frame, direction, step, pyramid_levels, window, search_radius, max_iterations, confidence_floor, feather, expansion, opacity, blur_radius, sharpen_amount, bitrate_kbps, output_depth, alpha, workers, report)",
+        r#"{"step":1,"direction":"both","pyramid_levels":3,"window":7,"search_radius":48,"max_iterations":24,"confidence_floor":0.05,"feather":0.0,"expansion":0.0,"opacity":1.0,"blur_radius":8,"sharpen_amount":0.75,"workers":0,"bitrate_kbps":8000,"output_depth":"source","alpha":"preserve"}"#,
+    ),
+    (
         "iso_archive",
         "Bit-exact optical disc archive and verification (dump, manifest, verify, browse, extract; source, output, output_dir, destination, manifest, layout, sector_stride, retry_count, retry_backoff_ms, fill_policy, fill_pattern, workers, chunk_sectors, overwrite, write_bin, write_iso, write_cue, write_manifest, paths, all, track, include, exclude)",
         r#"{"sector_stride":1,"retry_count":3,"retry_backoff_ms":0,"fill_policy":"fail","workers":0,"chunk_sectors":32,"overwrite":"refuse","write_bin":true,"write_iso":false,"write_cue":true,"write_manifest":true}"#,

@@ -2262,6 +2262,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "motion_tracking_masks" => {
+            crate::motion_tracking_masks::validate_request(fields)?;
+        }
         "clip_color_match" => {
             crate::clip_color_match::validate_request(&Value::Object(fields.clone()))?;
         }
@@ -6419,6 +6422,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "per_app_audio"
             | "game_capture"
             | "broadcast_capture"
+            | "motion_tracking_masks"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
     ) {
@@ -6899,6 +6903,9 @@ fn operation_defaults_inner(
     }
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
+    }
+    if name == "motion_tracking_masks" {
+        crate::motion_tracking_masks::validate_defaults(&values)?;
     }
     if name == "spectral_audio_editor" {
         crate::spectral_audio_editor::validate_defaults(&values)?;
@@ -7516,6 +7523,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "motion_tracking_masks"
             | "game_capture"
             | "loudness_normalizer"
             | "video_stabilizer"
@@ -7749,6 +7757,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "spectral_audio_editor"
                 | "cd_rip"
@@ -7770,6 +7779,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
@@ -7783,6 +7793,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "motion_tracking_masks" {
+                crate::motion_tracking_masks::validate_defaults(&saved_map)?;
             }
             if name == "loudness_normalizer" {
                 crate::loudness_normalizer::validate_defaults(&saved_map)?;
@@ -8784,6 +8797,11 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "motion_tracking_masks" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            crate::motion_tracking_masks::operation(&x)
         }
         "spherical_video" => {
             sync_memory_budget_settings()?;
