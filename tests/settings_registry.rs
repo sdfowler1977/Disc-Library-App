@@ -4,6 +4,7 @@
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
+pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 
 #[path = "../src/settings_registry.rs"]
@@ -822,6 +823,35 @@ fn the_request_surface_describes_gets_and_sets() {
 }
 
 #[test]
+fn radio_and_podcast_formats_and_fragment_limits_round_trip_via_settings_rpc() {
+    let mut registry = SettingsRegistry::new();
+    for key in ["radio.output_format", "podcast.output_format"] {
+        for name in radio_podcast::AUDIO_OUTPUT_FORMATS {
+            audio_track_splitter::stream::OutputFormat::from_option(name).unwrap();
+            registry.set_user(key, SettingValue::Text(name.into())).unwrap();
+        }
+    }
+    for (key, value, invalid) in [
+        ("radio.output_format", json!("m4b"), json!("mkv")),
+        ("podcast.output_format", json!("m4b"), json!("mkv")),
+        ("output.fragment_frames", json!(3), json!(0)),
+        ("output.fragment_bytes", json!(4096), json!(-1)),
+    ] {
+        for (candidate, ok) in [(&value, true), (&invalid, false)] {
+            let request = json!({"method": "settings.set", "key": key, "value": candidate});
+            let response = rpc_dispatch(&mut registry, &request.to_string());
+            let result: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(result["ok"], ok, "{request}: {result}");
+        }
+        let request = json!({"method": "settings.get", "key": key});
+        let response = rpc_dispatch(&mut registry, &request.to_string());
+        let result: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(result["result"]["value"], value, "{key}: {result}");
+    }
+    assert!(registry.audit().is_empty());
+}
+
+#[test]
 fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
     let descriptor = SettingsRegistry::new()
         .descriptor("enc.device")
@@ -1275,7 +1305,7 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
     }
 
     // Every unsupported container in audio_codecs::FORMAT_CHOICES is refused everywhere.
-    for bad_fmt in ["wave", "m4b", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
+    for bad_fmt in ["wave", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
         assert!(
             audio_track_splitter::stream::OutputFormat::from_option(bad_fmt).is_err(),
             "{bad_fmt} is unsupported by OutputFormat::from_option"
