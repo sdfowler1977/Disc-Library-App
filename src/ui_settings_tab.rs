@@ -1389,7 +1389,8 @@ impl App {
                             ],
                         );
                     }
-                    crate::settings_registry::Rule::Choice(_) => {
+                    crate::settings_registry::Rule::Choice(_)
+                    | crate::settings_registry::Rule::IntChoice(_) => {
                         self.btn(
                             c,
                             ctrl_x,
@@ -1426,7 +1427,8 @@ impl App {
                     | crate::settings_registry::Rule::LimiterReleaseMs
                     | crate::settings_registry::Rule::LimiterLookaheadMs
                     | crate::settings_registry::Rule::HoldTimeMs
-                    | crate::settings_registry::Rule::GainDb => {
+                    | crate::settings_registry::Rule::GainDb
+                    | crate::settings_registry::Rule::TiffResolution => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1483,7 +1485,9 @@ impl App {
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::AudioTrackLanguages
-                    | crate::settings_registry::Rule::RationalFrameRate => {
+                    | crate::settings_registry::Rule::RationalFrameRate
+                    | crate::settings_registry::Rule::TiffChannelBits
+                    | crate::settings_registry::Rule::TiffChannelSampleFormats => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1848,6 +1852,23 @@ impl App {
             return Some(self.apply_studio_json_setting(setting_key, if cur { "false" } else { "true" }));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:cycle:") {
+            if let Some(crate::settings_registry::Rule::IntChoice(list)) = self
+                .studio_settings
+                .descriptor(setting_key)
+                .map(|d| d.rule)
+                .filter(|r| matches!(r, crate::settings_registry::Rule::IntChoice(l) if !l.is_empty()))
+            {
+                let cur = self
+                    .editor_value(setting_key)
+                    .ok()
+                    .and_then(|v| v.as_int())
+                    .unwrap_or(list[0]);
+                let next = match list.iter().position(|c| *c == cur) {
+                    Some(pos) => list[(pos + 1) % list.len()],
+                    None => list[0],
+                };
+                return Some(self.apply_studio_json_setting(setting_key, &next.to_string()));
+            }
             let choices = if setting_key == "premiere_ingest.frame_rate" {
                 crate::premiere_ingest::FRAME_RATE_CHOICES
             } else {

@@ -4670,6 +4670,70 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_tiff_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let storage = response["sample_format"].as_str().unwrap_or("unsigned");
+    let compression = response["compression"].as_str().unwrap_or("none");
+    let layout = response["pixel_format"].as_str().unwrap_or("rgb");
+    let depth_text = response["bits_per_sample_per_channel"]
+        .as_array()
+        .and_then(|arr| {
+            let vals: Vec<u64> = arr.iter().filter_map(OperationValue::as_u64).collect();
+            if vals.len() > 1 && vals.iter().any(|&v| v != vals[0]) {
+                Some(
+                    vals.iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                )
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| depth.to_string());
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {depth_text}-bit {storage} {compression} {layout}"
+    ));
+    let mut container: Vec<String> = Vec::new();
+    if response["big_tiff"].as_bool().unwrap_or(false) {
+        container.push("BigTIFF".to_owned());
+    }
+    if response["planar"].as_bool().unwrap_or(false) {
+        container.push("separate planes".to_owned());
+    }
+    if response["predictor"].as_bool().unwrap_or(false) {
+        container.push("predictor".to_owned());
+    }
+    if response["big_endian"].as_bool().unwrap_or(false) {
+        container.push("MSB first".to_owned());
+    }
+    if let Some(rows) = response["rows_per_strip"].as_u64().filter(|&rows| rows > 0) {
+        container.push(format!("{rows} rows per strip"));
+    }
+    if !container.is_empty() {
+        lines.push(format!("Container: {}", container.join(" · ")));
+    }
+    if response["verified"].as_bool().unwrap_or(false) {
+        lines.push("Every picture read back against the encoder raster".to_owned());
+    } else {
+        lines.push("Read-back verification did not run".to_owned());
+    }
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    let elapsed = response["elapsed_ms"].as_u64().unwrap_or(0);
+    let bytes = response["total_bytes"].as_u64().unwrap_or(0);
+    lines.push(format!(
+        "{workers} workers · {elapsed} ms · {bytes} bytes written"
+    ));
+    if let Some(first) = response["first"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("First picture: {first}"));
+    }
+    lines
+}
+
 fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("export");
@@ -8510,6 +8574,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "tiff_sequence_export" {
+            let lines = format_tiff_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "webp_sequence" {
             let lines = format_webp_sequence_lines(resp);
             if !lines.is_empty() {
@@ -8518,6 +8588,9 @@ fn operation_result_lines(
         }
         if kind == "qoi_sequence" {
             let lines = format_qoi_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
         }
         if kind == "bmp_sequence" {
             let lines = format_bmp_sequence_lines(resp);
@@ -12474,6 +12547,27 @@ impl App {
                 self.operation.bool_defaults.insert("include_menu".into(), true);
                 self.operation.bool_defaults.insert("write_cdtext_binary".into(), true);
                 self.operation.bool_defaults.insert("write_playlist".into(), true);
+            }
+            if value == "tiff_sequence_export" {
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                for key in [
+                    "predictor",
+                    "planar",
+                    "big_tiff",
+                    "big_endian",
+                    "overwrite",
+                ] {
+                    let saved = format!("tiff_sequence.{key}");
+                    let (_, origin) = settings
+                        .get_with_origin(&saved)
+                        .map_err(|e| e.to_string())?;
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), settings.get_bool(&saved).unwrap_or(false));
+                }
             }
             if value == "autopilot" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
@@ -29513,5 +29607,55 @@ mod operation_tests {
                 && (i32::from(first[2]) - 16).abs() < 24,
             "the written picture carries the source colour: {first:?}"
         );
+    }
+
+    #[test]
+    fn tiff_sequence_settings_and_operations_tab_wire_valid_controls_and_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tiff-sequence-gui-wiring");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Settings tab rejects invalid step and bit depth, cycles valid choices,
+        // and accepts resolution + per-channel settings.
+        assert!(app.action("cfg:set:tiff_sequence.step:0").is_err());
+        assert!(app.action("cfg:set:tiff_sequence.bits_per_sample:2").is_err());
+        app.action("cfg:cycle:tiff_sequence.bits_per_sample").unwrap();
+        assert_eq!(
+            app.studio_settings.get_int("tiff_sequence.bits_per_sample").unwrap(),
+            16
+        );
+        app.action("cfg:cycle:tiff_sequence.resolution_unit").unwrap();
+        assert_eq!(
+            app.studio_settings.get_int("tiff_sequence.resolution_unit").unwrap(),
+            3
+        );
+        app.action("cfg:set:tiff_sequence.resolution_x:300.0").unwrap();
+        app.action("cfg:set:tiff_sequence.resolution_y:200.0").unwrap();
+        app.action("cfg:set:tiff_sequence.compression:deflate_legacy").unwrap();
+        app.action("cfg:set:tiff_sequence.channel_bits:5,6,5").unwrap();
+
+        // Operations tab loads tiff_sequence_export, draws cleanly, and formats
+        // mixed-channel receipts cleanly.
+        app.action("tab:ops").unwrap();
+        app.action("op:kind:tiff_sequence_export").unwrap();
+        app.draw(&mut canvas);
+        let lines = format_tiff_sequence_export_lines(&serde_json::json!({
+            "width": 64,
+            "height": 48,
+            "frames": 1,
+            "bit_depth": 5,
+            "bits_per_sample_per_channel": [5, 6, 5],
+            "sample_format": "unsigned",
+            "compression": "deflate_legacy",
+            "pixel_format": "rgb",
+            "verified": true,
+            "workers": 4,
+            "elapsed_ms": 12,
+            "total_bytes": 4096,
+            "first": "frame_00000.tif"
+        }));
+        assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
     }
 }
