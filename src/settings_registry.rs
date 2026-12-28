@@ -6179,6 +6179,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "adaptive_stream_export",
+        "Adaptive streaming package export (action export, inspect or validate; source, output, formats, segment_ms, segment_format, renditions, video_codec, audio_codec, audio_tracks, audio_bitrate_kbps, audio_sample_rate, audio_channels, subtitles, subtitle_languages, fps, naming, verify, resource_mode, workers, encoder_preference, max_frames)",
+        "{}",
+    ),
+    (
         "webp_sequence",
         "WebP image sequence export (source, output, mode, quality, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
