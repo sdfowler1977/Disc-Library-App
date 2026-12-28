@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:11d6f98514f27aeb1fa79ee21db52a45c975506b7ec13083ab03cbab43694808",
+  "content_digest": "sha256:3997d6c898b768cfa47301fd6362a3b71e7638097e218ce7bb64f15532c3809d",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -503,7 +503,8 @@
         "reconnect",
         "record_template",
         "vcam",
-        "hotkey"
+        "hotkey",
+        "failover"
       ],
       "fields": [
         "id:text",
@@ -511,6 +512,15 @@
         "url:text",
         "protocol:choice:rtmp|rtmps|srt|whip|rist",
         "stream_key:secret",
+        "backup_url:text",
+        "backup_stream_key:secret",
+        "failback:choice:auto|manual",
+        "promote_after_failures:uint",
+        "hold_ms:uint",
+        "command:choice:promote|failback|status",
+        "source:path",
+        "test_pattern:bool",
+        "media_source:choice:live_studio|media_file|test_pattern",
         "enabled:bool",
         "bitrate_kbps:uint",
         "width:uint",
@@ -521,6 +531,8 @@
         "audio_tracks:uint",
         "targets:list:id.text",
         "frames:uint",
+        "max_frames:uint",
+        "yolo:bool",
         "direction:choice:up|down",
         "rung:uint",
         "rtt_ms:uint",
