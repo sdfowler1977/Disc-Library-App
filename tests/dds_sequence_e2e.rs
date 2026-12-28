@@ -1934,3 +1934,159 @@ fn escaping_filename_prefixes_are_rejected_through_cli_and_settings() {
     assert_eq!(ok["frames"], json!(FRAMES as u64));
     assert!(valid_out.join("safe_0001.dds").is_file());
 }
+
+#[test]
+fn import_preserves_frame_order_across_digit_width_boundaries() {
+    let scratch = Scratch::new("digit-width-boundary");
+    let root = scratch.path().to_path_buf();
+    let data = scratch.data();
+
+    // Four frames with distinct, unambiguous solid colours and alpha levels so
+    // any frame reordering during import is immediately detected per sample.
+    let expected_frames: [(u16, u16, u16, u16); 4] = [
+        (0xFFFF, 0x0000, 0x0000, 0xFFFF), // frame 0 -> frame998.dds (red, opaque)
+        (0x0000, 0xFFFF, 0x0000, 0xC000), // frame 1 -> frame999.dds (green, 75% alpha)
+        (0x0000, 0x0000, 0xFFFF, 0x8000), // frame 2 -> frame1000.dds (blue, 50% alpha)
+        (0xFFFF, 0xFFFF, 0x0000, 0x4000), // frame 3 -> frame1001.dds (yellow, 25% alpha)
+    ];
+    let pictures: Vec<Picture> = expected_frames
+        .iter()
+        .map(|&(r, g, b, a)| {
+            let pixels = vec![Colour::new(r, g, b); (WIDTH * HEIGHT) as usize];
+            let alpha = vec![a; (WIDTH * HEIGHT) as usize];
+            Picture::with_alpha(WIDTH, HEIGHT, pixels, Some(alpha)).expect("distinct frame")
+        })
+        .collect();
+
+    let source = root.join("source-4frames.mov");
+    write_uncompressed_rgba(&source, &pictures);
+
+    // 1. Cross the 3-digit -> 4-digit boundary (998 -> 999 -> 1000 -> 1001).
+    let folder = root.join("boundary-998");
+    let exported = dds(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": folder.to_string_lossy(),
+            "compression": "uncompressed_rgba16",
+            "header": "dx10",
+            "prefix": "frame",
+            "digits": 3,
+            "start_number": 998,
+        }),
+    );
+    assert_eq!(exported["frames"], json!(4));
+    assert_eq!(exported["first_file"], json!("frame998.dds"));
+    assert_eq!(exported["last_file"], json!("frame1001.dds"));
+    // Verify the exact files on disk (lexical sort would put frame1000 before frame998).
+    assert_eq!(
+        files_in(&folder),
+        vec![
+            "frame1000.dds".to_owned(),
+            "frame1001.dds".to_owned(),
+            "frame998.dds".to_owned(),
+            "frame999.dds".to_owned(),
+        ]
+    );
+
+    let reimported = root.join("reimported-998.mov");
+    let imported = dds(
+        &data,
+        json!({
+            "action": "import",
+            "folder": folder.to_string_lossy(),
+            "output": reimported.to_string_lossy(),
+            "fps": 24,
+            "denominator": 1,
+        }),
+    );
+    assert_eq!(imported["frames"], json!(4));
+    assert_eq!(imported["first_file"], json!("frame998.dds"));
+    assert_eq!(imported["last_file"], json!("frame1001.dds"));
+
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&reimported)
+        .expect("reimported movie tracks read");
+    let video = tracks
+        .iter()
+        .find(|t| t.handler == *b"vide")
+        .expect("reimported video track");
+    assert_eq!(video.sizes.len(), 4);
+    let mut movie_file = fs::File::open(&reimported).expect("reimported movie opens");
+    for (idx, &(er, eg, eb, ea)) in expected_frames.iter().enumerate() {
+        let sample = disc_library::media_pipeline::mp4::read_sample(&mut movie_file, video, idx)
+            .expect("frame sample reads");
+        let a = u16::from_be_bytes([sample[0], sample[1]]);
+        let r = u16::from_be_bytes([sample[2], sample[3]]);
+        let g = u16::from_be_bytes([sample[4], sample[5]]);
+        let b = u16::from_be_bytes([sample[6], sample[7]]);
+        assert_eq!(
+            (r, g, b, a),
+            (er, eg, eb, ea),
+            "imported frame {idx} must preserve chronological order across 998 -> 1001 boundary"
+        );
+    }
+
+    // 2. Also cross 1-digit -> 2-digit boundary with a digit-bearing prefix
+    //    (tex_01_8.dds -> tex_01_9.dds -> tex_01_10.dds -> tex_01_11.dds).
+    let folder_multi = root.join("boundary-multi-digit-prefix");
+    let exp_multi = dds(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": folder_multi.to_string_lossy(),
+            "compression": "uncompressed_rgba16",
+            "header": "dx10",
+            "prefix": "tex_01_",
+            "digits": 1,
+            "start_number": 8,
+        }),
+    );
+    assert_eq!(exp_multi["first_file"], json!("tex_01_8.dds"));
+    assert_eq!(exp_multi["last_file"], json!("tex_01_11.dds"));
+    assert_eq!(
+        files_in(&folder_multi),
+        vec![
+            "tex_01_10.dds".to_owned(),
+            "tex_01_11.dds".to_owned(),
+            "tex_01_8.dds".to_owned(),
+            "tex_01_9.dds".to_owned(),
+        ]
+    );
+
+    let reimported_multi = root.join("reimported-multi-digit-prefix.mov");
+    let imp_multi = dds(
+        &data,
+        json!({
+            "action": "import",
+            "folder": folder_multi.to_string_lossy(),
+            "output": reimported_multi.to_string_lossy(),
+            "fps": 24,
+            "denominator": 1,
+        }),
+    );
+    assert_eq!(imp_multi["frames"], json!(4));
+    assert_eq!(imp_multi["first_file"], json!("tex_01_8.dds"));
+    assert_eq!(imp_multi["last_file"], json!("tex_01_11.dds"));
+
+    let tracks_multi = disc_library::media_pipeline::mp4::read_tracks(&reimported_multi)
+        .expect("multi-digit-prefix movie tracks read");
+    let video_multi = tracks_multi
+        .iter()
+        .find(|t| t.handler == *b"vide")
+        .expect("multi-digit-prefix video track");
+    let mut movie_multi = fs::File::open(&reimported_multi).expect("multi-digit-prefix movie opens");
+    for (idx, &(er, eg, eb, ea)) in expected_frames.iter().enumerate() {
+        let sample =
+            disc_library::media_pipeline::mp4::read_sample(&mut movie_multi, video_multi, idx)
+                .expect("multi-digit-prefix sample reads");
+        let a = u16::from_be_bytes([sample[0], sample[1]]);
+        let r = u16::from_be_bytes([sample[2], sample[3]]);
+        let g = u16::from_be_bytes([sample[4], sample[5]]);
+        let b = u16::from_be_bytes([sample[6], sample[7]]);
+        assert_eq!(
+            (r, g, b, a),
+            (er, eg, eb, ea),
+            "multi-digit-prefix imported frame {idx} must preserve order across 8 -> 11 boundary"
+        );
+    }
+}

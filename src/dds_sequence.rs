@@ -2620,7 +2620,100 @@ fn export_source(
     }))
 }
 
-/// The DDS files of a folder, named in deterministic sorted order.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NaturalSegment<'a> {
+    /// Non-digit text whose leading byte sorts before ASCII digits (`< b'0'`).
+    LowText(&'a str),
+    /// Canonical leading-zero-trimmed ASCII digit run for a non-negative frame number.
+    Number(&'a str),
+    /// Non-digit text whose leading byte sorts after ASCII digits (`> b'9'`).
+    HighText(&'a str),
+}
+
+impl<'a> NaturalSegment<'a> {
+    fn rank(self) -> u8 {
+        match self {
+            Self::LowText(_) => 0,
+            Self::Number(_) => 1,
+            Self::HighText(_) => 2,
+        }
+    }
+}
+
+impl Ord for NaturalSegment<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank()
+            .cmp(&other.rank())
+            .then_with(|| match (*self, *other) {
+                (Self::LowText(a), Self::LowText(b)) | (Self::HighText(a), Self::HighText(b)) => {
+                    a.cmp(b)
+                }
+                (Self::Number(a), Self::Number(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+                _ => std::cmp::Ordering::Equal,
+            })
+    }
+}
+
+impl PartialOrd for NaturalSegment<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct NaturalSegments<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for NaturalSegments<'a> {
+    type Item = NaturalSegment<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.rest.as_bytes();
+        let &first = bytes.first()?;
+        if first.is_ascii_digit() {
+            let end = bytes
+                .iter()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(bytes.len());
+            let (seg, tail) = self.rest.split_at(end);
+            self.rest = tail;
+            Some(NaturalSegment::Number(seg.trim_start_matches('0')))
+        } else {
+            let end = bytes
+                .iter()
+                .position(|b| b.is_ascii_digit())
+                .unwrap_or(bytes.len());
+            let (seg, tail) = self.rest.split_at(end);
+            self.rest = tail;
+            if first < b'0' {
+                Some(NaturalSegment::LowText(seg))
+            } else {
+                Some(NaturalSegment::HighText(seg))
+            }
+        }
+    }
+}
+
+/// Compare two DDS frame paths naturally by parsed numeric runs in the file
+/// stem so sequences crossing digit-width boundaries (e.g. `frame999.dds` ->
+/// `frame1000.dds`) stay in chronological frame order, breaking numeric ties
+/// deterministically by file name and full path.
+fn compare_natural_frame_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let stem_a = a
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let stem_b = b
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    NaturalSegments { rest: &stem_a }
+        .cmp(NaturalSegments { rest: &stem_b })
+        .then_with(|| a.file_name().cmp(&b.file_name()))
+        .then_with(|| a.cmp(b))
+}
+
+/// The DDS files of a folder, ordered naturally by parsed frame number.
 fn dds_files(folder: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut found: Vec<PathBuf> = Vec::new();
@@ -2638,7 +2731,7 @@ fn dds_files(folder: &Path) -> Result<Vec<PathBuf>, String> {
             found.push(path);
         }
     }
-    found.sort();
+    found.sort_by(|a, b| compare_natural_frame_paths(a, b));
     Ok(found)
 }
 
@@ -2990,6 +3083,16 @@ fn import_folder(
     staging_guard.0 = None;
 
     let alpha_preserved = has_alpha && !matches!(resolved_codec, ImportCodec::H264);
+    let first_file = files
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let last_file = files
+        .last()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     Ok(json!({
         "operation": OPERATION,
@@ -2997,6 +3100,8 @@ fn import_folder(
         "folder": folder.to_string_lossy(),
         "output": output.to_string_lossy(),
         "frames": files.len(),
+        "first_file": first_file,
+        "last_file": last_file,
         "bytes": total_bytes,
         "width": width,
         "height": height,
@@ -3665,5 +3770,73 @@ mod tests {
             AlphaMode::Premultiplied
         );
         assert!(AlphaMode::from_name("shiny").is_err());
+    }
+
+    #[test]
+    fn natural_frame_sort_orders_across_digit_width_boundaries() {
+        let mut paths: Vec<PathBuf> = [
+            "frame1001.dds",
+            "frame999.dds",
+            "frame1000.dds",
+            "frame998.dds",
+            "frame10000.dds",
+            "frame001.dds",
+            "frame010.dds",
+            "frame009.dds",
+        ]
+        .into_iter()
+        .map(|name| PathBuf::from("/seq").join(name))
+        .collect();
+        paths.sort_by(|a, b| compare_natural_frame_paths(a, b));
+        let ordered: Vec<&str> = paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "frame001.dds",
+                "frame009.dds",
+                "frame010.dds",
+                "frame998.dds",
+                "frame999.dds",
+                "frame1000.dds",
+                "frame1001.dds",
+                "frame10000.dds",
+            ]
+        );
+
+        // Also check empty prefix, mixed-case extension, multi-segment numbers,
+        // and deterministic tie-breaking on equal numeric value with different padding.
+        let mut mixed: Vec<PathBuf> = [
+            "10.dds",
+            "2.DDS",
+            "1.dds",
+            "01.dds",
+            "100.dds",
+            "9.dds",
+            "shot2_frame10.dds",
+            "shot10_frame1.dds",
+            "shot2_frame9.dds",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        mixed.sort_by(|a, b| compare_natural_frame_paths(a, b));
+        let mixed_names: Vec<&str> = mixed.iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(
+            mixed_names,
+            vec![
+                "01.dds",
+                "1.dds",
+                "2.DDS",
+                "9.dds",
+                "10.dds",
+                "100.dds",
+                "shot2_frame9.dds",
+                "shot2_frame10.dds",
+                "shot10_frame1.dds",
+            ]
+        );
     }
 }
