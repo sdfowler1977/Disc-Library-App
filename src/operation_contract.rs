@@ -24,6 +24,28 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
             }
         }
+        "pcx_sequence" => {
+            props["action"]["enum"] = json!(["export", "import"]);
+            props["pixel_format"]["enum"] = json!(["palette8", "rgb24", "rgba32"]);
+            props["compression"]["enum"] = json!(["rle", "none"]);
+            props["alpha"]["enum"] = json!(["keep", "discard"]);
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                let max = if key == "digits" { 250u32 } else { u32::MAX };
+                props[key] = json!({"type":"integer","minimum":min,"maximum":max});
+            }
+            props["overwrite"] = json!({"type":"boolean"});
+        }
+        "jpeg_sequence" => {
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["quality"] = json!({"type":"integer","minimum":1,"maximum":100});
+            props["restart_interval"] = json!({"type":"integer","minimum":0,"maximum":u16::MAX});
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+            }
+        }
         "vhs_restore" => {
             props["field_order"]["enum"] = json!([
                 "auto",
@@ -46,8 +68,15 @@ fn properties(name: &str, props: &mut Value) {
                 "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
             ]);
         }
-        "audio_track_splitter" | "audiobook_hub" | "premiere_ingest" | "beat_analysis" => {
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+        | "premiere_ingest" => {
             props["input"] = json!({"type":"string","minLength":1});
+        }
+        "web_page" => {
+            props["schema"] = json!({"type":"string","minLength":1});
+            props["accepted_schemas"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["required_capabilities"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
         }
         "capture_studio_widgets" => capture::properties(props),
         "hotkey_macros" => shortcuts::properties(props),
@@ -190,6 +219,30 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "tiff_sequence_export" => {
+            // A panel choice control answers with text and the command line
+            // and RPC answer with a number, so both spellings are accepted.
+            props["bits_per_sample"] = json!({
+                "type": ["integer", "string"],
+                "enum": [1, 8, 16, 32, 64, "1", "8", "16", "32", "64"]
+            });
+            props["resolution_unit"] = json!({
+                "type": ["integer", "string"],
+                "enum": [1, 2, 3, "1", "2", "3"]
+            });
+            props["step"] = json!({
+                "type": ["integer", "string"],
+                "minimum": 1
+            });
+            props["channel_bits"] = json!({
+                "type": ["string", "array"],
+                "items": {"type": "integer", "minimum": 1, "maximum": 64}
+            });
+            props["channel_sample_formats"] = json!({
+                "type": ["string", "array"],
+                "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
+            });
+        }
         _ => sound::properties(name, props),
     }
 }
@@ -245,7 +298,11 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
         json!({"type":"string","contentMediaType":"application/json","pattern":r"^\s*\{"});
     let wrapped = json!({"required":["input"],"maxProperties":1,
         "properties":{"input":{"anyOf":[schema,encoded]}}});
-    schema["properties"]["input"] = if matches!(name, "audio_track_splitter" | "audiobook_hub" | "premiere_ingest" | "beat_analysis") {
+    schema["properties"]["input"] = if matches!(
+        name,
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+            | "premiere_ingest"
+    ) {
         plain = json!({"properties":{"input":{"type":"string","minLength":1,"not":{"pattern":r"^\s*\{"}}}});
         json!({"type":["string","object"],"minLength":1})
     } else {

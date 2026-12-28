@@ -167,6 +167,18 @@ fn raw_picture_size(fourcc: &[u8; 4], width: usize, height: usize) -> Result<Opt
         b"P016" | b"p016" => picture_bytes(width, height, 3)?,
         b"Y216" | b"y216" => picture_bytes(width, height, 4)?,
         b"Y416" | b"y416" => picture_bytes(width, height, 6)?,
+        b"I420" | b"i420" | b"IYUV" | b"iyuv" | b"YV12" | b"yv12" => {
+            if width % 2 != 0 || height % 2 != 0 {
+                return Err("Planar YUV420 AVI requires even dimensions".into());
+            }
+            let y_len = width.checked_mul(height).ok_or("Packed picture size overflow")?;
+            let c_len = (width / 2)
+                .checked_mul(height / 2)
+                .ok_or("Packed picture size overflow")?;
+            y_len
+                .checked_add(c_len.checked_mul(2).ok_or("Packed picture size overflow")?)
+                .ok_or("Packed picture size overflow")?
+        }
         _ => return Ok(None),
     };
     Ok(Some(bytes))
@@ -397,10 +409,18 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         || video.format.get(16..20).is_some_and(|c| c == b"v210" || c == b"V210");
     let yuv16_chroma = crate::footage::yuv16_chroma_for_fourcc(&video.handler)
         .or_else(|| video.format.get(16..20).and_then(crate::footage::yuv16_chroma_for_fourcc));
+    let i420 = matches!(&video.handler, b"I420" | b"i420" | b"IYUV" | b"iyuv")
+        || video.format.get(16..20).is_some_and(|c| {
+            matches!(c, b"I420" | b"i420" | b"IYUV" | b"iyuv")
+        });
+    let yv12 = matches!(&video.handler, b"YV12" | b"yv12")
+        || video.format.get(16..20).is_some_and(|c| matches!(c, b"YV12" | b"yv12"));
     if !mpeg2
         && !digital_video
         && !avc
         && !v210
+        && !i420
+        && !yv12
         && yuv16_chroma.is_none()
         && video.handler != [0; 4]
         && video.handler != *b"DIB "
@@ -423,6 +443,8 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
             && !digital_video
             && !avc
             && !v210
+            && !i420
+            && !yv12
             && yuv16_chroma.is_none()
             && (!matches!(depth, 24 | 32) || u32le(&video.format, 16)? != 0))
     {
@@ -478,6 +500,27 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
             } else if v210 {
                 let yuv = crate::footage::unpack_v210(payload, width, height, disc_library::time_remap::ColorMetadata::bt709())?;
                 frames.push(yuv.to_rgb24());
+            } else if i420 || yv12 {
+                let y_len = width * height;
+                let c_len = (width / 2) * (height / 2);
+                if payload.len() < y_len + 2 * c_len {
+                    return Err("Truncated planar YUV420 AVI frame".into());
+                }
+                let y = &payload[..y_len];
+                let (u, v) = if yv12 {
+                    (
+                        &payload[y_len + c_len..y_len + 2 * c_len],
+                        &payload[y_len..y_len + c_len],
+                    )
+                } else {
+                    (
+                        &payload[y_len..y_len + c_len],
+                        &payload[y_len + c_len..y_len + 2 * c_len],
+                    )
+                };
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                    y, u, v, width, height,
+                )?);
             } else if let Some(chroma) = yuv16_chroma {
                 let yuv = crate::footage::unpack_yuv16(
                     payload,
@@ -1712,6 +1755,31 @@ pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, S
     read_matroska_audio_tracks(path, &mut ParseBudget::system())
 }
 
+/// Read every Matroska audio track in exact physical container order alongside
+/// its real `FlagDefault` (`0x88`) value, without English-first re-sorting.
+pub(crate) fn read_matroska_audio_tracks_in_order(
+    path: &Path,
+) -> Result<Vec<(Soundtrack, bool)>, String> {
+    let mut budget = ParseBudget::system();
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let header = scan_matroska_header_and_clusters(&mut file, &mut budget.clone())?;
+    let count = header.tracks.iter().filter(|t| t.kind == 2).count();
+    drop(header);
+    let mut out = Vec::new();
+    budget.reserve(&mut out, count)?;
+    for idx in 0..count {
+        let (track, is_default, _, _) = read_matroska_audio_track_inner(
+            path,
+            idx,
+            Some(budget.remaining() as u64),
+            false,
+        )?;
+        budget.claim_items::<f32>(track.samples.capacity())?;
+        out.push((track, is_default));
+    }
+    Ok(out)
+}
+
 pub(crate) fn read_matroska_rgba(
     path: &Path,
     decode_sound: bool,
@@ -2107,21 +2175,34 @@ pub(crate) fn read_matroska_audio_track(
     track_index: usize,
     budget_bytes: Option<u64>,
 ) -> Result<(Soundtrack, u64, u64), String> {
+    let (sound, _, bytes_read, decode_peak_bytes) =
+        read_matroska_audio_track_inner(path, track_index, budget_bytes, true)?;
+    Ok((sound, bytes_read, decode_peak_bytes))
+}
+
+fn read_matroska_audio_track_inner(
+    path: &Path,
+    track_index: usize,
+    budget_bytes: Option<u64>,
+    sort_english_first: bool,
+) -> Result<(Soundtrack, bool, u64, u64), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system().limited_to(budget_bytes);
     let header = scan_matroska_header_and_clusters(&mut file, &mut budget)?;
     let mut audio_tracks: Vec<_> = header.tracks.iter().filter(|t| t.kind == 2).collect();
     let limit = budget.remaining();
     let budget_bytes = Some(limit as u64);
-    audio_tracks.sort_by_key(|track| {
-        let english = track.language.eq_ignore_ascii_case(b"eng");
-        match (english, track.default_track) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, true) => 2,
-            (false, false) => 3,
-        }
-    });
+    if sort_english_first {
+        audio_tracks.sort_by_key(|track| {
+            let english = track.language.eq_ignore_ascii_case(b"eng");
+            match (english, track.default_track) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            }
+        });
+    }
     let track = audio_tracks
         .get(track_index)
         .ok_or_else(|| format!("Matroska audio track {track_index} does not exist"))?;
@@ -2312,7 +2393,7 @@ pub(crate) fn read_matroska_audio_track(
             ));
         }
     }
-    Ok((sound, bytes_read, decode_peak_bytes))
+    Ok((sound, track.default_track, bytes_read, decode_peak_bytes))
 }
 
 fn read_matroska_inner(
