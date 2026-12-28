@@ -164,11 +164,28 @@ fn eight_bit(channel: u16) -> u8 {
 // ---------------------------------------------------------------------------
 
 fn command(data: &Path, args: &[&str]) -> Command {
+    command_with_envs(data, args, &[])
+}
+
+/// The product command with extra environment variables. The memory-budget
+/// environment is removed first so a host-level preference never leaks into
+/// a test that does not name one, matching the sibling budget E2E.
+fn command_with_envs(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     command.args(args).env("DISC_LIBRARY_DATA", data);
     command.env("XDG_DATA_HOME", data.join("xdg-data"));
     command.env("XDG_CONFIG_HOME", data.join("xdg-config"));
     command.env("XDG_CACHE_HOME", data.join("xdg-cache"));
+    for name in [
+        "DISC_LIBRARY_MEMORY_BUDGET_MODE",
+        "DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES",
+        "DISC_LIBRARY_MEMORY_BUDGET_RESERVE_BYTES",
+    ] {
+        command.env_remove(name);
+    }
+    for (name, value) in envs {
+        command.env(name, value);
+    }
     command
 }
 
@@ -181,7 +198,13 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    cli_ok_with_envs(data, args, &[])
+}
+
+fn cli_ok_with_envs(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+    let output = command_with_envs(data, args, envs)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -193,7 +216,13 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    cli_fails_with_envs(data, args, &[])
+}
+
+fn cli_fails_with_envs(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
+    let output = command_with_envs(data, args, envs)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -204,8 +233,12 @@ fn cli_fails(data: &Path, args: &[&str]) -> String {
 
 /// Run the operation through the command line.
 fn export(data: &Path, request: Value) -> Value {
+    export_with_envs(data, request, &[])
+}
+
+fn export_with_envs(data: &Path, request: Value, envs: &[(&str, &str)]) -> Value {
     let payload = request.to_string();
-    cli_ok(data, &["--tiff-sequence-export", &payload])
+    cli_ok_with_envs(data, &["--tiff-sequence-export", &payload], envs)
 }
 
 /// Read one written picture back with the product's own reader.
@@ -239,9 +272,15 @@ struct Server {
 
 impl Server {
     fn start(data: &Path) -> Self {
+        Server::start_with_envs(data, &[])
+    }
+
+    /// Start the server with extra environment variables, so a served
+    /// operation can be driven under a named memory budget.
+    fn start_with_envs(data: &Path, envs: &[(&str, &str)]) -> Self {
         let port = free_port();
         seed_settings(data);
-        let mut child = command(data, &["--serve", &port.to_string()])
+        let mut child = command_with_envs(data, &["--serve", &port.to_string()], envs)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1464,4 +1503,159 @@ fn memory_budget_enforces_standard_ceiling_and_yolo_lifts_it() {
     );
     assert_eq!(answer["frames"], json!(2));
     assert_eq!(answer["verified"], json!(true));
+}
+
+/// Write a large constant-rate source: `frames` QuickTime-brand b64a
+/// pictures at 24 fps carrying the same per-pixel pattern the small fixture
+/// carries, scaled by frame, so the presentation timestamps land at
+/// `floor(frame * 1000 / 24)` milliseconds exactly as the small fixture's do.
+fn write_large_source(path: &Path, frames: usize) {
+    let mut writer =
+        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
+            .expect("the writer starts");
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    for frame in 0..frames {
+        let mut sample = Vec::with_capacity(WIDTH as usize * HEIGHT as usize * 8);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                for channel in [3, 0, 1, 2] {
+                    sample.extend_from_slice(&source_channel(frame, x, y, channel).to_be_bytes());
+                }
+            }
+        }
+        writer
+            .write_video_sample(&sample, true)
+            .expect("the picture is written");
+    }
+    writer.finish().expect("the movie is closed");
+}
+
+#[test]
+fn the_timestamp_index_is_charged_against_a_tight_memory_budget() {
+    let scratch = Scratch::new("timestamp-budget");
+    let source = scratch.path().join("clip.mov");
+    // 100,000 frames make the presentation-timestamp index (4 MB) dominate
+    // the parse itself, so a ceiling that fits the parse and the display-order
+    // index but only half of the millisecond index refuses the export exactly
+    // at the index reservation — a refusal the unaccounted parse could never
+    // produce, because the index is what the budget charges.
+    let frames = 100_000usize;
+    write_large_source(&source, frames);
+    let data = scratch.data();
+
+    // Measure the exact per-sample table reservation the parse keeps alive —
+    // the same figure the export charges against the budget.
+    let held = disc_library::media_pipeline::mp4::read_tracks_budgeted(&source, false)
+        .expect("the parse succeeds under the default ceiling");
+    let tables = held.reserved_bytes();
+    assert!(tables > 0, "the parse reserves the per-sample tables");
+    drop(held);
+
+    let order_bytes = frames as u64 * std::mem::size_of::<(i128, usize)>() as u64;
+    let index_bytes = frames as u64 * std::mem::size_of::<u64>() as u64;
+
+    // 24 fps: frames 999 and 1000 start at 41625 and 41666 ms, inside the
+    // window below; frame 998 starts at 41583 ms and frame 1001 at 41708 ms,
+    // outside it. The selection proves the timestamp index drives the range
+    // at full millisecond precision at scale.
+    let request = json!({
+        "source": source.to_string_lossy(),
+        "output": format!("{}/win/%03d.tif", scratch.path().display()),
+        "start_time_ms": 41_600,
+        "end_time_ms": 41_700,
+        "bits_per_sample": 8,
+    });
+
+    // A ceiling that fits the parse and the display-order index but only
+    // half of the millisecond index refuses the export at the timestamp-index
+    // reservation with a scoped error, over the command line.
+    let tight = tables + order_bytes + index_bytes / 2;
+    let tight_ceiling = tight.to_string();
+    let tight_envs: Vec<(&str, &str)> = vec![
+        ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "standard"),
+        ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", &tight_ceiling),
+    ];
+    let refusal = cli_fails_with_envs(
+        &data,
+        &["--tiff-sequence-export", &request.to_string()],
+        &tight_envs,
+    );
+    assert!(
+        refusal.contains("preview_media_io:timestamp_index"),
+        "the tight ceiling refuses the export at the timestamp index: {refusal}"
+    );
+    assert!(
+        refusal.contains("resident memory"),
+        "the refusal is a scoped memory-budget error: {refusal}"
+    );
+
+    // The same export under a ceiling that fits the whole index succeeds, and
+    // the presentation timestamps still drive the selection: exactly frames
+    // 999 and 1000 sit inside the window, pixel for pixel.
+    let generous = tables + order_bytes + index_bytes + (2 << 20);
+    let generous_ceiling = generous.to_string();
+    let generous_envs: Vec<(&str, &str)> = vec![
+        ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "standard"),
+        ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", &generous_ceiling),
+    ];
+    let answer = export_with_envs(&data, request.clone(), &generous_envs);
+    assert_eq!(answer["frames"], json!(2));
+    assert_eq!(answer["verified"], json!(true));
+    let indices: Vec<u64> = answer["files"]
+        .as_array()
+        .expect("the receipt lists the files")
+        .iter()
+        .map(|file| file["index"].as_u64().expect("the index is a number"))
+        .collect();
+    assert_eq!(indices, vec![999, 1000], "the timestamps select frames 999 and 1000");
+    for frame in [999usize, 1000] {
+        let path = scratch.path().join(format!("win/{frame:03}.tif"));
+        let picture = read_back(&path);
+        assert_eq!(
+            picture.samples,
+            expected_eight_bit(frame, true),
+            "frame {frame} holds the source pixels under the generous budget"
+        );
+    }
+
+    // YOLO mode lifts the ceiling without an artificial cap: the very same
+    // export succeeds under a ceiling that would refuse it in Standard mode.
+    let yolo_ceiling = "4096".to_string();
+    let yolo_envs: Vec<(&str, &str)> = vec![
+        ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "yolo"),
+        ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", &yolo_ceiling),
+    ];
+    let yolo_request = json!({
+        "source": source.to_string_lossy(),
+        "output": format!("{}/yolo/%03d.tif", scratch.path().display()),
+        "start_time_ms": 41_600,
+        "end_time_ms": 41_700,
+        "bits_per_sample": 8,
+    });
+    let answer = export_with_envs(&data, yolo_request, &yolo_envs);
+    assert_eq!(answer["frames"], json!(2), "YOLO mode lifts the cap");
+    assert_eq!(answer["verified"], json!(true));
+
+    // Over the served RPC surface the same tight budget refuses the export
+    // with an isError answer naming the timestamp-index scope.
+    let server = Server::start_with_envs(data, &tight_envs);
+    let answer = server.call("tiff_sequence_export", request);
+    let result = answer.get("result").expect("the call answers with a result");
+    assert_eq!(
+        result["isError"],
+        json!(true),
+        "the served export refuses under the tight budget: {answer}"
+    );
+    let text = result["content"]
+        .as_array()
+        .and_then(|content| content.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        text.contains("preview_media_io:timestamp_index"),
+        "the served refusal names the timestamp-index scope: {text}"
+    );
 }
