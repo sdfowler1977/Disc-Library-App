@@ -1730,6 +1730,18 @@ fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        "bmp_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The bitmap sequence action must be text")?,
+            };
+            let allowed = crate::bmp_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown bmp_sequence field {key:?}"));
+                }
+            }
+        }
         "midi_control" => {
             // The list below is the mapping module's own per-action field
             // set: a field the operation reads but this list refuses would be
@@ -7424,6 +7436,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "spectral_audio_editor"
             | "midi_control"
             | "premiere_ingest"
+            | "bmp_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -7593,6 +7606,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "conversion_profiles"
                 | "radio_recorder"
                 | "podcast_manager"
+                | "bmp_sequence"
         ) {
             fields.append(&mut explicit.clone());
         } else {
@@ -7734,6 +7748,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "alpha_channel_export" => Some("alpha_channel_export."),
         "webp_sequence" => Some("webp_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
+        "bmp_sequence" => Some("bmp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
@@ -8421,6 +8436,7 @@ pub(crate) fn run_operation(
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
+        "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))

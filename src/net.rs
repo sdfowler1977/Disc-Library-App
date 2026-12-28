@@ -515,6 +515,13 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 // a multiline string rather than a single one.
                 props["text"] = json!({"type":"string","format":"multiline"});
             }
+            "bmp_sequence" => {
+                props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["output"] = json!({"type":"string"});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
             "video_filters" => {
                 props["source_path"] = json!({"type":"string"});
                 props["effects"] = json!({"type":"array","items":{"type":"object"}});

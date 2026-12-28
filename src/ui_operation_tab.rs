@@ -2019,6 +2019,60 @@ fn format_jpeg2000_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a bitmap sequence result into the lines the operations page shows.
+fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let depth = response["bit_depth"].as_u64().unwrap_or(24);
+    let row_order = response["row_order"].as_str().unwrap_or("bottom_up");
+    let alpha = response["alpha"].as_str().unwrap_or("source");
+    if response["action"].as_str() == Some("status") {
+        push_wrapped(
+            &mut lines,
+            format!("Bitmap sequence ready  ·  {depth} bit  ·  rows {row_order}  ·  alpha {alpha}"),
+        );
+        if let Some(prefix) = response["prefix"].as_str() {
+            let digits = response["digits"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Names {prefix}{:01$}.bmp  ·  first number {}  ·  {digits} digits",
+                    response["start_number"].as_u64().unwrap_or(0),
+                    digits as usize
+                ),
+            );
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{} written  ·  {width} × {height}  ·  {depth} bit  ·  rows {row_order}  ·  alpha {alpha}",
+            if frames == 1 { "" } else { "s" }
+        ),
+    );
+    if let Some(fps) = response["fps"].as_str() {
+        push_wrapped(&mut lines, format!("Frame rate {fps}"));
+    }
+    if let Some(first) = response["first_file"].as_str() {
+        let last = response["last_file"].as_str().unwrap_or(first);
+        if first == last {
+            push_wrapped(&mut lines, format!("File {first}"));
+        } else {
+            push_wrapped(&mut lines, format!("Files {first} to {last}"));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -7548,6 +7602,9 @@ fn operation_result_lines(
         }
         if kind == "qoi_sequence" {
             let lines = format_qoi_sequence_lines(resp);
+        }
+        if kind == "bmp_sequence" {
+            let lines = format_bmp_sequence_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -9206,6 +9263,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "bmp_sequence" {
+            if let Ok(allowed) = crate::bmp_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -9344,6 +9409,7 @@ impl OperationPanel {
                 | "premiere_ingest"
                 | "broadcast_capture"
                 | "watch_folder_auto_convert"
+                | "bmp_sequence"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -9441,7 +9507,39 @@ impl OperationPanel {
                         OperationValue::String(raw.to_owned())
                     }
                 }
-                "list" => continue,
+                "list" => {
+                    if self.kind == "bmp_sequence" && key == "sources" {
+                        // The reel map is typed as one reel and its file on
+                        // each line, so the panel can name the source every
+                        // reel of a timeline draws from.
+                        let mut map = serde_json::Map::new();
+                        for line in raw.lines() {
+                            let line = line.trim();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let Some((reel, path)) = line.split_once('=') else {
+                                return Err(format!(
+                                    "sources needs a reel and its file on each line, got {line}"
+                                ));
+                            };
+                            let reel = reel.trim();
+                            let path = path.trim();
+                            if reel.is_empty() || path.is_empty() {
+                                return Err(format!(
+                                    "sources needs a reel and its file on each line, got {line}"
+                                ));
+                            }
+                            map.insert(reel.to_owned(), OperationValue::String(path.to_owned()));
+                        }
+                        if map.is_empty() {
+                            continue;
+                        }
+                        OperationValue::Object(map)
+                    } else {
+                        continue;
+                    }
+                }
                 _ => {
                     if self.kind == "vhs_restore" && key == "head_switch" {
                         crate::vhs_restore::HeadSwitch::parse(raw)?;
@@ -10921,6 +11019,8 @@ impl App {
                 "report"
             } else if value == "render_delay" {
                 "set"
+            } else if value == "bmp_sequence" {
+                "export"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
@@ -12586,6 +12686,8 @@ impl App {
                             format_stream_health_lines(&v).join("\n")
                         } else if self.operation.kind == "jpeg2000" {
                             format_jpeg2000_lines(&v).join("\n")
+                        } else if self.operation.kind == "bmp_sequence" {
+                            format_bmp_sequence_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -13337,6 +13439,8 @@ impl App {
                 ("clip_color_match", "match") => "Match",
                 ("clip_color_match", "export_lut") => "Export LUT",
                 ("captions", "report") => "Report",
+                ("bmp_sequence", "export") => "Export frames",
+                ("bmp_sequence", "export_timeline") => "Export timeline",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -26382,6 +26486,150 @@ mod operation_tests {
             lines.iter().any(|l| l.contains("First file: frame0001.qoi")),
             "{lines:?}"
         );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn bmp_sequence_gui_scopes_the_fields_of_the_action_and_writes_the_bitmaps() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bmp-sequence-gui");
+        let source = data.path.join("bmp-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for frame in 0..3u16 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16 + frame * 256,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        // A saved depth that the panel does not choose must not overrule the
+        // depth the panel does choose.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"bmp_sequence.bit_depth":24}}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:bmp_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the bitmap sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the bitmap sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:row_order:bottom_up"),
+            "the bitmap sequence panel exposes the row order"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the export action does not offer the field of the timeline export"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the export action does not offer the reel list of the timeline export"
+        );
+
+        // The timeline export offers the timeline and the reels it draws from.
+        app.action("op:action:export_timeline").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the timeline export offers the timeline field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the timeline export offers the reel list"
+        );
+
+        // The status action asks for no path at all.
+        app.action("op:action:status").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the status action offers no source"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the status action offers no timeline"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:bit_depth"),
+            "the status action still offers the shape of the sequence"
+        );
+
+        // Back to the export, and run it on the mezzanine master.
+        app.action("op:action:export").unwrap();
+        let output = data.path.join("gui-bitmap-sequence");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:bit_depth").unwrap();
+        app.input("32");
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["action"], "export");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["width"], 8);
+        assert_eq!(response["height"], 4);
+        assert_eq!(response["bit_depth"], 32);
+        assert_eq!(response["row_order"], "bottom_up");
+        assert!(
+            output.join("frame0001.bmp").is_file(),
+            "the GUI bitmap sequence export must write the bitmaps"
+        );
+
+        let (lines, label) = operation_result_lines("bmp_sequence", Some(response), "")
+            .expect("the bitmap sequence details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("3 frames written"), "{lines:?}");
+        assert!(lines[0].contains("32 bit"), "{lines:?}");
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"

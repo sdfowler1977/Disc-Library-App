@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3c127e399c7e21e04cd26a1c8fd60cf17c83c91658a1fedf2033f0c2547db8e5",
+  "content_digest": "sha256:0f3950c8338b9033999ad954d7f6c70d0c6515fb522cac374d7033e0091e13e1",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -279,6 +279,33 @@
         "name:text",
         "number_start:uint",
         "number_width:uint"
+      ]
+    },
+    "bmp_sequence": {
+      "label": "Bitmap sequence export",
+      "actions": [
+        "export",
+        "export_timeline",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "bit_depth:uint",
+        "row_order:choice:top_down|bottom_up",
+        "alpha:choice:source|opaque",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "yolo:bool"
       ]
     },
     "keyframe_motion": {
