@@ -60,6 +60,7 @@ const PW_STREAM_FLAG_AUTOCONNECT: c_int = 1 << 0;
 const PW_STREAM_FLAG_MAP_BUFFERS: c_int = 1 << 2;
 
 const PW_ID_CORE: u32 = 0;
+const PW_ID_ANY: u32 = u32::MAX;
 
 const STREAMING: c_int = 3;
 const NEGOTIATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -370,6 +371,8 @@ desktop_audio_api! {
     pw_context_connect: unsafe extern "C" fn(Ptr, Ptr, usize) -> Ptr,
     pw_core_disconnect: unsafe extern "C" fn(Ptr) -> c_int,
     pw_properties_new: unsafe extern "C" fn(*const c_char, ...) -> Ptr,
+    pw_properties_set: unsafe extern "C" fn(Ptr, *const c_char, *const c_char) -> c_int,
+    pw_properties_free: unsafe extern "C" fn(Ptr),
     pw_stream_new: unsafe extern "C" fn(Ptr, *const c_char, Ptr) -> Ptr,
     pw_stream_destroy: unsafe extern "C" fn(Ptr),
     pw_stream_add_listener: unsafe extern "C" fn(Ptr, Ptr, *const PwStreamEvents, Ptr),
@@ -1082,12 +1085,21 @@ struct ClientInfo {
     name: String,
 }
 
+#[derive(Clone, Debug)]
+struct NodeGlobal {
+    id: u32,
+    media_class: String,
+    name: String,
+    object_serial: Option<String>,
+}
+
 #[derive(Default)]
 struct NodeInfo {
     id: u32,
     client_id: u32,
     name: String,
     desc: String,
+    object_serial: Option<String>,
     sample_rate: u32,
     channels: u16,
 }
@@ -1108,7 +1120,7 @@ struct Watch {
 #[derive(Default)]
 struct EnumState {
     client_globals: Vec<u32>,
-    node_globals: Vec<(u32, String)>,
+    node_globals: Vec<NodeGlobal>,
     metadata_globals: Vec<u32>,
     client_infos: Vec<ClientInfo>,
     node_infos: Vec<NodeInfo>,
@@ -1139,7 +1151,16 @@ unsafe extern "C" fn on_registry_global(
         .into_owned();
     if ty == "PipeWire:Interface:Node" {
         let media_class = dict_get(props, "media.class").unwrap_or_default();
-        state.node_globals.push((id, media_class));
+        let name = dict_get(props, "node.name").unwrap_or_default();
+        let object_serial = dict_get(props, "object.serial")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        state.node_globals.push(NodeGlobal {
+            id,
+            media_class,
+            name,
+            object_serial,
+        });
     } else if ty == "PipeWire:Interface:Client" {
         state.client_globals.push(id);
     } else if ty == "PipeWire:Interface:Metadata" {
@@ -1165,7 +1186,7 @@ unsafe extern "C" fn on_registry_remove(data: *mut c_void, id: u32) {
         return;
     };
     state.client_globals.retain(|&client| client != id);
-    state.node_globals.retain(|&(node, _)| node != id);
+    state.node_globals.retain(|node| node.id != id);
     state.client_infos.retain(|client| client.id != id);
     state.node_infos.retain(|node| node.id != id);
 }
@@ -1187,6 +1208,9 @@ unsafe extern "C" fn on_node_info(data: *mut c_void, info: *const PwNodeInfo) {
     let client_id = dict_get_u32(props, "client.id").unwrap_or(0);
     let name = dict_get(props, "node.name").unwrap_or_default();
     let desc = dict_get(props, "node.description").unwrap_or_default();
+    let object_serial = dict_get(props, "object.serial")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let sample_rate = dict_get_u32(props, "audio.rate")
         .or_else(|| {
             dict_get(props, "node.rate").and_then(|rate| {
@@ -1207,6 +1231,7 @@ unsafe extern "C" fn on_node_info(data: *mut c_void, info: *const PwNodeInfo) {
         client_id,
         name,
         desc,
+        object_serial,
         sample_rate,
         channels,
     });
@@ -1305,11 +1330,11 @@ fn scan_registry(watch: Option<Watch>) -> Result<(Connection, EnumState), String
                 client_add_listener(proxy, conn.hook(), &CLIENT_EVENTS, state_ptr);
             }
         }
-        for (id, class) in nodes {
-            if class != "Stream/Output/Audio" && class != "Audio/Sink" {
+        for node in nodes {
+            if node.media_class != "Stream/Output/Audio" && node.media_class != "Audio/Sink" {
                 continue;
             }
-            let proxy = conn.bind_node(id);
+            let proxy = conn.bind_node(node.id);
             if !proxy.is_null() {
                 node_add_listener(proxy, conn.hook(), &NODE_EVENTS, state_ptr);
             }
@@ -1354,8 +1379,8 @@ pub fn enumerate() -> Result<Vec<AudioDeviceInfo>, String> {
         let class = state
             .node_globals
             .iter()
-            .find(|(id, _)| *id == node.id)
-            .map(|(_, class)| class.clone())
+            .find(|g| g.id == node.id)
+            .map(|g| g.media_class.clone())
             .unwrap_or_default();
         let (kind, application, process_id) = match class.as_str() {
             "Audio/Sink" => (DeviceKind::Monitor, None, None),
@@ -1744,6 +1769,61 @@ unsafe extern "C" fn on_stream_process(data: Ptr) {
     }
 }
 
+/// Resolved PipeWire target metadata used to build capture stream properties.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TapTarget {
+    node_id: u32,
+    object_serial: Option<String>,
+    node_name: String,
+    is_sink_monitor: bool,
+}
+
+fn is_sink_monitor_class(media_class: &str) -> bool {
+    media_class == "Audio/Sink" || media_class == "Audio/Duplex"
+}
+
+fn resolve_target_object(target: &TapTarget) -> Result<&str, String> {
+    if let Some(serial) = target
+        .object_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(serial);
+    }
+    let name = target.node_name.trim();
+    if !name.is_empty() {
+        return Ok(name);
+    }
+    Err(format!(
+        "PipeWire audio node {} has no target.object identifier",
+        target.node_id
+    ))
+}
+
+/// Builds the PipeWire capture stream properties for `target`.
+///
+/// Capturing a sink monitor (`Audio/Sink`) requires `stream.capture.sink=true`,
+/// and selecting a specific node uses `target.object` (preferring `object.serial`,
+/// falling back to `node.name`) paired with `PW_ID_ANY` in `pw_stream_connect`
+/// rather than the deprecated `target_id` parameter.
+fn stream_properties_for_target(target: &TapTarget) -> Result<Vec<(&'static str, String)>, String> {
+    let target_object = resolve_target_object(target)?.to_owned();
+    let mut props = vec![
+        ("media.type", "Audio".to_owned()),
+        ("media.category", "Capture".to_owned()),
+        ("media.role", "Production".to_owned()),
+        ("media.class", "Stream/Input/Audio".to_owned()),
+        ("target.object", target_object),
+        ("node.dont-reconnect", "true".to_owned()),
+        ("node.dont-fallback", "true".to_owned()),
+    ];
+    if target.is_sink_monitor {
+        props.push(("stream.capture.sink", "true".to_owned()));
+    }
+    Ok(props)
+}
+
 /// A live desktop audio capture: one or more tapped sources mixed into one
 /// timeline the caller drains.
 pub struct DesktopCapture {
@@ -1789,10 +1869,33 @@ impl DesktopCapture {
         ids.sort_unstable();
         ids.dedup();
         let (conn, state) = scan_registry(None)?;
+        let mut targets = Vec::new();
+        targets
+            .try_reserve_exact(ids.len())
+            .map_err(|_| "cannot allocate the desktop audio target list")?;
         for &id in &ids {
-            if !state.node_globals.iter().any(|(node, _)| *node == id) {
+            let Some(global) = state.node_globals.iter().find(|node| node.id == id) else {
                 return Err(format!("PipeWire audio node {id} is unavailable"));
-            }
+            };
+            let info = state.node_infos.iter().find(|n| n.id == id);
+            let object_serial = info
+                .and_then(|n| n.object_serial.as_deref())
+                .or(global.object_serial.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let node_name = info
+                .map(|n| n.name.as_str())
+                .filter(|s| !s.is_empty())
+                .or(Some(global.name.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or("")
+                .to_owned();
+            targets.push(TapTarget {
+                node_id: id,
+                object_serial,
+                node_name,
+                is_sink_monitor: is_sink_monitor_class(&global.media_class),
+            });
         }
         let native_rate = ids
             .iter()
@@ -1817,7 +1920,7 @@ impl DesktopCapture {
             sample_limit,
         )?));
         conn.scan.lock().unwrap_or_else(|e| e.into_inner()).watch = Some(Watch {
-            nodes: ids.clone(),
+            nodes: ids,
             mix: mix.clone(),
         });
         let mut capture = Self {
@@ -1829,12 +1932,12 @@ impl DesktopCapture {
         };
         capture
             .taps
-            .try_reserve_exact(ids.len())
+            .try_reserve_exact(targets.len())
             .map_err(|_| "cannot allocate desktop audio streams")?;
         // Connect all taps under one loop lock. No callback can race a
         // partially populated tap table, including when a later bind fails.
         capture.conn.lock();
-        let result = ids.into_iter().try_for_each(|id| capture.connect_tap(id));
+        let result = targets.iter().try_for_each(|target| capture.connect_tap(target));
         capture.conn.unlock();
         result?;
         let deadline = std::time::Instant::now() + NEGOTIATION_TIMEOUT;
@@ -1860,7 +1963,7 @@ impl DesktopCapture {
         Ok(capture)
     }
 
-    fn connect_tap(&mut self, node_id: u32) -> Result<(), String> {
+    fn connect_tap(&mut self, target: &TapTarget) -> Result<(), String> {
         static EVENTS: PwStreamEvents = PwStreamEvents {
             version: PW_VERSION_STREAM_EVENTS,
             destroy: None,
@@ -1875,30 +1978,45 @@ impl DesktopCapture {
             command: None,
             trigger_done: None,
         };
+        let prop_entries = stream_properties_for_target(target)?;
         let api = self.conn.api;
-        // SAFETY: all strings and the terminating null have the C ABI required
-        // for the variadic key/value list. A disappearing target must not cause
-        // fallback to a different device.
-        let props = unsafe {
-            (api.pw_properties_new)(
-                c"media.class".as_ptr(),
-                c"Stream/Input/Audio".as_ptr(),
-                c"node.dont-reconnect".as_ptr(),
-                c"true".as_ptr(),
-                c"node.dont-fallback".as_ptr(),
-                c"true".as_ptr(),
-                std::ptr::null::<c_char>(),
-            )
-        };
+        // SAFETY: passing null creates an empty pw_properties dictionary that
+        // we populate with NUL-terminated CStrings and transfer to pw_stream_new
+        // (or free via pw_properties_free on error).
+        let props = unsafe { (api.pw_properties_new)(std::ptr::null::<c_char>()) };
         if props.is_null() {
             return Err("could not allocate PipeWire stream properties".into());
+        }
+        for (key, value) in &prop_entries {
+            let key_c = match CString::new(*key) {
+                Ok(c) => c,
+                Err(_) => {
+                    unsafe { (api.pw_properties_free)(props) };
+                    return Err(format!("invalid PipeWire property key: {key}"));
+                }
+            };
+            let val_c = match CString::new(value.as_str()) {
+                Ok(c) => c,
+                Err(_) => {
+                    unsafe { (api.pw_properties_free)(props) };
+                    return Err(format!("invalid PipeWire property value for {key}"));
+                }
+            };
+            let set_rc = unsafe { (api.pw_properties_set)(props, key_c.as_ptr(), val_c.as_ptr()) };
+            if set_rc < 0 {
+                unsafe { (api.pw_properties_free)(props) };
+                return Err(format!("could not set PipeWire stream property {key}"));
+            }
         }
         // SAFETY: the loop is locked. pw_stream_new takes ownership of props.
         let stream = unsafe {
             (api.pw_stream_new)(self.conn.core, c"Desktop audio".as_ptr(), props)
         };
         if stream.is_null() {
-            return Err(format!("could not create a capture stream for node {node_id}"));
+            return Err(format!(
+                "could not create a capture stream for node {}",
+                target.node_id
+            ));
         }
         let tap = Box::new(Tap {
             api,
@@ -1917,20 +2035,25 @@ impl DesktopCapture {
         .map(|format| build_audio_enum_format_pod(format, self.sample_rate, self.channels.into()));
         let params: Vec<*const u8> = pods.iter().map(|pod| pod.as_ptr()).collect();
         // SAFETY: the event table, hook, tap and stream outlive registration.
-        // The server copies the parameter pods during this call.
+        // The server copies the parameter pods during this call. Target selection
+        // uses the `target.object` stream property with PW_ID_ANY rather than
+        // the deprecated `target_id` argument.
         let result = unsafe {
             (api.pw_stream_add_listener)(stream, hook, &EVENTS, data);
             (api.pw_stream_connect)(
                 stream,
                 PW_DIRECTION_INPUT,
-                node_id,
+                PW_ID_ANY,
                 PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
                 params.as_ptr(),
                 params.len() as u32,
             )
         };
         if result < 0 {
-            return Err(format!("pw_stream_connect to node {node_id} failed: {result}"));
+            return Err(format!(
+                "pw_stream_connect to node {} failed: {result}",
+                target.node_id
+            ));
         }
         Ok(())
     }
@@ -1996,6 +2119,71 @@ impl Drop for DesktopCapture {
         self.conn.unlock();
     }
 }
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn sink_monitor_stream_sets_capture_sink_and_target_object_serial() {
+        let target = TapTarget {
+            node_id: 45,
+            object_serial: Some("88".to_owned()),
+            node_name: "dl-test-sink".to_owned(),
+            is_sink_monitor: is_sink_monitor_class("Audio/Sink"),
+        };
+        assert!(target.is_sink_monitor);
+        let props = stream_properties_for_target(&target).expect("sink monitor properties");
+        assert!(props.contains(&("media.class", "Stream/Input/Audio".to_owned())));
+        assert!(props.contains(&("media.type", "Audio".to_owned())));
+        assert!(props.contains(&("media.category", "Capture".to_owned())));
+        assert!(props.contains(&("stream.capture.sink", "true".to_owned())));
+        assert!(props.contains(&("target.object", "88".to_owned())));
+        assert!(props.contains(&("node.dont-reconnect", "true".to_owned())));
+        assert!(props.contains(&("node.dont-fallback", "true".to_owned())));
+    }
+
+    #[test]
+    fn sink_monitor_falls_back_to_node_name_when_serial_absent() {
+        let target = TapTarget {
+            node_id: 45,
+            object_serial: None,
+            node_name: "dl-test-sink".to_owned(),
+            is_sink_monitor: is_sink_monitor_class("Audio/Sink"),
+        };
+        let props = stream_properties_for_target(&target).expect("fallback to node.name");
+        assert!(props.contains(&("stream.capture.sink", "true".to_owned())));
+        assert!(props.contains(&("target.object", "dl-test-sink".to_owned())));
+    }
+
+    #[test]
+    fn application_stream_omits_capture_sink_property() {
+        let target = TapTarget {
+            node_id: 62,
+            object_serial: Some("103".to_owned()),
+            node_name: "app-playback".to_owned(),
+            is_sink_monitor: is_sink_monitor_class("Stream/Output/Audio"),
+        };
+        assert!(!target.is_sink_monitor);
+        let props = stream_properties_for_target(&target).expect("application properties");
+        assert!(props.contains(&("target.object", "103".to_owned())));
+        assert!(
+            !props.iter().any(|(k, _)| *k == "stream.capture.sink"),
+            "application output streams must not set stream.capture.sink"
+        );
+    }
+
+    #[test]
+    fn missing_target_object_identifier_is_rejected() {
+        let target = TapTarget {
+            node_id: 99,
+            object_serial: None,
+            node_name: String::new(),
+            is_sink_monitor: true,
+        };
+        assert!(stream_properties_for_target(&target).is_err());
+    }
+}
+
 #[cfg(test)]
 mod live_probe {
     use super::*;

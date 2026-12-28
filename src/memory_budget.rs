@@ -2105,6 +2105,31 @@ impl ResidencyLedger {
         }
     }
 
+    /// Maximum total system bytes available to a pinned reservation that
+    /// currently holds `current_reserved` bytes, accounting for remaining
+    /// headroom plus any unpinned modules that could be evicted to make room.
+    /// In YOLO mode all software ceilings are lifted (`UNBOUNDED_CEILING`).
+    pub fn available_system_for_pinned(&self, current_reserved: u64) -> u64 {
+        if self.policy.mode.is_yolo() {
+            return UNBOUNDED_CEILING;
+        }
+        let unpinned: u64 = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.pinned)
+            .map(|entry| entry.system_bytes)
+            .sum();
+        let ceiling = if self.policy.capacity.unified {
+            self.policy.combined_ceiling()
+        } else {
+            self.policy.system_ceiling()
+        };
+        self.headroom_system()
+            .saturating_add(current_reserved)
+            .saturating_add(unpinned)
+            .min(ceiling)
+    }
+
     /// Accelerator headroom under its ceiling. On a coherent pool this
     /// describes the one pool.
     pub fn headroom_accelerator(&self) -> u64 {

@@ -1915,10 +1915,6 @@ pub fn validate_aac_lc_config(config: &[u8]) -> Result<(u32, u16), String> {
     Ok((rate, channels))
 }
 
-pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
-    decode_audio_with_rate(samples, channels, 48_000)
-}
-
 /// Stateful streaming AAC-LC packet decoder that decodes one raw access unit at
 /// a time directly into a caller-supplied PCM buffer without holding the entire
 /// compressed track in memory simultaneously.
@@ -2139,6 +2135,10 @@ impl AacLcStreamDecoder {
         }
         Ok(())
     }
+}
+
+pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
+    decode_audio_with_rate(samples, channels, 48_000)
 }
 
 pub fn decode_audio_with_rate(
