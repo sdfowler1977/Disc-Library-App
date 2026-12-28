@@ -1552,9 +1552,27 @@ struct DispatchReservation {
 /// the accounting after the caller has released its buffers.
 pub struct DispatchLease {
     id: u64,
+    host_bytes: u64,
 }
 
 impl DispatchLease {
+    /// Bytes currently accounted for in this reservation.
+    pub fn host_bytes(&self) -> u64 {
+        self.host_bytes
+    }
+
+    /// Atomically adjust this live reservation's host memory bytes against
+    /// `policy` and the current process configuration without releasing and
+    /// re-acquiring the slot.
+    pub fn resize(&mut self, policy: &BudgetPolicy, host_bytes: u64) -> Result<(), String> {
+        if host_bytes > self.host_bytes {
+            self.reserve_more_host(policy, host_bytes - self.host_bytes)?;
+        } else {
+            self.release_host(self.host_bytes - host_bytes);
+        }
+        Ok(())
+    }
+
     /// Atomically increase this lease's host-memory reservation against the
     /// shared ledger using the same ceiling and availability checks as
     /// [`reserve_dispatch`].
@@ -1568,7 +1586,9 @@ impl DispatchLease {
         }
         let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
         let live = shared_config().to_policy(policy.capacity);
-        ledger.reserve_host_delta(self.id, policy, &live, added_bytes)
+        ledger.reserve_host_delta(self.id, policy, &live, added_bytes)?;
+        self.host_bytes += added_bytes;
+        Ok(())
     }
 
     /// Release `released_bytes` from this lease's active host-memory
@@ -1579,6 +1599,7 @@ impl DispatchLease {
         }
         let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
         ledger.release_host_delta(self.id, released_bytes);
+        self.host_bytes = self.host_bytes.saturating_sub(released_bytes);
     }
 }
 
@@ -1841,7 +1862,7 @@ pub fn reserve_dispatch(
     // both its original plan and the current process configuration.
     let live = shared_config().to_policy(policy.capacity);
     let id = ledger.reserve_with_limits(policy, &live, host_bytes, local)?;
-    Ok(DispatchLease { id })
+    Ok(DispatchLease { id, host_bytes })
 }
 
 impl ResidencyLedger {
@@ -1974,6 +1995,7 @@ impl ResidencyLedger {
         });
         Ok(id)
     }
+
 }
 
 #[derive(Clone, Debug)]

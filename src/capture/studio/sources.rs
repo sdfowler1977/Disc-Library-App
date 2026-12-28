@@ -298,6 +298,25 @@ pub fn list_sources() -> Vec<SourceInfo> {
             name: format!("WHEP {resource}"),
         });
     }
+    if let Ok(devices) = disc_library::desktop_audio_loopback::list_devices() {
+        for dev in devices {
+            let (kind, prefix) = if dev.kind == "application" {
+                (SourceKind::ApplicationAudio, "app_audio")
+            } else {
+                (SourceKind::AudioOutput, "audio_output")
+            };
+            let label = if dev.sample_rate > 0 && dev.channels > 0 {
+                format!("{} ({}ch @ {} Hz)", dev.name, dev.channels, dev.sample_rate)
+            } else {
+                dev.name
+            };
+            out.push(SourceInfo {
+                id: format!("{prefix}:{}", dev.id),
+                kind,
+                name: label,
+            });
+        }
+    }
     out
 }
 
