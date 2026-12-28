@@ -1638,6 +1638,56 @@ fn validate_strict_operation_fields(
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "game_capture" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The game capture action must be text")?,
+            };
+            // The list below is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed: &[&str] = match action {
+                "list_targets" => &[
+                    "action",
+                    "target",
+                    "method",
+                    "cursor",
+                    "fallback",
+                    "follow",
+                    "poll_ms",
+                ],
+                "status" => &[
+                    "action",
+                    "target",
+                    "method",
+                    "cursor",
+                    "fallback",
+                    "follow",
+                    "poll_ms",
+                ],
+                "capture" => &[
+                    "action",
+                    "target",
+                    "method",
+                    "cursor",
+                    "fallback",
+                    "follow",
+                    "poll_ms",
+                    "output",
+                    "width",
+                    "height",
+                ],
+                other => return Err(format!("Unknown game_capture action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown game_capture field {key:?}"));
+                }
+            }
+        }
         "render_delay" => {
             use disc_library::render_delay_filter::RenderDelayAction;
             let action = match fields.get("action") {
@@ -6355,6 +6405,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "midi_control"
             | "premiere_ingest"
             | "per_app_audio"
+            | "game_capture"
             | "broadcast_capture"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
@@ -7442,6 +7493,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "game_capture"
             | "video_stabilizer"
             | "live_voice_chain"
             | "spectral_audio_editor"
@@ -8486,6 +8538,7 @@ pub(crate) fn run_operation(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "per_app_audio" => per_app_audio::operation(&x),
+        crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
         | "audio_route" | "live_voice_chain" => sound::operation(name, &x),

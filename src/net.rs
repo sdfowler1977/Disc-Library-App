@@ -448,6 +448,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "iso_archive"
                 | "premiere_ingest"
                 | "per_app_audio"
+                | "game_capture"
         ) {
             return;
         }

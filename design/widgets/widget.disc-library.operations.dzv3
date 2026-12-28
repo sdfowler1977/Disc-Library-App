@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:90c0e95df6e492bb8270c32a96809b553f2034e3c15f0d5ce0ad2e032cd357d7",
+  "content_digest": "sha256:3f808a1231a77a98e2f642ad1ebaa07a7d922d38add5d328cfb448156443377f",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -405,6 +405,25 @@
         "channel_layout:choice:source|mono|stereo|surround_2_1|surround_3_0|surround_4_0|surround_5_0|surround_5_1|surround_7_1",
         "channels:uint",
         "channel_map:text"
+      ]
+    },
+    "game_capture": {
+      "label": "Game capture",
+      "actions": [
+        "list_targets",
+        "status",
+        "capture"
+      ],
+      "fields": [
+        "target:text",
+        "method:choice:auto|graphics|hook|window",
+        "cursor:bool",
+        "fallback:bool",
+        "follow:bool",
+        "poll_ms:uint",
+        "output:path",
+        "width:uint",
+        "height:uint"
       ]
     },
     "disc_mastering": {
