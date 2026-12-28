@@ -13,6 +13,7 @@ mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
 mod auto_reframe;
+mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
@@ -132,6 +133,9 @@ mod webp_sequence;
 mod jpeg_sequence;
 mod qoi_sequence;
 mod bmp_sequence;
+mod pcx_sequence;
+mod png_sequence;
+mod tga_sequence;
 mod captions_operation;
 mod midi_control_operation;
 mod edit;
