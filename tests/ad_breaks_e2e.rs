@@ -2624,3 +2624,118 @@ fn long_recordings_stream_within_bounded_working_memory_across_wav_mp4_and_mkv()
     assert!(demux.blocks.iter().any(|b| b.track_number == 1));
     assert!(demux.blocks.iter().any(|b| b.track_number == 2));
 }
+
+#[test]
+fn ad_breaks_cli_configures_chunk_and_working_sizes_and_lifts_million_frame_cap() {
+    use std::io::Write;
+    let job = Job::new("chunk-sizes-and-1m-cap");
+    let wav = job.0.join("real.wav");
+    fixture::recording(&wav, true);
+
+    // 1. Settings CLI describes, persists, and validates stream_chunk_bytes and audio_working_bytes.
+    let described = job.ok(&["--settings-describe"]);
+    for key in ["ad_breaks.stream_chunk_bytes", "ad_breaks.audio_working_bytes"] {
+        let desc = described
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["key"] == key)
+            .unwrap_or_else(|| panic!("missing settings descriptor {key}"));
+        assert_eq!(desc["default"], json!(0));
+        assert!(
+            desc.get("max").is_none_or(Value::is_null),
+            "{key} must not advertise an artificial upper ceiling: {desc}"
+        );
+        assert!(
+            !job.run(&["--settings-set", &format!("{key}=-1")]).status.success(),
+            "{key}=-1 must be refused"
+        );
+    }
+
+    // 2. Explicit CLI override shrinks WAV peak_working_bytes cleanly, and larger override expands it.
+    let small = job.operation(
+        "analyze",
+        json!({
+            "source": wav,
+            "stream_chunk_bytes": 131_072,
+            "audio_working_bytes": 65_536
+        }),
+    );
+    assert_eq!(small["effective_stream_chunk_bytes"], json!(131_072));
+    assert_eq!(small["effective_audio_working_bytes"], json!(65_536));
+    assert!(
+        small["peak_working_bytes"].as_u64().unwrap() <= 65_536,
+        "small audio_working_bytes must bound WAV working buffer: {small}"
+    );
+
+    // 3. Saved settings > 8 MiB / > 2 MiB are inherited by CLI operations.
+    job.ok(&["--settings-set", "ad_breaks.stream_chunk_bytes=16777216"]);
+    job.ok(&["--settings-set", "ad_breaks.audio_working_bytes=4194304"]);
+    assert_eq!(
+        job.ok(&["--settings-get", "ad_breaks.stream_chunk_bytes"])["value"],
+        json!(16_777_216)
+    );
+    assert_eq!(
+        job.ok(&["--settings-get", "ad_breaks.audio_working_bytes"])["value"],
+        json!(4_194_304)
+    );
+    let inherited = job.operation("analyze", json!({"source": wav}));
+    assert_eq!(inherited["thresholds"]["stream_chunk_bytes"], json!(16_777_216));
+    assert_eq!(inherited["thresholds"]["audio_working_bytes"], json!(4_194_304));
+    assert_eq!(inherited["effective_stream_chunk_bytes"], json!(16_777_216));
+    assert_eq!(inherited["effective_audio_working_bytes"], json!(4_194_304));
+
+    // 4. Under YOLO mode with automatic (0) sizes, default audio working size is NOT clamped to 2 MiB,
+    //    and explicit override lifts past the 8 MiB default cleanly.
+    job.ok(&["--settings-set", "memory_budget.mode=yolo"]);
+    job.ok(&["--settings-set", "ad_breaks.stream_chunk_bytes=0"]);
+    job.ok(&["--settings-set", "ad_breaks.audio_working_bytes=0"]);
+    let yolo_auto = job.operation("analyze", json!({"source": wav}));
+    assert_eq!(yolo_auto["effective_stream_chunk_bytes"], json!(8_388_608));
+    assert_eq!(yolo_auto["effective_audio_working_bytes"], json!(8_388_608));
+    let yolo_custom = job.operation(
+        "analyze",
+        json!({
+            "source": wav,
+            "stream_chunk_bytes": 33_554_432,
+            "audio_working_bytes": 16_777_216
+        }),
+    );
+    assert_eq!(yolo_custom["effective_stream_chunk_bytes"], json!(33_554_432));
+    assert_eq!(yolo_custom["effective_audio_working_bytes"], json!(16_777_216));
+
+    // 5. Native DISCTAPE with frame_count > 1,000,000 is no longer rejected for frame count:
+    //    a truncated 1,000,005-frame file fails truthfully on file length ("cut short"),
+    //    never with the old "Capture holds 1000005 pictures" ceiling refusal.
+    let truncated_big = job.0.join("over-1m-truncated.disctape");
+    {
+        let mut f = File::create(&truncated_big).unwrap();
+        f.write_all(&disc_library::vhs_restore::CONTAINER_MAGIC).unwrap();
+        f.write_all(&disc_library::vhs_restore::CONTAINER_VERSION.to_le_bytes())
+            .unwrap();
+        f.write_all(&2u32.to_le_bytes()).unwrap();
+        f.write_all(&2u32.to_le_bytes()).unwrap();
+        f.write_all(&disc_library::vhs_restore::FieldOrder::Progressive.id().to_le_bytes())
+            .unwrap();
+        f.write_all(&1_000_005u64.to_le_bytes()).unwrap();
+        f.write_all(&0u32.to_le_bytes()).unwrap();
+        f.write_all(&0u32.to_le_bytes()).unwrap();
+        f.write_all(&0u64.to_le_bytes()).unwrap();
+        f.write_all(&[0u8; 12]).unwrap();
+    }
+    let trunc_out = job.run(&[
+        "--ad-breaks",
+        "analyze",
+        &json!({"source": truncated_big}).to_string(),
+    ]);
+    assert!(!trunc_out.status.success());
+    let stderr = String::from_utf8_lossy(&trunc_out.stderr);
+    assert!(
+        stderr.contains("cut short"),
+        "truncated >1M-frame tape must fail on truncation, not frame ceiling: {stderr}"
+    );
+    assert!(
+        !stderr.contains("1000005 pictures"),
+        "must never refuse on the removed 1,000,000-frame ceiling: {stderr}"
+    );
+}

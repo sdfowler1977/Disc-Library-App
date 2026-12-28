@@ -53,17 +53,18 @@ struct WaveStreamMeta {
     total_frames: u64,
 }
 
-struct NativeTapeMeta {
-    width: usize,
-    height: usize,
-    field_order: crate::vhs_restore::FieldOrder,
-    frame_count: usize,
-    channels: usize,
-    sample_rate: u32,
-    sound_frames: u64,
-    frames_offset: u64,
-    sound_offset: u64,
-    frame_bytes: usize,
+#[derive(Debug)]
+pub(super) struct NativeTapeMeta {
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) field_order: crate::vhs_restore::FieldOrder,
+    pub(super) frame_count: usize,
+    pub(super) channels: usize,
+    pub(super) sample_rate: u32,
+    pub(super) sound_frames: u64,
+    pub(super) frames_offset: u64,
+    pub(super) sound_offset: u64,
+    pub(super) frame_bytes: usize,
 }
 
 struct MkvStreamMeta {
@@ -92,6 +93,9 @@ pub(super) struct Recording {
     pub has_audio: bool,
     pub streamed: bool,
     pub peak_working_bytes: u64,
+    pub effective_stream_chunk_bytes: u64,
+    pub effective_audio_working_bytes: u64,
+    copy_chunk_bytes: usize,
     sound: Option<Soundtrack>,
     media: Media,
     subtitles: Vec<SubtitleStream>,
@@ -100,13 +104,46 @@ pub(super) struct Recording {
     resumes: Vec<u64>,
 }
 
-fn streaming_chunk_bytes(policy: &BudgetPolicy) -> u64 {
+const DEFAULT_YOLO_STREAM_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_AUDIO_WORKING_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_IO_COPY_BYTES: usize = 256 * 1024;
+
+pub(crate) fn streaming_chunk_bytes(policy: &BudgetPolicy, cfg: &Thresholds) -> u64 {
+    if cfg.stream_chunk_bytes > 0 {
+        return cfg.stream_chunk_bytes;
+    }
     match policy.mode {
-        ResourceMode::Yolo => 8 * 1024 * 1024,
+        ResourceMode::Yolo => DEFAULT_YOLO_STREAM_CHUNK_BYTES,
         ResourceMode::Standard | ResourceMode::Performance => {
             let ceiling = policy.system_ceiling();
             (ceiling / 16).clamp(64 * 1024, 4 * 1024 * 1024)
         }
+    }
+}
+
+pub(crate) fn audio_working_bytes(
+    policy: &BudgetPolicy,
+    cfg: &Thresholds,
+    chunk_budget: u64,
+) -> u64 {
+    if cfg.audio_working_bytes > 0 {
+        return cfg.audio_working_bytes;
+    }
+    match policy.mode {
+        ResourceMode::Yolo => chunk_budget,
+        ResourceMode::Standard | ResourceMode::Performance => {
+            chunk_budget.min(DEFAULT_AUDIO_WORKING_BYTES)
+        }
+    }
+}
+
+fn io_copy_buffer_bytes(cfg: &Thresholds, chunk_budget: u64) -> usize {
+    if cfg.stream_chunk_bytes > 0 {
+        usize::try_from(chunk_budget)
+            .unwrap_or(usize::MAX)
+            .max(4096)
+    } else {
+        DEFAULT_IO_COPY_BYTES
     }
 }
 
@@ -286,12 +323,28 @@ fn stream_wave_audio_bins(
     file: &mut File,
     meta: &WaveStreamMeta,
     policy: &BudgetPolicy,
+    cfg: &Thresholds,
+    chunk_budget: u64,
+    audio_budget: u64,
     peak: &mut u64,
 ) -> R<(Vec<Option<Audio>>, u64)> {
-    let budget = streaming_chunk_bytes(policy);
+    let budget = if cfg.audio_working_bytes > 0 {
+        audio_budget
+    } else {
+        chunk_budget
+    };
     let per_frame_mem = (meta.block_align + meta.channels * 4).max(1) as u64;
-    let chunk_frames = ((budget / per_frame_mem) as usize)
-        .clamp(1024, (meta.sample_rate as usize).saturating_mul(10).max(1024));
+    let computed_frames = (budget / per_frame_mem) as usize;
+    let chunk_frames = if cfg.audio_working_bytes > 0
+        || cfg.stream_chunk_bytes > 0
+        || policy.mode == ResourceMode::Yolo
+    {
+        computed_frames
+            .max(1)
+            .min(usize::try_from(meta.total_frames).unwrap_or(usize::MAX).max(1))
+    } else {
+        computed_frames.clamp(1024, (meta.sample_rate as usize).saturating_mul(10).max(1024))
+    };
     let raw_bytes = chunk_frames * meta.block_align;
     let f32_bytes = chunk_frames * meta.channels * 4;
     let _lease = reserve_working_budget(policy, (raw_bytes + f32_bytes) as u64, peak)?;
@@ -322,7 +375,7 @@ fn stream_wave_audio_bins(
     Ok((binner.finish(duration), duration))
 }
 
-fn read_disctape_header(path: &Path, file: &mut File) -> R<NativeTapeMeta> {
+pub(super) fn read_disctape_header(path: &Path, file: &mut File) -> R<NativeTapeMeta> {
     crate::tape_media::validate_regular_source_path(path)?;
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -348,8 +401,8 @@ fn read_disctape_header(path: &Path, file: &mut File) -> R<NativeTapeMeta> {
     if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
         return Err("Tape pictures use even 4:2:0 geometry".into());
     }
-    if frame_count == 0 || frame_count > 1_000_000 {
-        return Err(format!("Capture holds {frame_count} pictures"));
+    if frame_count == 0 {
+        return Err("Capture holds 0 pictures".into());
     }
     if channels > 64 {
         return Err(format!("Capture holds {channels} sound channels"));
@@ -399,6 +452,9 @@ fn stream_mp4_audio_bins(
     a_media_start: u64,
     delay_ms: u64,
     policy: &BudgetPolicy,
+    cfg: &Thresholds,
+    chunk_budget: u64,
+    audio_budget: u64,
     peak: &mut u64,
 ) -> R<(Vec<Option<Audio>>, u64)> {
     let push_with_skip = |binner: &mut StreamingAudioBinner,
@@ -422,17 +478,16 @@ fn stream_mp4_audio_bins(
         binner.push_samples(&pcm[offset_samples..])
     };
 
-    let chunk_budget = streaming_chunk_bytes(policy);
-
     let (sample_rate, binner) = if track.codec == "mp4a" {
         let (rate, ch_u16) =
             crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
         let channels = usize::from(ch_u16);
-        let _lease = reserve_working_budget(
-            policy,
-            (1024 * channels * 4 * 16 + 64 * 1024) as u64,
-            peak,
-        )?;
+        let aac_reserve = if cfg.audio_working_bytes > 0 {
+            audio_budget
+        } else {
+            (1024 * channels * 4 * 16 + 64 * 1024) as u64
+        };
+        let _lease = reserve_working_budget(policy, aac_reserve, peak)?;
         let mut decoder = AacLcStreamDecoder::new(channels, rate)?;
         let mut binner = StreamingAudioBinner::new(rate, channels, delay_ms);
         let mut skip_remaining =
@@ -458,8 +513,21 @@ fn stream_mp4_audio_bins(
             _ => 2,
         };
         let frame_bytes = channels * word_bytes;
-        let max_pcm_frames = ((chunk_budget / ((frame_bytes + channels * 4) as u64).max(1)) as usize)
-            .clamp(1024, (rate as usize).saturating_mul(10).max(1024));
+        let pcm_budget = if cfg.audio_working_bytes > 0 {
+            audio_budget
+        } else {
+            chunk_budget
+        };
+        let computed_pcm_frames =
+            (pcm_budget / ((frame_bytes + channels * 4) as u64).max(1)) as usize;
+        let max_pcm_frames = if cfg.audio_working_bytes > 0
+            || cfg.stream_chunk_bytes > 0
+            || policy.mode == ResourceMode::Yolo
+        {
+            computed_pcm_frames.max(1)
+        } else {
+            computed_pcm_frames.clamp(1024, (rate as usize).saturating_mul(10).max(1024))
+        };
         let _lease = reserve_working_budget(
             policy,
             (max_pcm_frames * (frame_bytes + channels * 4)) as u64,
@@ -513,7 +581,7 @@ fn stream_mp4_audio_bins(
         (rate, binner)
     } else if track.codec == "alac" {
         let batch_pkts = 64usize;
-        let _lease = reserve_working_budget(policy, chunk_budget.min(2 * 1024 * 1024), peak)?;
+        let _lease = reserve_working_budget(policy, audio_budget, peak)?;
         let mut binner: Option<StreamingAudioBinner> = None;
         let mut skip_remaining = 0u64;
         let mut rate = 0u32;
@@ -541,7 +609,7 @@ fn stream_mp4_audio_bins(
         (rate, binner)
     } else if track.is_ac3 || matches!(track.codec.as_str(), ".mp2" | ".mp3") {
         let batch_pkts = 64usize;
-        let _lease = reserve_working_budget(policy, chunk_budget.min(2 * 1024 * 1024), peak)?;
+        let _lease = reserve_working_budget(policy, audio_budget, peak)?;
         let mut binner: Option<StreamingAudioBinner> = None;
         let mut skip_remaining = 0u64;
         let mut rate = 0u32;
@@ -991,10 +1059,14 @@ fn thumbnail(w: usize, h: usize, y: &[u8], u: &[u8], v: &[u8]) -> R<Picture> {
 
 // The MPEG reader maintains prediction state across input chunks. Run it a
 // second time for export so the first pass retains only the small observations.
-fn tape_batches(path: &Path, mut visit: impl FnMut(&[DecodedFrame]) -> R<()>) -> R<()> {
+fn tape_batches(
+    path: &Path,
+    read_chunk_bytes: usize,
+    mut visit: impl FnMut(&[DecodedFrame]) -> R<()>,
+) -> R<()> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut reader = Mpeg2Reader::new();
-    let mut bytes = vec![0; 256 * 1024];
+    let mut bytes = vec![0; read_chunk_bytes.max(4096)];
     loop {
         let n = file.read(&mut bytes).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -1080,6 +1152,9 @@ fn clip_pictures(clip: &Clip, times: &[u64], cfg: &Thresholds) -> R<Vec<(u64, Vi
 impl Recording {
     pub fn read(path: &Path, cfg: &Thresholds, keep_media_for_export: bool) -> R<Self> {
         let policy = memory_budget::shared_system_policy();
+        let chunk_budget = streaming_chunk_bytes(&policy, cfg);
+        let audio_budget = audio_working_bytes(&policy, cfg, chunk_budget);
+        let copy_chunk_bytes = io_copy_buffer_bytes(cfg, chunk_budget);
         let mut file = File::open(path).map_err(|e| format!("Cannot open recording: {e}"))?;
         let mut head = [0u8; 12];
         file.read_exact(&mut head)
@@ -1091,6 +1166,9 @@ impl Recording {
             has_audio: false,
             streamed: false,
             peak_working_bytes: 0,
+            effective_stream_chunk_bytes: chunk_budget,
+            effective_audio_working_bytes: audio_budget,
+            copy_chunk_bytes,
             sound: None,
             media: Media::Decoded(Clip {
                 width: 0,
@@ -1106,8 +1184,15 @@ impl Recording {
         let kind = source::detect(path).ok();
         if (&head[..4] == b"RIFF" || &head[..4] == b"RF64") && &head[8..] == b"WAVE" {
             let meta = parse_wave_stream_meta(&mut file)?;
-            let (bins, duration) =
-                stream_wave_audio_bins(&mut file, &meta, &policy, &mut recording.peak_working_bytes)?;
+            let (bins, duration) = stream_wave_audio_bins(
+                &mut file,
+                &meta,
+                &policy,
+                cfg,
+                chunk_budget,
+                audio_budget,
+                &mut recording.peak_working_bytes,
+            )?;
             recording.audio_bins = Some(bins);
             recording.has_audio = true;
             recording.streamed = true;
@@ -1120,10 +1205,13 @@ impl Recording {
             let time = |i: usize| ms(i as u64 * 1001, 30000);
             let plane = meta.width * meta.height;
             let cplane = (meta.width / 2) * (meta.height / 2);
-            let chunk_budget = streaming_chunk_bytes(&policy);
-            let batch_frames = ((chunk_budget / (meta.frame_bytes as u64).max(1)) as usize)
-                .clamp(1, 128);
-            let batch_bytes = (batch_frames * meta.frame_bytes) as u64;
+            let per_frame_working = (meta.frame_bytes as u64)
+                .saturating_add((W * H * 3 / 2) as u64)
+                .max(1);
+            let batch_frames = ((chunk_budget / per_frame_working) as usize)
+                .max(1)
+                .min(meta.frame_count.max(1));
+            let batch_bytes = (batch_frames as u64).saturating_mul(per_frame_working);
             {
                 let _lease =
                     reserve_working_budget(&policy, batch_bytes, &mut recording.peak_working_bytes)?;
@@ -1161,8 +1249,24 @@ impl Recording {
                     return Err("Invalid capture audio clock".into());
                 }
                 let frame_bytes = meta.channels * 4;
-                let audio_chunk_frames = ((chunk_budget / (frame_bytes as u64).max(1)) as usize)
-                    .clamp(1024, (meta.sample_rate as usize).saturating_mul(10).max(1024));
+                let tape_audio_budget = if cfg.audio_working_bytes > 0 {
+                    audio_budget
+                } else {
+                    chunk_budget
+                };
+                let computed_audio_frames =
+                    (tape_audio_budget / ((frame_bytes * 2) as u64).max(1)) as usize;
+                let audio_chunk_frames = if cfg.audio_working_bytes > 0
+                    || cfg.stream_chunk_bytes > 0
+                    || policy.mode == ResourceMode::Yolo
+                {
+                    computed_audio_frames
+                        .max(1)
+                        .min(usize::try_from(meta.sound_frames).unwrap_or(usize::MAX).max(1))
+                } else {
+                    computed_audio_frames
+                        .clamp(1024, (meta.sample_rate as usize).saturating_mul(10).max(1024))
+                };
                 let audio_bytes = (audio_chunk_frames * frame_bytes) as u64;
                 let _lease = reserve_working_budget(
                     &policy,
@@ -1211,10 +1315,10 @@ impl Recording {
             let topology = media_pipeline::active_topology(false);
             let _lease = reserve_working_budget(
                 &policy,
-                streaming_chunk_bytes(&policy).min(2 * 1024 * 1024),
+                audio_budget,
                 &mut recording.peak_working_bytes,
             )?;
-            tape_batches(path, |frames| {
+            tape_batches(path, copy_chunk_bytes, |frames| {
                 let (reduced, _) = parallel_map(&topology, "Tape thumbnails", frames, |f| {
                     if (f.width, f.height) != (width, height) || width % 2 != 0 || height % 2 != 0 {
                         return Err("Tape picture geometry changes or is not aligned".into());
@@ -1285,7 +1389,7 @@ impl Recording {
                         + (u64::from(v.width.max(16)) * u64::from(v.height.max(16)) * 3 / 2);
                     let _lease = reserve_working_budget(
                         &policy,
-                        batch_est.min(streaming_chunk_bytes(&policy)),
+                        batch_est.min(chunk_budget),
                         &mut recording.peak_working_bytes,
                     )?;
                     movie_pictures(&mut file, v, v_media_start, v_delay_ms, cfg)?
@@ -1323,6 +1427,9 @@ impl Recording {
                     a_media_start,
                     a_delay_ms,
                     &policy,
+                    cfg,
+                    chunk_budget,
+                    audio_budget,
                     &mut recording.peak_working_bytes,
                 )?;
                 recording.audio_bins = Some(bins);
@@ -1390,7 +1497,7 @@ impl Recording {
                     let frame_est = (w * h * 4).max(64 * 1024) as u64;
                     let _lease = reserve_working_budget(
                         &policy,
-                        frame_est.min(streaming_chunk_bytes(&policy)),
+                        frame_est.min(chunk_budget),
                         &mut recording.peak_working_bytes,
                     )?;
                     let mut h264_dec = if vt.codec_id == "V_MPEG4/ISO/AVC" {
@@ -1461,7 +1568,7 @@ impl Recording {
                     let ch = usize::from(at.channels.max(1));
                     let _lease = reserve_working_budget(
                         &policy,
-                        streaming_chunk_bytes(&policy).min(2 * 1024 * 1024),
+                        audio_budget,
                         &mut recording.peak_working_bytes,
                     )?;
                     let mut binner = StreamingAudioBinner::new(rate, ch, 0);
@@ -1674,7 +1781,14 @@ impl Recording {
     ) -> R<()> {
         match self.media {
             Media::Native(ref meta) => {
-                stream_disctape_export(source, path, meta, &self.starts, cuts)
+                stream_disctape_export(
+                    source,
+                    path,
+                    meta,
+                    &self.starts,
+                    cuts,
+                    self.copy_chunk_bytes,
+                )
             }
             Media::Movie {
                 ref tracks,
@@ -1812,7 +1926,9 @@ impl Recording {
                 mp4::sample_edits::copy_selection(source, output, tracks, &track_edits, chapters)?;
                 mp4::sample_edits::verify_copied_movie(path, &expected_counts)
             }
-            Media::Wave(ref meta) => stream_wave_export(source, path, meta, cuts),
+            Media::Wave(ref meta) => {
+                stream_wave_export(source, path, meta, cuts, self.copy_chunk_bytes)
+            }
             Media::Matroska(ref meta) => {
                 stream_mkv_export(source, path, meta, &self.subtitles, self.duration, cuts, chapters, duration)
             }
@@ -1959,7 +2075,7 @@ impl Recording {
         if let Some(source) = tape {
             let mut offset = 0;
             let topology = media_pipeline::active_topology(false);
-            tape_batches(source, |frames| {
+            tape_batches(source, self.copy_chunk_bytes, |frames| {
                 if offset + frames.len() > self.starts.len()
                     || frames
                         .iter()
@@ -2175,6 +2291,7 @@ fn stream_disctape_export(
     meta: &NativeTapeMeta,
     starts: &[u64],
     cuts: &[Cut],
+    copy_chunk_bytes: usize,
 ) -> R<()> {
     let kept_indices: Vec<usize> = starts
         .iter()
@@ -2217,7 +2334,14 @@ fn stream_disctape_export(
         dst.write_all(&frame_buf).map_err(|e| e.to_string())?;
     }
     let audio_frame_bytes = (meta.channels as u64) * 4;
-    let mut copy_buf = vec![0u8; 256 * 1024];
+    let total_audio_bytes: u64 = kept_audio
+        .iter()
+        .map(|r| (r.end - r.start).saturating_mul(audio_frame_bytes))
+        .sum();
+    let buf_len = copy_chunk_bytes
+        .min(usize::try_from(total_audio_bytes).unwrap_or(usize::MAX).max(4096))
+        .max(4096);
+    let mut copy_buf = vec![0u8; buf_len];
     for r in kept_audio {
         let off = meta.sound_offset + r.start * audio_frame_bytes;
         let len = (r.end - r.start) * audio_frame_bytes;
@@ -2229,7 +2353,13 @@ fn stream_disctape_export(
 /// Stream-copy retained WAV/RF64 byte ranges directly from `source` to `path`,
 /// preserving native integer or float sample words at 8/16/24/32/64 bits without
 /// reading the source file into memory.
-fn stream_wave_export(source: &Path, path: &Path, meta: &WaveStreamMeta, cuts: &[Cut]) -> R<()> {
+fn stream_wave_export(
+    source: &Path,
+    path: &Path,
+    meta: &WaveStreamMeta,
+    cuts: &[Cut],
+    copy_chunk_bytes: usize,
+) -> R<()> {
     let ranges = frame_ranges(meta.total_frames, meta.sample_rate, cuts);
     let kept_frames: u64 = ranges.iter().map(|r| r.end - r.start).sum();
     let data_bytes: u64 = kept_frames
@@ -2277,7 +2407,10 @@ fn stream_wave_export(source: &Path, path: &Path, meta: &WaveStreamMeta, cuts: &
         write_all(&mut dst, &u32::MAX.to_le_bytes())?;
     }
 
-    let mut copy_buf = vec![0u8; 256 * 1024];
+    let buf_len = copy_chunk_bytes
+        .min(usize::try_from(data_bytes).unwrap_or(usize::MAX).max(4096))
+        .max(4096);
+    let mut copy_buf = vec![0u8; buf_len];
     for r in ranges {
         let off = meta.data_offset + r.start * meta.block_align as u64;
         let len = (r.end - r.start) * meta.block_align as u64;

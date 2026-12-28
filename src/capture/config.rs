@@ -377,8 +377,32 @@ pub struct StudioSettings {
     /// SDI device selection by the name the driver reports; empty means the
     /// first supported device.
     pub sdi_device: String,
+    /// Optional paired SDI key/matte device for dual-link key/fill capture.
+    pub sdi_key_device: String,
+    /// SDI input raster/frame-rate format (`auto`, `1080p59.94`, `2160p30`, or `WxH@FPS`).
+    pub sdi_input_format: String,
     pub sdi_timecode: bool,
+    /// SDI timecode carrier (`auto`, `rp188_vitc`, `rp188_ltc`, `ltc`, `free_run`, `record_run`, `off`).
+    pub sdi_timecode_source: String,
+    /// SDI timecode drop-frame mode (`auto`, `drop_frame`, `non_drop_frame`).
+    pub sdi_timecode_drop_frame: String,
     pub sdi_key_fill: bool,
+    /// SDI key/fill compositing mode (`off`, `internal_key`, `external_key_fill`, `external_key_inverted`, `premultiplied_key_fill`).
+    pub sdi_key_fill_mode: String,
+    /// SDI embedded audio channel selection (`off`, `1+2`, `3+4`, ..., `1-8`, `1-16`, `all`).
+    pub sdi_audio_channels: String,
+    /// Optional recorded SDI fixture file path for testing the SDI capture path without hardware.
+    pub sdi_fixture_path: String,
+    /// Optional paired recorded SDI key fixture file path.
+    pub sdi_key_fixture_path: String,
+    /// Multicore worker threads for SDI decode/compositing (`0` = automatic per resource mode; uncapped in YOLO mode).
+    pub sdi_workers: usize,
+    /// Uncapped YOLO resource override for SDI decode/compositing.
+    pub sdi_yolo: bool,
+    /// Maximum allowed key/fill timestamp skew in milliseconds (`0` = auto half-frame period).
+    pub sdi_key_fill_max_skew_ms: u64,
+    /// Key/fill timestamp synchronization policy (`align`, `strict`, `nearest`).
+    pub sdi_key_fill_sync_policy: String,
     /// Consecutive `CommercialAd` frames required to enter a live ad break (any positive count).
     pub ad_skip_enter_frames: u64,
     /// Consecutive `ActiveVideo` frames required to exit a live ad break (any positive count).
@@ -417,8 +441,20 @@ impl Default for StudioSettings {
             camera_effects: true,
             mic_effects: true,
             sdi_device: String::new(),
+            sdi_key_device: String::new(),
+            sdi_input_format: "auto".to_owned(),
             sdi_timecode: true,
+            sdi_timecode_source: "auto".to_owned(),
+            sdi_timecode_drop_frame: "auto".to_owned(),
             sdi_key_fill: true,
+            sdi_key_fill_mode: "external_key_fill".to_owned(),
+            sdi_audio_channels: "1+2".to_owned(),
+            sdi_fixture_path: String::new(),
+            sdi_key_fixture_path: String::new(),
+            sdi_workers: 0,
+            sdi_yolo: false,
+            sdi_key_fill_max_skew_ms: 0,
+            sdi_key_fill_sync_policy: "align".to_owned(),
             ad_skip_enter_frames: DEFAULT_AD_SKIP_ENTER_FRAMES,
             ad_skip_resume_frames: DEFAULT_AD_SKIP_RESUME_FRAMES,
             ad_skip_enter_frames_explicit: false,
@@ -574,8 +610,50 @@ impl EngineSettings {
         if !a.sdi_device.is_empty() {
             out.push_str(&format!("cap.adv.sdi_device={}\n", a.sdi_device));
         }
+        if !a.sdi_key_device.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_key_device={}\n", a.sdi_key_device));
+        }
+        if a.sdi_input_format != "auto" {
+            out.push_str(&format!("cap.adv.sdi_input_format={}\n", a.sdi_input_format));
+        }
         out.push_str(&format!("cap.adv.sdi_timecode={}\n", a.sdi_timecode));
+        if a.sdi_timecode_source != "auto" {
+            out.push_str(&format!("cap.adv.sdi_timecode_source={}\n", a.sdi_timecode_source));
+        }
+        if a.sdi_timecode_drop_frame != "auto" {
+            out.push_str(&format!("cap.adv.sdi_timecode_drop_frame={}\n", a.sdi_timecode_drop_frame));
+        }
         out.push_str(&format!("cap.adv.sdi_key_fill={}\n", a.sdi_key_fill));
+        if a.sdi_key_fill_mode != "external_key_fill" {
+            out.push_str(&format!("cap.adv.sdi_key_fill_mode={}\n", a.sdi_key_fill_mode));
+        }
+        if a.sdi_audio_channels != "1+2" {
+            out.push_str(&format!("cap.adv.sdi_audio_channels={}\n", a.sdi_audio_channels));
+        }
+        if !a.sdi_fixture_path.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_fixture_path={}\n", a.sdi_fixture_path));
+        }
+        if !a.sdi_key_fixture_path.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_key_fixture_path={}\n", a.sdi_key_fixture_path));
+        }
+        if a.sdi_workers > 0 {
+            out.push_str(&format!("cap.adv.sdi_workers={}\n", a.sdi_workers));
+        }
+        if a.sdi_yolo {
+            out.push_str("cap.adv.sdi_yolo=true\n");
+        }
+        if a.sdi_key_fill_max_skew_ms > 0 {
+            out.push_str(&format!(
+                "cap.adv.sdi_key_fill_max_skew_ms={}\n",
+                a.sdi_key_fill_max_skew_ms
+            ));
+        }
+        if a.sdi_key_fill_sync_policy != "align" {
+            out.push_str(&format!(
+                "cap.adv.sdi_key_fill_sync_policy={}\n",
+                a.sdi_key_fill_sync_policy
+            ));
+        }
         out.push_str(&format!("cap.adv.ad_skip_enter_frames={}\n", a.ad_skip_enter_frames));
         out.push_str(&format!("cap.adv.ad_skip_resume_frames={}\n", a.ad_skip_resume_frames));
         for &(setting_key, ..) in &super::analysis::FrameAnalysisConfig::SPECS {
@@ -686,8 +764,27 @@ impl EngineSettings {
                 "cap.adv.camera_effects" => self.studio.camera_effects = parse_truthy(v),
                 "cap.adv.mic_effects" => self.studio.mic_effects = parse_truthy(v),
                 "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
+                "cap.adv.sdi_key_device" => self.studio.sdi_key_device = v.to_owned(),
+                "cap.adv.sdi_input_format" => self.studio.sdi_input_format = v.to_owned(),
                 "cap.adv.sdi_timecode" => self.studio.sdi_timecode = parse_truthy(v),
+                "cap.adv.sdi_timecode_source" => self.studio.sdi_timecode_source = v.to_owned(),
+                "cap.adv.sdi_timecode_drop_frame" => self.studio.sdi_timecode_drop_frame = v.to_owned(),
                 "cap.adv.sdi_key_fill" => self.studio.sdi_key_fill = parse_truthy(v),
+                "cap.adv.sdi_key_fill_mode" => self.studio.sdi_key_fill_mode = v.to_owned(),
+                "cap.adv.sdi_audio_channels" => self.studio.sdi_audio_channels = v.to_owned(),
+                "cap.adv.sdi_fixture_path" => self.studio.sdi_fixture_path = v.to_owned(),
+                "cap.adv.sdi_key_fixture_path" => self.studio.sdi_key_fixture_path = v.to_owned(),
+                "cap.adv.sdi_workers" => {
+                    self.studio.sdi_workers = v.parse().unwrap_or(self.studio.sdi_workers)
+                }
+                "cap.adv.sdi_yolo" => self.studio.sdi_yolo = parse_truthy(v),
+                "cap.adv.sdi_key_fill_max_skew_ms" => {
+                    self.studio.sdi_key_fill_max_skew_ms =
+                        v.parse().unwrap_or(self.studio.sdi_key_fill_max_skew_ms)
+                }
+                "cap.adv.sdi_key_fill_sync_policy" => {
+                    self.studio.sdi_key_fill_sync_policy = v.to_owned()
+                }
                 "cap.adv.ad_skip_enter_frames" => {
                     if let Ok(n) = v.parse::<u64>() {
                         self.studio.ad_skip_enter_frames = n;

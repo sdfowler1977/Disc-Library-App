@@ -34,6 +34,8 @@ pub(crate) struct Thresholds {
     pub max_ad_ms: u64,
     pub score: u32,
     pub snap_ms: u64,
+    pub stream_chunk_bytes: u64,
+    pub audio_working_bytes: u64,
 }
 
 impl Default for Thresholds {
@@ -451,7 +453,10 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         .collect();
     let mut response = json!({"action":action,"source":source,"source_ms":media.duration,
         "duration_ms":duration,"audio":media.has_audio,"video":video,"streamed":media.streamed,
-        "peak_working_bytes":media.peak_working_bytes,"thresholds":cfg,
+        "peak_working_bytes":media.peak_working_bytes,
+        "effective_stream_chunk_bytes":media.effective_stream_chunk_bytes,
+        "effective_audio_working_bytes":media.effective_audio_working_bytes,
+        "thresholds":cfg,
         "gaps":gaps,"breaks":detected,"proposed_cuts":proposed,"cuts":cuts,"markers":markers});
     if action != "analyze" {
         let ext = media.extension(&source);
@@ -580,5 +585,147 @@ mod tests {
             .unwrap()
             .flatten()
             .any(|f| f.file_name().to_string_lossy().starts_with(".chapter-")));
+    }
+
+    #[test]
+    fn native_tape_above_one_million_frames_and_runtime_chunk_working_sizes() {
+        use disc_library::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+        use std::io::Write;
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("over-1m-tape-and-sizes");
+
+        let write_tape = |path: &Path, frame_count: u64, body_len: u64| {
+            let mut file = fs::File::create(path).unwrap();
+            file.write_all(&crate::vhs_restore::CONTAINER_MAGIC).unwrap();
+            file.write_all(&crate::vhs_restore::CONTAINER_VERSION.to_le_bytes())
+                .unwrap();
+            file.write_all(&2u32.to_le_bytes()).unwrap(); // width = 2
+            file.write_all(&2u32.to_le_bytes()).unwrap(); // height = 2 (6 bytes/frame in 4:2:0)
+            file.write_all(&crate::vhs_restore::FieldOrder::Progressive.id().to_le_bytes())
+                .unwrap();
+            file.write_all(&frame_count.to_le_bytes()).unwrap();
+            file.write_all(&0u32.to_le_bytes()).unwrap(); // channels
+            file.write_all(&0u32.to_le_bytes()).unwrap(); // sample_rate
+            file.write_all(&0u64.to_le_bytes()).unwrap(); // sound_frames
+            file.set_len(49 + body_len).unwrap();
+        };
+
+        // 1. A complete native DISCTAPE with 1,000,005 frames (6,000,030 bytes body) is accepted
+        //    with no artificial 1,000,000-frame ceiling.
+        let big = data.path.join("over-one-million.disctape");
+        let count = 1_000_005u64;
+        write_tape(&big, count, count * 6);
+        let mut f = fs::File::open(&big).unwrap();
+        let meta = media::read_disctape_header(&big, &mut f)
+            .expect("native tape above 1,000,000 frames must be accepted");
+        assert_eq!(meta.frame_count, 1_000_005);
+        assert_eq!(meta.frame_bytes, 6);
+
+        // 2. Scoped failure: 0 frames and truncated files are still rejected truthfully.
+        let empty = data.path.join("zero.disctape");
+        write_tape(&empty, 0, 0);
+        let mut f_empty = fs::File::open(&empty).unwrap();
+        assert!(
+            media::read_disctape_header(&empty, &mut f_empty)
+                .unwrap_err()
+                .contains("0 pictures")
+        );
+        let short = data.path.join("truncated-1m.disctape");
+        write_tape(&short, count, 12);
+        let mut f_short = fs::File::open(&short).unwrap();
+        assert!(
+            media::read_disctape_header(&short, &mut f_short)
+                .unwrap_err()
+                .contains("cut short")
+        );
+
+        // 3. Chunk and audio working sizes are runtime-configurable with sensible defaults and
+        //    no fixed 8 MiB YOLO or 2 MiB audio working ceiling.
+        let cap = MemoryCapacity::new(
+            32 * 1024 * 1024 * 1024,
+            32 * 1024 * 1024 * 1024,
+            0,
+            0,
+            false,
+        );
+        let standard = BudgetPolicy::new(ResourceMode::Standard, cap);
+        let yolo = BudgetPolicy::new(ResourceMode::Yolo, cap);
+        let defaults = Thresholds::default();
+        assert_eq!(defaults.stream_chunk_bytes, 0);
+        assert_eq!(defaults.audio_working_bytes, 0);
+        let yolo_default_chunk = media::streaming_chunk_bytes(&yolo, &defaults);
+        assert_eq!(yolo_default_chunk, 8 * 1024 * 1024);
+        assert_eq!(
+            media::audio_working_bytes(&yolo, &defaults, yolo_default_chunk),
+            8 * 1024 * 1024,
+            "YOLO default audio working size must not clamp to 2 MiB"
+        );
+        let std_default_chunk = media::streaming_chunk_bytes(&standard, &defaults);
+        assert_eq!(
+            media::audio_working_bytes(&standard, &defaults, std_default_chunk),
+            2 * 1024 * 1024
+        );
+
+        let mut custom = defaults.clone();
+        custom.stream_chunk_bytes = 33_554_432; // 32 MiB
+        custom.audio_working_bytes = 16_777_216; // 16 MiB
+        assert_eq!(media::streaming_chunk_bytes(&yolo, &custom), 33_554_432);
+        assert_eq!(media::streaming_chunk_bytes(&standard, &custom), 33_554_432);
+        assert_eq!(
+            media::audio_working_bytes(&yolo, &custom, 33_554_432),
+            16_777_216
+        );
+        assert_eq!(
+            media::audio_working_bytes(&standard, &custom, 33_554_432),
+            16_777_216
+        );
+
+        // 4. Operation on real WAV material applies explicit chunk and working sizes and
+        //    rejects negative sizes locally.
+        let wav = data.path.join("sizes.wav");
+        crate::recorded_break::recording(&wav, true);
+        let small_res = operation(&json!({
+            "action": "analyze",
+            "source": wav,
+            "stream_chunk_bytes": 131_072,
+            "audio_working_bytes": 65_536
+        }))
+        .unwrap();
+        assert_eq!(small_res["effective_stream_chunk_bytes"], 131_072);
+        assert_eq!(small_res["effective_audio_working_bytes"], 65_536);
+        assert!(
+            small_res["peak_working_bytes"].as_u64().unwrap() <= 65_536,
+            "WAV working peak must respect configured audio_working_bytes: {small_res}"
+        );
+        let large_res = operation(&json!({
+            "action": "analyze",
+            "source": wav,
+            "stream_chunk_bytes": 16_777_216,
+            "audio_working_bytes": 4_194_304
+        }))
+        .unwrap();
+        assert_eq!(large_res["effective_stream_chunk_bytes"], 16_777_216);
+        assert_eq!(large_res["effective_audio_working_bytes"], 4_194_304);
+        assert!(
+            large_res["peak_working_bytes"].as_u64().unwrap()
+                > small_res["peak_working_bytes"].as_u64().unwrap(),
+            "larger working budget must scale real WAV working buffer: small={small_res} large={large_res}"
+        );
+        assert!(
+            operation(&json!({
+                "action": "analyze",
+                "source": wav,
+                "stream_chunk_bytes": -1
+            }))
+            .is_err()
+        );
+        assert!(
+            operation(&json!({
+                "action": "analyze",
+                "source": wav,
+                "audio_working_bytes": -1
+            }))
+            .is_err()
+        );
     }
 }
