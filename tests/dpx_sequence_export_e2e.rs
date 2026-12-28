@@ -1676,66 +1676,65 @@ fn luma_samples_match_declared_bt709_colorimetric_specification() {
 }
 
 // ---------------------------------------------------------------------------
-// Independent reader color fidelity, single-frame multicore parallelization,
-// and R16 runtime resource settings regression tests.
+// Independent SMPTE 268M-2003 color fidelity, single-frame multicore
+// parallelization, and R16 runtime resource settings regression tests.
 // ---------------------------------------------------------------------------
 
-fn command_available(binary: &str) -> bool {
-    Command::new(binary)
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn ffmpeg_decode_rgba8(path: &Path) -> Vec<[u8; 4]> {
-    let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-        .output()
-        .expect("ffmpeg executes for test verification");
-    assert!(
-        output.status.success(),
-        "ffmpeg failed to decode {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+fn rgba16_to_rgba8_pixels(samples: &[u16]) -> Vec<[u8; 4]> {
     assert_eq!(
-        output.stdout.len() % 4,
+        samples.len() % 4,
         0,
-        "ffmpeg raw RGBA output length must be a multiple of 4"
+        "decoded RGBA16 sample count must be a multiple of 4"
     );
-    output
-        .stdout
+    samples
         .chunks_exact(4)
-        .map(|c| [c[0], c[1], c[2], c[3]])
+        .map(|px| {
+            [
+                ((u32::from(px[0]) * 255 + 32_768) / 65_535) as u8,
+                ((u32::from(px[1]) * 255 + 32_768) / 65_535) as u8,
+                ((u32::from(px[2]) * 255 + 32_768) / 65_535) as u8,
+                ((u32::from(px[3]) * 255 + 32_768) / 65_535) as u8,
+            ]
+        })
         .collect()
 }
 
-fn imagemagick_decode_rgba8(path: &Path) -> Vec<[u8; 4]> {
-    let output = Command::new("convert")
-        .arg(path)
-        .args(["-depth", "8", "rgba:-"])
-        .output()
-        .expect("ImageMagick convert executes for test verification");
+fn assert_primary_rgb_order(px: &[[u8; 4]], label: &str) {
+    assert_eq!(px.len(), 3, "{label}: pixel count must be 3");
     assert!(
-        output.status.success(),
-        "ImageMagick convert failed to decode {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&output.stderr)
+        px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5,
+        "{label}: pixel 0 must be RED (no R/B swap), got {:?}",
+        px[0]
     );
-    assert_eq!(
-        output.stdout.len() % 4,
-        0,
-        "ImageMagick raw RGBA output length must be a multiple of 4"
+    assert!(
+        px[1][0] <= 5 && px[1][1] >= 250 && px[1][2] <= 5,
+        "{label}: pixel 1 must be GREEN, got {:?}",
+        px[1]
     );
-    output
-        .stdout
-        .chunks_exact(4)
-        .map(|c| [c[0], c[1], c[2], c[3]])
-        .collect()
+    assert!(
+        px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250,
+        "{label}: pixel 2 must be BLUE (no R/B swap), got {:?}",
+        px[2]
+    );
+}
+
+fn assert_primary_rgba_order(px: &[[u8; 4]], label: &str) {
+    assert_eq!(px.len(), 3, "{label}: pixel count must be 3");
+    assert!(
+        px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5 && px[0][3].abs_diff(128) <= 2,
+        "{label}: pixel 0 RGBA mismatch: {:?}",
+        px[0]
+    );
+    assert!(
+        px[1][0] <= 5 && px[1][1] >= 250 && px[1][2] <= 5 && px[1][3].abs_diff(191) <= 2,
+        "{label}: pixel 1 RGBA mismatch: {:?}",
+        px[1]
+    );
+    assert!(
+        px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250 && px[2][3] >= 250,
+        "{label}: pixel 2 RGBA mismatch: {:?}",
+        px[2]
+    );
 }
 
 #[test]
@@ -1774,10 +1773,8 @@ fn independent_readers_decode_exported_dpx_without_red_blue_swap() {
     .expect("the 3x1 RGBA PNG builds");
     fs::write(&png, encode_png_rgba(&frame, 16)).expect("the 3x1 RGBA PNG writes");
 
-    let has_ffmpeg = command_available("ffmpeg");
-    let has_convert = command_available("convert");
-
-    // Test every RGB bit depth (8, 10, 12, 16) in both big and little endianness.
+    // Test every RGB bit depth (8, 10, 12, 16) in both big and little endianness
+    // against both the independent SMPTE 268M-2003 wire reader and the product decoder.
     for depth in [8_u8, 10, 12, 16] {
         for endianness in ["big", "little"] {
             let output = root.join(format!("interop-rgb-{depth}-{endianness}"));
@@ -1795,49 +1792,25 @@ fn independent_readers_decode_exported_dpx_without_red_blue_swap() {
             let bytes = fs::read(&file).unwrap();
             assert_smpte_header(&bytes, endianness == "big", 3, 1, 50, 6, depth);
 
-            if has_ffmpeg {
-                let px = ffmpeg_decode_rgba8(&file);
-                assert_eq!(px.len(), 3, "ffmpeg pixel count for {depth}-bit {endianness} RGB");
-                assert!(
-                    px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5,
-                    "ffmpeg {depth}-bit {endianness} RGB pixel 0 must be RED (no R/B swap), got {:?}",
-                    px[0]
-                );
-                assert!(
-                    px[1][0] <= 5 && px[1][1] >= 250 && px[1][2] <= 5,
-                    "ffmpeg {depth}-bit {endianness} RGB pixel 1 must be GREEN, got {:?}",
-                    px[1]
-                );
-                assert!(
-                    px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250,
-                    "ffmpeg {depth}-bit {endianness} RGB pixel 2 must be BLUE (no R/B swap), got {:?}",
-                    px[2]
-                );
-            }
-            if has_convert {
-                let px = imagemagick_decode_rgba8(&file);
-                assert_eq!(px.len(), 3, "ImageMagick pixel count for {depth}-bit {endianness} RGB");
-                assert!(
-                    px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5,
-                    "ImageMagick {depth}-bit {endianness} RGB pixel 0 must be RED (no R/B swap), got {:?}",
-                    px[0]
-                );
-                assert!(
-                    px[1][0] <= 5 && px[1][1] >= 250 && px[1][2] <= 5,
-                    "ImageMagick {depth}-bit {endianness} RGB pixel 1 must be GREEN, got {:?}",
-                    px[1]
-                );
-                assert!(
-                    px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250,
-                    "ImageMagick {depth}-bit {endianness} RGB pixel 2 must be BLUE (no R/B swap), got {:?}",
-                    px[2]
-                );
-            }
+            let smpte_rgba16 = independent_smpte_read_rgba16(&bytes);
+            let product = decode_dpx(&file);
+            assert_eq!(
+                product.rgba16, smpte_rgba16,
+                "product decoder and independent SMPTE 268M-2003 reader must match for {depth}-bit {endianness} RGB"
+            );
+            assert_primary_rgb_order(
+                &rgba16_to_rgba8_pixels(&smpte_rgba16),
+                &format!("independent SMPTE {depth}-bit {endianness} RGB"),
+            );
+            assert_primary_rgb_order(
+                &rgba16_to_rgba8_pixels(&product.rgba16),
+                &format!("product decoder {depth}-bit {endianness} RGB"),
+            );
         }
     }
 
-    // Verify RGBA (8, 10, 16-bit) preserves R, G, B, and A without channel swap in independent readers.
-    for depth in [8_u8, 10, 16] {
+    // Verify RGBA (8, 10, 12, 16-bit) preserves R, G, B, and A without channel swap.
+    for depth in [8_u8, 10, 12, 16] {
         for endianness in ["big", "little"] {
             let output = root.join(format!("interop-rgba-{depth}-{endianness}"));
             export(
@@ -1851,34 +1824,23 @@ fn independent_readers_decode_exported_dpx_without_red_blue_swap() {
                 }),
             );
             let file = output.with_file_name(format!("interop-rgba-{depth}-{endianness}_0000.dpx"));
-            if has_ffmpeg {
-                let px = ffmpeg_decode_rgba8(&file);
-                assert_eq!(px.len(), 3);
-                assert!(
-                    px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5 && px[0][3].abs_diff(128) <= 2,
-                    "ffmpeg {depth}-bit {endianness} RGBA pixel 0 mismatch: {:?}",
-                    px[0]
-                );
-                assert!(
-                    px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250 && px[2][3] >= 250,
-                    "ffmpeg {depth}-bit {endianness} RGBA pixel 2 mismatch: {:?}",
-                    px[2]
-                );
-            }
-            if has_convert {
-                let px = imagemagick_decode_rgba8(&file);
-                assert_eq!(px.len(), 3);
-                assert!(
-                    px[0][0] >= 250 && px[0][1] <= 5 && px[0][2] <= 5 && px[0][3].abs_diff(128) <= 2,
-                    "ImageMagick {depth}-bit {endianness} RGBA pixel 0 mismatch: {:?}",
-                    px[0]
-                );
-                assert!(
-                    px[2][0] <= 5 && px[2][1] <= 5 && px[2][2] >= 250 && px[2][3] >= 250,
-                    "ImageMagick {depth}-bit {endianness} RGBA pixel 2 mismatch: {:?}",
-                    px[2]
-                );
-            }
+            let bytes = fs::read(&file).unwrap();
+            assert_smpte_header(&bytes, endianness == "big", 3, 1, 51, 6, depth);
+
+            let smpte_rgba16 = independent_smpte_read_rgba16(&bytes);
+            let product = decode_dpx(&file);
+            assert_eq!(
+                product.rgba16, smpte_rgba16,
+                "product decoder and independent SMPTE 268M-2003 reader must match for {depth}-bit {endianness} RGBA"
+            );
+            assert_primary_rgba_order(
+                &rgba16_to_rgba8_pixels(&smpte_rgba16),
+                &format!("independent SMPTE {depth}-bit {endianness} RGBA"),
+            );
+            assert_primary_rgba_order(
+                &rgba16_to_rgba8_pixels(&product.rgba16),
+                &format!("product decoder {depth}-bit {endianness} RGBA"),
+            );
         }
     }
 }
@@ -2091,4 +2053,310 @@ fn runtime_resource_settings_and_memory_budget_govern_dpx_export() {
     assert_eq!(yolo_override["yolo"], json!(true));
     assert_eq!(yolo_override["frames"], json!(FRAMES));
     assert!(yolo_override_out.with_file_name("tight-yolo_0000.dpx").is_file());
+}
+
+#[test]
+fn unicode_name_and_output_templates_succeed_over_cli_and_rpc() {
+    let scratch = Scratch::new("unicode-templates");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let ppm = root.join("primaries.ppm");
+    fs::write(&ppm, b"P6\n3 1\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff")
+        .expect("the 3x1 PPM writes");
+
+    // 1. CLI with UTF-8 multi-byte name_template whose len - 4 falls inside 'é'.
+    let cli_dir = root.join("cli-unicode");
+    fs::create_dir_all(&cli_dir).expect("cli-unicode directory exists");
+    let report = export(
+        &data,
+        json!({
+            "source": ppm.to_string_lossy(),
+            "output": format!("{}/", cli_dir.to_string_lossy()),
+            "name_template": "café_%d",
+            "bit_depth": "16",
+            "descriptor": "rgb",
+        }),
+    );
+    assert_eq!(report["frames"], json!(1));
+    let cli_file = cli_dir.join("café_0.dpx");
+    assert!(cli_file.is_file(), "CLI must write café_0.dpx without panicking");
+    let bytes = fs::read(&cli_file).unwrap();
+    assert_smpte_header(&bytes, true, 3, 1, 50, 6, 16);
+    assert_primary_rgb_order(
+        &rgba16_to_rgba8_pixels(&independent_smpte_read_rgba16(&bytes)),
+        "CLI Unicode café_%d",
+    );
+
+    // 2. CLI with multi-byte Unicode template that already carries .DPX extension and CJK stem.
+    let cjk_report = export(
+        &data,
+        json!({
+            "source": ppm.to_string_lossy(),
+            "output": format!("{}/", cli_dir.to_string_lossy()),
+            "name_template": "映像_%04d.DPX",
+            "bit_depth": "10",
+            "descriptor": "rgb",
+        }),
+    );
+    assert_eq!(cjk_report["frames"], json!(1));
+    let cjk_file = cli_dir.join("映像_0000.DPX");
+    assert!(cjk_file.is_file(), "CLI must preserve existing case-insensitive .DPX extension");
+
+    // 3. Served RPC with the exact UTF-8 name_template "café_%d" must succeed with HTTP 200
+    //    and leave the request worker and server healthy.
+    let rpc_dir = root.join("rpc-unicode");
+    fs::create_dir_all(&rpc_dir).expect("rpc-unicode directory exists");
+    let server = Server::start(&data);
+    let rpc_result = server.call(
+        "dpx_sequence_export",
+        json!({
+            "source": ppm.to_string_lossy(),
+            "output": format!("{}/", rpc_dir.to_string_lossy()),
+            "name_template": "café_%d",
+            "bit_depth": "16",
+            "descriptor": "rgb",
+        }),
+    );
+    assert_eq!(
+        rpc_result["isError"],
+        json!(false),
+        "RPC Unicode template must succeed: {rpc_result}"
+    );
+    let rpc_file = rpc_dir.join("café_0.dpx");
+    assert!(rpc_file.is_file(), "RPC must write café_0.dpx without panicking its worker");
+    let rpc_bytes = fs::read(&rpc_file).unwrap();
+    assert_smpte_header(&rpc_bytes, true, 3, 1, 50, 6, 16);
+    assert_primary_rgb_order(
+        &rgba16_to_rgba8_pixels(&decode_dpx(&rpc_file).rgba16),
+        "RPC Unicode café_%d",
+    );
+
+    // Follow-up RPC request confirms server remains healthy.
+    let tools = server.tools_list();
+    assert!(
+        tools["tools"].as_array().is_some_and(|a| !a.is_empty()),
+        "server remains healthy after Unicode DPX export"
+    );
+}
+
+#[test]
+fn relative_output_templates_write_into_requested_directory_once() {
+    let scratch = Scratch::new("relative-templates");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let source = root.join("source.mov");
+    write_prores_4444(&source, 2);
+
+    // 1. CLI with relative output template "relative/shot_%04d" from working dir `root`.
+    let output = command(
+        &data,
+        &[
+            "--dpx-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": "relative/shot_%04d",
+                "bit_depth": "16",
+                "descriptor": "rgb",
+            })
+            .to_string(),
+        ],
+    )
+    .current_dir(root)
+    .output()
+    .expect("the product binary runs");
+    assert!(
+        output.status.success(),
+        "relative output template must succeed: {}",
+        combined(&output)
+    );
+    let report: Value = serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+        .expect("CLI answers with JSON");
+    assert_eq!(report["frames"], json!(2));
+    assert_eq!(report["directory"], json!("relative"));
+
+    let frame0 = root.join("relative").join("shot_0000.dpx");
+    let frame1 = root.join("relative").join("shot_0001.dpx");
+    assert!(frame0.is_file(), "frame 0 must exist at relative/shot_0000.dpx");
+    assert!(frame1.is_file(), "frame 1 must exist at relative/shot_0001.dpx");
+    assert!(
+        !root.join("relative").join("relative").exists(),
+        "relative directory must never be duplicated"
+    );
+    let decoded0 = decode_dpx(&frame0);
+    assert_eq!((decoded0.width, decoded0.height), (WIDTH, HEIGHT));
+
+    // 2. Nested relative Unicode output template with explicit extension.
+    let nested_out = command(
+        &data,
+        &[
+            "--dpx-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": "nested/sub/café_%03d.dpx",
+                "first": 0,
+                "count": 1,
+                "bit_depth": "10",
+                "descriptor": "rgb",
+            })
+            .to_string(),
+        ],
+    )
+    .current_dir(root)
+    .output()
+    .expect("the product binary runs");
+    assert!(
+        nested_out.status.success(),
+        "nested relative Unicode output template must succeed: {}",
+        combined(&nested_out)
+    );
+    assert!(root.join("nested").join("sub").join("café_000.dpx").is_file());
+    assert!(!root.join("nested").join("sub").join("nested").exists());
+
+    // 3. Placeholder in parent directory rather than file name returns a scoped error.
+    let bad_dir_out = command(
+        &data,
+        &[
+            "--dpx-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": "dir_%04d/frame.dpx",
+            })
+            .to_string(),
+        ],
+    )
+    .current_dir(root)
+    .output()
+    .expect("the product binary runs");
+    assert!(
+        !bad_dir_out.status.success(),
+        "placeholder outside file name must be refused: {}",
+        combined(&bad_dir_out)
+    );
+    assert!(
+        !root.join("dir_%04d").exists(),
+        "refused directory-placeholder template must not create directories"
+    );
+}
+
+#[test]
+fn name_start_overflow_returns_scoped_error_without_panic_or_partial_output() {
+    let scratch = Scratch::new("name-start-overflow");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let ppm = root.join("still.ppm");
+    fs::write(&ppm, b"P6\n3 1\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff")
+        .expect("the 3x1 PPM writes");
+    let timeline = root.join("two_frames.json");
+    fs::write(
+        &timeline,
+        json!({
+            "segments": [
+                { "source": ppm.to_string_lossy() },
+                { "source": ppm.to_string_lossy() },
+            ]
+        })
+        .to_string(),
+    )
+    .expect("the two-frame timeline writes");
+
+    // 1. CLI two-frame timeline with name_start = i64::MAX must exit cleanly (not panic 101)
+    //    and write no files or directories.
+    let overflow_dir = root.join("overflow-out");
+    let cli_out = command(
+        &data,
+        &[
+            "--dpx-sequence-export",
+            &json!({
+                "timeline": timeline.to_string_lossy(),
+                "output": format!("{}/", overflow_dir.to_string_lossy()),
+                "name_start": i64::MAX,
+            })
+            .to_string(),
+        ],
+    )
+    .output()
+    .expect("the product binary runs");
+    assert!(
+        !cli_out.status.success(),
+        "name_start overflow must fail: {}",
+        combined(&cli_out)
+    );
+    assert_ne!(
+        cli_out.status.code(),
+        Some(101),
+        "name_start overflow must return a scoped error, never panic with exit 101: {}",
+        combined(&cli_out)
+    );
+    let err_text = combined(&cli_out);
+    assert!(
+        err_text.contains("overflow") && err_text.contains("name_start"),
+        "scoped error must explain name_start overflow: {err_text}"
+    );
+    assert!(
+        !overflow_dir.exists(),
+        "name_start overflow must refuse before creating output directory or writing frame 0"
+    );
+
+    // 2. Served RPC with the same overflowing name_start returns HTTP 200 scoped error
+    //    without killing its worker, and a subsequent valid export succeeds.
+    let server = Server::start(&data);
+    let (status, body) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "dpx_sequence_export",
+            "arguments": {
+                "timeline": timeline.to_string_lossy(),
+                "output": format!("{}/", overflow_dir.to_string_lossy()),
+                "name_start": i64::MAX,
+            }
+        }
+    }));
+    assert_eq!(status, 200, "overflow RPC must return HTTP 200: {body}");
+    let is_scoped_error = body.get("error").is_some()
+        || body
+            .pointer("/result/isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    assert!(
+        is_scoped_error,
+        "overflow RPC must return a scoped error: {body}"
+    );
+    assert!(!overflow_dir.exists());
+
+    // 3. Valid boundary cases: single frame at i64::MAX and two frames at i64::MAX - 1 succeed.
+    let max_single_dir = root.join("max-single");
+    let single_ok = server.call(
+        "dpx_sequence_export",
+        json!({
+            "source": ppm.to_string_lossy(),
+            "output": format!("{}/", max_single_dir.to_string_lossy()),
+            "name_template": "f_%d",
+            "name_start": i64::MAX,
+            "bit_depth": "16",
+            "descriptor": "rgb",
+        }),
+    );
+    assert_eq!(single_ok["isError"], json!(false), "single frame at i64::MAX succeeds: {single_ok}");
+    assert!(max_single_dir.join(format!("f_{}.dpx", i64::MAX)).is_file());
+
+    let max_two_dir = root.join("max-two");
+    let two_ok = export(
+        &data,
+        json!({
+            "timeline": timeline.to_string_lossy(),
+            "output": format!("{}/", max_two_dir.to_string_lossy()),
+            "name_template": "f_%d",
+            "name_start": i64::MAX - 1,
+            "bit_depth": "16",
+            "descriptor": "rgb",
+        }),
+    );
+    assert_eq!(two_ok["frames"], json!(2));
+    assert!(max_two_dir.join(format!("f_{}.dpx", i64::MAX - 1)).is_file());
+    assert!(max_two_dir.join(format!("f_{}.dpx", i64::MAX)).is_file());
 }

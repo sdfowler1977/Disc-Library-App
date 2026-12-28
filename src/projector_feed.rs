@@ -674,25 +674,19 @@ impl ProjectorFeed {
                 }
             }
             SourceKind::Sdi => {
-                let sdi_devices = devices::probe_sdi_devices();
-                let target = spec
-                    .id
-                    .trim()
-                    .strip_prefix("sdi:")
-                    .unwrap_or(spec.id.trim());
-                let matched = sdi_devices.iter().find(|d| {
-                    d.vendor.eq_ignore_ascii_case(target) || d.model.eq_ignore_ascii_case(target)
-                });
-                match matched {
-                    Some(dev) => Err(format!(
-                        "SDI source '{}' ({} {}) live frame capture is unavailable on this host",
-                        spec.id, dev.vendor, dev.model
-                    )),
-                    None => Err(format!(
-                        "SDI source '{}' is unavailable: no matching SDI capture device found on this host",
-                        spec.id
-                    )),
-                }
+                let settings = crate::screen_capture::config::EngineSettings::load();
+                let reg = crate::engine_cli::runtime_settings().ok();
+                let mut cfg = crate::screen_capture::studio::sdi::SdiSourceConfig::from_settings_and_registry(
+                    &settings.studio,
+                    reg.as_ref(),
+                )?;
+                cfg.apply_source_id(&spec.id)?;
+                let src = crate::screen_capture::studio::sdi::SdiFrameSource::open(&cfg)?;
+                Ok(LiveHandle {
+                    source: Box::new(src),
+                    stop: None,
+                    capture_rect: None,
+                })
             }
             other => Err(format!(
                 "source kind '{}' is not a live video capture source",

@@ -970,6 +970,14 @@ pub enum Rule {
     GainDb,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
+    /// One of a fixed set of whole numbers.
+    IntChoice(&'static [i64]),
+    /// A non-negative finite TIFF resolution fitting in a 32-bit RATIONAL.
+    TiffResolution,
+    /// Optional comma-separated per-channel TIFF bit widths (each 1..=64).
+    TiffChannelBits,
+    /// Optional comma-separated per-channel TIFF sample formats (`unsigned`, `signed`, `float`).
+    TiffChannelSampleFormats,
     /// A current picture compute route, including an exact discovered device.
     Accelerator,
     /// Any dynamically discovered compute device (`cpu`, `auto`, `dsp`,
@@ -1210,6 +1218,38 @@ impl Rule {
                 Some(_) => Err(format!("use one of: {}", names.join(", "))),
                 None => Err("the value must be a name".to_owned()),
             },
+            Rule::IntChoice(allowed) => match value {
+                SettingValue::Int(v) if allowed.contains(v) => Ok(()),
+                SettingValue::Int(_) => Err(format!(
+                    "use one of: {}",
+                    allowed
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                _ => Err("the value must be a whole number".to_owned()),
+            },
+            Rule::TiffResolution => match value {
+                SettingValue::Float(v)
+                    if v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX) =>
+                {
+                    Ok(())
+                }
+                SettingValue::Float(_) => Err(format!(
+                    "the value must be a finite number between 0 and {}",
+                    u32::MAX
+                )),
+                _ => Err("the value must be a number".to_owned()),
+            },
+            Rule::TiffChannelBits => match value.as_text() {
+                Some(text) => validate_tiff_channel_bits(text),
+                None => Err("tiff_sequence.channel_bits must be text".to_owned()),
+            },
+            Rule::TiffChannelSampleFormats => match value.as_text() {
+                Some(text) => validate_tiff_channel_sample_formats(text),
+                None => Err("tiff_sequence.channel_sample_formats must be text".to_owned()),
+            },
             Rule::Accelerator => match value.as_text() {
                 Some(name) if matches!(name, "auto" | "cpu" | "gpu" | "npu" | "dsp") => Ok(()),
                 Some(name)
@@ -1293,6 +1333,44 @@ impl Rule {
             },
         }
     }
+}
+
+fn validate_tiff_channel_bits(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("tiff_sequence.channel_bits contains an empty entry".to_owned());
+        }
+        let bits = token.parse::<u16>().map_err(|_| {
+            format!("tiff_sequence.channel_bits entry {token:?} must be an integer from 1 to 64")
+        })?;
+        if !(1..=64).contains(&bits) {
+            return Err(format!(
+                "tiff_sequence.channel_bits entry {bits} must be between 1 and 64"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_tiff_channel_sample_formats(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if !matches!(token, "unsigned" | "signed" | "float") {
+            return Err(format!(
+                "tiff_sequence.channel_sample_formats entry {token:?} must be one of: unsigned, signed, float"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_cineon_sources_json(raw: &str) -> Result<(), String> {
@@ -1593,8 +1671,20 @@ const LEGACY_KEY_ALIASES: &[(&str, &str)] = &[
     ("cap.adv.camera_fx", "cap.pro.camera_effects"),
     ("cap.adv.mic_fx", "cap.pro.mic_effects"),
     ("cap.adv.sdi_device", "cap.pro.sdi_device"),
+    ("cap.adv.sdi_key_device", "cap.pro.sdi_key_device"),
+    ("cap.adv.sdi_input_format", "cap.pro.sdi_input_format"),
     ("cap.adv.sdi_timecode", "cap.pro.sdi_timecode"),
+    ("cap.adv.sdi_timecode_source", "cap.pro.sdi_timecode_source"),
+    ("cap.adv.sdi_timecode_drop_frame", "cap.pro.sdi_timecode_drop_frame"),
     ("cap.adv.sdi_key_fill", "cap.pro.sdi_key_fill"),
+    ("cap.adv.sdi_key_fill_mode", "cap.pro.sdi_key_fill_mode"),
+    ("cap.adv.sdi_audio_channels", "cap.pro.sdi_audio_channels"),
+    ("cap.adv.sdi_fixture_path", "cap.pro.sdi_fixture_path"),
+    ("cap.adv.sdi_key_fixture_path", "cap.pro.sdi_key_fixture_path"),
+    ("cap.adv.sdi_workers", "cap.pro.sdi_workers"),
+    ("cap.adv.sdi_yolo", "cap.pro.sdi_yolo"),
+    ("cap.adv.sdi_key_fill_max_skew_ms", "cap.pro.sdi_key_fill_max_skew_ms"),
+    ("cap.adv.sdi_key_fill_sync_policy", "cap.pro.sdi_key_fill_sync_policy"),
     ("cap.basic.suppress_hotkeys", "hotkeys.suppress_from_source"),
     ("adv.play_up", "hotkeys.menu_up_presses"),
     ("adv.capture_scene", "cap.pro.scene"),
@@ -1732,6 +1822,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::Mpeg1Layer3Bitrate => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(320),
             quantity: "the MPEG-1 Layer III bitrate table maximum",
+        },
+        Rule::TiffResolution => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(f64::from(u32::MAX)),
+            quantity: "TIFF 32-bit RATIONAL numerator",
         },
         _ => UpperBound::Unbounded,
     }
@@ -2058,6 +2152,26 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             2,
         ),
         descriptor(
+            "cap.pro.sdi_key_device",
+            "SDI key channel device",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_input_format",
+            "SDI input format",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("auto".into()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
             "cap.pro.sdi_timecode",
             "Write a timecode",
             ValueType::Bool,
@@ -2068,12 +2182,112 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             2,
         ),
         descriptor(
+            "cap.pro.sdi_timecode_source",
+            "SDI timecode carrier",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(disc_library::sdi_config::SdiTimecodeSource::KEYS),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_timecode_drop_frame",
+            "SDI timecode drop-frame mode",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(disc_library::sdi_config::SdiDropFrameMode::KEYS),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
             "cap.pro.sdi_key_fill",
             "Fill the key channel",
             ValueType::Bool,
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_key_fill_mode",
+            "SDI key/fill compositing mode",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("external_key_fill".into()),
+            Rule::Choice(disc_library::sdi_config::SdiKeyFillMode::KEYS),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_audio_channels",
+            "SDI embedded audio channels",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("1+2".into()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_fixture_path",
+            "SDI recorded fixture path",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_key_fixture_path",
+            "SDI recorded key fixture path",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_workers",
+            "SDI parallel worker threads",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_yolo",
+            "Lift software worker and resource caps for SDI processing",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_key_fill_max_skew_ms",
+            "SDI key/fill max timestamp skew",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_key_fill_sync_policy",
+            "SDI key/fill timestamp sync policy",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("align".into()),
+            Rule::Choice(disc_library::sdi_config::SdiKeyFillSyncPolicy::KEYS),
             BOTH_MODES,
             2,
         ),
@@ -3926,6 +4140,14 @@ impl SettingsRegistry {
                 })?;
             }
         }
+        if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
+            crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -4272,6 +4494,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("audials_autotag.") {
+                if let Err(reason) =
+                    crate::audials_autotag::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -4349,6 +4581,17 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
                             if let Err(reason) = crate::premiere_ingest::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("audials_autotag.") {
+                            if let Err(reason) = crate::audials_autotag::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -4713,6 +4956,14 @@ pub fn validate_descriptor_value(
     if descriptor.key == "capture.app_audio_inputs" {
         disc_library::studio_audio_mixer::application_inputs(value.as_text().ok_or("Expected a track list")?)?;
     }
+    if descriptor.key == "cap.pro.sdi_input_format" {
+        let raw = value.as_text().ok_or("Expected an SDI input format string")?;
+        disc_library::sdi_config::SdiInputFormat::parse(raw)?;
+    }
+    if descriptor.key == "cap.pro.sdi_audio_channels" {
+        let raw = value.as_text().ok_or("Expected an SDI audio channel selection")?;
+        disc_library::sdi_config::SdiAudioChannelSelection::parse(raw)?;
+    }
     if matches!(descriptor.key, "slideshow.width" | "slideshow.height") {
         let edge = value.as_int().ok_or("Expected a movie dimension")?;
         if edge != 0 && (edge < 16 || edge % 2 != 0) {
@@ -5046,6 +5297,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "tiff_sequence_export",
+        "TIFF image-sequence export (source, output, start, end, count, step, start_time_ms, end_time_ms, bits_per_sample, sample_format, channel_bits, channel_sample_formats, compression, compression_level, predictor, planar, big_tiff, big_endian, rows_per_strip, pixel_format, resolution_x, resolution_y, resolution_unit, workers, overwrite)",
+        "{}",
+    ),
+    (
         "cineon_sequence_export",
         "Cineon sequence export (source, output_dir, bit_depth, orientation, encoding, frame range, naming, timeline text/text_file/sources, probe)",
         "{}",
@@ -5053,6 +5309,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "webp_sequence",
         "WebP image sequence export (source, output, mode, quality, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
+        "{}",
+    ),
+    (
+        "jpeg_sequence",
+        "JPEG image sequence export (source, output, mode, subsampling, color_range, quality, restart_interval, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
     ),
     (
@@ -5103,7 +5364,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "scene_collections",
-        "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply)",
+        "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply, profiles_switch)",
         r#"{}"#,
     ),
     (
@@ -5134,6 +5395,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "whep_studio",
         "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
+        r#"{}"#,
+    ),
+    (
+        "sdi_input",
+        "Broadcast SDI input source with key/fill matte compositing, SMPTE RP188/LTC timecode, embedded multi-channel audio selection, hardware probe, runtime configuration, and recorded SDI fixture capture/recording (action probe, status, configure, capture_frame, record, create_fixture or register_scene)",
         r#"{}"#,
     ),
     (
@@ -5235,6 +5501,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
+    ),
+    (
+        "audials_autotag",
+        "Media wishlist matching, auto-chapter track splitting, and cover-art and metadata enrichment for captured streams and audio conversions (status, analyze, split, wishlist, enrich, embed_cover; source, output_dir, output, metadata, cover, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, min_track_seconds, name_template, write_tags, embed_cover, album, artist, genre, match_genre, wishlist_dir)",
+        r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":150,"output_format":"source","name_template":"{index:02} - {artist} - {title}","write_tags":true,"embed_cover":true,"match_genre":true,"min_track_seconds":0.0}"#,
     ),
     (
         "podcast_hub",
@@ -5380,6 +5651,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "motion_tracking_masks",
         "Motion tracking masks: track points and planar regions forward and backward, draw bezier and shape masks with rotation, feathering, expansion, inversion and keyframes, and apply the tracked masks to blur, colour correction, sharpening and compositing with precision preservation (status, track, save_masks, load_masks, apply; source, output, points, regions, masks, masks_file, track_file, path, frame, direction, step, pyramid_levels, window, search_radius, max_iterations, confidence_floor, feather, expansion, opacity, blur_radius, sharpen_amount, bitrate_kbps, output_depth, alpha, workers, report)",
         r#"{"step":1,"direction":"both","pyramid_levels":3,"window":7,"search_radius":48,"max_iterations":24,"confidence_floor":0.05,"feather":0.0,"expansion":0.0,"opacity":1.0,"blur_radius":8,"sharpen_amount":0.75,"workers":0,"bitrate_kbps":8000,"output_depth":"source","alpha":"preserve"}"#,
+    ),
+    (
+        "caption_burn_in",
+        "Live closed-caption and subtitle burn-in: live capture packet burn-in, CEA-608/708 capture decoding, timed-text MP4 muxing, simultaneous sidecar generation and styled glyph burn-in (report, preview, burn, inject, decode_cea, live_start, live_ingest, live_status, live_stop; source, video, output, embedded_output, burned_output, sidecars, sidecar_dir, connection, format, embed_subtitle, burn_in, cea_channel, packet_hex, sei_hex, text, packets, frame, timestamp_ms, duration_ms, service, output_depth, codec, bitrate_kbps, rate_control, quality, gop, workers, font size, line spacing, position, anchor, margins, offsets, wrap width, fill and edge colour and opacity, background box colour, opacity and padding, canvas colour, strip_metadata, overwrite, yolo)",
+        r#"{}"#,
     ),
     (
         "iso_archive",
@@ -5871,6 +6147,132 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
     ));
+    for (key, label, unit, value, rule) in [
+        (
+            "tiff_sequence.bits_per_sample",
+            "TIFF sequence sample width in bits",
+            Unit::Choice,
+            8,
+            Rule::IntChoice(&[1, 8, 16, 32, 64]),
+        ),
+        (
+            "tiff_sequence.compression_level",
+            "TIFF sequence Deflate search effort",
+            Unit::None,
+            6,
+            Rule::BoundedInt { min: 0, max: 12 },
+        ),
+        (
+            "tiff_sequence.rows_per_strip",
+            "TIFF sequence rows per strip (zero holds the whole picture)",
+            Unit::None,
+            0,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tiff_sequence.step",
+            "TIFF sequence frame step",
+            Unit::None,
+            1,
+            Rule::AtLeastOne,
+        ),
+        (
+            "tiff_sequence.workers",
+            "TIFF sequence export workers (zero takes the measured CPU topology)",
+            Unit::None,
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "tiff_sequence.resolution_unit",
+            "TIFF sequence resolution unit (1 = none, 2 = inches, 3 = centimetres)",
+            Unit::Choice,
+            2,
+            Rule::IntChoice(&[1, 2, 3]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, unit,
+            SettingValue::Int(value), rule, BOTH_MODES, 2,
+        ));
+    }
+    for (key, label) in [
+        (
+            "tiff_sequence.resolution_x",
+            "TIFF sequence horizontal resolution in the selected unit (zero omits the tag)",
+        ),
+        (
+            "tiff_sequence.resolution_y",
+            "TIFF sequence vertical resolution in the selected unit (zero omits the tag)",
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Float, Unit::None,
+            SettingValue::Float(0.0), Rule::TiffResolution, BOTH_MODES, 2,
+        ));
+    }
+    entries.push(descriptor(
+        "tiff_sequence.compression", "TIFF sequence strip compression", ValueType::Text, Unit::Choice,
+        SettingValue::Text("none".into()),
+        Rule::Choice(&["none", "lzw", "deflate", "deflate_legacy", "packbits"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.sample_format", "TIFF sequence sample storage", ValueType::Text, Unit::Choice,
+        SettingValue::Text("unsigned".into()),
+        Rule::Choice(&["unsigned", "signed", "float"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.channel_bits",
+        "Optional comma-separated per-channel TIFF bit widths (1 to 64 per channel)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::TiffChannelBits,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.channel_sample_formats",
+        "Optional comma-separated per-channel TIFF sample formats (unsigned, signed, float)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::TiffChannelSampleFormats,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.pixel_format", "TIFF sequence colour layout", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gray", "rgb", "rgba", "cmyk"]),
+        BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        (
+            "tiff_sequence.predictor",
+            "Store TIFF sequence samples as differences from an earlier one",
+        ),
+        (
+            "tiff_sequence.planar",
+            "Store each TIFF sequence plane in its own strip section",
+        ),
+        ("tiff_sequence.big_tiff", "Write the TIFF sequence as BigTIFF"),
+        (
+            "tiff_sequence.big_endian",
+            "Write the TIFF sequence most-significant-byte-first",
+        ),
+        (
+            "tiff_sequence.overwrite",
+            "Replace a TIFF sequence file that already exists",
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+        ));
+    }
     entries.push(descriptor(
         "dpx_sequence_export.bit_depth", "DPX sample bit depth", ValueType::Text, Unit::Choice,
         SettingValue::Text("16".into()),
@@ -6029,6 +6431,56 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "webp_sequence.digits", "Digits the written WebP file names carry", ValueType::Int, Unit::None,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.mode", "JPEG sequence stream kind", ValueType::Text, Unit::Choice,
+        SettingValue::Text("baseline".into()),
+        Rule::Choice(&["baseline", "progressive"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.subsampling", "Chroma sampling of the JPEG sequence (444, 422 or 420)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("420".into()),
+        Rule::Choice(&["444", "422", "420"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.color_range", "Sample range of the JPEG sequence", ValueType::Text, Unit::Choice,
+        SettingValue::Text("full".into()),
+        Rule::Choice(&["full", "limited"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.quality", "JPEG sequence quality", ValueType::Int, Unit::None,
+        SettingValue::Int(85), Rule::BoundedInt { min: 1, max: 100 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.restart_interval", "Units between two restart markers of the JPEG sequence (zero writes none)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.frame_start", "First picture of the JPEG sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.frame_count", "Pictures of the JPEG sequence (zero writes every picture that follows)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.frame_rate", "Rate the JPEG sequence runs at (empty keeps the rate of the source)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.prefix", "Prefix of the written JPEG file names", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.start_number", "Number the first written JPEG file name carries", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_sequence.digits", "Digits the written JPEG file names carry", ValueType::Int, Unit::None,
         SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
@@ -7319,6 +7771,108 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    // The wishlist, auto-chapter splitter and cover-art pipeline.
+    entries.push(descriptor(
+        "audials_autotag.silence_threshold_db",
+        "Autotag split silence threshold in decibels",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-54.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.min_silence_seconds",
+        "Autotag split silence that has to last for a cut",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(0.3),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.detect_fades",
+        "Autotag splits on fade floors",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.padding_ms",
+        "Autotag cut padding in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(150),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.output_format",
+        "Autotag output container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.name_template",
+        "Autotag file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index:02} - {artist} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.write_tags",
+        "Autotag tracks carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.embed_cover",
+        "Autotag tracks carry the cover picture",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.match_genre",
+        "Autotag wishlist matches the genre rule as well",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.min_track_seconds",
+        "Autotag shortest track that is written",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(0.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    // First-class Internet Radio, Podcast, and Audiobook hub defaults.
     entries.push(descriptor(
         "radio.output_format",
         "Radio recording output audio format",
@@ -8291,6 +8845,56 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
+        "studio.remote_enabled",
+        "Local Studio WebSocket control (server.key required)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "studio.remote_port",
+        "Local Studio WebSocket port",
+        ValueType::Int,
+        Unit::Port,
+        SettingValue::Int(4455),
+        Rule::Port,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "studio.remote_max_connections",
+        "Local Studio concurrent connections (0 or YOLO = uncapped)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(24),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "studio.remote_max_command_bytes",
+        "Local Studio WebSocket max command bytes (0 or YOLO = uncapped)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(65_536),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "output.virtual_camera_scene",
+        "Virtual camera pinned scene name (when source is scene)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
         "hotkeys.enabled",
         "Enable platform hotkey and macro dispatch",
         ValueType::Bool,
@@ -9004,6 +9608,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.keyframe_interval_sec", "Stream keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
         ("stream.audio_track", "Primary stream audio track", 1, Unit::Count, Rule::Positive),
         ("stream.vod_track_index", "Archive audio track index", 2, Unit::Count, Rule::Positive),
+        ("stream.max_fanout_frames", "Maximum fan-out frames per request (zero uncapped)", 10_000, Unit::Count, Rule::NonNegativeU32),
+        ("stream.max_buffer_frames", "Maximum virtual camera ring buffer frames (zero uncapped)", 1_024, Unit::Count, Rule::NonNegativeU32),
         ("broadcast_capture.duration_seconds", "Default timed radio recording duration", 60, Unit::Seconds, Rule::Positive),
         ("broadcast_capture.max_episodes", "Default maximum podcast episodes per sync", 10, Unit::Count, Rule::Positive),
         ("broadcast_capture.poll_interval_ms", "Unattended schedule runner poll interval", 1000, Unit::Milliseconds, Rule::Positive),
@@ -9186,6 +9792,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.stop_stream", "Hotkey: Stop streaming", "Ctrl+Shift+K"),
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
         ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
+        ("hotkeys.studio_status", "Hotkey: Studio status", "Ctrl+Shift+I"),
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
         (
             "recording.chapter_marker_hotkey",
@@ -9630,10 +10237,14 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("alpha_channel_export.")
         || key == "dpx_sequence_export"
         || key.starts_with("dpx_sequence_export.")
+        || key == "tiff_sequence_export"
+        || key.starts_with("tiff_sequence.")
         || key == "cineon_sequence_export"
         || key.starts_with("cineon_sequence_export.")
         || key == "webp_sequence"
         || key.starts_with("webp_sequence.")
+        || key == "jpeg_sequence"
+        || key.starts_with("jpeg_sequence.")
         || key == "qoi_sequence"
         || key.starts_with("qoi_sequence.")
         || key == "bmp_sequence"

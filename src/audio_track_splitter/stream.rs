@@ -17,6 +17,8 @@ use super::audio_codecs::{aiff, flac, mpeg_audio, ogg, opus, PcmTrack};
 use super::tags::TrackTags;
 use super::{mkv_audio, mp4_audio};
 
+use crate::cover_art::CoverArt;
+
 /// The error type every routine in this module returns.
 pub type R<T> = Result<T, String>;
 
@@ -531,6 +533,24 @@ pub fn render_output(
     tags: &TrackTags,
     bitrate_kbps: u32,
 ) -> R<Vec<u8>> {
+    render_output_with_cover(format, track, tags, bitrate_kbps, None)
+}
+
+/// Render one decoded track into the bytes of the requested output format,
+/// with the picture the track carries written into the container.
+///
+/// The picture rides in the form the container names: an ID3 `APIC` frame for
+/// MP3, MP2 and the AIFF ID3 chunk, a FLAC `PICTURE` block, a Vorbis
+/// `METADATA_BLOCK_PICTURE` comment for Ogg and Opus, and a `covr` item for
+/// M4A. A WAV output carries no tag block and so no picture.
+pub fn render_output_with_cover(
+    format: OutputFormat,
+    track: &PcmTrack,
+    tags: &TrackTags,
+    bitrate_kbps: u32,
+    cover: Option<&CoverArt>,
+) -> R<Vec<u8>> {
+    let picture = cover.map(crate::cover_art::flac_picture_block);
     let bytes = match format {
         OutputFormat::Source => {
             return Err("The source format must be resolved before rendering".into());
@@ -540,43 +560,64 @@ pub fn render_output(
             // A request that carries no tag fields goes to the plain
             // writer; the commented writer only runs when there is
             // something to write.
-            if tags.is_empty() {
+            if tags.is_empty() && picture.is_none() {
                 flac::encode_flac(track)
             } else {
-                flac::encode_flac_with_comments(track, &tags.vorbis_comments())
+                flac::encode_flac_with_comments_and_picture(
+                    track,
+                    &tags.vorbis_comments(),
+                    picture.as_deref(),
+                )
             }
         }
         OutputFormat::Mp3 => {
             let frames = mpeg_audio::encode_mp3(track, bitrate_kbps)?;
-            Ok(super::tags::prepend_id3v2(frames, tags))
+            Ok(super::tags::prepend_id3v2_with_cover(
+                frames,
+                tags,
+                cover,
+            ))
         }
         OutputFormat::Mp2 => {
             let frames = mpeg_audio::encode_mp2(track, bitrate_kbps)?;
-            Ok(super::tags::prepend_id3v2(frames, tags))
+            Ok(super::tags::prepend_id3v2_with_cover(
+                frames,
+                tags,
+                cover,
+            ))
         }
         OutputFormat::Ogg => {
-            if tags.is_empty() {
+            let comments = comments_with_cover(tags, cover);
+            if comments.is_empty() {
                 ogg::encode_ogg_vorbis(std::slice::from_ref(track), bitrate_kbps)
             } else {
                 ogg::encode_ogg_vorbis_with_comments(
                     std::slice::from_ref(track),
                     bitrate_kbps,
-                    &tags.vorbis_comments(),
+                    &comments,
                 )
             }
         }
         OutputFormat::Opus => opus::encode_ogg_opus(
             std::slice::from_ref(track),
             bitrate_kbps,
-            &tags.vorbis_comments(),
+            &comments_with_cover(tags, cover),
         ),
-        OutputFormat::M4a => {
-            mp4_audio::write_m4a(track, tags, mp4_audio::M4aCodec::Aac, bitrate_kbps)
-        }
+        OutputFormat::M4a => mp4_audio::write_m4a_with_cover(
+            track,
+            tags,
+            mp4_audio::M4aCodec::Aac,
+            bitrate_kbps,
+            cover,
+        ),
+        OutputFormat::Alac => mp4_audio::write_m4a_with_cover(
+            track,
+            tags,
+            mp4_audio::M4aCodec::Alac,
+            bitrate_kbps,
+            cover,
+        ),
         OutputFormat::M4b => mp4_audio::write_m4b(track, tags, bitrate_kbps),
-        OutputFormat::Alac => {
-            mp4_audio::write_m4a(track, tags, mp4_audio::M4aCodec::Alac, bitrate_kbps)
-        }
         OutputFormat::Aiff => {
             let depth = if track.float { 32 } else { track.bit_depth };
             if !track.float && depth > 24 {
@@ -585,7 +626,7 @@ pub fn render_output(
                 );
             }
             let encoded = aiff::encode_aiff(track, track.float)?;
-            match super::tags::build_id3v2(tags) {
+            match super::tags::build_id3v2_with_cover(tags, cover) {
                 Some(tag) => aiff::append_id3_chunk(encoded, &tag),
                 None => Ok(encoded),
             }
@@ -593,6 +634,16 @@ pub fn render_output(
     }?;
     verify_rendered(format, track, &bytes)?;
     Ok(bytes)
+}
+
+/// The Vorbis comment fields of a record, with the picture added as the
+/// `METADATA_BLOCK_PICTURE` comment when one is given.
+fn comments_with_cover(tags: &TrackTags, cover: Option<&CoverArt>) -> Vec<(String, String)> {
+    let mut comments = tags.vorbis_comments();
+    if let Some(art) = cover {
+        comments.push(crate::cover_art::ogg_picture_comment(art));
+    }
+    comments
 }
 
 /// Structurally verify one rendered buffer before it is written.

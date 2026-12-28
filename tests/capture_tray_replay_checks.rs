@@ -48,7 +48,7 @@ impl Drop for Scratch {
 fn scratch_directory(label: &str) -> Scratch {
     let root = Path::new(option_env!("CARGO_MANIFEST_DIR").unwrap_or("."));
     let path = root
-        .join("target")
+        .join("bloat").join("tmp")
         .join("capture-tray-replay-checks-scratch")
         .join(format!(
             "{label}-{}-{}",

@@ -403,7 +403,7 @@ fn frame_count_from_range_error(error: &str) -> Option<usize> {
     const MARKER: &str = "outside the source range (0..>";
     let tail = error.split_once(MARKER)?.1;
     let last: usize = tail.split_once(')')?.0.trim().parse().ok()?;
-    Some(last + 1)
+    last.checked_add(1)
 }
 
 /// One segment of a timeline document.
@@ -495,7 +495,7 @@ fn resolve_range(
         ));
     }
     if count > 0 {
-        let end = (first + count - 1).min(total - 1);
+        let end = first.saturating_add(count - 1).min(total - 1);
         return Ok((first, end));
     }
     let end = if last < 0 {
@@ -566,11 +566,23 @@ struct Naming {
     pattern: String,
 }
 
+/// Compute the signed sequence number for `output_index` without overflow.
+fn checked_sequence_number(name_start: i64, output_index: usize) -> Result<i64, String> {
+    let offset = i64::try_from(output_index).map_err(|_| {
+        format!("{OPERATION_NAME}: output frame index {output_index} exceeds 64-bit numbering")
+    })?;
+    name_start.checked_add(offset).ok_or_else(|| {
+        format!(
+            "{OPERATION_NAME}: sequence number overflows 64-bit signed range for name_start {name_start} at frame index {output_index}"
+        )
+    })
+}
+
 impl Naming {
     /// The path one output index maps to.
-    fn path(&self, output_index: usize, name_start: i64) -> PathBuf {
-        let number = name_start + output_index as i64;
-        self.directory.join(render_pattern(&self.pattern, number))
+    fn path(&self, output_index: usize, name_start: i64) -> Result<PathBuf, String> {
+        let number = checked_sequence_number(name_start, output_index)?;
+        Ok(self.directory.join(render_pattern(&self.pattern, number)))
     }
 }
 
@@ -627,8 +639,8 @@ fn render_pattern(pattern: &str, number: i64) -> String {
 
 /// Complete a caller-supplied naming pattern with the DPX extension.
 fn with_dpx_extension(pattern: String) -> String {
-    let carried = pattern.len() >= 4
-        && pattern[pattern.len() - 4..].eq_ignore_ascii_case(".dpx");
+    let bytes = pattern.as_bytes();
+    let carried = bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".dpx");
     if carried {
         pattern
     } else {
@@ -678,12 +690,29 @@ fn build_naming(options: &ExportOptions, first_source: &Path) -> Result<Naming, 
                 placeholder_count(&output_text)
             ));
         }
+        let file_name = output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| {
+                !name.is_empty() && !output_text.ends_with('/') && !output_text.ends_with('\\')
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{OPERATION_NAME}: the output template needs a file name with a %d placeholder"
+                )
+            })?;
+        if placeholder_count(&file_name) != 1 {
+            return Err(format!(
+                "{OPERATION_NAME}: the output template file name needs exactly one %d placeholder, found {}",
+                placeholder_count(&file_name)
+            ));
+        }
         let directory = parent_directory(output);
         fs::create_dir_all(&directory)
             .map_err(|e| format!("{}: {e}", directory.display()))?;
         return Ok(Naming {
             directory,
-            pattern: with_dpx_extension(output_text),
+            pattern: with_dpx_extension(file_name),
         });
     }
     let template = options.name_template.trim();
@@ -984,9 +1013,9 @@ fn write_header(
 /// Map one RGBA16 pixel to its ordered on-disk component datums.
 ///
 /// Descriptors 50 (RGB) and 51 (RGBA) emit R, G, B, (A) for interoperable
-/// SMPTE 268M-2003 interchange (matching FFmpeg and ImageMagick across all
-/// bit depths); descriptor 52 (ABGR) emits A, B, G, R; descriptor 6 (Luma)
-/// emits ITU-R BT.709 luma matching colorimetric code 6.
+/// SMPTE 268M-2003 interchange across all bit depths; descriptor 52 (ABGR)
+/// emits A, B, G, R; descriptor 6 (Luma) emits ITU-R BT.709 luma matching
+/// colorimetric code 6.
 #[inline]
 fn pixel_datums(
     rgba16: &[u16],
@@ -1320,6 +1349,7 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
     let resources = ResolvedResources::resolve(options);
     let _budget_guard = ScopedBudgetGuard::enter(&resources);
     let plan = build_plan(options, resources.probe_cache_frames)?;
+    checked_sequence_number(options.name_start, plan.len() - 1)?;
     let naming = build_naming(options, &plan[0].source)?;
 
     // Decode frame 0 once up front to establish dimensions, auto descriptor,
@@ -1395,7 +1425,7 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
     if plan.len() == 1 {
         let (bytes, _lease) =
             encode_frame_parallel(&first_samples, options, descriptor, row_workers, &resources)?;
-        let path = naming.path(plan[0].output_index, options.name_start);
+        let path = naming.path(plan[0].output_index, options.name_start)?;
         fs::write(&path, &bytes).map_err(|error| format!("{}: {error}", path.display()))?;
         let byte_len = bytes.len() as u64;
         return Ok(ExportReport {
@@ -1502,7 +1532,13 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
                             break;
                         }
                     };
-                    let path = naming_ref.path(frame.output_index, options.name_start);
+                    let path = match naming_ref.path(frame.output_index, options.name_start) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            *failure_ref.lock().unwrap() = Some(error);
+                            break;
+                        }
+                    };
                     if let Err(error) = fs::write(&path, &bytes) {
                         *failure_ref.lock().unwrap() = Some(format!("{}: {error}", path.display()));
                         break;
