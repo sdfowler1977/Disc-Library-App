@@ -683,14 +683,17 @@ pub fn parse_ogg_tags(bytes: &[u8]) -> Option<TrackTags> {
     if packets.len() < 2 {
         return None;
     }
-    let comment_pkt = &packets[1];
+    ogg_comment_tags(&packets[1], packets[0].starts_with(b"\x7fFLAC"))
+}
+
+pub(crate) fn ogg_comment_tags(comment_pkt: &[u8], flac: bool) -> Option<TrackTags> {
     if comment_pkt.len() >= 7 && comment_pkt[0] == 0x03 && &comment_pkt[1..7] == b"vorbis" {
         return parse_vorbis_comment(&comment_pkt[7..]);
     }
     if comment_pkt.len() >= 8 && &comment_pkt[0..8] == b"OpusTags" {
         return parse_vorbis_comment(&comment_pkt[8..]);
     }
-    if packets[0].len() >= 5 && &packets[0][0..5] == b"\x7fFLAC" && comment_pkt.len() >= 4 {
+    if flac && comment_pkt.len() >= 4 {
         let kind = comment_pkt[0] & 0x7f;
         if kind == 4 {
             return parse_vorbis_comment(&comment_pkt[4..]);

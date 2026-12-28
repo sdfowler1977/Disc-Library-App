@@ -624,6 +624,9 @@ fn detect_settings_from(request: &RipRequest) -> R<DetectSettings> {
 
 /// Refuse a detection setting that cannot be measured with.
 fn check_detect_settings(settings: &DetectSettings) -> R<()> {
+    if settings.peak_tolerance > u32::from(u8::MAX) {
+        return Err("music_video_rip: peak_tolerance must be in the spectral bin range 0..=255".into());
+    }
     if settings.black_luma > 255 || settings.shot_change_level > 255
         || settings.still_level > 255 || settings.overlay_change_level > 255
     {
@@ -703,8 +706,8 @@ fn check_detect_settings(settings: &DetectSettings) -> R<()> {
     if settings.peaks_per_frame == 0 {
         return Err("music_video_rip: peaks_per_frame must be at least 1".into());
     }
-    if settings.level_window_ms == 0 || settings.level_hop_ms == 0 {
-        return Err("music_video_rip: level_window_ms and level_hop_ms must be above zero".into());
+    if settings.level_window_ms == 0 || settings.level_hop_ms == 0 || settings.frame_hop_ms == 0 {
+        return Err("music_video_rip: level_window_ms, level_hop_ms and frame_hop_ms must be above zero".into());
     }
     Ok(())
 }
@@ -899,14 +902,15 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     if detection.segments.is_empty() {
         return Err("music_video_rip: no clips meet the requested duration and detection settings".into());
     }
-    let identity = identify::identify(&input, catalog.as_deref())?;
+    let tags = identify::read_tags(&input)?;
+    let identity = identify::from_tags(&input, catalog.as_deref(), &tags)?;
     let mut cover_lease = acquire_budget(&policy, "source_cover", 0)?;
     let cover = if write_cover {
-        cover_for(request, &input, &policy, &mut cover_lease)?
+        cover_for(request, &input, tags.cover, &policy, &mut cover_lease)?
     } else {
         None
     };
-    let words = lyrics::read_for_with_policy(&input, lyrics_source, &policy)?;
+    let words = lyrics::from_tags(&input, lyrics_source, &policy, tags.lyrics.as_deref())?;
 
     let artist = identity.artist.clone().unwrap_or_default();
     let album = identity.album.clone().unwrap_or_default();
@@ -939,19 +943,25 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
                 target.display()
             ));
         }
-        // Align lyrics to the clip's actual [start_ms, end_ms) window so only
-        // lines belonging to this clip (and a line genuinely continuing across
-        // its start) are kept, with times shifted by the actual clip start.
+        // Stream copy can include keyframe preroll or a partial final
+        // frame. Select words on the detected song's clock first, then
+        // place them on the actual playback clock without importing cues
+        // from the neighbouring song.
         let (clip_start, clip_end) = if cut_mode == "reencode" {
             (segment.start_ms, segment.end_ms)
         } else {
             cut::clip_bounds_ms(&input, segment.start_ms, segment.end_ms)?
         };
-        let clip_words = words.lyrics.for_clip_with_silences(
-            clip_start as i64,
-            clip_end as i64,
+        let song_start = segment.start_ms.max(clip_start);
+        let mut clip_words = words.lyrics.for_clip_with_silences(
+            song_start as i64,
+            segment.end_ms.min(clip_end) as i64,
             &detection.silence_runs,
         );
+        let preroll = song_start.saturating_sub(clip_start) as i64;
+        for line in &mut clip_words.lines {
+            line.time_ms = line.time_ms.saturating_add(preroll);
+        }
         let sidecar_target = if write_sidecar && clip_words.is_timed() {
             let sidecar_name = format!("{stem}.lrc");
             let sidecar_path = safe_output_path(&output_dir, &sidecar_name, overwrite)?;
@@ -1028,7 +1038,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             return Err("music_video_rip: no video was written".into());
         }
         if let Some(expected) = &cover {
-            let written = embedded_cover(&staged.path);
+            let written = identify::read_tags(&staged.path)?.cover;
             if !outcome.cover_written || written.as_ref().map(|art| &art.data) != Some(&expected.data) {
                 return Err(format!("Cover art did not survive writing {}", plan.target.display()));
             }
@@ -1195,7 +1205,7 @@ fn container_for(request: &RipRequest, input: &Path) -> R<cut::Container> {
 }
 
 /// The cover art written into the clips.
-fn cover_for(request: &RipRequest, input: &Path, policy: &BudgetPolicy, lease: &mut BudgetLease) -> R<Option<CoverImage>> {
+fn cover_for(request: &RipRequest, input: &Path, embedded: Option<CoverImage>, policy: &BudgetPolicy, lease: &mut BudgetLease) -> R<Option<CoverImage>> {
     let path = match request.cover_path.as_deref() {
         Some(value) => PathBuf::from(value),
         None => {
@@ -1203,7 +1213,7 @@ fn cover_for(request: &RipRequest, input: &Path, policy: &BudgetPolicy, lease: &
                 .map(|ext| input.with_extension(ext)).find(|p| p.is_file()) {
                 sidecar
             } else {
-                let cover = embedded_cover(input);
+                let cover = embedded.filter(|art| !art.data.is_empty());
                 if let Some(art) = &cover {
                     lease.grow(policy, "source_cover", art.data.len() as u64)?;
                 }
@@ -1231,41 +1241,6 @@ fn cover_for(request: &RipRequest, input: &Path, policy: &BudgetPolicy, lease: &
         mime: mime.to_owned(),
         data,
     }))
-}
-
-/// Read embedded cover art from container headers (MP4 `covr` or Matroska
-/// `Attachments`) without loading media payloads into memory.
-fn embedded_cover(input: &Path) -> Option<CoverImage> {
-    match detect_file_format(input)? {
-        InputFormat::Mp4 => {
-            let moov = crate::media_pipeline::mp4::top_level_box(input, b"moov").ok()?;
-            let udta = crate::media_pipeline::mp4::find_box(&moov, b"udta")?;
-            let meta = crate::media_pipeline::mp4::find_box(udta, b"meta")?;
-            let ilst = crate::media_pipeline::mp4::find_box(meta.get(4..)?, b"ilst")?;
-            let mut tags = TrackTags::default();
-            crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, ilst);
-            tags.cover.filter(|c| !c.data.is_empty())
-        }
-        InputFormat::Mkv => {
-            let meta = crate::media_pipeline::mkv::read_mkv_metadata(input).ok()?;
-            meta.attachments
-                .into_iter()
-                .find(|att| {
-                    !att.data.is_empty()
-                        && (att.mime_type.starts_with("image/")
-                            || att.file_name.to_ascii_lowercase().starts_with("cover"))
-                })
-                .map(|att| CoverImage {
-                    mime: if att.mime_type.trim().is_empty() {
-                        "image/jpeg".to_owned()
-                    } else {
-                        att.mime_type
-                    },
-                    data: att.data,
-                })
-        }
-        _ => None,
-    }
 }
 
 /// The name of a file without its directory or its suffix.
@@ -1506,7 +1481,7 @@ mod tests {
         let defaults = DetectSettings::default();
         assert_eq!(defaults.sensitivity, 0.5);
         assert_eq!(defaults.min_clip_ms, 10_000);
-        assert_eq!(defaults.max_clip_ms, 600_000);
+        assert_eq!(defaults.max_clip_ms, 0);
         assert_eq!(DEFAULT_CUT_MODE, "stream_copy");
         assert_eq!(DEFAULT_LYRICS_SOURCE, "auto");
     }

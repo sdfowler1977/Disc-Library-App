@@ -129,7 +129,7 @@ impl Default for DetectSettings {
         Self {
             sensitivity: 0.5,
             min_clip_ms: 10_000,
-            max_clip_ms: 600_000,
+            max_clip_ms: 0,
             silence_db: -45.0,
             min_silence_ms: 400,
             boundary_window_ms: 1_500,
@@ -731,7 +731,7 @@ impl<'a> SoundStreamAnalyzer<'a> {
             fft_hop_samples,
             peak_floor_percent: settings.peak_floor_percent,
             peaks_per_frame: settings.peaks_per_frame.max(1) as usize,
-            peak_tolerance: settings.peak_tolerance.min(u32::from(u8::MAX)) as u8,
+            peak_tolerance: settings.peak_tolerance as u8,
             hann,
             twiddles,
             fft_re,
@@ -1247,9 +1247,9 @@ fn analyse_sound_mp4(
         for index in 0..track.sizes.len() {
             mp4::read_sample_into(&mut file, track, index, &mut sample_buf)?;
             pcm_chunk.clear();
-            if decoder.decode_frame(&sample_buf, &mut pcm_chunk).is_ok() {
-                analyzer.push_interleaved(&pcm_chunk)?;
-            }
+            decoder.decode_frame(&sample_buf, &mut pcm_chunk)
+                .map_err(|e| format!("Cannot decode MP4 AAC sample {index}: {e}"))?;
+            analyzer.push_interleaved(&pcm_chunk)?;
         }
         return analyzer.finish();
     }
@@ -1270,14 +1270,12 @@ fn analyse_sound_mp4(
             mp4::read_sample_into(&mut file, track, index, &mut sample_buf)?;
             batch.push(sample_buf.clone());
             if batch.len() >= 32 || index + 1 == track.sizes.len() {
-                if let Ok(decoded) =
+                let decoded =
                     crate::audio_track_splitter::audio_codecs::alac::decode_alac_packets(
                         &track.alac_cookie,
                         &batch,
-                    )
-                {
-                    analyzer.push_interleaved(&decoded.samples)?;
-                }
+                    ).map_err(|e| format!("Cannot decode ALAC up to sample {index}: {e}"))?;
+                analyzer.push_interleaved(&decoded.samples)?;
                 batch.clear();
             }
         }
@@ -1336,9 +1334,9 @@ fn analyse_sound_mkv(
                 }
                 for frame in &blk.frames {
                     pcm_chunk.clear();
-                    if decoder.decode_frame(frame, &mut pcm_chunk).is_ok() {
-                        analyzer.push_interleaved(&pcm_chunk)?;
-                    }
+                    decoder.decode_frame(frame, &mut pcm_chunk)
+                        .map_err(|e| format!("Cannot decode AAC at {} ms: {e}", blk.pts_ms))?;
+                    analyzer.push_interleaved(&pcm_chunk)?;
                 }
                 Ok(true)
             })?;
@@ -1379,9 +1377,9 @@ fn analyse_sound_mkv(
                     }
                     if let (Some(dec), Some(an)) = (decoder.as_mut(), analyzer.as_mut()) {
                         pcm_chunk.clear();
-                        if dec.decode_packet(frame, &mut pcm_chunk).is_ok() {
-                            an.push_interleaved(&pcm_chunk)?;
-                        }
+                        dec.decode_packet(frame, &mut pcm_chunk)
+                            .map_err(|e| format!("Cannot decode Opus at {} ms: {e}", blk.pts_ms))?;
+                        an.push_interleaved(&pcm_chunk)?;
                     }
                 }
                 Ok(true)
@@ -1433,9 +1431,9 @@ fn analyse_sound_mkv(
                     }
                     if let (Some(dec), Some(an)) = (decoder.as_mut(), analyzer.as_mut()) {
                         pcm_chunk.clear();
-                        if dec.decode_packet(frame, &mut pcm_chunk).is_ok() {
-                            an.push_interleaved(&pcm_chunk)?;
-                        }
+                        dec.decode_packet(frame, &mut pcm_chunk)
+                            .map_err(|e| format!("Cannot decode Vorbis at {} ms: {e}", blk.pts_ms))?;
+                        an.push_interleaved(&pcm_chunk)?;
                     }
                 }
                 Ok(true)
@@ -1462,9 +1460,9 @@ fn analyse_sound_mkv(
                 }
                 for frame in &blk.frames {
                     pcm_chunk.clear();
-                    if decoder.decode_packet(frame, &mut pcm_chunk).is_ok() {
-                        analyzer.push_interleaved(&pcm_chunk)?;
-                    }
+                    decoder.decode_packet(frame, &mut pcm_chunk)
+                        .map_err(|e| format!("Cannot decode FLAC at {} ms: {e}", blk.pts_ms))?;
+                    analyzer.push_interleaved(&pcm_chunk)?;
                 }
                 Ok(true)
             })?;
@@ -1480,7 +1478,8 @@ fn analyse_sound_mkv(
                 }
                 for frame in &blk.frames {
                     pcm_chunk.clear();
-                    if decoder.push_bytes(frame, &mut pcm_chunk).is_ok() && !pcm_chunk.is_empty() {
+                    decoder.push_bytes(frame, &mut pcm_chunk)?;
+                    if !pcm_chunk.is_empty() {
                         if analyzer.is_none() {
                             let rate = decoder.sample_rate();
                             let ch = decoder.channels();
@@ -1761,7 +1760,8 @@ fn analyse_sound_mp3_stream(
             break;
         }
         pcm.clear();
-        if decoder.push_bytes(&raw[..n], &mut pcm).is_ok() && !pcm.is_empty() {
+        decoder.push_bytes(&raw[..n], &mut pcm)?;
+        if !pcm.is_empty() {
             if analyzer.is_none() {
                 analyzer = Some(SoundStreamAnalyzer::try_new(decoder.sample_rate(), decoder.channels(), settings, policy)?);
             }
@@ -2234,9 +2234,15 @@ impl PictureMeasure {
         // A one-frame flash produces two large differences but returns to
         // the same scene. Retract the evidence from both edges together.
         if let Some((edge, original)) = self.before_cut.take() {
-            if difference >= self.shot_change_level
-                && grid_difference(&original, picture) <= self.still_level.max(self.motion.ceil() as u32)
-            {
+            let residual = grid_difference(&original, picture);
+            let weaker_edge = difference.min(grid_difference(&original, previous));
+            // In moving footage the positions of edges can change across
+            // two frames even when exposure returns to its original level.
+            let returned = residual <= self.still_level
+                || (2 * residual < weaker_edge
+                    && luma_distance(&original, picture)
+                        <= f64::from(self.still_level).max(self.motion));
+            if difference >= self.shot_change_level && returned {
                 for events in [&mut self.shot_changes, &mut self.letterbox_changes, &mut self.overlay_changes] {
                     while events.last().is_some_and(|&t| t >= edge) {
                         events.pop();
@@ -2258,7 +2264,13 @@ impl PictureMeasure {
         // Continuous movement raises the local noise floor. A cut must
         // stand out from that movement as well as pass the user's floor.
         let level = f64::from(self.shot_change_level).max(self.motion * 2.0);
-        if f64::from(difference) >= level {
+        // A pan raises the spatial noise floor without a comparable change
+        // in the distribution of luma. Don't apply that same penalty twice
+        // when testing for cuts between similarly exposed scenes.
+        if f64::from(difference) >= level
+            && (f64::from(difference) >= 3.0 * level
+                || luma_distance(previous, picture) * 2.0 >= f64::from(self.shot_change_level))
+        {
             self.before_cut = Some((pts_ms, previous.clone()));
             if self.shot_changes.last().copied() != Some(pts_ms) {
                 self.shot_changes.push(pts_ms);
@@ -2283,6 +2295,23 @@ impl PictureMeasure {
     fn finish(self) -> PictureMeasure {
         self
     }
+}
+
+/// Mean displacement in luma units between the two histograms (the area
+/// between their cumulative distributions). Pixel positions do not matter.
+fn luma_distance(first: &[u8], second: &[u8]) -> f64 {
+    let mut counts = [0_i64; 256];
+    for (&a, &b) in first.iter().zip(second) {
+        counts[a as usize] += 1;
+        counts[b as usize] -= 1;
+    }
+    let mut cumulative = 0_i64;
+    let mut distance = 0_u64;
+    for count in counts {
+        cumulative += count;
+        distance += cumulative.unsigned_abs();
+    }
+    distance as f64 / first.len().max(1) as f64
 }
 
 /// The mean luma movement between two pictures.
@@ -2399,6 +2428,10 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
             push(anchored, &mut candidates);
         }
     }
+    // A fade often has a strong visual edge on both sides of a silence.
+    // Keep the actual silence anchors separate from edges that merely
+    // borrow their audio score from a nearby gap.
+    let anchors = candidates.clone();
     for time in &pictures.shot_changes {
         push(*time, &mut candidates);
     }
@@ -2437,6 +2470,34 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
                 time_ms: time,
                 confidence: score,
                 reason: "the evidence is not strong enough to call this a boundary",
+            });
+            continue;
+        }
+        // A rejected candidate must not move the next clip's start. In
+        // particular, rapid cuts inside a song must not punch gaps in it.
+        if end - start < settings.min_clip_ms || duration_ms.saturating_sub(end) < settings.min_clip_ms {
+            rejected.push(Rejected {
+                time_ms: time,
+                confidence: score,
+                reason: "the boundary would leave a clip shorter than the minimum",
+            });
+            continue;
+        }
+        if !anchors.contains(&time) && anchors
+            .range(time..time.saturating_add(settings.min_clip_ms))
+            .any(|&next| {
+                duration_ms.saturating_sub(next) >= settings.min_clip_ms
+                    && confidence(
+                        &audio_evidence(sound, next, settings),
+                        &video_evidence(pictures, next, settings.boundary_window_ms),
+                        settings,
+                    ) >= score
+            })
+        {
+            rejected.push(Rejected {
+                time_ms: time,
+                confidence: score,
+                reason: "a competing boundary is aligned with the silence between clips",
             });
             continue;
         }
@@ -2681,10 +2742,27 @@ mod tests {
         let defaults = DetectSettings::default();
         assert_eq!(defaults.sensitivity, 0.5);
         assert_eq!(defaults.min_clip_ms, 10_000);
-        assert_eq!(defaults.max_clip_ms, 600_000);
+        assert_eq!(defaults.max_clip_ms, 0);
         assert_eq!(defaults.silence_db, -45.0);
         assert_eq!(defaults.min_silence_ms, 400);
         assert_eq!(defaults.boundary_window_ms, 1_500);
+    }
+
+    #[test]
+    fn closely_spaced_cuts_and_short_tails_do_not_discard_media() {
+        let pictures = PictureAnalysis {
+            available: true,
+            duration_ms: 720_000,
+            shot_changes: vec![20_000, 23_000, 718_000],
+            overlay_changes: vec![20_000, 23_000, 718_000],
+            ..PictureAnalysis::default()
+        };
+        let result = join(&SoundAnalysis::default(), &pictures, &settings());
+        assert_eq!(result.segments.iter().map(|s| (s.start_ms, s.end_ms)).collect::<Vec<_>>(),
+            [(0, 20_000), (20_000, 720_000)]);
+        assert_eq!(result.rejected.len(), 2);
+        let limited = DetectSettings { max_clip_ms: 600_000, ..settings() };
+        assert_eq!(join(&SoundAnalysis::default(), &pictures, &limited).segments.len(), 1);
     }
 
     #[test]

@@ -76,9 +76,12 @@ impl Identity {
 /// The catalog is looked in when a directory is named; a recording that the
 /// catalog does not hold keeps the answers the other places gave.
 pub fn identify(path: &Path, catalog_dir: Option<&Path>) -> R<Identity> {
+    from_tags(path, catalog_dir, &read_tags(path)?)
+}
+
+pub(super) fn from_tags(path: &Path, catalog_dir: Option<&Path>, tags: &TrackTags) -> R<Identity> {
     let mut identity = Identity::default();
 
-    let tags = read_tags(path);
     if let Some(title) = tags.title.as_ref().map(|value| clean(value)) {
         identity.title = Some(title);
         identity.title_source = Source::Embedded;
@@ -136,38 +139,32 @@ pub fn identify(path: &Path, catalog_dir: Option<&Path>) -> R<Identity> {
 
 /// The tags a recording carries inside itself, read from container headers
 /// without loading full media payloads into memory.
-fn read_tags(path: &Path) -> TrackTags {
+pub(super) fn read_tags(path: &Path) -> R<TrackTags> {
     use crate::audio_track_splitter::stream::InputFormat;
-    use std::io::Read;
+    use crate::media_pipeline::mp4;
+    use crate::audio_track_splitter::tags::CoverImage;
 
     let Some(format) = super::detect_file_format(path) else {
-        return TrackTags::default();
+        std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        return Ok(TrackTags::default());
     };
-    match format {
+    Ok(match format {
         InputFormat::Mp4 => {
-            let Ok(moov) = crate::media_pipeline::mp4::top_level_box(path, b"moov") else {
-                return TrackTags::default();
-            };
-            let Some(udta) = crate::media_pipeline::mp4::find_box(&moov, b"udta") else {
-                return TrackTags::default();
-            };
-            let Some(meta) = crate::media_pipeline::mp4::find_box(udta, b"meta") else {
-                return TrackTags::default();
-            };
-            let Some(children) = meta.get(4..) else {
-                return TrackTags::default();
-            };
-            let Some(ilst) = crate::media_pipeline::mp4::find_box(children, b"ilst") else {
-                return TrackTags::default();
-            };
+            let policy = crate::memory_budget::shared_system_policy();
+            let moov = mp4::top_level_box_budgeted(path, b"moov", policy.mode.is_yolo())?;
             let mut tags = TrackTags::default();
-            crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, ilst);
+            if let Some(ilst) = mp4::find_box(&moov, b"udta")
+                .and_then(|udta| mp4::find_box(udta, b"meta"))
+                .and_then(|meta| meta.get(4..))
+                .and_then(|children| mp4::find_box(children, b"ilst"))
+            {
+                let _lease = super::acquire_budget(&policy, "mp4_tags", ilst.len() as u64)?;
+                crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, ilst);
+            }
             tags
         }
         InputFormat::Mkv => {
-            let Ok(meta) = crate::media_pipeline::mkv::read_mkv_metadata(path) else {
-                return TrackTags::default();
-            };
+            let meta = crate::media_pipeline::mkv::read_mkv_metadata(path)?;
             let mut tags = TrackTags::default();
             for (name, value) in &meta.tags {
                 let value = value.trim();
@@ -192,25 +189,103 @@ fn read_tags(path: &Path) -> TrackTags {
             if tags.title.is_none() {
                 tags.title = meta.title.filter(|t| !t.trim().is_empty());
             }
+            tags.cover = meta.attachments.into_iter().filter(|att| !att.data.is_empty()
+                && (att.mime_type.starts_with("image/") || att.file_name.to_ascii_lowercase().starts_with("cover")))
+                .min_by_key(|att| !att.file_name.to_ascii_lowercase().starts_with("cover."))
+                .map(|att| CoverImage {
+                    mime: if att.mime_type.trim().is_empty() {
+                        if att.data.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" } else { "image/jpeg" }.into()
+                    } else { att.mime_type },
+                    data: att.data,
+                });
             tags
         }
-        other => {
-            const HEAD: usize = 1024 * 1024;
-            let Ok(mut file) = std::fs::File::open(path) else {
-                return TrackTags::default();
-            };
-            let mut head = vec![0u8; HEAD];
-            let mut filled = 0usize;
-            while filled < HEAD {
-                match file.read(&mut head[filled..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => filled += n,
-                }
+        other => audio_tags(path, other)?,
+    })
+}
+
+/// Follow declared block lengths. Large artwork, padding and sound chunks
+/// can precede the requested comments, even at the end of an AIFF file.
+fn audio_tags(path: &Path, format: crate::audio_track_splitter::stream::InputFormat) -> R<TrackTags> {
+    use crate::audio_track_splitter::{audio_codecs::ogg, stream::InputFormat, tags};
+    use crate::memory_budget::{self, AccountedVec};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let policy = memory_budget::shared_system_policy();
+    if format == InputFormat::Ogg {
+        let mut flac = None;
+        let mut result = TrackTags::default();
+        ogg::visit_audio_packets(path, |packet| {
+            if let Some(is_flac) = flac {
+                let _lease = super::acquire_budget(&policy, "ogg_comments", packet.len() as u64)?;
+                result = tags::ogg_comment_tags(packet, is_flac).unwrap_or_default();
+                return Ok(false);
             }
-            head.truncate(filled);
-            crate::audio_track_splitter::tags::read_input_tags(other, &head)
-        }
+            flac = Some(packet.starts_with(b"\x7fFLAC"));
+            Ok(true)
+        })?;
+        return Ok(result);
     }
+    let io = |e: std::io::Error| format!("Cannot read tags in {}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    let mut pos = match format {
+        InputFormat::Mp3 => 0,
+        InputFormat::Aiff => 12,
+        InputFormat::Flac => 4,
+        _ => return Ok(TrackTags::default()),
+    };
+    while pos < len {
+        file.seek(SeekFrom::Start(pos)).map_err(io)?;
+        let (start, size) = match format {
+            InputFormat::Flac => {
+                let mut block = [0; 4];
+                file.read_exact(&mut block).map_err(io)?;
+                let size = u64::from(u32::from_be_bytes(block) & 0x00ff_ffff);
+                if block[0] & 0x7f != 4 {
+                    if block[0] & 0x80 != 0 { break; }
+                    pos += 4 + size;
+                    continue;
+                }
+                (pos + 4, size)
+            }
+            InputFormat::Aiff => {
+                let mut chunk = [0; 8];
+                file.read_exact(&mut chunk).map_err(io)?;
+                let size = u64::from(u32::from_be_bytes(chunk[4..].try_into().unwrap()));
+                if &chunk[..4] != b"ID3 " {
+                    pos += 8 + size + (size & 1);
+                    continue;
+                }
+                (pos + 8, size)
+            }
+            _ => {
+                let mut header = [0; 10];
+                file.read_exact(&mut header).map_err(io)?;
+                if &header[..3] != b"ID3" { break; }
+                if header[6..].iter().any(|b| b & 128 != 0) {
+                    return Err("Invalid ID3 header length".into());
+                }
+                let size = header[6..].iter().fold(0u64, |n, b| (n << 7) | u64::from(*b));
+                (0, 10 + size)
+            }
+        };
+        if size > len.saturating_sub(start) {
+            return Err(format!("Truncated metadata in {}", path.display()));
+        }
+        let size = usize::try_from(size).map_err(|_| "Audio tags exceed addressable memory")?;
+        let mut data = AccountedVec::new("music_video_rip:audio_tags", policy.mode.is_yolo());
+        data.resize_filled(size, 0, "audio tag block")?;
+        file.seek(SeekFrom::Start(start)).map_err(io)?;
+        file.read_exact(&mut data).map_err(io)?;
+        let _lease = super::acquire_budget(&policy, "tag_values", (size as u64).saturating_mul(2))?;
+        return Ok(if format == InputFormat::Flac {
+            tags::parse_vorbis_comment(&data)
+        } else {
+            tags::parse_id3v2(&data)
+        }.unwrap_or_default());
+    }
+    Ok(TrackTags::default())
 }
 
 /// The name the picture track of a recording carries.
@@ -220,27 +295,32 @@ fn read_tags(path: &Path) -> TrackTags {
 /// sound track is not the name of the video, so it is not read.
 fn stream_title(path: &Path) -> Option<String> {
     use crate::audio_track_splitter::stream::InputFormat;
+    let named = |s: &str| !s.is_empty()
+        && !s.eq_ignore_ascii_case("video")
+        && !s.eq_ignore_ascii_case("picture")
+        && !crate::media_pipeline::mp4::is_generic_mp4_handler_name(s);
     match super::detect_file_format(path) {
         Some(InputFormat::Mkv) => {
             let meta = crate::media_pipeline::mkv::read_mkv_metadata(path).ok()?;
             for track in meta.tracks.iter().filter(|track| track.track_type == 1) {
                 let name = clean(&track.name);
-                if !name.is_empty() && !name.eq_ignore_ascii_case("video") {
+                if named(&name) {
                     return Some(name);
                 }
             }
             None
         }
-        _ => {
+        Some(InputFormat::Mp4) => {
             let tracks = super::mp4_tracks(path).ok()?;
             for track in tracks.iter().filter(|track| track.is_video()) {
                 let name = clean(&track.name);
-                if !name.is_empty() {
+                if named(&name) {
                     return Some(name);
                 }
             }
             None
         }
+        _ => None,
     }
 }
 

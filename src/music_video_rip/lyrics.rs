@@ -135,8 +135,7 @@ impl Lyrics {
             plain: Vec::new(),
             metadata: self.metadata.clone(),
         };
-        out.metadata
-            .insert("offset".to_owned(), format!("{start_ms}"));
+        out.metadata.remove("offset");
         if end_ms <= start_ms {
             return out;
         }
@@ -218,7 +217,7 @@ impl Lyrics {
 pub fn parse(text: &str) -> Lyrics {
     let mut lyrics = Lyrics::default();
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw.trim_start_matches('\u{feff}').trim();
         if line.is_empty() {
             continue;
         }
@@ -239,8 +238,19 @@ pub fn parse(text: &str) -> Lyrics {
             });
         }
     }
-    lyrics.lines.sort_by_key(|line| line.time_ms);
+    normalize_times(&mut lyrics);
     lyrics
+}
+
+/// LRC positive offsets advance display. Apply them once on the recording
+/// clock, before clipping, and omit the offset when writing rebased cues.
+fn normalize_times(lyrics: &mut Lyrics) {
+    if let Some(offset) = lyrics.metadata.get("offset").and_then(|s| s.parse::<i64>().ok()) {
+        for line in &mut lyrics.lines {
+            line.time_ms = line.time_ms.saturating_sub(offset).max(0);
+        }
+    }
+    lyrics.lines.sort_by_key(|line| line.time_ms);
 }
 
 /// Read the times a line carries, the words that follow them and the
@@ -272,9 +282,6 @@ fn split_tags(line: &str) -> (Vec<i64>, String, Vec<(String, String)>) {
             },
         }
         rest = &rest[end + 1..];
-        if times.len() > 8 {
-            break;
-        }
     }
     (times, rest.trim().to_owned(), metadata)
 }
@@ -332,18 +339,12 @@ fn parse_timestamp(tag: &str) -> Option<i64> {
         }
     };
     if let Some(fraction) = fraction {
-        let digits: String = fraction.chars().take_while(char::is_ascii_digit).collect();
-        let scale = match digits.len() {
-            1 => 100i64,
-            2 => 10,
-            3 => 1,
-            _ => 0,
-        };
-        if scale > 0 {
-            let value = digits.parse::<i64>().ok()?;
-            let frac_ms = value.checked_mul(scale)?;
-            millis = millis.checked_add(frac_ms)?;
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        let digits = &fraction[..fraction.len().min(3)];
+        let scale = 10_i64.pow(3 - digits.len() as u32);
+        millis = millis.checked_add(digits.parse::<i64>().ok()? * scale)?;
     }
     Some(millis)
 }
@@ -432,120 +433,37 @@ pub(crate) fn read_for_with_policy(
     source: &str,
     policy: &BudgetPolicy,
 ) -> R<Found> {
+    if matches!(source, "embedded" | "auto") {
+        let tags = super::identify::read_tags(path)?;
+        return from_tags(path, source, policy, tags.lyrics.as_deref());
+    }
+    from_tags(path, source, policy, None)
+}
+
+/// Rip shares one container metadata read across identity, artwork and words.
+/// Both embedded and external documents charge repeated cues as they expand.
+pub(super) fn from_tags(
+    path: &Path,
+    source: &str,
+    policy: &BudgetPolicy,
+    embedded: Option<&str>,
+) -> R<Found> {
     match source {
-        "none" => Ok(Found {
-            lyrics: Lyrics::default(),
-            source: "none",
-        }),
-        "embedded" => read_embedded(path),
+        "none" => Ok(Found { lyrics: Lyrics::default(), source: "none" }),
         "sidecar" => read_sidecar(path, policy),
-        "auto" => {
-            let embedded = read_embedded(path)?;
-            if !embedded.lyrics.is_empty() {
-                return Ok(embedded);
+        "embedded" | "auto" => {
+            let text = embedded.unwrap_or_default();
+            let mut lease = super::acquire_budget(policy, "embedded_lyrics", text.len() as u64)?;
+            let found = read_lines(text.as_bytes(), text.len(), "embedded_tags", policy, &mut lease)?;
+            if source == "auto" && found.lyrics.is_empty() {
+                return read_sidecar(path, policy);
             }
-            read_sidecar(path, policy)
+            Ok(found)
         }
         other => Err(format!(
             "music_video_rip: unknown lyrics_source {other:?}; expected auto, embedded, sidecar or none"
         )),
     }
-}
-
-/// The words the tags inside the recording carry.
-///
-/// The item list of an MP4 file is read from the movie header alone, and
-/// the tag block of every other container sits at the head of the file, so
-/// a recording of any length is read without being held in memory.
-fn read_embedded(path: &Path) -> R<Found> {
-    let empty = || Found {
-        lyrics: Lyrics::default(),
-        source: "embedded_tags",
-    };
-    let Some(format) = super::detect_file_format(path) else {
-        return Ok(empty());
-    };
-    let tags = match format {
-        crate::audio_track_splitter::stream::InputFormat::Mp4 => {
-            let Ok(ilst) = read_item_list(path) else {
-                return Ok(empty());
-            };
-            let mut tags = crate::audio_track_splitter::tags::TrackTags::default();
-            crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, &ilst);
-            tags
-        }
-        crate::audio_track_splitter::stream::InputFormat::Mkv => {
-            let Ok(meta) = crate::media_pipeline::mkv::read_mkv_metadata(path) else {
-                return Ok(empty());
-            };
-            let mut tags = crate::audio_track_splitter::tags::TrackTags::default();
-            for (name, value) in &meta.tags {
-                let key = name.trim().to_ascii_uppercase();
-                if matches!(key.as_str(), "LYRICS" | "UNSYNCEDLYRICS") && !value.trim().is_empty() {
-                    tags.lyrics = Some(value.clone());
-                    break;
-                }
-            }
-            tags
-        }
-        _ => crate::audio_track_splitter::tags::read_input_tags(format, &read_head(path)?),
-    };
-    let Some(text) = tags.lyrics else {
-        return Ok(empty());
-    };
-    if text.trim().is_empty() {
-        return Ok(empty());
-    }
-    Ok(Found {
-        lyrics: parse(&text),
-        source: "embedded_tags",
-    })
-}
-
-/// The item list of a recording's metadata, read without holding the whole
-/// file.
-///
-/// The item list holds the name, the artist, the words of a song and the
-/// cover art of a recording. It lives inside the movie header, so only
-/// that part of the file is read.
-fn read_item_list(path: &Path) -> R<Vec<u8>> {
-    use crate::media_pipeline::mp4;
-    let moov = mp4::top_level_box(path, b"moov")?;
-    let Some(udta) = mp4::find_box(&moov, b"udta") else {
-        return Ok(Vec::new());
-    };
-    let Some(meta) = mp4::find_box(udta, b"meta") else {
-        return Ok(Vec::new());
-    };
-    // The metadata box carries four bytes of its own before its children
-    // begin: a version and a set of flags.
-    let Some(children) = meta.get(4..) else {
-        return Ok(Vec::new());
-    };
-    Ok(mp4::find_box(children, b"ilst").unwrap_or(&[]).to_vec())
-}
-
-/// The head of a file, read as one block.
-///
-/// The tag block of every container this product reads sits at the head of
-/// the file, so the head is all the words need.
-fn read_head(path: &Path) -> R<Vec<u8>> {
-    use std::io::Read;
-    const HEAD: usize = 1024 * 1024;
-    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    let mut head = vec![0u8; HEAD];
-    let mut filled = 0usize;
-    while filled < HEAD {
-        let read = file
-            .read(&mut head[filled..])
-            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        filled += read;
-    }
-    head.truncate(filled);
-    Ok(head)
 }
 
 /// Streaming read buffer sizing and incremental budget growth granularity for
@@ -579,7 +497,17 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
     // Reserve the streaming I/O buffer against the shared memory budget
     // BEFORE allocating the BufReader.
     let mut lease = super::acquire_budget(policy, "sidecar_lyrics", read_buf_cap as u64)?;
-    let mut reader = BufReader::with_capacity(read_buf_cap, file);
+    let reader = BufReader::with_capacity(read_buf_cap, file);
+    read_lines(reader, read_buf_cap, "sidecar", policy, &mut lease)
+}
+
+fn read_lines(
+    mut reader: impl BufRead,
+    read_buf_cap: usize,
+    source: &'static str,
+    policy: &BudgetPolicy,
+    lease: &mut super::BudgetLease,
+) -> R<Found> {
     let mut line_bytes: Vec<u8> = Vec::new();
     let mut lyrics = Lyrics::default();
     let mut lyrics_bytes: u64 = 0;
@@ -589,13 +517,12 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
                            lease: &mut super::BudgetLease,
                            lyrics: &mut Lyrics,
                            lyrics_bytes: &mut u64|
-     -> R<bool> {
-        let Ok(raw) = std::str::from_utf8(raw_bytes) else {
-            return Ok(false);
-        };
-        let line = raw.trim();
+     -> R<()> {
+        let raw = std::str::from_utf8(raw_bytes)
+            .map_err(|e| format!("music_video_rip: invalid UTF-8 in {source} lyrics: {e}"))?;
+        let line = raw.trim_start_matches('\u{feff}').trim();
         if line.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
         let (times, rest, metadata) = split_tags(line);
         for (key, value) in metadata {
@@ -608,7 +535,7 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
                 let needed = (read_buf_cap as u64)
                     .saturating_add(line_buf_bytes)
                     .saturating_add(next_lyrics);
-                lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
+                lease.ensure(policy, source, needed, SIDECAR_BUDGET_STEP_BYTES)?;
                 lyrics.metadata.insert(key, value);
                 *lyrics_bytes = next_lyrics;
             }
@@ -622,7 +549,7 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
                 let needed = (read_buf_cap as u64)
                     .saturating_add(line_buf_bytes)
                     .saturating_add(next_lyrics);
-                lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
+                lease.ensure(policy, source, needed, SIDECAR_BUDGET_STEP_BYTES)?;
                 lyrics
                     .plain
                     .try_reserve(1)
@@ -630,7 +557,7 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
                 lyrics.plain.push(rest);
                 *lyrics_bytes = next_lyrics;
             }
-            return Ok(true);
+            return Ok(());
         }
         let added_count = times.len();
         let per_line_bytes = (std::mem::size_of::<TimedLine>() as u64)
@@ -641,7 +568,7 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
         let needed = (read_buf_cap as u64)
             .saturating_add(line_buf_bytes)
             .saturating_add(next_lyrics);
-        lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
+        lease.ensure(policy, source, needed, SIDECAR_BUDGET_STEP_BYTES)?;
         lyrics
             .lines
             .try_reserve(added_count)
@@ -653,36 +580,18 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
             });
         }
         *lyrics_bytes = next_lyrics;
-        Ok(true)
+        Ok(())
     };
 
     loop {
-        let chunk = reader.fill_buf().map_err(|e| format!("Cannot read {}: {e}", sidecar.display()))?;
-        if chunk.is_empty() {
-            if !line_bytes.is_empty() {
-                let line_buf_bytes = line_bytes.capacity() as u64;
-                if !ingest_line(&line_bytes, line_buf_bytes, &mut lease, &mut lyrics, &mut lyrics_bytes)? {
-                    return Ok(empty());
-                }
-                line_bytes.clear();
-            }
-            break;
-        }
-        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
-            if line_bytes.is_empty() {
-                let piece = &chunk[..nl_pos];
-                if !ingest_line(
-                    piece,
-                    line_bytes.capacity() as u64,
-                    &mut lease,
-                    &mut lyrics,
-                    &mut lyrics_bytes,
-                )? {
-                    return Ok(empty());
-                }
-            } else {
-                let add = nl_pos;
-                let next_len = line_bytes.len().saturating_add(add);
+        let chunk = reader.fill_buf().map_err(|e| format!("Cannot read {source} lyrics: {e}"))?;
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let count = newline.unwrap_or(chunk.len());
+        if line_bytes.is_empty() && newline.is_some() {
+            ingest_line(&chunk[..count], line_bytes.capacity() as u64, lease, &mut lyrics, &mut lyrics_bytes)?;
+        } else {
+            if count > 0 {
+                let next_len = line_bytes.len().saturating_add(count);
                 let next_cap = if next_len > line_bytes.capacity() {
                     next_len.max(line_bytes.capacity().saturating_mul(2))
                 } else {
@@ -691,49 +600,31 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
                 let needed = (read_buf_cap as u64)
                     .saturating_add(next_cap as u64)
                     .saturating_add(lyrics_bytes);
-                lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
-                line_bytes
-                    .try_reserve(add)
-                    .map_err(|_| "music_video_rip: unable to allocate sidecar line buffer".to_owned())?;
-                line_bytes.extend_from_slice(&chunk[..nl_pos]);
-                let line_buf_bytes = line_bytes.capacity() as u64;
-                if !ingest_line(&line_bytes, line_buf_bytes, &mut lease, &mut lyrics, &mut lyrics_bytes)? {
-                    return Ok(empty());
-                }
+                lease.ensure(policy, source, needed, SIDECAR_BUDGET_STEP_BYTES)?;
+                line_bytes.try_reserve(count)
+                    .map_err(|_| "music_video_rip: unable to allocate lyrics buffer".to_owned())?;
+                line_bytes.extend_from_slice(&chunk[..count]);
+            }
+            if (newline.is_some() || chunk.is_empty()) && !line_bytes.is_empty() {
+                ingest_line(&line_bytes, line_bytes.capacity() as u64, lease, &mut lyrics, &mut lyrics_bytes)?;
                 line_bytes.clear();
             }
-            reader.consume(nl_pos + 1);
-        } else {
-            let add = chunk.len();
-            let next_len = line_bytes.len().saturating_add(add);
-            let next_cap = if next_len > line_bytes.capacity() {
-                next_len.max(line_bytes.capacity().saturating_mul(2))
-            } else {
-                line_bytes.capacity()
-            };
-            let needed = (read_buf_cap as u64)
-                .saturating_add(next_cap as u64)
-                .saturating_add(lyrics_bytes);
-            lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
-            line_bytes
-                .try_reserve(add)
-                .map_err(|_| "music_video_rip: unable to allocate sidecar line buffer".to_owned())?;
-            line_bytes.extend_from_slice(chunk);
-            reader.consume(add);
         }
+        if chunk.is_empty() {
+            break;
+        }
+        reader.consume(count + usize::from(newline.is_some()));
     }
 
-    lyrics.lines.sort_by_key(|line| line.time_ms);
-    if lyrics.is_empty() && lyrics.metadata.is_empty() {
-        return Ok(empty());
-    }
+    normalize_times(&mut lyrics);
     Ok(Found {
         lyrics,
-        source: "sidecar",
+        source,
     })
 }
 
-/// Find the sidecar lyrics file that belongs to a media file.///
+/// Find the sidecar lyrics file that belongs to a media file.
+///
 /// The sidecar carries the same stem as the media file and one of the
 /// lyrics suffixes. The `.lrc` name is tried first, then the `.txt` name,
 /// then the `.lyrics` name.

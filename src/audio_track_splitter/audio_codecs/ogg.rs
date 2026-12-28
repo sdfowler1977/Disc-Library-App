@@ -2370,15 +2370,26 @@ pub fn stream_ogg_first_audio_packets(
     path: &std::path::Path,
     mut on_packet: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    visit_audio_packets(path, |packet| on_packet(packet).map(|()| true))
+}
+
+/// Returning false finishes the scan at the current packet, including when
+/// the comment header spans pages or shares a page with audio data.
+pub(crate) fn visit_audio_packets(
+    path: &std::path::Path,
+    mut on_packet: impl FnMut(&[u8]) -> Result<bool, String>,
+) -> Result<(), String> {
     use std::io::Read;
+    use crate::memory_budget::{self, AccountedVec};
 
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mut target_serial: Option<u32> = None;
-    let mut current_pkt: Vec<u8> = Vec::new();
+    let yolo = memory_budget::shared_config().mode.is_yolo();
+    let mut current_pkt = AccountedVec::new("ogg:packet", yolo);
     let mut hdr = [0u8; 27];
     let mut seg_table = [0u8; 255];
-    let mut page_body = Vec::new();
+    let mut page_body = AccountedVec::new("ogg:page", yolo);
 
     loop {
         match file.read_exact(&mut hdr) {
@@ -2397,8 +2408,7 @@ pub fn stream_ogg_first_audio_packets(
                 .map_err(|e| format!("Read Ogg segment table: {e}"))?;
         }
         let body_len: usize = seg_table[..nseg].iter().map(|&s| usize::from(s)).sum();
-        page_body.clear();
-        page_body.resize(body_len, 0);
+        page_body.resize_filled(body_len, 0, "Ogg page")?;
         if body_len > 0 {
             file.read_exact(&mut page_body)
                 .map_err(|e| format!("Read Ogg page body: {e}"))?;
@@ -2418,8 +2428,7 @@ pub fn stream_ogg_first_audio_packets(
             continue;
         }
         if (flags & 0x01) == 0 && !current_pkt.is_empty() {
-            on_packet(&current_pkt)?;
-            current_pkt.clear();
+            return Err("Incomplete Ogg packet at page boundary".into());
         }
         let mut off = 0usize;
         for &seg in &seg_table[..nseg] {
@@ -2427,11 +2436,13 @@ pub fn stream_ogg_first_audio_packets(
             if off + len > page_body.len() {
                 break;
             }
-            current_pkt.extend_from_slice(&page_body[off..off + len]);
+            current_pkt.extend_from_slice(&page_body[off..off + len])?;
             off += len;
             if seg < 255 {
-                on_packet(&current_pkt)?;
-                current_pkt.clear();
+                if !on_packet(&current_pkt)? {
+                    return Ok(());
+                }
+                current_pkt.resize_filled(0, 0, "Ogg packet")?;
             }
         }
         if (flags & 0x04) != 0 {
@@ -2439,7 +2450,7 @@ pub fn stream_ogg_first_audio_packets(
         }
     }
     if !current_pkt.is_empty() {
-        on_packet(&current_pkt)?;
+        return Err("Incomplete Ogg packet at end of stream".into());
     }
     Ok(())
 }

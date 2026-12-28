@@ -4519,7 +4519,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "music_video_rip",
         "Music video auto-rip with lyrics and tags (status, detect, rip, identify, lyrics; input, output_dir, container, cut_mode, name_template, lyrics_source, sensitivity, min_clip_ms, max_clip_ms, silence_db, min_silence_ms, boundary_window_ms)",
-        r#"{"container":"source","cut_mode":"stream_copy","name_template":"{index:02} - {title}","lyrics_source":"auto","write_tags":true,"write_cover":true,"write_lyrics_sidecar":true,"overwrite":false,"sensitivity":0.5,"min_clip_ms":10000,"max_clip_ms":600000,"silence_db":-45.0,"min_silence_ms":400,"boundary_window_ms":1500}"#,
+        r#"{"container":"source","cut_mode":"stream_copy","name_template":"{index:02} - {title}","lyrics_source":"auto","write_tags":true,"write_cover":true,"write_lyrics_sidecar":true,"overwrite":false,"sensitivity":0.5,"min_clip_ms":10000,"max_clip_ms":0,"silence_db":-45.0,"min_silence_ms":400,"boundary_window_ms":1500}"#,
     ),
     (
         "cd_rip",
@@ -5647,7 +5647,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Milliseconds,
         SettingValue::Int(10_000),
-        Rule::NonNegativeU32,
+        Rule::NonNegative,
         PROFESSIONAL_ONLY,
         1,
     ));
@@ -5656,8 +5656,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Longest music video clip that is kept; zero keeps every length",
         ValueType::Int,
         Unit::Milliseconds,
-        SettingValue::Int(600_000),
-        Rule::NonNegativeU32,
+        SettingValue::Int(0),
+        Rule::NonNegative,
         PROFESSIONAL_ONLY,
         1,
     ));
@@ -5677,7 +5677,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Milliseconds,
         SettingValue::Int(400),
-        Rule::NonNegativeU32,
+        Rule::NonNegative,
         PROFESSIONAL_ONLY,
         1,
     ));
@@ -5687,7 +5687,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Milliseconds,
         SettingValue::Int(1_500),
-        Rule::NonNegativeU32,
+        Rule::NonNegative,
         PROFESSIONAL_ONLY,
         1,
     ));
@@ -5717,7 +5717,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Milliseconds,
         SettingValue::Int(20),
-        Rule::NonNegativeU32,
+        Rule::Positive,
         PROFESSIONAL_ONLY,
         1,
     ));
@@ -5727,7 +5727,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Milliseconds,
         SettingValue::Int(10),
-        Rule::NonNegativeU32,
+        Rule::Positive,
         PROFESSIONAL_ONLY,
         1,
     ));
@@ -5747,7 +5747,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Milliseconds,
         SettingValue::Int(512),
-        Rule::NonNegativeU32,
+        Rule::Positive,
         PROFESSIONAL_ONLY,
         1,
     ));
@@ -5797,7 +5797,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Milliseconds,
         SettingValue::Int(120),
-        Rule::NonNegativeU32,
+        Rule::NonNegative,
         PROFESSIONAL_ONLY,
         1,
     ));

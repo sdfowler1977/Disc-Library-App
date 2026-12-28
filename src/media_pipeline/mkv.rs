@@ -436,6 +436,29 @@ impl MkvWriter {
         keyframe: bool,
         payload: &[u8],
     ) -> R<()> {
+        self.write_timed_block(track_number, pts_ms, keyframe, payload, None)
+    }
+
+    /// Subtitle cues need explicit durations so a player can clear the last
+    /// line even when no subsequent subtitle block follows it.
+    pub fn write_subtitle(
+        &mut self,
+        track_number: u64,
+        pts_ms: u64,
+        duration_ms: u64,
+        payload: &[u8],
+    ) -> R<()> {
+        self.write_timed_block(track_number, pts_ms, true, payload, Some(duration_ms.max(1)))
+    }
+
+    fn write_timed_block(
+        &mut self,
+        track_number: u64,
+        pts_ms: u64,
+        keyframe: bool,
+        payload: &[u8],
+        duration: Option<u64>,
+    ) -> R<()> {
         if !self.tracks_written || payload.is_empty() {
             return Ok(());
         }
@@ -457,9 +480,15 @@ impl MkvWriter {
         let mut block = Vec::with_capacity(payload.len() + 8);
         write_vint_track_num(&mut block, track_number);
         block.extend_from_slice(&rel.to_be_bytes());
-        block.push(if keyframe { 0x80 } else { 0x00 });
+        block.push(if keyframe && duration.is_none() { 0x80 } else { 0x00 });
         block.extend_from_slice(payload);
-        let elem = elem_bytes(0xA3, &block); // SimpleBlock
+        let elem = if let Some(ms) = duration {
+            let mut group = elem_bytes(0xA1, &block);
+            group.extend_from_slice(&elem_uint(0x9B, ms));
+            elem_bytes(0xA0, &group)
+        } else {
+            elem_bytes(0xA3, &block)
+        };
         self.cluster_buf.extend_from_slice(&elem);
         if pts_ms > self.max_ts_ms {
             self.max_ts_ms = pts_ms;

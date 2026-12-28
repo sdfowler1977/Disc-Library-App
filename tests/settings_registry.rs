@@ -1258,6 +1258,35 @@ fn output_projector_settings_bounds_match_projector_limits() {
 }
 
 #[test]
+fn music_video_rip_settings_match_effective_defaults() {
+    let status = music_video_rip::operation(&json!({"action":"status"})).unwrap();
+    let mut fields = std::collections::BTreeSet::new();
+    for descriptor in built_in_descriptors().iter() {
+        if let Some(field) = descriptor.key.strip_prefix("music_video_rip.") {
+            assert_eq!(descriptor.default.to_json(), status["defaults"][field], "{field}");
+            fields.insert(field);
+        }
+    }
+    assert_eq!(fields, music_video_rip::SAVED_DEFAULT_FIELDS.iter().copied().collect());
+
+    let mut registry = SettingsRegistry::new();
+    registry.set_mode(Mode::Professional);
+    for (name, number) in [
+        ("fft_size", 300),
+        ("frame_hop_ms", 0),
+        ("peak_tolerance", 256),
+        ("title_card_extreme_percent", 101),
+    ] {
+        let key = format!("music_video_rip.{name}");
+        assert!(registry.set_user(&key, SettingValue::Int(number)).is_err(), "{name}");
+    }
+    for duration in [0, i64::from(u32::MAX) + 1] {
+        registry.set_user("music_video_rip.max_clip_ms", SettingValue::Int(duration)).unwrap();
+        assert_eq!(registry.get_int("music_video_rip.max_clip_ms").unwrap(), duration);
+    }
+}
+
+#[test]
 fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
     use std::collections::BTreeSet;
 

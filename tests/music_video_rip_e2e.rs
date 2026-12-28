@@ -1,12 +1,7 @@
 //! End-to-end coverage of the music video rip operation.
 //!
-//! The recording these tests work on is a real one: the product's own
-//! encoders write a capture of a music-video channel - three videos, each
-//! shot in its own luma and each with its own song, with a silence between
-//! them - and the operation is then asked to find the videos, to cut them
-//! out, and to write what is known about each one into the file it made.
-//! Nothing here reaches for a tool outside the product: the pictures, the
-//! sound, the cover art and the words are all made in this file.
+//! The encoders produce playable recordings with known edit times, audio,
+//! images and lyrics. The motion case can also ingest raw camera footage.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -94,12 +89,76 @@ const WORD_LINES: [&str; 4] = [
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn large_and_late_comments_reach_identification_and_timed_lyrics() {
+    use disc_library::audio_track_splitter::{audio_codecs::{aiff, flac, mpeg_audio}, tags};
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("tag-blocks");
+    let pcm = PcmTrack::new(RATE, 1, (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.4).collect());
+    let cues = (1..=12).map(|s| format!("[00:{s:02}.1234]")).collect::<String>();
+    let lyrics = format!("\u{feff}[offset:+100]\n{cues}Repeated cue");
+    let padding = "p".repeat(1024 * 1024 + 1);
+    let fields = vec![
+        ("COMMENT".into(), padding.clone()),
+        ("ARTIST".into(), "Studio".into()),
+        ("LYRICS".into(), lyrics.clone()),
+    ];
+    let record = TrackTags {
+        artist: Some("Studio".into()), lyrics: Some(lyrics), comment: Some(padding),
+        ..TrackTags::default()
+    };
+    // Place the ID3 chunk *after* more than a MiB of actual sound data.
+    let long = PcmTrack::new(RATE, 1, pcm.samples.repeat(80));
+    let tail = tags::build_id3v2(&TrackTags { comment: None, ..record.clone() }).unwrap();
+    let mut aiff = aiff::encode_aiff(&long, false).unwrap();
+    assert!(aiff.len() > 1024 * 1024);
+    aiff.extend_from_slice(b"ID3 ");
+    aiff.extend_from_slice(&(tail.len() as u32).to_be_bytes());
+    aiff.extend_from_slice(&tail);
+    if tail.len() % 2 != 0 { aiff.push(0); }
+    let len = (aiff.len() - 8) as u32;
+    aiff[4..8].copy_from_slice(&len.to_be_bytes());
+    for (name, data) in [
+        ("sound.aiff", aiff),
+        ("sound.mp3", tags::prepend_id3v2(mpeg_audio::encode_mp3(&pcm, 128).unwrap(), &record)),
+        ("sound.flac", flac::encode_flac_with_comments(&pcm, &fields).unwrap()),
+        ("sound.ogg", ogg::encode_ogg_vorbis_with_comments(&[pcm], 96, &fields).unwrap()),
+    ] {
+        let path = scratch.path().join(name);
+        assert!(data.len() > 1024 * 1024, "{name}");
+        fs::write(&path, data).unwrap();
+        let id = music_video_rip::operation(&json!({"action":"identify","input":path})).unwrap();
+        assert_eq!(id["artist"], "Studio", "{name}: {id}");
+        let result = music_video_rip::operation(&json!({
+            "action":"lyrics","input":path,"lyrics_source":"embedded"
+        })).unwrap();
+        assert_eq!(result["line_count"], 12, "{name}: {result}");
+        assert_eq!(result["lines"][0]["time_ms"], 1023);
+        assert_eq!(result["lines"][11], json!({"time_ms":12023,"text":"Repeated cue"}));
+    }
+}
+
 /// Supply three planar 176x144 4:2:0 sequences via a platform path list to
 /// repeat the edit with camera footage. The ordinary suite uses a moving
 /// textured frame in each shot, with the same timed edits and flash.
 #[test]
 fn moving_picture_boundaries_with_a_single_frame_flash() {
     let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(paths) = std::env::var_os("DISC_MUSIC_TEST_Y4M") {
+        let inputs = std::env::split_paths(&paths).collect::<Vec<_>>();
+        assert_eq!(inputs.len(), 3, "Provide one input per shot");
+        // Exercise every directed transition and place the flash on both
+        // moving and stationary subjects. The labels come from the edits.
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            eprintln!("shot order {order:?}");
+            check_picture_boundaries(Some(order.map(|i| inputs[i].as_path())));
+        }
+    } else {
+        check_picture_boundaries(None);
+    }
+}
+
+fn check_picture_boundaries(sources: Option<[&Path; 3]>) {
     let scratch = Scratch::new("motion");
     let source = scratch.path().join("edits.mp4");
     let mut writer = Mp4Writer::create(&source, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
@@ -108,11 +167,6 @@ fn moving_picture_boundaries_with_a_single_frame_flash() {
     ));
     writer.set_video_config(encoder.avcc_record());
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-    let sources = std::env::var_os("DISC_MUSIC_TEST_Y4M").map(|paths| {
-        let paths = std::env::split_paths(&paths).collect::<Vec<_>>();
-        assert_eq!(paths.len(), 3, "Provide one input per shot");
-        paths
-    });
     let mut raw = vec![0; 176 * 144 * 3 / 2];
     let neutral = vec![128; (WIDTH * HEIGHT / 4) as usize];
     for shot in 0..3 {
@@ -158,6 +212,9 @@ fn moving_picture_boundaries_with_a_single_frame_flash() {
         sources.is_some(), actual.len() - hits, labels.len() - hits);
     assert_eq!(hits, labels.len(), "{report}");
     assert_eq!(actual.len(), hits, "{report}");
+    for pair in segments.windows(2) {
+        assert_eq!(pair[0]["end_ms"], pair[1]["start_ms"], "{report}");
+    }
     assert_eq!(segments[0]["start_ms"], 0, "{report}");
     assert_eq!(segments.last().unwrap()["end_ms"], 12_000);
 }
@@ -1220,7 +1277,8 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
     )
     .unwrap();
     assert!(fade_lrc_1.contains("First fade song") && !fade_lrc_1.contains("Second fade song"));
-    assert!(fade_lrc_2.contains("Second fade song") && !fade_lrc_2.contains("First fade song"));
+    assert!(fade_lrc_2.contains("Second fade song") && !fade_lrc_2.contains("First fade song"),
+        "{fade_lrc_2:?} in {fade_rip}");
 
     // Case B: Overlapping audio (crossfade with ZERO silence) + a lyric that
     // actually continues across the clip start.
@@ -1964,6 +2022,50 @@ fn mkv_to_mp4_preserves_converted_audio_and_subtitles_and_refuses_loss() {
         );
     }
 
+    // Re-encoding must keep non-AAC tracks and subtitles too. Feed the
+    // converted file back through the public CLI and both output muxers.
+    for (container, input, label) in [
+        ("mp4", source.as_path(), "converted"),
+        ("mkv", source.as_path(), "preserved"),
+        ("mkv", Path::new(clips[0]["path"].as_str().unwrap()), "roundtrip"),
+    ] {
+        let request = json!({
+            "action":"rip", "input":input, "output_dir":scratch.path().join(label),
+            "cut_mode":"reencode", "container":container, "min_clip_ms":MIN_CLIP_MS,
+            "video_bitrate_kbps": 600
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .arg("--music-video-rip").arg(request.to_string())
+            .env("DISC_LIBRARY_DATA", scratch.path().join("cli-data")).output().unwrap();
+        assert!(output.status.success(), "{label}: {}", String::from_utf8_lossy(&output.stderr));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let outputs = result["clips"].as_array().unwrap();
+        assert_eq!(outputs.len(), if label == "roundtrip" { 1 } else { 3 }, "{result}");
+        for (i, clip) in outputs.iter().enumerate() {
+            assert_eq!(clip["audio_tracks"], 1, "{clip}");
+            assert_eq!(clip["subtitle_tracks"], 1, "{clip}");
+            let path = Path::new(clip["path"].as_str().unwrap());
+            if container == "mp4" {
+                let tracks = mp4::read_tracks(path).unwrap();
+                let sub = tracks.iter().find(|t| t.is_subtitle()).unwrap();
+                let mut file = fs::File::open(path).unwrap();
+                assert!((0..sub.sizes.len()).any(|n| {
+                    let bytes = mp4::read_sample(&mut file, sub, n).unwrap();
+                    bytes.get(2..) == Some(expected_subs[i].as_bytes())
+                }));
+            } else {
+                let media = mkv::read_mkv_media(path).unwrap();
+                let sub = media.tracks.iter().find(|t| t.track_type == 17).unwrap();
+                let cue = media.blocks.iter().find(|b| b.track_number == sub.track_number).unwrap();
+                assert_eq!(cue.data, expected_subs[i].as_bytes());
+                if label == "roundtrip" { assert!(cue.duration_ms.is_some()); }
+            }
+            let bytes = fs::read(path).unwrap();
+            let audio = decode_input(detect_format(&bytes).unwrap(), &bytes, path).unwrap();
+            assert_eq!(dominant_frequency_hz(&audio.samples, audio.channels, audio.sample_rate, &FREQS), FREQS[i]);
+        }
+    }
+
     // 2. MKV with unsupported audio codec (A_DTS) -> MP4 must return a truthful
     // scoped error instead of silently dropping the track, writing zero files.
     let dts_source = scratch.path().join("with_dts.mkv");
@@ -2298,6 +2400,9 @@ fn music_video_rip_executes_end_to_end_through_served_mcp_server() {
         healthy_after["structuredContent"]["action"].as_str(),
         Some("status")
     );
+    let other = server.call_tool("audio_track_splitter", json!({"action":"status"}));
+    assert_eq!(other["isError"], false, "{other}");
+    assert_eq!(other["structuredContent"]["action"], "status");
 }
 
 fn write_mono_wav_16(path: &Path, sample_rate: u32, samples: &[f32]) {

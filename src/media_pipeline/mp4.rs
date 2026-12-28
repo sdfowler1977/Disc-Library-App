@@ -1326,7 +1326,7 @@ impl Mp4Writer {
             return Ok(());
         }
         let earliest = offsets.iter().copied().min().unwrap_or(0);
-        let shift = if earliest < 0 { -earliest } else { 0 };
+        let origin = earliest.min(0);
         let delta = self.picture_rate.map_or(VIDEO_SAMPLE_DELTA, |(_, d)| d);
         let ctts_pos = begin_full_box_into(out, b"ctts", 0, 0)?;
         let count_pos = out.len();
@@ -1335,7 +1335,10 @@ impl Mp4Writer {
         let mut cur_ticks: Option<u32> = None;
         let mut cur_len = 0u32;
         for &offset in offsets {
-            let ticks = (offset + shift) as u32 * delta + delay;
+            let ticks = offset.abs_diff(origin)
+                .checked_mul(delta)
+                .and_then(|ticks| ticks.checked_add(delay))
+                .ok_or("The picture composition offset exceeds the MP4 time field")?;
             match cur_ticks {
                 Some(prev) if prev == ticks => cur_len += 1,
                 Some(prev) => {
@@ -2496,7 +2499,7 @@ pub fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
 
 /// Read one top-level box without loading the rest of the file, accounting for
 /// its heap allocation against the active R16 memory budget (uncapped in YOLO).
-fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<AccountedVec<u8>> {
+pub(crate) fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<AccountedVec<u8>> {
     let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
     let len = file
         .metadata()
@@ -2552,7 +2555,8 @@ fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<Accoun
 
 /// Read the Nero chapter markers (`moov/udta/chpl`) of an existing MP4 file.
 pub fn read_chapters(path: &Path) -> R<Vec<MarkerSpan>> {
-    let moov_data = top_level_box(path, b"moov")?;
+    let yolo = disc_library::memory_budget::shared_config().mode.is_yolo();
+    let moov_data = top_level_box_budgeted(path, b"moov", yolo)?;
     let Some(udta) = find_box(&moov_data, b"udta") else {
         return Ok(Vec::new());
     };

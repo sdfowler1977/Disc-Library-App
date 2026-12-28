@@ -6978,6 +6978,7 @@ struct OperationPanel {
     timeout: String,
     fields: BTreeMap<String, String>,
     remap_defaults: OperationValue,
+    music_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -7046,6 +7047,7 @@ impl Default for OperationPanel {
             timeout: String::new(),
             fields: BTreeMap::new(),
             remap_defaults: OperationValue::Null,
+            music_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -9087,32 +9089,14 @@ impl App {
                 }
             }
             if value == "music_video_rip" {
-                let settings = crate::engine_cli::runtime_settings()?;
-                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
-                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for (key, default_on) in [
-                    ("write_tags", true),
-                    ("write_cover", true),
-                    ("write_lyrics_sidecar", true),
-                    ("overwrite", false),
-                ] {
-                    let mut effective = configured[key].as_bool().unwrap_or(default_on);
-                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
-                        && configured.get(key).is_some();
-                    let dotted_key = format!("music_video_rip.{key}");
-                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
-                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
-                            if let Some(flag) = dotted_val.as_bool() {
-                                effective = flag;
-                                configured_any = true;
-                            }
-                        }
+                // Show the exact same layered defaults the next operation will
+                // consume, without turning untouched fields into overrides.
+                let input = crate::engine_cli::operation_input(value, r#"{"action":"status"}"#, true)?;
+                self.operation.music_defaults = crate::music_video_rip::operation(&input)?["defaults"].take();
+                for key in ["write_tags", "write_cover", "write_lyrics_sidecar", "overwrite"] {
+                    if let Some(on) = self.operation.music_defaults[key].as_bool() {
+                        self.operation.bool_defaults.insert(key.into(), on);
                     }
-                    if configured_any {
-                        self.operation.configured_bools.insert(key.into());
-                    }
-                    self.operation.bool_defaults.insert(key.into(), effective);
                 }
             }
             if value == "cd_rip" {
@@ -9911,7 +9895,13 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
-        let hint = if self.operation.kind == "time_remap" {
+        let hint = if self.operation.kind == "music_video_rip" {
+            match &self.operation.music_defaults[key] {
+                OperationValue::Number(n) => format!("Default   {n}"),
+                OperationValue::String(s) => s.clone(),
+                _ => "Click to enter".to_owned(),
+            }
+        } else if self.operation.kind == "time_remap" {
             let defaults = &self.operation.remap_defaults;
             match key {
                 "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
@@ -10179,6 +10169,8 @@ impl App {
                             format_layout_scaling_lines(&v).join("\n")
                         } else if self.operation.kind == "captions" {
                             format_captions_lines(&v).join("\n")
+                        } else if self.operation.kind == "music_video_rip" {
+                            format_music_video_rip_lines(&v).join("\n")
                         } else if self.operation.kind == "streaming_outputs" {
                             format_streaming_outputs_lines(&v).join("\n")
                         } else if self.operation.kind == "transport_rist" {
@@ -10738,6 +10730,10 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("music_video_rip", "detect") => "Detect",
+                ("music_video_rip", "rip") => "Rip",
+                ("music_video_rip", "identify") => "Identify",
+                ("music_video_rip", "lyrics") => "Lyrics",
                 ("preview_viewport", "inspect") => "Inspect",
                 ("preview_viewport", "transform") => "Transform",
                 ("preview_viewport", "compare") => "Compare",
@@ -11069,6 +11065,9 @@ impl App {
                     .to_owned()
                 } else {
                     match (self.operation.kind, key) {
+                        ("music_video_rip", "container") => "Container".into(),
+                        ("music_video_rip", "cut_mode") => "Cut mode".into(),
+                        ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("preview_viewport", "fit") => "Framing".to_owned(),
                         ("preview_viewport", "compare_mode") => "Comparison".to_owned(),
                         ("preview_viewport", "compare_align") => "Dimension align".to_owned(),
@@ -11120,6 +11119,7 @@ impl App {
                 }
                 let compact_segmented =
                     (self.operation.kind == "streaming_outputs" && key == "protocol")
+                    || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "preview_viewport" && key == "fit");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.field(key);
@@ -11183,7 +11183,14 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "preview_viewport" {
+                    let choice_label = if self.operation.kind == "music_video_rip" {
+                        match *choice {
+                            "source" => "Source", "mp4" => "MP4", "mkv" => "MKV",
+                            "stream_copy" => "Stream copy", "reencode" => "Re-encode",
+                            "auto" => "Auto", "embedded" => "Tags", "sidecar" => "Sidecar",
+                            "none" => "None", other => other,
+                        }
+                    } else if self.operation.kind == "preview_viewport" {
                         match *choice {
                             "fit" => "Fit",
                             "fill" => "Fill",
@@ -11231,6 +11238,9 @@ impl App {
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
                         if self.operation.field(key) == *choice
+                            || (self.operation.kind == "music_video_rip"
+                                && self.operation.field(key).is_empty()
+                                && self.operation.music_defaults[key] == *choice)
                             || (self.operation.kind == "time_remap"
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
@@ -11242,7 +11252,19 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "preview_viewport" {
+                let label = if self.operation.kind == "music_video_rip" {
+                    match key {
+                        "input" => "Recording", "output_dir" => "Clip folder",
+                        "output" => "Lyrics file (.lrc)", "catalog_dir" => "Catalog folder",
+                        "cover_path" => "Cover image", "name_template" => "Clip filename",
+                        "min_clip_ms" => "Minimum length (ms)",
+                        "max_clip_ms" => "Maximum length (ms, 0 = unlimited)",
+                        "silence_db" => "Silence threshold (dB)",
+                        "video_bitrate_kbps" => "Video bitrate (kbps)",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        _ => key,
+                    }.replace('_', " ")
+                } else if self.operation.kind == "preview_viewport" {
                     match key {
                         "source" => "Source media or image",
                         "source_a" => "Before media or image",
@@ -12697,6 +12719,8 @@ mod operation_tests {
         app.action("operations_page").unwrap();
         app.action("op:kind:music_video_rip").unwrap();
         assert_eq!(app.operation.action, "rip");
+        assert_eq!(app.operation.music_defaults["container"], "mp4");
+        assert_eq!(app.operation.music_defaults["min_clip_ms"], 100);
         app.draw(&mut canvas);
         let snapshot = |c: &mut Canvas, name: &str| {
             if let Some(root) = std::env::var_os("DISC_MUSIC_PANEL_SNAPSHOTS") {
@@ -12709,6 +12733,16 @@ mod operation_tests {
                        "op:action:identify", "op:action:status", "op:field:input", "op:execute"] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "Missing control {action}");
         }
+        for choice in ["auto", "embedded", "sidecar", "none"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:choice:lyrics_source:{choice}")));
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "settings.png");
+        app.action("op:toggle:write_cover").unwrap();
+        assert!(app.operation.effective_bool("write_cover"));
+        app.action("op:toggle:write_cover").unwrap();
+        app.action("op:fields:0").unwrap();
         app.action("op:field:input").unwrap();
         app.input(source.to_str().unwrap());
         app.action("op:choice:container:mkv").unwrap();
