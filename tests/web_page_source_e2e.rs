@@ -591,9 +591,9 @@ fn the_settings_registry_holds_validated_web_page_settings() {
     // Every control the source names is a real setting with a built-in
     // default and a reader.
     for (key, expected) in [
-        ("web_page.width", SettingValue::Int(DEFAULT_WIDTH as i64)),
-        ("web_page.height", SettingValue::Int(DEFAULT_HEIGHT as i64)),
-        ("web_page.fps", SettingValue::Int(DEFAULT_FPS as i64)),
+        ("web_page.width", SettingValue::Int(i128::from(DEFAULT_WIDTH as i64))),
+        ("web_page.height", SettingValue::Int(i128::from(DEFAULT_HEIGHT as i64))),
+        ("web_page.fps", SettingValue::Int(i128::from(DEFAULT_FPS as i64))),
         ("web_page.refresh_ms", SettingValue::Int(0)),
         ("web_page.transparent", SettingValue::Bool(true)),
     ] {
