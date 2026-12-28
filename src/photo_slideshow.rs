@@ -1,6 +1,6 @@
 //! Offline photo movies. The picture clock is the authority for every cut,
 //! transition and audio edit. Only adjacent source pictures are resident.
-mod jpeg;
+pub(crate) mod jpeg;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -439,7 +439,8 @@ pub(crate) fn operation(input: &Value, progress: &Progress) -> R<Value> {
                 }
                 Encoder::Intra(enc) => {
                     let (y, u, v) = render::planes_422(&picture, workers);
-                    writer.write_video_sample(&enc.encode_yuv422_10bit(&y, &u, &v), true)
+                    let sample = enc.encode_yuv422p10(&y, &u, &v)?;
+                    writer.write_video_sample(&sample, true)
                 }
             }?;
             progress.written.store(index + 1, Ordering::Relaxed);

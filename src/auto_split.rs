@@ -155,27 +155,29 @@ impl SplitRules {
             }
         }
         if let Ok(value) = registry.get_int("capture_scheduler.min_silence_ms") {
-            if (0..=600_000).contains(&value) {
+            if value >= 0 {
                 rules.min_silence_ms = value as u64;
             }
         }
         if let Ok(value) = registry.get_int("capture_scheduler.scene_ratio") {
-            if (150..=2_000).contains(&value) {
-                rules.scene_ratio_percent = value as u32;
+            if let Ok(ratio) = u32::try_from(value) {
+                if ratio >= 1 {
+                    rules.scene_ratio_percent = ratio;
+                }
             }
         }
         if let Ok(value) = registry.get_int("capture_scheduler.min_segment_ms") {
-            if (1_000..=3_600_000).contains(&value) {
+            if value >= 1 {
                 rules.min_segment_ms = value as u64;
             }
         }
         if let Ok(value) = registry.get_int("capture_scheduler.pre_roll_ms") {
-            if (0..=10_000).contains(&value) {
+            if value >= 0 {
                 rules.pre_roll_ms = value as u64;
             }
         }
         if let Ok(value) = registry.get_int("capture_scheduler.post_roll_ms") {
-            if (0..=10_000).contains(&value) {
+            if value >= 0 {
                 rules.post_roll_ms = value as u64;
             }
         }
@@ -475,11 +477,25 @@ impl BoundaryDetector {
 
     /// A cut point where the programme carries a new title.
     fn take_episode_boundary(&mut self, tick: &SplitTick) -> Option<Boundary> {
-        let title = tick.episode_title.as_deref()?;
+        let title = tick.episode_title.as_deref()?.trim();
+        if title.is_empty() {
+            return None;
+        }
         if let Some(previous) = self.episode_title.as_deref() {
             if previous == title {
                 return None;
             }
+            if !self.far_enough(tick.at_ms) {
+                // Defer committing the new title until min_segment_ms has
+                // elapsed so an early title change triggers cleanly once
+                // the minimum segment duration is satisfied.
+                return None;
+            }
+        } else {
+            // The very first title observed names the active segment rather
+            // than triggering a cut before a second episode starts.
+            self.episode_title = Some(title.to_owned());
+            return None;
         }
         self.episode_title = Some(title.to_owned());
         Some(Boundary {
@@ -640,6 +656,15 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// The active episode title read from the saved settings, if non-empty.
+pub fn episode_title(registry: &SettingsRegistry) -> Option<String> {
+    registry
+        .get_text(crate::settings_registry::EPISODE_TITLE_KEY)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// The name template the operator chose, read from the saved settings.
 ///
 /// A template the operator wrote that the naming rules cannot use is
@@ -725,13 +750,16 @@ pub fn tick_from_analysis(
     }
 }
 
-/// The files a recording is written as, named after the template.
+/// The files a recording is written as, named after the template and
+/// materialized with their planned pre/post-roll timing.
 ///
 /// The recording writes its first file under the name it was given and every
-/// file after a cut beside it with the part number the recorder adds. This
-/// renames those files to the names the template renders and writes the title
-/// of each file into the file, so a recording that was cut reads as the
-/// tracks, episodes or chapters it was cut into.
+/// file after a cut beside it with the part number the recorder adds. Every
+/// planned segment's source part must exist on disk; a missing expected part is
+/// reported as an error rather than silently skipped. When the recorded parts
+/// are real media files, the planned `[start_ms, end_ms]` windows (including
+/// pre-roll and post-roll overlap) are applied directly to the encoded output
+/// media before the final files are renamed and title-tagged.
 pub fn name_segments(
     base: &Path,
     segments: &[Segment],
@@ -741,6 +769,9 @@ pub fn name_segments(
     scene: &str,
     profile: &str,
 ) -> R<Vec<PathBuf>> {
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
     let stem = base
         .file_stem()
         .and_then(|s| s.to_str())
@@ -750,12 +781,31 @@ pub fn name_segments(
         .and_then(|s| s.to_str())
         .unwrap_or("mp4");
     let folder = base.parent().unwrap_or_else(|| Path::new("."));
-    let mut written = Vec::new();
+
+    // Every planned segment must have its corresponding recorder-produced part
+    // file on disk. A missing part indicates a lost cut or failed rotation.
+    let mut sources = Vec::with_capacity(segments.len());
+    let mut missing = Vec::new();
     for segment in segments {
         let source = segment_path(base, stem, extension, segment.index);
         if !source.exists() {
-            continue;
+            missing.push(format!("part {} ({})", segment.index, source.display()));
+        } else {
+            sources.push(source);
         }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "Missing expected split {}: {}",
+            if missing.len() == 1 { "part" } else { "parts" },
+            missing.join(", ")
+        ));
+    }
+
+    // Resolve and validate every target filename up front so a naming error or
+    // collision with an unrelated existing file never leaves half-renamed parts.
+    let mut targets = Vec::with_capacity(segments.len());
+    for segment in segments {
         let rendered = render_name(
             template,
             segment,
@@ -766,22 +816,273 @@ pub fn name_segments(
             extension,
         )?;
         let target = folder.join(format!("{rendered}.{extension}"));
-        if target == source {
-            let _ = tag_title(&source, &segment.title);
-            written.push(source);
-            continue;
+        if targets.iter().any(|existing| existing == &target) {
+            return Err(format!(
+                "The split naming template renders duplicate target {}",
+                target.display()
+            ));
         }
-        if target.exists() {
+        if target.exists() && !sources.iter().any(|src| src == &target) {
             return Err(format!(
                 "The split recording already has a file called {}",
                 target.display()
             ));
         }
-        std::fs::rename(&source, &target).map_err(|e| {
-            format!("Cannot rename the split recording {}: {e}", source.display())
+        targets.push(target);
+    }
+
+    let needs_roll_overlap = segments
+        .windows(2)
+        .any(|pair| pair[0].end_ms > pair[1].start_ms);
+
+    // Probe whether all recorded parts are readable MP4 media. When they are,
+    // stitch them into the continuous recording timeline and emit each planned
+    // `[start_ms, end_ms]` window so pre-roll, post-roll, and exact boundary
+    // positions are physically present in the encoded output parts.
+    let mp4_tracks: Result<Vec<Vec<crate::media_pipeline::mp4::Mp4Track>>, String> = sources
+        .iter()
+        .map(|src| crate::media_pipeline::mp4::read_tracks(src))
+        .collect();
+    if let Ok(part_tracks) = mp4_tracks {
+        return materialize_mp4_segments(
+            base,
+            folder,
+            stem,
+            extension,
+            segments,
+            &sources,
+            &targets,
+            &part_tracks,
+        );
+    }
+
+    if needs_roll_overlap {
+        return Err(
+            "Planned pre/post-roll timing requires readable MP4 media parts to trim or encode"
+                .to_owned(),
+        );
+    }
+
+    // Fallback for non-MP4 files with no overlap: stage renames cleanly so
+    // target == source swaps work without collisions.
+    let mut staged = Vec::with_capacity(segments.len());
+    for (idx, source) in sources.iter().enumerate() {
+        let tmp = folder.join(format!(".{stem}.split-rename-{idx}.{extension}"));
+        if tmp.exists() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        std::fs::rename(source, &tmp).map_err(|e| {
+            format!(
+                "Cannot stage split recording {}: {e}",
+                source.display()
+            )
         })?;
-        let _ = tag_title(&target, &segment.title);
+        staged.push(tmp);
+    }
+    let mut written = Vec::with_capacity(segments.len());
+    for ((tmp, target), segment) in staged
+        .into_iter()
+        .zip(targets.into_iter())
+        .zip(segments.iter())
+    {
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            format!(
+                "Cannot rename split recording {} to {}: {e}",
+                tmp.display(),
+                target.display()
+            )
+        })?;
+        if extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("m4v") {
+            tag_title(&target, &segment.title)?;
+        }
         written.push(target);
+    }
+    Ok(written)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_mp4_segments(
+    base: &Path,
+    folder: &Path,
+    stem: &str,
+    extension: &str,
+    segments: &[Segment],
+    sources: &[PathBuf],
+    targets: &[PathBuf],
+    part_tracks: &[Vec<crate::media_pipeline::mp4::Mp4Track>],
+) -> R<Vec<PathBuf>> {
+    use crate::audio_track_splitter::tags::TrackTags;
+    use crate::media_pipeline::types::MediaTags;
+    use crate::music_video_rip::cut::{self, Container};
+    use crate::music_video_rip::reencode;
+
+    let mut actual_total_ms = 0u64;
+    let mut total_video_bytes = 0u64;
+    for tracks in part_tracks {
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .ok_or_else(|| "A recorded split part carries no video track".to_owned())?;
+        let part_ms = if video.timescale > 0 {
+            video
+                .duration_ticks
+                .saturating_mul(1_000)
+                / u64::from(video.timescale)
+        } else {
+            0
+        };
+        actual_total_ms = actual_total_ms.saturating_add(part_ms);
+        total_video_bytes = total_video_bytes.saturating_add(
+            video.sizes.iter().map(|&s| u64::from(s)).sum::<u64>(),
+        );
+    }
+    if actual_total_ms == 0 {
+        return Err(format!(
+            "Recorded media {} has zero video duration and cannot be split",
+            base.display()
+        ));
+    }
+
+    let video_bitrate_kbps = ((total_video_bytes.saturating_mul(8)) / actual_total_ms.max(1))
+        .clamp(1_000, 20_000) as u32;
+    let audio_bitrate_kbps = 192u32;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let combined_tmp = if sources.len() > 1 {
+        let tmp = folder.join(format!(
+            ".{stem}.auto-split-master-{}-{stamp}.{extension}",
+            std::process::id()
+        ));
+        let part_refs: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+        if let Err(err) =
+            crate::media_pipeline::mux::concat(&part_refs, &tmp, &MediaTags::default())
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "Cannot combine split parts to apply pre/post-roll timing: {err}"
+            ));
+        }
+        Some(tmp)
+    } else {
+        None
+    };
+    let master_path = combined_tmp.as_deref().unwrap_or(sources[0].as_path());
+
+    // Measure the combined master's actual video duration so every planned
+    // window stays strictly inside the available media timeline.
+    let master_tracks = crate::media_pipeline::mp4::read_tracks(master_path)?;
+    let master_video = master_tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or_else(|| "Combined split master carries no video track".to_owned())?;
+    let master_ms = if master_video.timescale > 0 {
+        master_video
+            .duration_ticks
+            .saturating_mul(1_000)
+            / u64::from(master_video.timescale)
+    } else {
+        actual_total_ms
+    };
+    let timeline_ms = master_ms.max(actual_total_ms);
+
+    let mut staged_paths: Vec<PathBuf> = Vec::with_capacity(segments.len());
+    let cleanup_staged = |staged: &[PathBuf], combined: Option<&PathBuf>| {
+        for path in staged {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(tmp) = combined {
+            let _ = std::fs::remove_file(tmp);
+        }
+    };
+
+    for (idx, segment) in segments.iter().enumerate() {
+        let seg_start_ms = segment.start_ms.min(timeline_ms.saturating_sub(1));
+        let seg_end_ms = segment.end_ms.min(timeline_ms);
+        if seg_end_ms <= seg_start_ms {
+            cleanup_staged(&staged_paths, combined_tmp.as_ref());
+            return Err(format!(
+                "Planned segment {} ({}) window [{}, {}] ms is empty within {timeline_ms} ms recording",
+                segment.index, segment.title, segment.start_ms, segment.end_ms
+            ));
+        }
+        let staged = folder.join(format!(
+            ".{stem}.auto-split-part{}-{}-{stamp}.{extension}",
+            idx + 1,
+            std::process::id()
+        ));
+        let media_tags = MediaTags {
+            title: segment.title.clone(),
+            ..MediaTags::default()
+        };
+        let track_tags = TrackTags::default();
+        let cut_result = reencode::cut_mp4_reencoded(
+            master_path,
+            &staged,
+            seg_start_ms,
+            seg_end_ms,
+            video_bitrate_kbps,
+            audio_bitrate_kbps,
+            &media_tags,
+            &track_tags,
+        )
+        .or_else(|reencode_err| {
+            let _ = std::fs::remove_file(&staged);
+            cut::cut(
+                master_path,
+                &staged,
+                seg_start_ms,
+                seg_end_ms,
+                Container::Mp4,
+                &media_tags,
+                &track_tags,
+            )
+            .map_err(|copy_err| {
+                format!(
+                    "Cannot trim split segment {} ({}): re-encode failed ({reencode_err}); stream-copy failed ({copy_err})",
+                    segment.index, segment.title
+                )
+            })
+        });
+        if let Err(err) = cut_result {
+            let _ = std::fs::remove_file(&staged);
+            cleanup_staged(&staged_paths, combined_tmp.as_ref());
+            return Err(err);
+        }
+        if let Err(err) = tag_title(&staged, &segment.title) {
+            let _ = std::fs::remove_file(&staged);
+            cleanup_staged(&staged_paths, combined_tmp.as_ref());
+            return Err(format!(
+                "Cannot write title tag for split segment {} ({}): {err}",
+                segment.index, segment.title
+            ));
+        }
+        staged_paths.push(staged);
+    }
+
+    if let Some(tmp) = combined_tmp.as_ref() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    for source in sources {
+        std::fs::remove_file(source).map_err(|e| {
+            for path in &staged_paths {
+                let _ = std::fs::remove_file(path);
+            }
+            format!("Cannot replace raw split part {}: {e}", source.display())
+        })?;
+    }
+    let mut written = Vec::with_capacity(segments.len());
+    for (staged, target) in staged_paths.into_iter().zip(targets.iter()) {
+        std::fs::rename(&staged, target).map_err(|e| {
+            format!(
+                "Cannot move materialized split segment {} to {}: {e}",
+                staged.display(),
+                target.display()
+            )
+        })?;
+        written.push(target.clone());
     }
     Ok(written)
 }
@@ -1062,6 +1363,75 @@ mod tests {
         );
     }
 
+    fn write_real_mp4(path: &Path, fps: u32, frame_lumas: &[u8]) {
+        use crate::media_pipeline::aac::AacEncoder;
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+        use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+        use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+
+        let width = 64u32;
+        let height = 48u32;
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(width as usize, height as usize, fps, 1_500);
+        cfg.use_cabac = false;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut writer =
+            Mp4Writer::create(path, width, height, fps, &MediaTags::default(), &[]).unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let frame_us = 1_000_000u64 / u64::from(fps.max(1));
+        for (i, &luma) in frame_lumas.iter().enumerate() {
+            let y = vec![luma; (width * height) as usize];
+            let uv = vec![128u8; ((width / 2) * (height / 2)) as usize];
+            let (pkt, _) =
+                enc.encode_yuv420p(&topology, &y, &uv, &uv, (i as u64) * frame_us, i % 10 == 0);
+            writer
+                .write_video_sample(&pkt.avcc_sample, pkt.keyframe)
+                .unwrap();
+        }
+        let sample_rate = 48_000u32;
+        let channels = 2u16;
+        let aac = AacEncoder::new(sample_rate, channels, 128);
+        let audio_track = writer.add_audio(AudioTrackSpec::aac(
+            "Audio".to_owned(),
+            *b"eng",
+            sample_rate,
+            channels,
+            aac.audio_specific_config(),
+        ));
+        let total_samples = ((frame_lumas.len() as u64) * u64::from(sample_rate)) / u64::from(fps.max(1));
+        let aac_frames = (total_samples / 1024).max(1) as usize;
+        let pcm = vec![2_000i16; aac_frames * 1024 * usize::from(channels)];
+        for frame in aac.encode_pcm(&pcm, 0) {
+            writer.write_audio_sample(audio_track, &frame.data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn decode_first_and_last_luma(path: &Path) -> (u8, u8, usize, u64) {
+        use crate::media_pipeline::h264::BaselineH264Decoder;
+        use crate::media_pipeline::mp4;
+
+        let tracks = mp4::read_tracks(path).expect("mp4 tracks read");
+        let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+        let dur_ms = (video.duration_ticks * 1_000) / u64::from(video.timescale.max(1));
+        let mut dec = BaselineH264Decoder::from_avcc(&video.avcc_record).expect("decoder");
+        let mut file = std::fs::File::open(path).unwrap();
+        let mut buf = Vec::new();
+        let mut first_mean = 0u8;
+        let mut last_mean = 0u8;
+        for idx in 0..video.sizes.len() {
+            mp4::read_sample_into(&mut file, video, idx, &mut buf).unwrap();
+            let pic = dec.decode_avcc_sample(&buf).expect("frame decodes");
+            let mean = (pic.y.iter().map(|&v| u64::from(v)).sum::<u64>() / pic.y.len().max(1) as u64) as u8;
+            if idx == 0 {
+                first_mean = mean;
+            }
+            last_mean = mean;
+        }
+        (first_mean, last_mean, video.sizes.len(), dur_ms)
+    }
+
     #[test]
     fn name_segments_renames_three_recorder_parts_in_order() {
         let dir = std::env::temp_dir().join(format!(
@@ -1073,28 +1443,28 @@ mod tests {
         let base = dir.join("stream.mp4");
         let part2 = dir.join("stream_part2.mp4");
         let part3 = dir.join("stream_part3.mp4");
-        std::fs::write(&base, b"seg1").unwrap();
-        std::fs::write(&part2, b"seg2").unwrap();
-        std::fs::write(&part3, b"seg3").unwrap();
+        write_real_mp4(&base, 10, &vec![40u8; 20]);
+        write_real_mp4(&part2, 10, &vec![128u8; 20]);
+        write_real_mp4(&part3, 10, &vec![220u8; 20]);
 
         let segments = plan(
             &[
                 Boundary {
-                    at_ms: 5_000,
+                    at_ms: 2_000,
                     kind: BoundaryKind::SceneChange,
                     title: None,
                     pre_roll_ms: 0,
                     post_roll_ms: 0,
                 },
                 Boundary {
-                    at_ms: 10_000,
+                    at_ms: 4_000,
                     kind: BoundaryKind::Silence,
                     title: None,
                     pre_roll_ms: 0,
                     post_roll_ms: 0,
                 },
             ],
-            15_000,
+            6_000,
             &rules(),
         );
         assert_eq!(segments.len(), 3);
@@ -1110,12 +1480,140 @@ mod tests {
         )
         .unwrap();
         assert_eq!(renamed.len(), 3);
-        assert_eq!(std::fs::read(&renamed[0]).unwrap(), b"seg1");
-        assert_eq!(std::fs::read(&renamed[1]).unwrap(), b"seg2");
-        assert_eq!(std::fs::read(&renamed[2]).unwrap(), b"seg3");
         assert_eq!(renamed[0].file_name().unwrap(), "Show-1.mp4");
         assert_eq!(renamed[1].file_name().unwrap(), "Show-2.mp4");
         assert_eq!(renamed[2].file_name().unwrap(), "Show-3.mp4");
+        let (y1_first, _, count1, dur1) = decode_first_and_last_luma(&renamed[0]);
+        let (y2_first, _, count2, dur2) = decode_first_and_last_luma(&renamed[1]);
+        let (y3_first, _, count3, dur3) = decode_first_and_last_luma(&renamed[2]);
+        assert!(y1_first < 80, "part 1 must be dark, got {y1_first}");
+        assert!((90..=170).contains(&y2_first), "part 2 must be mid-gray, got {y2_first}");
+        assert!(y3_first > 180, "part 3 must be bright, got {y3_first}");
+        assert_eq!((count1, count2, count3), (20, 20, 20));
+        assert_eq!((dur1, dur2, dur3), (2_000, 2_000, 2_000));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn name_segments_fails_when_a_planned_part_is_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "dl-auto-split-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("stream.mp4");
+        write_real_mp4(&base, 10, &vec![40u8; 20]);
+        // Deliberately do NOT write stream_part2.mp4.
+
+        let segments = plan(
+            &[Boundary {
+                at_ms: 2_000,
+                kind: BoundaryKind::SceneChange,
+                title: None,
+                pre_roll_ms: 0,
+                post_roll_ms: 0,
+            }],
+            4_000,
+            &rules(),
+        );
+        let template = FileNameTemplate::parse("{scene}-{index}").unwrap();
+        let err = name_segments(
+            &base,
+            &segments,
+            &template,
+            "2026-12-26",
+            "20-00-00",
+            "Show",
+            "Studio",
+        )
+        .expect_err("missing planned part must return an error, not silently skip");
+        assert!(
+            err.contains("part 2") || err.contains("stream_part2.mp4"),
+            "error must name the missing part: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn name_segments_applies_pre_and_post_roll_overlap_to_real_mp4_parts() {
+        let dir = std::env::temp_dir().join(format!(
+            "dl-auto-split-roll-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("capture.mp4");
+        let part2 = dir.join("capture_part2.mp4");
+        // 30 frames at 10 fps = 3000 ms dark (part 1), 30 frames = 3000 ms bright (part 2).
+        write_real_mp4(&base, 10, &vec![32u8; 30]);
+        write_real_mp4(&part2, 10, &vec![224u8; 30]);
+
+        let segments = plan(
+            &[Boundary {
+                at_ms: 3_000,
+                kind: BoundaryKind::SceneChange,
+                title: None,
+                pre_roll_ms: 500,
+                post_roll_ms: 500,
+            }],
+            6_000,
+            &rules(),
+        );
+        assert_eq!(segments.len(), 2);
+        assert_eq!((segments[0].start_ms, segments[0].end_ms), (0, 3_500));
+        assert_eq!((segments[1].start_ms, segments[1].end_ms), (2_500, 6_000));
+
+        let template = FileNameTemplate::parse("{scene}-{index}").unwrap();
+        let written = name_segments(
+            &base,
+            &segments,
+            &template,
+            "2026-12-26",
+            "20-00-00",
+            "Overlap",
+            "Studio",
+        )
+        .expect("roll materialization succeeds");
+        assert_eq!(written.len(), 2);
+
+        let (p1_first, p1_last, p1_frames, p1_dur) = decode_first_and_last_luma(&written[0]);
+        let (p2_first, p2_last, p2_frames, p2_dur) = decode_first_and_last_luma(&written[1]);
+        assert!(p1_dur >= 3_400, "part 1 must carry 500ms post-roll (got {p1_dur} ms)");
+        assert!(p2_dur >= 3_400, "part 2 must carry 500ms pre-roll (got {p2_dur} ms)");
+        assert!(p1_frames >= 35, "part 1 frame count with post-roll: {p1_frames}");
+        assert!(p2_frames >= 35, "part 2 frame count with pre-roll: {p2_frames}");
+        assert!(p1_first < 80, "part 1 starts dark: {p1_first}");
+        assert!(p1_last > 180, "part 1 ends bright due to post-roll into part 2: {p1_last}");
+        assert!(p2_first < 80, "part 2 starts dark due to pre-roll from part 1: {p2_first}");
+        assert!(p2_last > 180, "part 2 ends bright: {p2_last}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_registry_accepts_uncapped_r16_split_settings() {
+        use crate::settings_registry::{Origin, SettingValue};
+
+        let mut reg = SettingsRegistry::new();
+        reg.set("capture_scheduler.min_silence_ms", SettingValue::Int(60_000), Origin::UserOverride)
+            .expect("uncapped min_silence_ms accepted");
+        reg.set("capture_scheduler.scene_ratio", SettingValue::Int(5_000), Origin::UserOverride)
+            .expect("uncapped scene_ratio accepted");
+        reg.set("capture_scheduler.min_segment_ms", SettingValue::Int(3_600_000), Origin::UserOverride)
+            .expect("uncapped min_segment_ms accepted");
+        reg.set("capture_scheduler.pre_roll_ms", SettingValue::Int(30_000), Origin::UserOverride)
+            .expect("uncapped pre_roll_ms accepted");
+        reg.set("capture_scheduler.post_roll_ms", SettingValue::Int(30_000), Origin::UserOverride)
+            .expect("uncapped post_roll_ms accepted");
+        reg.set("capture_scheduler.episode_title", SettingValue::Text("Show S02E01".into()), Origin::UserOverride)
+            .expect("episode_title setting accepted");
+
+        let parsed = SplitRules::from_registry(&reg);
+        assert_eq!(parsed.min_silence_ms, 60_000);
+        assert_eq!(parsed.scene_ratio_percent, 5_000);
+        assert_eq!(parsed.min_segment_ms, 3_600_000);
+        assert_eq!(parsed.pre_roll_ms, 30_000);
+        assert_eq!(parsed.post_roll_ms, 30_000);
+        assert_eq!(episode_title(&reg).as_deref(), Some("Show S02E01"));
     }
 }

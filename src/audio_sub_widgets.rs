@@ -165,6 +165,101 @@ pub fn audio_mastering_declaration() -> &'static Declaration {
     })
 }
 
+/// Validate both shipped audio/subtitle widget declarations against the widget catalog.
+#[allow(dead_code)]
+pub fn validate_shipped_declarations() -> R<()> {
+    let sub = crate::design_widgets::parse(
+        SUBTITLES_CHAPTERS_SOURCE,
+        &WIDGET,
+        WIDGET_CATALOG,
+        "widget",
+    )?;
+    let _ = declared_commands(&sub);
+    let _ = SUBTITLES_CHAPTERS_WIDGET_FILE;
+    let _ = SUBTITLES_CHAPTERS_DATA_CONTRACT;
+    let _ = SUBTITLES_CHAPTERS_COMMANDS;
+    let aud = crate::design_widgets::parse(AUDIO_MASTERING_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")?;
+    let _ = declared_commands(&aud);
+    let _ = AUDIO_MASTERING_WIDGET_FILE;
+    let _ = AUDIO_MASTERING_DATA_CONTRACT;
+    let _ = AUDIO_MASTERING_COMMANDS;
+    Ok(())
+}
+
+/// Render the subtitles-and-chapters widget binding view for a measured media clip.
+pub fn subtitles_chapters_widget_view(
+    label: &str,
+    pictures: &[Picture],
+    audio: Option<&AudioReading>,
+    timing: &Timing,
+    subtitle_streams: Vec<NavStream>,
+) -> R<Value> {
+    let mut surface = SubtitlesChaptersSurface::new(label, pictures, audio, timing, subtitle_streams)?;
+    let geom = surface.geometry()?;
+    let chapters = surface
+        .chapter_rows()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "number": row.number,
+                "start": row.start,
+                "end": row.end,
+                "kind": row.kind,
+                "name": row.name,
+                "lines": row.lines(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let trims = surface
+        .trim_rows()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "first": row.first,
+                "frames": row.frames,
+                "reason": row.reason,
+                "lines": row.lines(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let audio_view = surface.audio_summary();
+    let subtitles = surface
+        .subtitle_rows()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "number": row.number,
+                "language": row.language,
+                "channels": row.channels,
+                "selected": row.selected,
+                "lines": row.lines(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let exported = surface.run("export_chapters", None).ok().flatten();
+    Ok(json!({
+        "widget": SUBTITLES_CHAPTERS_ID,
+        "contract": SUBTITLES_CHAPTERS_DATA_CONTRACT,
+        "commands": declared_commands(surface.declaration()),
+        "geometry": {
+            "row_height_dip": geom.row_height_dip,
+            "gap_dip": geom.gap_dip,
+        },
+        "status": surface.status_lines(),
+        "chapters": chapters,
+        "trims": trims,
+        "audio": {
+            "available": audio_view.available,
+            "frames": audio_view.frames,
+            "gaps": audio_view.gaps,
+            "note": audio_view.note,
+            "lines": audio_view.lines(),
+        },
+        "subtitles": subtitles,
+        "exported_chapters": exported,
+    }))
+}
+
 /// Collect every command a declaration carries, as the node that declares it
 /// and the command name, in a stable order.
 pub fn declared_commands(declaration: &Declaration) -> Vec<(String, String)> {
@@ -883,7 +978,7 @@ impl AudioMasteringSurface {
             }
             "apply_mastering" => {
                 if let Some(prog) = &mut self.program {
-                    let topology = crate::media_pipeline::active_topology(false);
+                    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
                     let req = &self.request;
                     let (results, _receipt) = crate::media_pipeline::compute::parallel_map(
                         &topology,

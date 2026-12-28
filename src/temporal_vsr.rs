@@ -1,8 +1,8 @@
 //! Temporal Motion-Compensated Neural Video Super-Resolution (VSR).
 //!
 //! Model-agnostic pure-Rust video super-resolution engine (works with any
-//! `.safetensors` neural SR model on Hexagon NPU, DirectML GPU, CUDA GPU, or
-//! CPU). Instead of running full deep neural inference redundantly on every
+//! `.safetensors` neural SR model on the NPU, on a GPU (DirectML or CUDA), or
+//! on a CPU). Instead of running full deep neural inference redundantly on every
 //! nearly-identical video frame, full neural anchors run on frame 0, every
 //! scene cut, every fast-action/high-occlusion frame, and periodically every
 //! `max_span` frames; intermediate frames propagate the anchor's neural
@@ -17,18 +17,18 @@ use crate::sr_engine::ModelBackend;
 
 /// Unified VSR & encoder tuning loaded from `studio.json`.
 ///
-/// Standard (Basic) Mode carries the same SOTA quality engines and honours
+/// Standard (Basic) Mode carries the same quality engines and honours
 /// `quality_intent` + `capture_live_vsr`, while keeping fine-grained per-engine
 /// controls at their optimal hardware-automatic defaults. Professional Mode
 /// unlocks explicit VSR architecture selection and full per-knob tuning across
-/// BOTH Disc/File restoration and Live Capture / OBS Studio.
+/// BOTH Disc/File restoration and Live Capture.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProTuning {
     /// Selected VSR engine architecture (`Auto` in Standard Mode; selectable in Pro).
     pub vsr_architecture: crate::vsr_engine::VsrArchitecture,
     /// High-level quality intent (`Auto`, `ArchivalFidelity`, `CinemaGenerative`).
     pub quality_intent: crate::vsr_engine::QualityIntent,
-    /// Whether the unified VSR engine runs inside Basic & Studio/OBS live capture.
+    /// Whether the unified VSR engine runs inside Standard & Professional live capture.
     pub capture_live_vsr: bool,
     /// Recurrent multi-frame temporal blend (`0.05..=1.0`).
     pub recurrent_weight: f32,
@@ -40,13 +40,13 @@ pub(crate) struct ProTuning {
     pub frequency_lock: f32,
     /// Per-frame latency budget (ms) for real-time live capture VSR (`1..=500`).
     pub capture_latency_budget_ms: u32,
-    /// Max frames between full neural anchors in Smart AI Temporal Neural VSR (`1..=16`).
+    /// Max frames between full neural anchors in Temporal Neural VSR (`1..=16`).
     pub temporal_span: usize,
     /// Optical-flow mean-MAD threshold that triggers a fresh neural anchor (`1.0..=25.0`).
     pub motion_threshold: f32,
     /// Whether zero-loss active letterbox bar cropping runs before neural SR.
     pub letterbox_crop: bool,
-    /// Optional explicit post-SR AMD FidelityFX CAS sharpening override (`0.0..=1.0`).
+    /// Optional explicit post-SR CAS sharpening override (`0.0..=1.0`).
     pub cas_strength: Option<f32>,
     /// Temporal low-band anti-flicker accumulation strength (`0.0..=1.0`).
     pub temporal_strength: f32,
@@ -112,7 +112,7 @@ impl ProTuning {
     ) -> Self {
         let mut tuning = Self::default();
         // Unified Standard + Professional controls: Standard Mode gets the
-        // exact same SOTA quality engines & intent selection with zero downgrade.
+        // exact same quality engines & intent selection with zero downgrade.
         if let Ok(intent) = reg.get_text("upscale.quality_intent") {
             tuning.quality_intent = crate::vsr_engine::QualityIntent::parse(&intent);
         }
@@ -188,6 +188,7 @@ impl ProTuning {
             tuning.rate_control = match rc.trim().to_ascii_lowercase().as_str() {
                 "cbr" => RateControlMode::Cbr,
                 "cqp" => RateControlMode::Cqp { qp },
+                "crf" => RateControlMode::Crf { crf: qp },
                 _ => RateControlMode::Vbr,
             };
         }
@@ -218,25 +219,25 @@ impl ProTuning {
 /// Resolved AI enhancement tier for a render job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedUpscaleMode {
-    /// SOTA analytical restoration: Detail Reconstruction + Lanczos-3 + BT.709 +
+    /// Analytical restoration: Detail Reconstruction + Lanczos-3 + BT.709 +
     /// parallel CAS + fixed H.264 (`~18-25 min` per 1.5h movie on laptops/CPUs).
     Fast,
-    /// DLSS/BasicVSR-style Temporal Neural VSR: full lossless neural SR anchors
+    /// BasicVSR-style Temporal Neural VSR: full lossless neural SR anchors
     /// on scene cuts, fast motion, and every `max_span` frames + 12-core
     /// quarter-pixel optical-flow neural detail propagation + active letterbox
     /// crop (`~30-45 min` per 1.5h movie on laptop NPUs, `42+ dB` vs every-frame
     /// 34-layer AI with less temporal flicker).
     TemporalAi,
     /// Every-frame full neural SR + zero-loss active letterbox crop + duplicate
-    /// skip (`~20-40 min` on RTX 3090/4090/5090 & NVIDIA DGX Spark GB10).
+    /// skip (`~20-40 min` on discrete GPUs & compact Arm AI workstations).
     DeepAi,
 }
 
 impl ResolvedUpscaleMode {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Fast => "Fast SOTA restoration",
-            Self::TemporalAi => "Smart Temporal Neural VSR",
+            Self::Fast => "Fast restoration",
+            Self::TemporalAi => "Temporal Neural VSR",
             Self::DeepAi => "Maximum every-frame Neural AI",
         }
     }
@@ -1258,7 +1259,7 @@ mod tests {
         let gpu_workers = vec![(ModelBackend::Gpu, Some("gpu:0".into()))];
         let npu_workers = vec![(ModelBackend::Npu, None)];
         let cpu_workers: Vec<(ModelBackend, Option<String>)> = Vec::new();
-        // Auto selects DeepAi on RTX 3090/4090/5090 & DGX Spark, TemporalAi on NPU laptops, Fast on CPU-only.
+        // Auto selects DeepAi on discrete GPUs & Arm AI workstations, TemporalAi on NPU laptops, Fast on CPU-only.
         assert_eq!(resolve_effective_mode("auto", &gpu_workers), ResolvedUpscaleMode::DeepAi);
         assert_eq!(resolve_effective_mode("auto", &npu_workers), ResolvedUpscaleMode::TemporalAi);
         assert_eq!(resolve_effective_mode("auto", &cpu_workers), ResolvedUpscaleMode::Fast);
@@ -1303,13 +1304,13 @@ mod tests {
         assert_eq!(h264.qp_max, 32);
 
         // Switching back to Basic Mode restores clean Standard defaults without losing saved overrides.
-        reg.set_mode(Mode::Basic);
+        reg.set_mode(Mode::Standard);
         let basic = ProTuning::from_registry(&reg);
         assert_eq!(basic, ProTuning::default());
     }
 
     #[test]
-    #[ignore = "requires live Snapdragon NPU, general.safetensors, and cached DUNE feature.mpg"]
+    #[ignore = "requires live NPU hardware, general.safetensors, and cached DUNE feature.mpg"]
     fn live_temporal_neural_vsr_on_real_dune_frames() {
         let model_path = std::env::var("DISC_TEST_MODEL").unwrap_or_else(|_| {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -1369,7 +1370,7 @@ mod tests {
             frames.len()
         );
 
-        // 1. Ground-truth: full 34-layer FP16 Hexagon NPU on every frame.
+        // 1. Ground-truth: full 34-layer FP16 NPU on every frame.
         let scope = disc_os_ffi::compute::npu_session_scope();
         let _ = model
             .upscale_rgb24_on_backend(&frames[0].0, sw, sh, ow, oh, crate::sr_engine::ModelBackend::Npu, None)

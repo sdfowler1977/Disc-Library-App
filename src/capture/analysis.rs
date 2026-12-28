@@ -115,7 +115,7 @@ fn picture_stats(frame: &Frame) -> (u8, u32, u32, u32) {
 /// Mean per-pixel sum of absolute channel differences between two frames:
 /// the motion signal the classifier thresholds against. Identical frames read
 /// zero; mismatched sizes read zero because there is nothing to compare.
-fn mean_channel_motion(cur: &Frame, prev: &Frame) -> u32 {
+pub(crate) fn mean_channel_motion(cur: &Frame, prev: &Frame) -> u32 {
     if cur.width != prev.width || cur.height != prev.height {
         return 0;
     }

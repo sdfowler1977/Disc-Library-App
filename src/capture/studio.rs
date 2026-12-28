@@ -12,8 +12,9 @@
 //!
 //! The module tree underneath is the white-room rebuild:
 //!
-//! - `sources`    what a layer can read: screen, window, camera, microphone,
-//!                media, SDI or colour - plus the mock and registry seams;
+//! - `sources`    what a layer can read: screen, window, a game window,
+//!                camera, microphone, media, SDI or colour - plus the mock
+//!                and registry seams;
 //! - `filters`    chroma key, colour correction and fit/fill geometry;
 //! - `scene`      scenes, layers and their persisted collection;
 //! - `compositor` the bottom-to-top layer renderer;
@@ -27,10 +28,13 @@
 
 #[path = "studio/sources.rs"]
 pub mod sources;
+#[path = "studio/scene_sources.rs"]
+pub mod scene_sources;
 #[path = "studio/filters.rs"]
 pub mod filters;
 #[path = "studio/scene.rs"]
 pub mod scene;
+pub type PreparedTransition = std::sync::Arc<disc_library::scene_transitions::Transition>;
 #[path = "studio/compositor.rs"]
 pub mod compositor;
 #[path = "studio/encoder.rs"]
@@ -49,6 +53,8 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+#[path = "studio/program_camera.rs"]
+pub mod program_camera;
 #[path = "studio/guidance.rs"]
 pub mod guidance;
 #[cfg(windows)]
@@ -94,9 +100,27 @@ pub struct StudioStepResult {
 #[derive(Clone, Debug)]
 pub struct ActiveTransition {
     pub from_scene: usize,
-    pub kind: String,
-    pub duration_ms: u64,
-    pub start_pts_ms: Option<u64>,
+    pub effect: PreparedTransition,
+    pub start_pts_ms: u64,
+    /// Stable source-id -> mixer track ID mapping across the union of current
+    /// and outgoing-only scene sources for the duration of this transition.
+    pub source_tracks: std::collections::BTreeMap<String, u64>,
+    /// Next unused mixer track ID for any source that appears mid-transition.
+    pub next_track_id: u64,
+}
+
+impl ActiveTransition {
+    /// Return the stable mixer track ID for `source_id`, allocating the next
+    /// unused track ID if the source was not present when the transition began.
+    pub fn track_id_for(&mut self, source_id: &str) -> u64 {
+        if let Some(&track_id) = self.source_tracks.get(source_id) {
+            return track_id;
+        }
+        let assigned = self.next_track_id;
+        self.next_track_id += 1;
+        self.source_tracks.insert(source_id.to_owned(), assigned);
+        assigned
+    }
 }
 
 /// Real frame-level video restoration, analog TBC/deinterlace, and canvas scaling
@@ -185,10 +209,12 @@ pub struct StudioSession {
     mic_fx: MicEffects,
     live_vsr: upscale::LiveVsrUpscaler,
     sdi: SdiSurface,
+    sdi_telemetry: Vec<std::sync::Arc<std::sync::Mutex<sdi::SdiLiveTelemetry>>>,
     frames: u64,
     pictures: FrameRing,
     source_failures: HashMap<String, u32>,
     active_transition: Option<ActiveTransition>,
+    last_audio_pts: u64,
     video_processing: StudioVideoProcessing,
     prev_processed_frame: Option<Frame>,
     cached_lower_third: Option<(String, u32, u32, disc_library::motion_graphics::Surface)>,
@@ -231,10 +257,12 @@ impl StudioSession {
             mic_fx: MicEffects::default(),
             live_vsr: upscale::LiveVsrUpscaler::from_runtime(None),
             sdi,
+            sdi_telemetry: Vec::new(),
             frames: 0,
             pictures: FrameRing::new(super::basic::CAPTURE_RING_SLOTS),
             source_failures: HashMap::new(),
             active_transition: None,
+            last_audio_pts: 0,
             video_processing: StudioVideoProcessing::default(),
             prev_processed_frame: None,
             cached_lower_third: None,
@@ -270,32 +298,33 @@ impl StudioSession {
         Ok(session)
     }
 
-    /// The production entry: load the persisted scene collection - falling
-    /// back to a fresh set when the file is missing or broken - and build the
-    /// session from the persisted settings and active `studio.json` processing.
+    /// The production entry: load the persisted scene collection - a fresh set
+    /// when the file is missing, the file's real error when it is broken - and
+    /// build the session from the persisted settings and active `studio.json`
+    /// processing.
     pub fn load(settings: &EngineSettings) -> R<Self> {
-        let scenes = SceneSet::load().unwrap_or_else(|_| SceneSet::default_set());
+        let scenes = SceneSet::load_or_default()?;
         Self::load_with_scenes(settings, scenes)
     }
 
-    /// Trigger a live program transition from `from_scene` into the newly active scene.
-    pub fn begin_transition(
-        &mut self,
-        from_scene: usize,
-        kind: &str,
-        duration_ms: u64,
-        start_pts_ms: Option<u64>,
-    ) {
-        if kind.eq_ignore_ascii_case("cut") || duration_ms == 0 || from_scene == self.scenes.active {
-            self.active_transition = None;
-        } else {
-            self.active_transition = Some(ActiveTransition {
-                from_scene,
-                kind: kind.to_ascii_lowercase(),
-                duration_ms,
-                start_pts_ms,
+    /// Media has already been validated and decoded before the live scene changes.
+    pub fn begin_transition(&mut self, from_scene: usize, effect: PreparedTransition, pts_ms: u64) {
+        self.active_transition = (effect.duration_of() != 0 && from_scene != self.scenes.active)
+            .then(|| {
+                let mut transition = ActiveTransition {
+                    from_scene,
+                    effect,
+                    start_pts_ms: pts_ms,
+                    source_tracks: std::collections::BTreeMap::new(),
+                    next_track_id: recorder::FIRST_SCENE_SOURCE_TRACK_ID,
+                };
+                let current = recorder::audio_sources(&self.scenes);
+                let previous = recorder::scene_audio_inputs(self.scenes.scenes.get(from_scene));
+                for id in current.iter().chain(previous.iter()) {
+                    transition.track_id_for(id);
+                }
+                transition
             });
-        }
     }
 
     /// Render any scene by index (`0..scenes.len()`) through the live source registry.
@@ -313,7 +342,7 @@ impl StudioSession {
             let Some(source) = sources.get_mut(&spec.id) else {
                 return Ok(None);
             };
-            let frame = match source.read_frame() {
+            let frame = match source.read_frame_at(pts_ms) {
                 Ok(frame) => {
                     failures.remove(&spec.id);
                     frame
@@ -350,6 +379,10 @@ impl StudioSession {
         &mut self.scenes
     }
 
+    pub fn in_transition(&self) -> bool {
+        self.active_transition.is_some()
+    }
+
     pub fn registry_mut(&mut self) -> &mut SourceRegistry {
         &mut self.registry
     }
@@ -379,6 +412,22 @@ impl StudioSession {
     /// The probed SDI surface and the device the settings selected.
     pub fn sdi(&self) -> &SdiSurface {
         &self.sdi
+    }
+
+    /// Attach a live SDI source telemetry handle so `timecode_at` and status
+    /// queries reflect the active SDI stream's decoded SMPTE timecode.
+    pub fn track_sdi_telemetry(
+        &mut self,
+        telemetry: std::sync::Arc<std::sync::Mutex<sdi::SdiLiveTelemetry>>,
+    ) {
+        self.sdi_telemetry.push(telemetry);
+    }
+
+    /// Latest SMPTE timecode decoded from an active registered SDI source.
+    pub fn live_sdi_timecode(&self) -> Option<Timecode> {
+        self.sdi_telemetry.iter().rev().find_map(|tel| {
+            tel.lock().ok().and_then(|t| t.latest_timecode)
+        })
     }
 
     /// How many steps this session has rendered.
@@ -421,8 +470,22 @@ impl StudioSession {
     }
 
     /// Attach an output: a recording file, a stream connection or a test
-    /// collector. Every sink receives every packet the session schedules.
+    /// collector. Every sink is wrapped in `CaptionBurnInPacketSink` so active
+    /// live captions burn into outgoing capture packets before encoding.
     pub fn add_sink(&mut self, sink: Box<dyn PacketSink>) {
+        let wrapped = crate::caption_burn_in::CaptionBurnInPacketSink::live(
+            sink,
+            self.encoder.width,
+            self.encoder.height,
+            None,
+        );
+        self.sinks.push(Box::new(wrapped));
+    }
+
+    /// Attach a sink that already manages its own `CaptionBurnInPacketSink`
+    /// stage (for example a recording sink wrapped inside `PausingSink` and
+    /// `AdGateSink` with its finalized recording output path).
+    pub fn add_sink_raw(&mut self, sink: Box<dyn PacketSink>) {
         self.sinks.push(sink);
     }
 
@@ -431,6 +494,11 @@ impl StudioSession {
     /// SDI timecode and a timecode-carrying device is present; otherwise the
     /// label is non-drop.
     pub fn timecode_at(&self, pts_ms: u64) -> R<Timecode> {
+        if self.settings.studio.sdi_timecode {
+            if let Some(live) = self.live_sdi_timecode() {
+                return Ok(live);
+            }
+        }
         let fps = self.settings.studio.fps;
         let frames = pts_ms.saturating_mul(u64::from(fps)) / 1_000;
         let frames = i64::try_from(frames).unwrap_or(i64::MAX);
@@ -464,21 +532,47 @@ impl StudioSession {
     /// whose source is not registered, or has no frame ready, is skipped -
     /// never fatal.
     pub fn step(&mut self, pts_ms: u64, audio: Option<&AudioChunk>) -> R<StudioStepResult> {
+        self.step_with_audio_pts_and_stems(pts_ms, audio.map(|chunk| (pts_ms, chunk)), &[])
+    }
+
+    /// Render the active scene at `pts_ms` while stamping any scheduled audio
+    /// block at its own latency-compensated `audio_pts_ms`.
+    pub fn step_with_audio_pts(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<(u64, &AudioChunk)>,
+    ) -> R<StudioStepResult> {
+        self.step_with_audio_pts_and_stems(pts_ms, audio, &[])
+    }
+
+    pub(crate) fn step_with_stems(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<&AudioChunk>,
+        stems: &[&[f32]],
+    ) -> R<StudioStepResult> {
+        self.step_with_audio_pts_and_stems(pts_ms, audio.map(|chunk| (pts_ms, chunk)), stems)
+    }
+
+    fn step_with_audio_pts_and_stems(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<(u64, &AudioChunk)>,
+        stems: &[&[f32]],
+    ) -> R<StudioStepResult> {
         if self.scenes.active_scene().is_none() {
             return Err("The scene set holds no active scene".into());
         }
         let active_idx = self.scenes.active;
         let mut canvas = self.render_scene_frame(active_idx, pts_ms)?;
 
-        // Execute live program transition (`cut`, `fade`, `swipe`, `luma_wipe`) using 16-bit SceneChange.
-        if let Some(mut tr) = self.active_transition.take() {
-            let start_ms = *tr.start_pts_ms.get_or_insert(pts_ms);
-            let elapsed = pts_ms.saturating_sub(start_ms);
-            if elapsed < tr.duration_ms && tr.from_scene < self.scenes.scenes.len() {
-                if let Ok(outgoing) = self.render_scene_frame(tr.from_scene, pts_ms) {
-                    canvas = blend_transition_frames(&outgoing, &canvas, &tr.kind, tr.duration_ms, elapsed)?;
-                }
-                self.active_transition = Some(tr);
+        if let Some(tr) = self.active_transition.clone() {
+            let elapsed = pts_ms.saturating_sub(tr.start_pts_ms);
+            if elapsed < tr.effect.duration_of() {
+                let outgoing = self.render_scene_frame(tr.from_scene, pts_ms)?;
+                canvas = blend_transition_frames(&outgoing, &canvas, &tr.effect, elapsed)?;
+            } else {
+                self.active_transition = None;
             }
         }
 
@@ -554,33 +648,32 @@ impl StudioSession {
             },
         };
         let mut sent = 0;
+        let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
-            sink.write_packet(&video)?;
-            sent += 1;
+            match sink.write_packet(&video) {
+                Ok(()) => sent += 1,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
         }
         // The picture buffer goes back into the ring once the sinks have
-        // written the packet, so the next step draws on the same buffer.
+        // written the packet, even if a sink failed, so the ring never leaks
+        // buffers.
         if kind != PacketKind::Config {
             let returned = std::mem::take(&mut video.bytes);
             lease.set_bytes(canvas.width, canvas.height, canvas.pts_ms, returned)?;
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        // Mirror active live captions onto the returned preview / virtual-camera
+        // canvas after packet sinks (which burn via `CaptionBurnInPacketSink`)
+        // have received the clean composited frame, without double-counting.
+        crate::caption_burn_in::burn_active_live_preview_frame(&mut canvas, pts_ms)?;
 
         let mut audio_scheduled = false;
-        if let Some(chunk) = audio {
-            let mut chunk = chunk.clone();
-            if self.settings.studio.mic_effects {
-                apply_mic_effects(&mut chunk.samples, &self.mic_fx);
-            }
-            self.packetizer.next_audio(pts_ms)?;
-            let packet = Packet {
-                kind: PacketKind::Audio,
-                pts_ms,
-                bytes: audio_packet_bytes(&chunk),
-            };
-            for sink in self.sinks.iter_mut() {
-                sink.write_packet(&packet)?;
-                sent += 1;
-            }
+        if let Some((audio_pts_ms, chunk)) = audio {
+            sent += self.flush_audio_with_stems(audio_pts_ms, chunk, stems)?;
             audio_scheduled = true;
         }
         self.frames += 1;
@@ -592,12 +685,69 @@ impl StudioSession {
         })
     }
 
+    /// Schedule and emit a standalone audio block (used both during `step` and
+    /// when draining buffered lookahead DSP frames before `finish()`).
+    pub fn flush_audio(&mut self, audio_pts_ms: u64, chunk: &AudioChunk) -> R<usize> {
+        self.flush_audio_with_stems(audio_pts_ms, chunk, &[])
+    }
+
+    fn flush_audio_with_stems(
+        &mut self,
+        audio_pts_ms: u64,
+        chunk: &AudioChunk,
+        stems: &[&[f32]],
+    ) -> R<usize> {
+        if chunk.samples.is_empty() {
+            return Ok(0);
+        }
+        let mut chunk = chunk.clone();
+        if self.settings.studio.mic_effects {
+            apply_mic_effects(&mut chunk.samples, &self.mic_fx);
+        }
+        let monotonic_pts = match self.packetizer.last_audio_pts() {
+            Some(prev) if audio_pts_ms <= prev => prev.saturating_add(1),
+            _ => audio_pts_ms,
+        };
+        self.packetizer.next_audio(monotonic_pts)?;
+        let packet = Packet {
+            kind: PacketKind::Audio,
+            pts_ms: monotonic_pts,
+            bytes: audio_packet_bytes(&chunk),
+        };
+        let mut sent = 0;
+        let mut first_err: Option<String> = None;
+        for sink in self.sinks.iter_mut() {
+            let result = if stems.is_empty() {
+                sink.write_packet(&packet)
+            } else {
+                sink.write_bundle(&packet, stems)
+            };
+            match result {
+                Ok(()) => sent += 1,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(sent)
+    }
+
     /// Flush and close every sink. Idempotent.
     pub fn finish(&mut self) -> R<()> {
+        let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
-            sink.finish()?;
+            if let Err(err) = sink.finish() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -628,45 +778,22 @@ fn rgba_to_bgra_bytes(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Blend `outgoing` and `incoming` BGRA frames at `elapsed_ms / duration_ms`
-/// through `disc_library::scene_transitions::SceneChange` (16-bit internal precision).
 pub fn blend_transition_frames(
     outgoing: &Frame,
     incoming: &Frame,
-    kind: &str,
-    duration_ms: u64,
+    transition: &disc_library::scene_transitions::Transition,
     elapsed_ms: u64,
 ) -> R<Frame> {
-    use disc_library::scene_transitions::{
-        Direction, LumaMatte, Picture, SceneChange, Transition, TransitionKind,
+    let (w, h) = (incoming.width, incoming.height);
+    let resized;
+    let from = if (outgoing.width, outgoing.height) == (w, h) {
+        outgoing
+    } else {
+        resized = resize_bgra_frame(outgoing, w, h, "bilinear")?;
+        &resized
     };
-    let w = incoming.width;
-    let h = incoming.height;
-    let mut from_pic = Picture::from_rgba8(
-        outgoing.width,
-        outgoing.height,
-        &bgra_to_rgba_bytes(&outgoing.bgra),
-    )?;
-    if outgoing.width != w || outgoing.height != h {
-        from_pic = from_pic.resize_nearest(w, h);
-    }
-    let to_pic = Picture::from_rgba8(w, h, &bgra_to_rgba_bytes(&incoming.bgra))?;
-    let soft = (w / 16).max(2);
-    let tr_kind = match kind.to_ascii_lowercase().as_str() {
-        "cut" => TransitionKind::Cut,
-        "swipe" => TransitionKind::Swipe {
-            direction: Direction::Right,
-            softness_px: soft,
-        },
-        "luma_wipe" => TransitionKind::LumaWipe {
-            matte: LumaMatte::Ramp(Direction::Right),
-            softness_px: soft * 2,
-        },
-        _ => TransitionKind::CrossFade,
-    };
-    let change = SceneChange::new(from_pic, to_pic, Transition::new(tr_kind, duration_ms))?;
-    let blended = change.render(elapsed_ms);
-    Frame::from_bgra(w, h, incoming.pts_ms, rgba_to_bgra_bytes(&blended.to_rgba8()))
+    let data = transition.render_bgra(w, h, &from.bgra, &incoming.bgra, elapsed_ms)?;
+    Frame::from_bgra(w, h, incoming.pts_ms, data)
 }
 
 /// Apply a named 16-bit broadcast grade via `disc_library::video_filters::FilterChain`.

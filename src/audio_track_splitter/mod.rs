@@ -92,41 +92,75 @@ const FADE_DEPTH_DB: f64 = 18.0;
 const FADE_SPAN_SECONDS: f64 = 0.4;
 
 /// The detector settings one split runs with, already validated.
-struct SplitPolicy {
-    silence_threshold_db: f64,
-    min_silence_seconds: f64,
-    detect_fades: bool,
-    padding_ms: u64,
-    manual_seconds: Vec<f64>,
+pub struct SplitPolicy {
+    /// The level a stretch of audio has to fall below to count as silence,
+    /// in decibels below full scale.
+    pub silence_threshold_db: f64,
+    /// The shortest stretch of silence that counts as a cut, in seconds.
+    pub min_silence_seconds: f64,
+    /// Whether a fade floor counts as a cut on its own.
+    pub detect_fades: bool,
+    /// The silence kept on each side of a cut, in milliseconds.
+    pub padding_ms: u64,
+    /// The cuts the caller named, in seconds from the start.
+    pub manual_seconds: Vec<f64>,
+}
+
+impl SplitPolicy {
+    /// The detector settings for one split: the silence floor, the shortest
+    /// silence that counts as a cut, whether a fade counts, the silence kept
+    /// on each side of a cut and the cuts the caller named.
+    pub fn new(
+        silence_threshold_db: f64,
+        min_silence_seconds: f64,
+        detect_fades: bool,
+        padding_ms: u64,
+        manual_seconds: Vec<f64>,
+    ) -> Self {
+        Self {
+            silence_threshold_db,
+            min_silence_seconds,
+            detect_fades,
+            padding_ms,
+            manual_seconds,
+        }
+    }
 }
 
 /// What produced one cut between two tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BoundaryKind {
+pub enum BoundaryKind {
     /// A stretch of silence at or below the threshold.
     Silence,
     /// A fade floor: an envelope minimum below both of its shoulders.
     Fade,
     /// A point the caller named.
     Manual,
+    /// A point the capture's own metadata named.
+    Metadata,
 }
 
 impl BoundaryKind {
     /// The label the track list reports this boundary by.
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Silence => "silence",
             Self::Fade => "fade",
             Self::Manual => "manual",
+            Self::Metadata => "metadata",
         }
     }
 }
 
 /// One cut: the frame it lands on, what produced it, and the gap it sits in.
-struct Boundary {
-    frame: u64,
-    kind: BoundaryKind,
-    gap: Option<(u64, u64)>,
+#[derive(Clone, Copy, Debug)]
+pub struct Boundary {
+    /// The frame the cut lands on, counted from the start of the track.
+    pub frame: u64,
+    /// What produced the cut.
+    pub kind: BoundaryKind,
+    /// The stretch of silence the cut sits in, when it sits in one.
+    pub gap: Option<(u64, u64)>,
 }
 
 /// Named manual split object with strict closed-schema field checking.
@@ -221,6 +255,13 @@ pub fn operation(input: &Value) -> R<Value> {
     }
 }
 
+/// Validate the detector policy without loading media or running an action.
+pub fn validate_policy(input: &Value) -> R<()> {
+    let request: SplitRequest = serde_json::from_value(input.clone())
+        .map_err(|e| format!("audio_track_splitter: {e}"))?;
+    policy_from(&request).map(|_| ())
+}
+
 /// The fields that may be persisted as saved defaults for
 /// `audio_track_splitter`. Request-specific fields (`action`, `input`,
 /// `output_dir`, `output`, `track_sheet`, `manual_splits`, `tags`) belong
@@ -262,7 +303,7 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
         OutputFormat::from_option(format).map_err(|e| format!("audio_track_splitter: {e}"))?;
     }
     if let Some(template) = request.name_template.as_deref() {
-        render_name(template, 1, "title", "artist", "album")?;
+        render_name("audio_track_splitter", template, 1, "title", "artist", "album")?;
     }
     Ok(())
 }
@@ -437,6 +478,7 @@ fn estimate_track_working_bytes(
         | OutputFormat::Ogg
         | OutputFormat::Opus
         | OutputFormat::M4a
+        | OutputFormat::M4b
         | OutputFormat::Source => 1,
     };
     let encoded_est = samples.saturating_mul(bytes_per_sample).saturating_add(65_536);
@@ -592,7 +634,7 @@ fn window_levels(track: &PcmTrack) -> Vec<f64> {
 /// by the fade depth over the fade span is a fade floor and carries a cut of
 /// its own. Manual points replace the cut of the gap that contains them and
 /// add their own cut anywhere else. Every cut is clamped inside the input.
-fn detect_boundaries(track: &PcmTrack, policy: &SplitPolicy) -> R<Vec<Boundary>> {
+pub fn detect_boundaries(track: &PcmTrack, policy: &SplitPolicy) -> R<Vec<Boundary>> {
     let levels = window_levels(track);
     if levels.is_empty() {
         return Err("The input carries no audio to split".into());
@@ -781,7 +823,7 @@ fn detect_boundaries(track: &PcmTrack, policy: &SplitPolicy) -> R<Vec<Boundary>>
 }
 
 /// The frame spans of the tracks one set of boundaries produces.
-fn track_spans(total_frames: u64, boundaries: &[Boundary]) -> Vec<(u64, u64)> {
+pub fn track_spans(total_frames: u64, boundaries: &[Boundary]) -> Vec<(u64, u64)> {
     let mut spans = Vec::with_capacity(boundaries.len() + 1);
     let mut start = 0u64;
     for boundary in boundaries {
@@ -807,18 +849,33 @@ fn file_stem(path: &str) -> String {
 }
 
 /// Render one output file name from the template.
-fn render_name(template: &str, index: usize, title: &str, artist: &str, album: &str) -> R<String> {
+///
+/// The context names the operation in the refusal, so the caller that owns
+/// the template is named in the message.
+pub fn render_name(
+    context: &str,
+    template: &str,
+    index: usize,
+    title: &str,
+    artist: &str,
+    album: &str,
+) -> R<String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let after = &rest[open + 1..];
         let close = after.find('}').ok_or_else(|| {
-            format!(
-                "audio_track_splitter: the name template has an unclosed placeholder at byte {open}"
-            )
+            format!("{context}: the name template has an unclosed placeholder at byte {open}")
         })?;
-        out.push_str(&render_placeholder(&after[..close], index, title, artist, album)?);
+        out.push_str(&render_placeholder(
+            context,
+            &after[..close],
+            index,
+            title,
+            artist,
+            album,
+        )?);
         rest = &after[close + 1..];
     }
     out.push_str(rest);
@@ -827,6 +884,7 @@ fn render_name(template: &str, index: usize, title: &str, artist: &str, album: &
 
 /// Render one `{placeholder}` of the name template.
 fn render_placeholder(
+    context: &str,
     spec: &str,
     index: usize,
     title: &str,
@@ -847,12 +905,12 @@ fn render_placeholder(
                 };
                 let digits: usize = digits.parse().map_err(|_| {
                     format!(
-                        "audio_track_splitter: the name template placeholder {{{spec}}} needs a numeric width"
+                        "{context}: the name template placeholder {{{spec}}} needs a numeric width"
                     )
                 })?;
                 if !(1..=6).contains(&digits) {
                     return Err(format!(
-                        "audio_track_splitter: the name template placeholder {{{spec}}} needs a width between 1 and 6"
+                        "{context}: the name template placeholder {{{spec}}} needs a width between 1 and 6"
                     ));
                 }
                 Ok(if zero_padded {
@@ -866,13 +924,13 @@ fn render_placeholder(
         "artist" => Ok(artist.to_owned()),
         "album" => Ok(album.to_owned()),
         other => Err(format!(
-            "audio_track_splitter: unknown placeholder {{{other}}} in the name template; use index, title, artist or album"
+            "{context}: unknown placeholder {{{other}}} in the name template; use index, title, artist or album"
         )),
     }
 }
 
 /// Make one rendered name safe to use as a file name.
-fn sanitize_name(name: &str) -> String {
+pub fn sanitize_name(name: &str) -> String {
     let mut cleaned = String::with_capacity(name.len());
     for character in name.chars() {
         cleaned.push(if character.is_control()
@@ -1224,7 +1282,14 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
             tags.track_number = Some((index + 1) as u16);
             tags.track_total = Some(spans.len() as u16);
         }
-        let name = render_name(&template, index + 1, &title, &artist, &album)?;
+        let name = render_name(
+            "audio_track_splitter",
+            &template,
+            index + 1,
+            &title,
+            &artist,
+            &album,
+        )?;
         let file_name = sanitize_name(&name);
         let file_path = out_dir.join(format!("{}.{}", file_name, out_format.extension()));
         if let Some(previous) = seen_names.insert(file_name.clone(), index + 1) {
@@ -1643,7 +1708,7 @@ fn status(request: &SplitRequest) -> R<Value> {
     let mut output_formats = vec!["source"];
     output_formats.extend(WRITABLE_FORMATS.iter().copied());
     let mut tag_forms = Map::new();
-    for name in ["mp3", "flac", "ogg", "m4a", "alac", "wav", "aiff"] {
+    for name in ["mp3", "flac", "ogg", "m4a", "m4b", "alac", "wav", "aiff"] {
         let format = OutputFormat::from_option(name)?;
         tag_forms.insert(name.to_owned(), json!(tag_form(format)));
     }
@@ -1715,6 +1780,7 @@ mod tests {
             year: Some(2026),
             genre: Some("Jazz".to_owned()),
             comment: Some(long_comment.clone()),
+            ..TrackTags::default()
         };
 
         let vorbis_bytes = audio_codecs::ogg::encode_ogg_vorbis_with_comments(
@@ -1757,6 +1823,7 @@ mod tests {
             year: Some(2025),
             genre: Some("Acoustic".to_owned()),
             comment: Some("Live room take".to_owned()),
+            ..TrackTags::default()
         };
 
         for codec in [mp4_audio::M4aCodec::Aac, mp4_audio::M4aCodec::Alac] {
@@ -2224,7 +2291,6 @@ mod tests {
             ("output_format", json!("mkv")),
             ("output_format", json!("ac3")),
             ("output_format", json!("wave")),
-            ("output_format", json!("m4b")),
             ("output_format", json!("aif")),
             ("output_format", json!("m4v")),
             ("output_format", json!("mka")),

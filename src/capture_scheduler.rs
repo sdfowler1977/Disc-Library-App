@@ -76,8 +76,12 @@ const MINUTES_PER_DAY: u32 = 24 * 60;
 /// How often the armed scheduler looks at the clock.
 const TICK_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How often the automatic split looks at the measurements of a recording.
-const SPLIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the automatic split drains the capture metrics queue.
+const SPLIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How many split poll cycles between re-checking runtime settings for live
+/// episode title updates.
+const SETTINGS_REFRESH_POLLS: u32 = 10;
 
 /// How long a signal schedule waits before it can fire again, in seconds.
 const SIGNAL_COOLDOWN_SECONDS: u64 = 60;
@@ -88,7 +92,7 @@ const SIGNAL_COOLDOWN_SECONDS: u64 = 60;
 const SPLIT_NEEDS_A_MEASURED_RECORDING: &str = "The automatic recording carries no sound and is not measured while it runs, so it cannot be cut into parts; use the studio recording or turn the split off";
 
 /// The settings the automatic split reads.
-const SPLIT_SETTINGS: [&str; 9] = [
+const SPLIT_SETTINGS: [&str; 10] = [
     disc_library::settings_registry::AUTO_SPLIT_KEY,
     disc_library::settings_registry::SPLIT_UNIT_KEY,
     disc_library::settings_registry::SILENCE_DB_KEY,
@@ -98,6 +102,7 @@ const SPLIT_SETTINGS: [&str; 9] = [
     disc_library::settings_registry::PRE_ROLL_MS_KEY,
     disc_library::settings_registry::POST_ROLL_MS_KEY,
     disc_library::settings_registry::NAMING_TEMPLATE_KEY,
+    disc_library::settings_registry::EPISODE_TITLE_KEY,
 ];
 
 /// What makes a recording start by itself.
@@ -263,6 +268,10 @@ pub struct CaptureSchedule {
     /// Whether the recording is cut into tracks, episodes or chapters.
     #[serde(default)]
     pub split: bool,
+    /// Optional programme or episode title carried by this schedule for
+    /// episode-mode boundary detection and part naming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_title: Option<String>,
 }
 
 /// The capture engine mode a schedule runs in when the operator names none.
@@ -274,7 +283,7 @@ impl CaptureSchedule {
     /// The capture engine mode the named mode runs in.
     pub fn engine_mode_for(mode: &str) -> EngineMode {
         match mode {
-            "automatic" | "basic" => EngineMode::Basic,
+            "automatic" | "basic" | "standard" => EngineMode::Standard,
             _ => EngineMode::Studio,
         }
     }
@@ -301,6 +310,7 @@ impl CaptureSchedule {
             "folder": self.folder.to_string_lossy(),
             "mode": self.mode,
             "split": self.split,
+            "episode_title": self.episode_title,
         })
     }
 }
@@ -514,6 +524,13 @@ pub struct RunningCapture {
     pub stop: Arc<AtomicBool>,
     /// How the recording is doing.
     pub state: Arc<Mutex<CaptureState>>,
+    /// Live episode title shared between schedule updates and the capture
+    /// worker loop.
+    pub episode_title: Arc<Mutex<Option<String>>>,
+    /// Output part paths written once the capture finishes.
+    pub parts: Arc<Mutex<Vec<PathBuf>>>,
+    /// Worker handle joined on stop so finalization and split errors surface.
+    worker: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl RunningCapture {
@@ -523,6 +540,22 @@ impl RunningCapture {
             .lock()
             .map(|held| held.clone())
             .unwrap_or(CaptureState::Failed("The recording lost its state".to_owned()))
+    }
+
+    /// Output part files materialized by this recording, if finished.
+    pub fn parts(&self) -> Vec<PathBuf> {
+        self.parts
+            .lock()
+            .map(|held| held.clone())
+            .unwrap_or_default()
+    }
+
+    /// Join the capture worker thread once (outside the scheduler mutex).
+    fn join_worker(&self) {
+        let handle = self.worker.lock().ok().and_then(|mut held| held.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -607,9 +640,10 @@ pub struct Scheduler {
     fired: BTreeMap<String, u64>,
     /// The second of the epoch each signal schedule last fired in.
     fired_signal: BTreeMap<String, u64>,
-    /// The watch on the picture, so the "record when it starts" schedule
-    /// knows when the thing being recorded began.
-    probe: Option<ContentProbe>,
+    /// Scoped failure from the most recent finished capture, if any.
+    last_error: Option<String>,
+    /// Output files written by the most recent finished capture.
+    last_parts: Vec<PathBuf>,
 }
 
 impl Default for Scheduler {
@@ -639,7 +673,8 @@ impl Scheduler {
             running: Vec::new(),
             fired: BTreeMap::new(),
             fired_signal: BTreeMap::new(),
-            probe: None,
+            last_error: None,
+            last_parts: Vec::new(),
         }
     }
 
@@ -696,33 +731,61 @@ impl Scheduler {
         if !self.running.is_empty() {
             return Err("The recorder is already recording".to_owned());
         }
+        self.last_error = None;
+        self.last_parts.clear();
         let capture = launch(schedule)?;
         self.running.push(capture.clone());
         Ok(capture)
     }
 
-    /// Stop every recording the scheduler is running.
-    pub fn stop_all(&mut self) -> usize {
-        let count = self.running.len();
-        for capture in &self.running {
-            capture.stop.store(true, Ordering::Relaxed);
+    /// Signal every running capture to stop and return the drained captures so
+    /// the caller can join their worker threads AFTER releasing the scheduler
+    /// mutex and propagate any scoped failure.
+    fn begin_stop_all(&mut self) -> Vec<RunningCapture> {
+        let captures: Vec<RunningCapture> = self.running.drain(..).collect();
+        for capture in &captures {
+            capture.stop.store(true, Ordering::Release);
         }
-        self.running.clear();
-        count
+        captures
+    }
+
+    /// Stop every recording the scheduler is running.
+    #[allow(dead_code)]
+    pub fn stop_all(&mut self) -> usize {
+        self.begin_stop_all().len()
+    }
+
+    /// Update the live episode title of a currently running schedule, if any.
+    fn set_live_episode_title(&self, schedule_id: &str, title: Option<String>) {
+        if let Some(capture) = self
+            .running
+            .iter()
+            .find(|capture| capture.schedule_id == schedule_id)
+        {
+            if let Ok(mut held) = capture.episode_title.lock() {
+                *held = title;
+            }
+        }
     }
 
     /// Look at the picture and report whether something is playing.
     ///
-    /// The probe opens the display the first time it is asked, so a
-    /// scheduler with no content schedule never touches the screen.
+    /// The probe stays thread-local so platform display capture sessions
+    /// (such as Windows WGC COM handles) remain on the thread that created
+    /// them, and opens the display only when a content schedule asks.
     fn content_stands(&mut self) -> bool {
-        if self.probe.is_none() {
-            let settings = crate::screen_capture::config::EngineSettings::load();
-            self.probe = ContentProbe::for_display(&settings).ok();
+        thread_local! {
+            static CONTENT_PROBE: std::cell::RefCell<Option<ContentProbe>> =
+                const { std::cell::RefCell::new(None) };
         }
-        self.probe
-            .as_mut()
-            .is_some_and(|probe| probe.content_stands())
+        CONTENT_PROBE.with(|slot| {
+            let mut held = slot.borrow_mut();
+            if held.is_none() {
+                let settings = crate::screen_capture::config::EngineSettings::load();
+                *held = ContentProbe::for_display(&settings).ok();
+            }
+            held.as_mut().is_some_and(ContentProbe::content_stands)
+        })
     }
 
     /// Decide which schedules in `store` are newly due to fire at `now`,
@@ -820,6 +883,16 @@ impl Scheduler {
             {
                 let capture = self.running.remove(position);
                 capture.stop.store(true, Ordering::Release);
+                match capture.state() {
+                    CaptureState::Failed(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                    CaptureState::Finished => {
+                        self.last_error = None;
+                        self.last_parts = capture.parts();
+                    }
+                    _ => {}
+                }
             }
         }
         if !self.running.is_empty() {
@@ -936,18 +1009,30 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(Mutex::new(CaptureState::Starting));
+    let episode_title = Arc::new(Mutex::new(schedule.episode_title.clone()));
+    let parts = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let worker_stop = stop.clone();
     let worker_state = state.clone();
+    let worker_episode_title = episode_title.clone();
+    let worker_parts = parts.clone();
     let worker_schedule = schedule.clone();
     let worker_folder = folder.clone();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let settings = crate::screen_capture::config::EngineSettings::load();
         let name = recording_name(&worker_schedule);
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let control = Arc::new(Mutex::new(LiveCaptureControl::default()));
+        let registry = crate::engine_cli::runtime_settings().ok();
+        let rules = registry
+            .as_ref()
+            .map(auto_split::SplitRules::from_registry)
+            .unwrap_or_default();
+        let split = worker_schedule.split && rules.enabled && worker_schedule.can_split();
+        let mut ctrl = LiveCaptureControl::default();
+        ctrl.split_metrics_enabled = split;
+        let control = Arc::new(Mutex::new(ctrl));
         let handle = match crate::screen_capture::engine::start_capture_with_replay(
             worker_schedule.engine_mode(),
             &settings,
@@ -967,54 +1052,144 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         if let Ok(mut held) = worker_state.lock() {
             *held = CaptureState::Recording;
         }
-        let registry = crate::engine_cli::runtime_settings().ok();
-        let rules = registry
-            .as_ref()
-            .map(auto_split::SplitRules::from_registry)
-            .unwrap_or_default();
-        let split = worker_schedule.split && rules.enabled && worker_schedule.can_split();
         let mut splitter = LiveSplitter::new(rules.clone());
         let mut last_metrics_pts: Option<u64> = None;
+        let mut settings_episode_title = registry
+            .as_ref()
+            .and_then(auto_split::episode_title);
+        let mut initial_episode_title: Option<String> = None;
+        let mut split_errors: Vec<String> = Vec::new();
+        let mut poll_count: u32 = 0;
+
+        let mut observe_sample = |pts_ms: u64,
+                                  audio_rms_dbfs_tenths: i32,
+                                  motion_energy: u32,
+                                  window_title: &str,
+                                  settings_title: Option<&str>| {
+            let schedule_title = worker_episode_title
+                .lock()
+                .ok()
+                .and_then(|held| held.clone());
+            let resolved_title = resolve_live_episode_title(
+                schedule_title.as_deref(),
+                settings_title,
+                window_title,
+                rules.unit,
+            );
+            if initial_episode_title.is_none() {
+                if let Some(ref title) = resolved_title {
+                    initial_episode_title = Some(title.clone());
+                }
+            }
+            let tick = SplitTick {
+                at_ms: pts_ms,
+                audio_dbfs_tenths: Some(audio_rms_dbfs_tenths),
+                motion_energy,
+                episode_title: resolved_title,
+            };
+            while let Some(boundary) = splitter.observe(&tick) {
+                if let Err(err) = request_split() {
+                    split_errors.push(format!(
+                        "Failed to request live split at {} ms ({}): {err}",
+                        boundary.at_ms,
+                        boundary.kind.as_str()
+                    ));
+                }
+                // Only request one rotation per observed boundary; drain any
+                // additional boundary queued on the same tick cleanly.
+                break;
+            }
+        };
+
         while !worker_stop.load(Ordering::Acquire) {
             if split {
-                if let Some(metrics) = control.lock().ok().and_then(|held| held.latest_metrics.clone())
-                {
+                poll_count = poll_count.wrapping_add(1);
+                if poll_count % SETTINGS_REFRESH_POLLS == 0 {
+                    if let Ok(fresh) = crate::engine_cli::runtime_settings() {
+                        settings_episode_title = auto_split::episode_title(&fresh);
+                    }
+                }
+                let (queued, fallback_metrics, fallback_window) = match control.lock() {
+                    Ok(mut held) => {
+                        let drained: Vec<_> = held.split_metrics_queue.drain(..).collect();
+                        let fallback = if drained.is_empty() {
+                            held.latest_metrics.clone()
+                        } else {
+                            None
+                        };
+                        let win = held.window_title.clone();
+                        (drained, fallback, win)
+                    }
+                    Err(_) => (Vec::new(), None, String::new()),
+                };
+                if !queued.is_empty() {
+                    for sample in queued {
+                        last_metrics_pts = Some(sample.pts_ms);
+                        observe_sample(
+                            sample.pts_ms,
+                            sample.audio_rms_dbfs_tenths,
+                            sample.motion_energy,
+                            &sample.window_title,
+                            settings_episode_title.as_deref(),
+                        );
+                    }
+                } else if let Some(metrics) = fallback_metrics {
                     if last_metrics_pts != Some(metrics.pts_ms) {
                         last_metrics_pts = Some(metrics.pts_ms);
-                        let tick = SplitTick {
-                            at_ms: metrics.pts_ms,
-                            audio_dbfs_tenths: Some(metrics.audio_rms_dbfs_tenths),
-                            motion_energy: metrics.motion_energy,
-                            episode_title: None,
-                        };
-                        if splitter.observe(&tick).is_some() {
-                            request_split();
-                        }
+                        observe_sample(
+                            metrics.pts_ms,
+                            metrics.audio_rms_dbfs_tenths,
+                            metrics.motion_energy,
+                            &fallback_window,
+                            settings_episode_title.as_deref(),
+                        );
                     }
                 }
             }
             std::thread::sleep(SPLIT_POLL_INTERVAL);
         }
         let summary = handle.stop();
-        if let Ok(mut held) = worker_state.lock() {
-            *held = match &summary {
-                Ok(_) => CaptureState::Finished,
-                Err(reason) => CaptureState::Failed(reason.clone()),
-            };
-        }
-        if split {
-            if let Ok(summary) = summary {
-                let default_registry = disc_library::settings_registry::SettingsRegistry::default();
-                let reg = registry.as_ref().unwrap_or(&default_registry);
-                let _ = name_the_parts(
-                    &summary,
-                    splitter.boundaries(),
-                    rules,
-                    reg,
-                    started,
-                    &worker_schedule.name,
-                );
+        let final_state = match summary {
+            Err(reason) => CaptureState::Failed(reason),
+            Ok(summary) => {
+                if split {
+                    let default_registry =
+                        disc_library::settings_registry::SettingsRegistry::default();
+                    let reg = registry.as_ref().unwrap_or(&default_registry);
+                    if !splitter.boundaries().is_empty() {
+                        match name_the_parts(
+                            &summary,
+                            splitter.boundaries(),
+                            rules,
+                            reg,
+                            started,
+                            &worker_schedule.name,
+                            initial_episode_title.as_deref(),
+                        ) {
+                            Ok(written) => {
+                                if let Ok(mut held) = worker_parts.lock() {
+                                    *held = written;
+                                }
+                            }
+                            Err(err) => {
+                                split_errors.push(err);
+                            }
+                        }
+                    } else if let Ok(mut held) = worker_parts.lock() {
+                        held.push(summary.output.clone());
+                    }
+                } else if let Ok(mut held) = worker_parts.lock() {
+                    held.push(summary.output.clone());
+                }
+                if split_errors.is_empty() {
+                    CaptureState::Finished
+                } else {
+                    CaptureState::Failed(split_errors.join("; "))
+                }
             }
+        };
+        if let Ok(mut held) = worker_state.lock() {
+            *held = final_state;
         }
     });
     Ok(RunningCapture {
@@ -1028,11 +1203,37 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         duration_minutes: schedule.duration_minutes,
         stop,
         state,
+        episode_title,
+        parts,
+        worker: Arc::new(Mutex::new(Some(handle))),
     })
 }
 
-/// Name the files a cut recording produced and write the title of each into
-/// the file.
+/// Resolve the active episode title for a live split observation from the
+/// schedule override, runtime setting, or (in episode mode) live window title.
+fn resolve_live_episode_title(
+    schedule_title: Option<&str>,
+    settings_title: Option<&str>,
+    window_title: &str,
+    unit: SplitUnit,
+) -> Option<String> {
+    if let Some(title) = schedule_title.map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(title.to_owned());
+    }
+    if let Some(title) = settings_title.map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(title.to_owned());
+    }
+    if unit == SplitUnit::Episode {
+        let trimmed = window_title.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// Name the files a cut recording produced, apply planned pre/post-roll timing,
+/// and write the title of each into the file.
 fn name_the_parts(
     summary: &CaptureSummary,
     boundaries: &[auto_split::Boundary],
@@ -1040,11 +1241,15 @@ fn name_the_parts(
     registry: &disc_library::settings_registry::SettingsRegistry,
     started_epoch_secs: u64,
     schedule_name: &str,
-) -> R<()> {
+    initial_episode_title: Option<&str>,
+) -> R<Vec<PathBuf>> {
     if boundaries.is_empty() {
-        return Ok(());
+        return Ok(vec![summary.output.clone()]);
     }
-    let segments = auto_split::plan(boundaries, summary.duration_ms, &rules);
+    let mut segments = auto_split::plan(boundaries, summary.duration_ms, &rules);
+    if let (Some(first), Some(title)) = (segments.first_mut(), initial_episode_title) {
+        first.title = auto_split::segment_title(rules.unit, first.index, Some(title));
+    }
     let template = auto_split::naming_template(registry)?;
     let (date, time) = auto_split::date_and_time(started_epoch_secs);
     let scene = summary
@@ -1062,23 +1267,22 @@ fn name_the_parts(
         &scene,
         schedule_name,
     )
-    .map(|_| ())
 }
 
 /// Ask the recording that is running to open the next file.
-fn request_split() -> bool {
-    let session = match disc_library::live_chapter_markers::current() {
-        Some(session) => session,
-        None => return false,
-    };
-    let requested = match session.lock() {
-        Ok(held) => {
-            held.request_split();
-            true
-        }
-        Err(_) => false,
-    };
-    requested
+fn request_split() -> R<()> {
+    let session = disc_library::live_chapter_markers::current().ok_or_else(|| {
+        "No active live recording marker session is registered to receive the split request"
+            .to_owned()
+    })?;
+    let held = session
+        .lock()
+        .map_err(|_| "The active recording marker session is busy".to_owned())?;
+    if !held.split_supported() {
+        return Err("The active recording sink does not support live splitting".to_owned());
+    }
+    held.request_split();
+    Ok(())
 }
 
 /// The name a scheduled recording is written under.
@@ -1135,6 +1339,7 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "folder",
             "mode",
             "split",
+            "episode_title",
         ],
         _ => &[],
     }
@@ -1219,6 +1424,7 @@ fn add(input: &Value) -> R<Value> {
         folder: PathBuf::from(optional_text(input, "folder")?.unwrap_or_default()),
         mode,
         split,
+        episode_title: optional_text(input, "episode_title")?,
     };
     if schedule.split && !schedule.can_split() {
         return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
@@ -1262,6 +1468,10 @@ fn update(input: &Value) -> R<Value> {
     if input.get("split").is_some() {
         schedule.split = optional_bool(input, "split")?.unwrap_or(false);
     }
+    let episode_title_updated = input.get("episode_title").is_some();
+    if episode_title_updated {
+        schedule.episode_title = optional_text(input, "episode_title")?;
+    }
     if schedule.split && !schedule.can_split() {
         return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
     }
@@ -1273,6 +1483,11 @@ fn update(input: &Value) -> R<Value> {
     }
     store.schedules[position] = schedule.clone();
     store.save()?;
+    if episode_title_updated {
+        if let Ok(held) = scheduler().lock() {
+            held.set_live_episode_title(&schedule.id, schedule.episode_title.clone());
+        }
+    }
     Ok(json!({ "action": "update", "schedule": schedule.to_value() }))
 }
 
@@ -1370,6 +1585,11 @@ fn status() -> R<Value> {
             })
         })
         .collect::<Vec<_>>();
+    let last_parts: Vec<String> = held
+        .last_parts
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     Ok(json!({
         "action": "status",
         "armed": held.armed(),
@@ -1378,6 +1598,8 @@ fn status() -> R<Value> {
         "minute_of_day": minute,
         "due_now": due,
         "running": running,
+        "last_error": held.last_error,
+        "last_parts": last_parts,
         "split_rules": split_rules().to_value(),
     }))
 }
@@ -1405,13 +1627,49 @@ fn start(input: &Value) -> R<Value> {
     }))
 }
 
-/// Stop the recording the scheduler is running.
+/// Stop the recording the scheduler is running and wait for its finalization
+/// and split-part naming to complete so any scoped split/naming error surfaces.
 fn stop() -> R<Value> {
-    let mut held = scheduler()
-        .lock()
-        .map_err(|_| "The scheduler is busy".to_owned())?;
-    let stopped = held.stop_all();
-    Ok(json!({ "action": "stop", "stopped": stopped }))
+    let captures = {
+        let mut held = scheduler()
+            .lock()
+            .map_err(|_| "The scheduler is busy".to_owned())?;
+        held.begin_stop_all()
+    };
+    let stopped = captures.len();
+    let mut errors = Vec::new();
+    let mut all_parts = Vec::new();
+    for capture in &captures {
+        capture.join_worker();
+        match capture.state() {
+            CaptureState::Failed(reason) => errors.push(reason),
+            CaptureState::Finished => {
+                all_parts.extend(capture.parts());
+            }
+            _ => {}
+        }
+    }
+    if let Ok(mut held) = scheduler().lock() {
+        if errors.is_empty() {
+            held.last_error = None;
+            held.last_parts = all_parts.clone();
+        } else {
+            held.last_error = Some(errors.join("; "));
+            held.last_parts.clear();
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let parts_json: Vec<String> = all_parts
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    Ok(json!({
+        "action": "stop",
+        "stopped": stopped,
+        "parts": parts_json,
+    }))
 }
 
 /// The rules the automatic split runs on.
@@ -1419,6 +1677,9 @@ fn rules() -> R<Value> {
     let rules = split_rules();
     let mut shown = rules.to_value();
     shown["naming_template"] = json!(naming_template());
+    shown["episode_title"] = json!(crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|reg| auto_split::episode_title(&reg)));
     Ok(json!({
         "action": "rules",
         "rules": shown,
@@ -1707,6 +1968,7 @@ mod tests {
             folder: PathBuf::new(),
             mode: "studio".to_owned(),
             split: false,
+            episode_title: None,
         }
     }
 
@@ -1745,7 +2007,7 @@ mod tests {
         assert_eq!(schedule.engine_mode(), EngineMode::Studio);
         assert!(schedule.can_split());
         schedule.mode = "automatic".to_owned();
-        assert_eq!(schedule.engine_mode(), EngineMode::Basic);
+        assert_eq!(schedule.engine_mode(), EngineMode::Standard);
         assert!(
             !schedule.can_split(),
             "the plain recording is not measured while it runs"
@@ -2056,5 +2318,212 @@ mod tests {
             })
             .expect("real analyze_frame scene transition must trigger LiveSplitter");
         assert_eq!(boundary.kind, auto_split::BoundaryKind::SceneChange);
+    }
+
+    #[test]
+    fn resolve_live_episode_title_wires_schedule_settings_and_episode_window() {
+        // Schedule override wins first.
+        assert_eq!(
+            resolve_live_episode_title(
+                Some("Show S01E01"),
+                Some("Settings Ep"),
+                "Window Ep",
+                SplitUnit::Track
+            ),
+            Some("Show S01E01".to_owned())
+        );
+        // Runtime setting wins when schedule has no episode_title.
+        assert_eq!(
+            resolve_live_episode_title(None, Some("Settings Ep"), "Window Ep", SplitUnit::Track),
+            Some("Settings Ep".to_owned())
+        );
+        // Window title is used in Episode mode when neither schedule nor setting sets a title.
+        assert_eq!(
+            resolve_live_episode_title(None, None, "Player - Episode 2", SplitUnit::Episode),
+            Some("Player - Episode 2".to_owned())
+        );
+        // Window title does not trigger spurious episode cuts in Track mode.
+        assert_eq!(
+            resolve_live_episode_title(None, None, "Random Window", SplitUnit::Track),
+            None
+        );
+    }
+
+    #[test]
+    fn request_split_errors_when_no_session_or_unsupported() {
+        let _guard = crate::overrides::test_env_lock();
+        // With no active live marker session, request_split must return an error.
+        let err = request_split().expect_err("request_split must fail without an active session");
+        assert!(
+            err.contains("No active live recording marker session"),
+            "unexpected error: {err}"
+        );
+
+        // With an active session that does not support live split, request_split must error.
+        let dir = std::env::temp_dir().join(format!(
+            "dl-sched-req-split-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("rec.mp4");
+        let session = disc_library::live_chapter_markers::LiveMarkerSession::start(
+            output,
+            disc_library::live_chapter_markers::LiveSettings::default(),
+        )
+        .unwrap();
+        session.lock().unwrap().set_split_supported(false);
+        disc_library::live_chapter_markers::register(session.clone());
+        let err = request_split()
+            .expect_err("request_split must fail when sink reports split_supported=false");
+        assert!(
+            err.contains("does not support live splitting"),
+            "unexpected error: {err}"
+        );
+
+        // Once split_supported is true, request_split succeeds and arms the flag.
+        session.lock().unwrap().set_split_supported(true);
+        request_split().expect("request_split succeeds when supported");
+        assert!(session.lock().unwrap().take_split());
+        disc_library::live_chapter_markers::clear_if_same(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_scene_cut_with_anchor_triggers_splitter_and_rejects_flash() {
+        use crate::screen_capture::analysis::{analyze_frame, mean_channel_motion};
+
+        let mut rules = SplitRules::defaults();
+        rules.min_segment_ms = 1_000;
+        let mut splitter = LiveSplitter::new(rules);
+
+        let dark = Frame::solid([15, 15, 15, 255], 32, 32, 0);
+        let bright = Frame::solid([240, 240, 240, 255], 32, 32, 0);
+
+        let run_frame = |cur: &Frame,
+                         prev: &Option<Frame>,
+                         anchor: &mut Option<Frame>|
+         -> u32 {
+            let analysis = analyze_frame(cur, prev.as_ref(), None);
+            if let Some(saved) = anchor.take() {
+                let anchor_motion = mean_channel_motion(cur, &saved);
+                if anchor_motion >= auto_split::SCENE_FLOOR {
+                    analysis.motion_energy.max(anchor_motion)
+                } else {
+                    anchor_motion
+                }
+            } else if analysis.motion_energy >= auto_split::SCENE_FLOOR {
+                *anchor = prev.clone();
+                analysis.motion_energy
+            } else {
+                analysis.motion_energy
+            }
+        };
+
+        let mut prev: Option<Frame> = None;
+        let mut anchor: Option<Frame> = None;
+
+        // 15 frames of steady dark baseline.
+        for i in 0..15u64 {
+            let m = run_frame(&dark, &prev, &mut anchor);
+            prev = Some(dark.clone());
+            assert!(splitter
+                .observe(&SplitTick {
+                    at_ms: i * 100,
+                    audio_dbfs_tenths: Some(-200),
+                    motion_energy: m,
+                    episode_title: None,
+                })
+                .is_none());
+        }
+
+        // Single-frame flash (dark -> bright -> dark) must NOT trigger a cut.
+        let m_flash = run_frame(&bright, &prev, &mut anchor);
+        prev = Some(bright.clone());
+        assert!(splitter
+            .observe(&SplitTick {
+                at_ms: 1_500,
+                audio_dbfs_tenths: Some(-200),
+                motion_energy: m_flash,
+                episode_title: None,
+            })
+            .is_none());
+        let m_back = run_frame(&dark, &prev, &mut anchor);
+        prev = Some(dark.clone());
+        assert!(splitter
+            .observe(&SplitTick {
+                at_ms: 1_600,
+                audio_dbfs_tenths: Some(-200),
+                motion_energy: m_back,
+                episode_title: None,
+            })
+            .is_none());
+
+        // Real hard scene cut (dark -> bright -> bright) MUST trigger a cut!
+        let m_cut1 = run_frame(&bright, &prev, &mut anchor);
+        prev = Some(bright.clone());
+        assert!(splitter
+            .observe(&SplitTick {
+                at_ms: 2_000,
+                audio_dbfs_tenths: Some(-200),
+                motion_energy: m_cut1,
+                episode_title: None,
+            })
+            .is_none());
+        let m_cut2 = run_frame(&bright, &prev, &mut anchor);
+        let boundary = splitter
+            .observe(&SplitTick {
+                at_ms: 2_100,
+                audio_dbfs_tenths: Some(-200),
+                motion_energy: m_cut2,
+                episode_title: None,
+            })
+            .expect("real hard scene cut (dark -> bright -> bright) must trigger split");
+        assert_eq!(boundary.kind, auto_split::BoundaryKind::SceneChange);
+        assert_eq!(boundary.at_ms, 2_000);
+    }
+
+    #[test]
+    fn name_the_parts_propagates_error_on_missing_expected_part() {
+        let dir = std::env::temp_dir().join(format!(
+            "dl-sched-missing-part-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("scheduled.mp4");
+        std::fs::write(&output, b"stub").unwrap();
+        let summary = CaptureSummary {
+            mode: EngineMode::Studio,
+            output,
+            duration_ms: 10_000,
+            frames: 300,
+            backend: "test".to_owned(),
+            chapters_sidecar: None,
+            warnings: Vec::new(),
+        };
+        let boundaries = vec![auto_split::Boundary {
+            at_ms: 5_000,
+            kind: auto_split::BoundaryKind::SceneChange,
+            title: None,
+            pre_roll_ms: 0,
+            post_roll_ms: 0,
+        }];
+        let reg = disc_library::settings_registry::SettingsRegistry::default();
+        let err = name_the_parts(
+            &summary,
+            &boundaries,
+            SplitRules::defaults(),
+            &reg,
+            1_700_000_000,
+            "Evening",
+            None,
+        )
+        .expect_err("missing _part2 must fail name_the_parts");
+        assert!(
+            err.contains("part 2") || err.contains("scheduled_part2.mp4"),
+            "error must report missing part: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

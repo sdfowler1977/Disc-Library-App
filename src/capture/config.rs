@@ -296,6 +296,13 @@ pub struct BasicSettings {
     /// Whether DPI-aware physical-pixel framing is enabled, carried from
     /// `capture.dpi_framing`.
     pub dpi_framing: bool,
+    /// Runtime-selectable window/display capture backend (`"auto"`, `"wgc"`,
+    /// `"dxgi_dwm"`, `"bitblt"`, `"print_window"`, `"x11_ximage"`,
+    /// `"x11_composite"`, `"wayland_pipewire"`), carried from `capture.window_method`.
+    pub window_method: String,
+    /// Whether the mouse cursor is included in captured frames, carried from
+    /// `capture.capture_cursor`.
+    pub capture_cursor: bool,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -329,6 +336,8 @@ impl Default for BasicSettings {
             capture_region: None,
             region_mode: "manual".to_owned(),
             dpi_framing: true,
+            window_method: "auto".to_owned(),
+            capture_cursor: true,
             audio_tracks: Vec::new(),
         }
     }
@@ -372,8 +381,32 @@ pub struct StudioSettings {
     /// SDI device selection by the name the driver reports; empty means the
     /// first supported device.
     pub sdi_device: String,
+    /// Optional paired SDI key/matte device for dual-link key/fill capture.
+    pub sdi_key_device: String,
+    /// SDI input raster/frame-rate format (`auto`, `1080p59.94`, `2160p30`, or `WxH@FPS`).
+    pub sdi_input_format: String,
     pub sdi_timecode: bool,
+    /// SDI timecode carrier (`auto`, `rp188_vitc`, `rp188_ltc`, `ltc`, `free_run`, `record_run`, `off`).
+    pub sdi_timecode_source: String,
+    /// SDI timecode drop-frame mode (`auto`, `drop_frame`, `non_drop_frame`).
+    pub sdi_timecode_drop_frame: String,
     pub sdi_key_fill: bool,
+    /// SDI key/fill compositing mode (`off`, `internal_key`, `external_key_fill`, `external_key_inverted`, `premultiplied_key_fill`).
+    pub sdi_key_fill_mode: String,
+    /// SDI embedded audio channel selection (`off`, `1+2`, `3+4`, ..., `1-8`, `1-16`, `all`).
+    pub sdi_audio_channels: String,
+    /// Optional recorded SDI fixture file path for testing the SDI capture path without hardware.
+    pub sdi_fixture_path: String,
+    /// Optional paired recorded SDI key fixture file path.
+    pub sdi_key_fixture_path: String,
+    /// Multicore worker threads for SDI decode/compositing (`0` = automatic per resource mode; uncapped in YOLO mode).
+    pub sdi_workers: usize,
+    /// Uncapped YOLO resource override for SDI decode/compositing.
+    pub sdi_yolo: bool,
+    /// Maximum allowed key/fill timestamp skew in milliseconds (`0` = auto half-frame period).
+    pub sdi_key_fill_max_skew_ms: u64,
+    /// Key/fill timestamp synchronization policy (`align`, `strict`, `nearest`).
+    pub sdi_key_fill_sync_policy: String,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -400,8 +433,20 @@ impl Default for StudioSettings {
             camera_effects: true,
             mic_effects: true,
             sdi_device: String::new(),
+            sdi_key_device: String::new(),
+            sdi_input_format: "auto".to_owned(),
             sdi_timecode: true,
+            sdi_timecode_source: "auto".to_owned(),
+            sdi_timecode_drop_frame: "auto".to_owned(),
             sdi_key_fill: true,
+            sdi_key_fill_mode: "external_key_fill".to_owned(),
+            sdi_audio_channels: "1+2".to_owned(),
+            sdi_fixture_path: String::new(),
+            sdi_key_fixture_path: String::new(),
+            sdi_workers: 0,
+            sdi_yolo: false,
+            sdi_key_fill_max_skew_ms: 0,
+            sdi_key_fill_sync_policy: "align".to_owned(),
             audio_tracks: Vec::new(),
         }
     }
@@ -522,6 +567,12 @@ impl EngineSettings {
         if !b.dpi_framing {
             out.push_str("cap.basic.dpi_framing=false\n");
         }
+        if b.window_method != "auto" {
+            out.push_str(&format!("cap.basic.window_method={}\n", b.window_method));
+        }
+        if !b.capture_cursor {
+            out.push_str("cap.basic.capture_cursor=false\n");
+        }
         if !b.audio_tracks.is_empty() {
             let tracks: Vec<String> = b.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.basic.audio_tracks={}\n", tracks.join(";")));
@@ -551,8 +602,50 @@ impl EngineSettings {
         if !a.sdi_device.is_empty() {
             out.push_str(&format!("cap.adv.sdi_device={}\n", a.sdi_device));
         }
+        if !a.sdi_key_device.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_key_device={}\n", a.sdi_key_device));
+        }
+        if a.sdi_input_format != "auto" {
+            out.push_str(&format!("cap.adv.sdi_input_format={}\n", a.sdi_input_format));
+        }
         out.push_str(&format!("cap.adv.sdi_timecode={}\n", a.sdi_timecode));
+        if a.sdi_timecode_source != "auto" {
+            out.push_str(&format!("cap.adv.sdi_timecode_source={}\n", a.sdi_timecode_source));
+        }
+        if a.sdi_timecode_drop_frame != "auto" {
+            out.push_str(&format!("cap.adv.sdi_timecode_drop_frame={}\n", a.sdi_timecode_drop_frame));
+        }
         out.push_str(&format!("cap.adv.sdi_key_fill={}\n", a.sdi_key_fill));
+        if a.sdi_key_fill_mode != "external_key_fill" {
+            out.push_str(&format!("cap.adv.sdi_key_fill_mode={}\n", a.sdi_key_fill_mode));
+        }
+        if a.sdi_audio_channels != "1+2" {
+            out.push_str(&format!("cap.adv.sdi_audio_channels={}\n", a.sdi_audio_channels));
+        }
+        if !a.sdi_fixture_path.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_fixture_path={}\n", a.sdi_fixture_path));
+        }
+        if !a.sdi_key_fixture_path.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_key_fixture_path={}\n", a.sdi_key_fixture_path));
+        }
+        if a.sdi_workers > 0 {
+            out.push_str(&format!("cap.adv.sdi_workers={}\n", a.sdi_workers));
+        }
+        if a.sdi_yolo {
+            out.push_str("cap.adv.sdi_yolo=true\n");
+        }
+        if a.sdi_key_fill_max_skew_ms > 0 {
+            out.push_str(&format!(
+                "cap.adv.sdi_key_fill_max_skew_ms={}\n",
+                a.sdi_key_fill_max_skew_ms
+            ));
+        }
+        if a.sdi_key_fill_sync_policy != "align" {
+            out.push_str(&format!(
+                "cap.adv.sdi_key_fill_sync_policy={}\n",
+                a.sdi_key_fill_sync_policy
+            ));
+        }
         if !a.audio_tracks.is_empty() {
             let tracks: Vec<String> = a.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.adv.audio_tracks={}\n", tracks.join(";")));
@@ -621,6 +714,12 @@ impl EngineSettings {
                     }
                 }
                 "cap.basic.dpi_framing" => self.basic.dpi_framing = parse_truthy(v),
+                "cap.basic.window_method" => {
+                    if let Ok(m) = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(v) {
+                        self.basic.window_method = m.as_str().to_owned();
+                    }
+                }
+                "cap.basic.capture_cursor" => self.basic.capture_cursor = parse_truthy(v),
                 "cap.basic.audio_tracks" => {
                     self.basic.audio_tracks = parse_audio_tracks(v)
                 }
@@ -655,8 +754,27 @@ impl EngineSettings {
                 "cap.adv.camera_effects" => self.studio.camera_effects = parse_truthy(v),
                 "cap.adv.mic_effects" => self.studio.mic_effects = parse_truthy(v),
                 "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
+                "cap.adv.sdi_key_device" => self.studio.sdi_key_device = v.to_owned(),
+                "cap.adv.sdi_input_format" => self.studio.sdi_input_format = v.to_owned(),
                 "cap.adv.sdi_timecode" => self.studio.sdi_timecode = parse_truthy(v),
+                "cap.adv.sdi_timecode_source" => self.studio.sdi_timecode_source = v.to_owned(),
+                "cap.adv.sdi_timecode_drop_frame" => self.studio.sdi_timecode_drop_frame = v.to_owned(),
                 "cap.adv.sdi_key_fill" => self.studio.sdi_key_fill = parse_truthy(v),
+                "cap.adv.sdi_key_fill_mode" => self.studio.sdi_key_fill_mode = v.to_owned(),
+                "cap.adv.sdi_audio_channels" => self.studio.sdi_audio_channels = v.to_owned(),
+                "cap.adv.sdi_fixture_path" => self.studio.sdi_fixture_path = v.to_owned(),
+                "cap.adv.sdi_key_fixture_path" => self.studio.sdi_key_fixture_path = v.to_owned(),
+                "cap.adv.sdi_workers" => {
+                    self.studio.sdi_workers = v.parse().unwrap_or(self.studio.sdi_workers)
+                }
+                "cap.adv.sdi_yolo" => self.studio.sdi_yolo = parse_truthy(v),
+                "cap.adv.sdi_key_fill_max_skew_ms" => {
+                    self.studio.sdi_key_fill_max_skew_ms =
+                        v.parse().unwrap_or(self.studio.sdi_key_fill_max_skew_ms)
+                }
+                "cap.adv.sdi_key_fill_sync_policy" => {
+                    self.studio.sdi_key_fill_sync_policy = v.to_owned()
+                }
                 "cap.adv.audio_tracks" => self.studio.audio_tracks = parse_audio_tracks(v),
                 _ => {}
             }
@@ -715,6 +833,8 @@ impl EngineSettings {
                 self.basic.region_mode
             ));
         }
+        disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&self.basic.window_method)
+            .map_err(|e| format!("Invalid basic window capture method: {e}"))?;
         validate_encode_choices("basic", &self.basic.video_codec, &self.basic.rate_control, &self.basic.timing, &self.basic.container)?;
         validate_encode_choices("studio", &self.studio.video_codec, &self.studio.rate_control, &self.studio.timing, &self.studio.container)?;
         validate_audio_tracks(&self.basic.audio_tracks)?;
@@ -723,9 +843,12 @@ impl EngineSettings {
         if !endpoint.is_empty()
             && !(endpoint.starts_with("rtmp://")
                 || endpoint.starts_with("rtmps://")
-                || endpoint.starts_with("srt://"))
+                || endpoint.starts_with("srt://")
+                || endpoint.starts_with("rist://"))
         {
-            return Err("The stream endpoint must be an rtmp, rtmps or srt address".into());
+            return Err(
+                "The stream endpoint must be an rtmp, rtmps, srt or rist address".into(),
+            );
         }
         Ok(())
     }
@@ -769,7 +892,7 @@ fn validate_encode_choices(
     use disc_os_ffi::encode_settings::{EncodeRateControl, EncodeVideoCodec};
     if EncodeVideoCodec::parse(codec).is_none() {
         return Err(format!(
-            "The {mode} video codec must be h264, hevc or av1, not {codec:?}"
+            "The {mode} video codec must be h264, h264_intra, hevc, av1, prores_proxy, prores_lt, prores_422, prores_422_hq, prores_4444 or prores_4444_xq, not {codec:?}"
         ));
     }
     if EncodeRateControl::parse(rate_control).is_none() {

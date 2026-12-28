@@ -37,7 +37,7 @@ static SCRATCHES: AtomicU64 = AtomicU64::new(0);
 impl Scratch {
     fn new(tag: &str) -> Self {
         let id = SCRATCHES.fetch_add(1, Ordering::SeqCst);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let root = std::env::temp_dir();
         let dir = root.join(format!("capture-scheduler-e2e-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("the scratch directory is made");
@@ -561,6 +561,7 @@ fn the_saved_settings_describe_the_split_knobs() {
         "capture_scheduler.pre_roll_ms",
         "capture_scheduler.post_roll_ms",
         "capture_scheduler.naming_template",
+        "capture_scheduler.episode_title",
     ] {
         assert!(keys.contains(&key), "the settings describe {key}");
     }
@@ -777,47 +778,117 @@ fn the_served_product_exposes_the_scheduler() {
 }
 
 // ---------------------------------------------------------------------------
-// The split engine
+// Real-media helpers and the split engine
 // ---------------------------------------------------------------------------
+
+fn write_real_mp4(path: &Path, fps: u32, frame_lumas: &[u8]) {
+    use disc_library::media_pipeline::aac::AacEncoder;
+    use disc_library::media_pipeline::compute::ComputeTopology;
+    use disc_library::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+    use disc_library::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+    use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
+
+    let width = 64u32;
+    let height = 48u32;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(width as usize, height as usize, fps, 1_500);
+    cfg.use_cabac = false;
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let mut writer =
+        Mp4Writer::create(path, width, height, fps, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_config(enc.avcc_record());
+    let frame_us = 1_000_000u64 / u64::from(fps.max(1));
+    for (i, &luma) in frame_lumas.iter().enumerate() {
+        let y = vec![luma; (width * height) as usize];
+        let uv = vec![128u8; ((width / 2) * (height / 2)) as usize];
+        let (pkt, _) =
+            enc.encode_yuv420p(&topology, &y, &uv, &uv, (i as u64) * frame_us, i % 10 == 0);
+        writer
+            .write_video_sample(&pkt.avcc_sample, pkt.keyframe)
+            .unwrap();
+    }
+    let sample_rate = 48_000u32;
+    let channels = 2u16;
+    let aac = AacEncoder::new(sample_rate, channels, 128);
+    let audio_track = writer.add_audio(AudioTrackSpec::aac(
+        "Audio".to_owned(),
+        *b"eng",
+        sample_rate,
+        channels,
+        aac.audio_specific_config(),
+    ));
+    let total_samples =
+        ((frame_lumas.len() as u64) * u64::from(sample_rate)) / u64::from(fps.max(1));
+    let aac_frames = (total_samples / 1024).max(1) as usize;
+    let pcm = vec![2_000i16; aac_frames * 1024 * usize::from(channels)];
+    for frame in aac.encode_pcm(&pcm, 0) {
+        writer.write_audio_sample(audio_track, &frame.data).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn decode_mp4_luma_summary(path: &Path) -> (u8, u8, usize, u64) {
+    use disc_library::media_pipeline::h264::BaselineH264Decoder;
+    use disc_library::media_pipeline::mp4;
+
+    let tracks = mp4::read_tracks(path).expect("mp4 tracks read");
+    let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+    let dur_ms = (video.duration_ticks * 1_000) / u64::from(video.timescale.max(1));
+    let mut dec = BaselineH264Decoder::from_avcc(&video.avcc_record).expect("decoder");
+    let mut file = fs::File::open(path).unwrap();
+    let mut buf = Vec::new();
+    let mut first = 0u8;
+    let mut last = 0u8;
+    for idx in 0..video.sizes.len() {
+        mp4::read_sample_into(&mut file, video, idx, &mut buf).unwrap();
+        let pic = dec.decode_avcc_sample(&buf).expect("frame decodes");
+        let mean = (pic.y.iter().map(|&v| u64::from(v)).sum::<u64>() / pic.y.len().max(1) as u64) as u8;
+        if idx == 0 {
+            first = mean;
+        }
+        last = mean;
+    }
+    (first, last, video.sizes.len(), dur_ms)
+}
 
 #[test]
 fn the_split_engine_cuts_a_recording_into_its_parts() {
-    let rules = SplitRules::default();
+    let mut rules = SplitRules::default();
+    rules.min_segment_ms = 2_000;
+    rules.min_silence_ms = 1_000;
+    rules.pre_roll_ms = 300;
+    rules.post_roll_ms = 300;
 
-    // A quiet stretch of four seconds is a cut.
+    // A quiet stretch of two seconds is a cut.
     let mut detector = BoundaryDetector::new(rules.clone());
     detector.feed(&SplitTick {
         at_ms: 0,
         audio_dbfs_tenths: Some(-200),
-        motion_energy: 500,
+        motion_energy: 10,
         episode_title: None,
     });
     detector.feed(&SplitTick {
-        at_ms: 31_000,
+        at_ms: 2_000,
         audio_dbfs_tenths: Some(-700),
-        motion_energy: 100,
+        motion_energy: 10,
         episode_title: None,
     });
     detector.feed(&SplitTick {
-        at_ms: 33_000,
+        at_ms: 3_000,
         audio_dbfs_tenths: Some(-700),
-        motion_energy: 100,
+        motion_energy: 10,
         episode_title: None,
     });
     let silence = detector
         .feed(&SplitTick {
-            at_ms: 35_000,
+            at_ms: 4_000,
             audio_dbfs_tenths: Some(-200),
-            motion_energy: 500,
+            motion_energy: 10,
             episode_title: None,
         })
         .expect("the quiet stretch is a boundary");
     assert_eq!(silence.kind, BoundaryKind::Silence);
-    assert!(
-        (31_000..=35_000).contains(&silence.at_ms),
-        "the cut sits in the quiet stretch: {}",
-        silence.at_ms
-    );
+    assert_eq!(silence.at_ms, 3_000);
 
     // A jump in the picture within the real 0..=765 mean_channel_motion metric
     // range is a cut as well.
@@ -835,14 +906,14 @@ fn the_split_engine_cuts_a_recording_into_its_parts() {
         episode_title: None,
     });
     detector.feed(&SplitTick {
-        at_ms: 31_000,
+        at_ms: 3_000,
         audio_dbfs_tenths: Some(-200),
         motion_energy: 280,
         episode_title: None,
     });
     let scene = detector
         .feed(&SplitTick {
-            at_ms: 32_000,
+            at_ms: 3_100,
             audio_dbfs_tenths: Some(-200),
             motion_energy: 310,
             episode_title: None,
@@ -851,29 +922,26 @@ fn the_split_engine_cuts_a_recording_into_its_parts() {
     assert_eq!(scene.kind, BoundaryKind::SceneChange);
 
     // The parts are planned with the fade-safe overlap around each cut.
-    let segments = plan(&[silence], 60_000, &rules);
+    let segments = plan(&[silence], 6_000, &rules);
     assert_eq!(segments.len(), 2, "the recording is cut in two");
     assert_eq!(segments[0].index, 1);
     assert_eq!(segments[0].start_ms, 0);
+    assert_eq!(segments[0].end_ms, 3_300);
     assert_eq!(segments[1].index, 2);
-    assert_eq!(segments[1].end_ms, 60_000);
-    // The first part ends where the second begins, less the keep-after.
-    assert_eq!(segments[0].end_ms, 33_250);
-    assert_eq!(segments[1].start_ms, 32_750);
-    // The two parts overlap by the keep-before and the keep-after, so the
-    // cut fades instead of jumping.
-    assert_eq!(segments[0].end_ms - segments[1].start_ms, 500);
+    assert_eq!(segments[1].start_ms, 2_700);
+    assert_eq!(segments[1].end_ms, 6_000);
+    assert_eq!(segments[0].end_ms - segments[1].start_ms, 600);
 
-    // The parts are named with the template the operator chose, and the
-    // files on disk (segment 1 at base, rotated segments at _part2, _part3, ...)
-    // are renamed to those names.
-    let scratch = Scratch::new("names");
+    // Real encoded H.264 + AAC MP4 parts on disk (segment 1 at base = dark
+    // 0..3000ms, rotated segment 2 at _part2 = bright 3000..6000ms).
+    let scratch = Scratch::new("real-media-split");
+    let data = scratch.data();
     let folder = scratch.0.join("recordings");
     fs::create_dir_all(&folder).expect("the folder is made");
     let base = folder.join("capture.mp4");
     let second = folder.join("capture_part2.mp4");
-    fs::write(&base, b"first").expect("the first file is written");
-    fs::write(&second, b"second").expect("the second file is written");
+    write_real_mp4(&base, 10, &vec![32u8; 30]);
+    write_real_mp4(&second, 10, &vec![224u8; 30]);
 
     let template = FileNameTemplate::parse("{scene}-{index}").expect("the template reads");
     let names = name_segments(
@@ -885,7 +953,7 @@ fn the_split_engine_cuts_a_recording_into_its_parts() {
         "Evening news",
         "Studio",
     )
-    .expect("the parts are named");
+    .expect("the real media parts are materialized with roll timing and named");
     assert_eq!(names.len(), 2);
     assert_eq!(
         names[0].file_name().expect("the name reads").to_string_lossy(),
@@ -895,19 +963,228 @@ fn the_split_engine_cuts_a_recording_into_its_parts() {
         names[1].file_name().expect("the name reads").to_string_lossy(),
         "Evening-news-2.mp4"
     );
-    assert_eq!(fs::read(&names[0]).unwrap(), b"first");
-    assert_eq!(fs::read(&names[1]).unwrap(), b"second");
-    for name in &names {
+    assert!(!base.exists(), "raw base part was replaced by named output");
+    assert!(!second.exists(), "raw _part2 was replaced by named output");
+
+    // Verify real MP4 probing via the shipped CLI binary and decode the actual
+    // output frames to confirm pre/post-roll overlap is physically encoded.
+    for path in &names {
+        let probe = command(&data)
+            .args(["--probe", path.to_str().unwrap()])
+            .output()
+            .expect("probe runs");
         assert!(
-            name.exists(),
-            "the file {} is on disk with that name",
-            name.display()
+            probe.status.success(),
+            "disc-library --probe failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&probe.stderr)
         );
     }
+    let (p1_first, p1_last, p1_frames, p1_dur) = decode_mp4_luma_summary(&names[0]);
+    let (p2_first, p2_last, p2_frames, p2_dur) = decode_mp4_luma_summary(&names[1]);
+    assert!(p1_dur >= 3_200, "part 1 must include 300ms post-roll (got {p1_dur} ms)");
+    assert!(p2_dur >= 3_200, "part 2 must include 300ms pre-roll (got {p2_dur} ms)");
+    assert!(p1_frames >= 33, "part 1 frame count with post-roll: {p1_frames}");
+    assert!(p2_frames >= 33, "part 2 frame count with pre-roll: {p2_frames}");
+    assert!(p1_first < 80, "part 1 starts in dark scene: {p1_first}");
+    assert!(p1_last > 180, "part 1 ends with bright post-roll frames: {p1_last}");
+    assert!(p2_first < 80, "part 2 starts with dark pre-roll frames: {p2_first}");
+    assert!(p2_last > 180, "part 2 ends in bright scene: {p2_last}");
+
+    // A missing expected part must fail loudly, not be silently skipped.
+    let missing_base = folder.join("incomplete.mp4");
+    write_real_mp4(&missing_base, 10, &vec![40u8; 30]);
+    let err = name_segments(
+        &missing_base,
+        &segments,
+        &template,
+        "2026-12-26",
+        "20-00-00",
+        "Missing check",
+        "Studio",
+    )
+    .expect_err("missing _part2 must fail");
     assert!(
-        !base.exists(),
-        "the recording keeps its own name under the parts"
+        err.contains("part 2") || err.contains("incomplete_part2.mp4"),
+        "error must identify the missing part: {err}"
     );
+}
+
+#[test]
+fn the_split_rules_allow_uncapped_r16_values_and_episode_title() {
+    let scratch = Scratch::new("r16-uncapped");
+    let data = scratch.data();
+
+    set_setting(&data, "capture_scheduler.min_silence_ms", "60000");
+    set_setting(&data, "capture_scheduler.scene_ratio", "5000");
+    set_setting(&data, "capture_scheduler.min_segment_ms", "1200000");
+    set_setting(&data, "capture_scheduler.pre_roll_ms", "15000");
+    set_setting(&data, "capture_scheduler.post_roll_ms", "15000");
+    set_setting(&data, "capture_scheduler.episode_title", "Show S01E01");
+
+    let rules = run(&data, &json!({"action": "rules"})).expect("rules read");
+    assert_eq!(rules["rules"]["min_silence_ms"], 60_000);
+    assert_eq!(rules["rules"]["scene_ratio_percent"], 5_000);
+    assert_eq!(rules["rules"]["min_segment_ms"], 1_200_000);
+    assert_eq!(rules["rules"]["pre_roll_ms"], 15_000);
+    assert_eq!(rules["rules"]["post_roll_ms"], 15_000);
+    assert_eq!(rules["rules"]["episode_title"], "Show S01E01");
+
+    // Schedule add/update carries episode_title cleanly through CLI.
+    let added = run(
+        &data,
+        &json!({
+            "action": "add",
+            "name": "Series Capture",
+            "trigger": {"kind": "at", "minute": 800},
+            "duration_minutes": 60,
+            "episode_title": "Pilot"
+        }),
+    )
+    .expect("schedule with episode_title adds");
+    assert_eq!(added["schedule"]["episode_title"], "Pilot");
+    let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+    let updated = run(
+        &data,
+        &json!({
+            "action": "update",
+            "id": id,
+            "episode_title": "Episode 2"
+        }),
+    )
+    .expect("schedule episode_title updates");
+    assert_eq!(updated["schedule"]["episode_title"], "Episode 2");
+}
+
+#[test]
+fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
+    let scratch = Scratch::new("live-split-rpc");
+    let data = scratch.data();
+    let recordings = scratch.0.join("recordings");
+    fs::create_dir_all(&recordings).expect("recordings dir");
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("the settings are written");
+
+    // Configure fast episode splitting with non-zero pre/post-roll so a live
+    // recording splits into real MP4 parts with verified roll overlap.
+    set_setting(&data, "capture_scheduler.auto_split", "true");
+    set_setting(&data, "capture_scheduler.split_unit", "episode");
+    set_setting(&data, "capture_scheduler.min_segment_ms", "800");
+    set_setting(&data, "capture_scheduler.pre_roll_ms", "200");
+    set_setting(&data, "capture_scheduler.post_roll_ms", "200");
+    set_setting(&data, "capture_scheduler.naming_template", "{title}-{index}");
+
+    let server = server(&data);
+    let added = server.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "Live Split E2E",
+            "trigger": {"kind": "at", "minute": 900},
+            "duration_minutes": 5,
+            "folder": recordings.to_string_lossy(),
+            "mode": "studio",
+            "split": true,
+            "episode_title": "Live Episode 1"
+        }),
+    );
+    let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+
+    let start_resp = server.rpc(
+        "tools/call",
+        json!({"name": "capture_scheduler", "arguments": {"action": "start", "id": id}}),
+    );
+    if start_resp["isError"] == json!(true) {
+        let msg = start_resp["content"][0]["text"].as_str().unwrap_or("");
+        // Only skip if running on a headless CI machine with no display server.
+        if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
+            return;
+        }
+        panic!("live capture start failed unexpectedly: {msg}");
+    }
+
+    // Wait until the studio recorder has actually entered Recording state so
+    // Part 1 captures real frames before the live episode transition.
+    let wait_start = std::time::Instant::now();
+    loop {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        let state = st["running"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .map(|r| r["state"].clone())
+            .unwrap_or(Value::Null);
+        if state == json!("recording") {
+            break;
+        }
+        if state.is_object() {
+            panic!("live capture failed during startup: {st}");
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(15),
+            "live capture did not reach recording state in time: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Record Part 1 for ~1.5 seconds (above min_segment_ms = 800 ms).
+    std::thread::sleep(Duration::from_millis(1_500));
+
+    // Switch live episode_title -> triggers Episode boundary -> live _part2.mp4 rotation!
+    let updated = server.call(
+        "capture_scheduler",
+        json!({
+            "action": "update",
+            "id": id,
+            "episode_title": "Live Episode 2"
+        }),
+    );
+    assert_eq!(updated["schedule"]["episode_title"], "Live Episode 2");
+
+    // Record Part 2 for ~1.5 seconds so _part2.mp4 encodes real video & audio frames.
+    std::thread::sleep(Duration::from_millis(1_500));
+
+    // Stop joins the worker, materializes roll timing, tags titles, and returns the parts.
+    let stopped = server.call("capture_scheduler", json!({"action": "stop"}));
+    assert_eq!(stopped["stopped"], json!(1));
+    let parts = stopped["parts"]
+        .as_array()
+        .expect("stop returns materialized parts array");
+    assert!(
+        parts.len() >= 2,
+        "live auto-split must produce at least 2 real media parts, got: {stopped}"
+    );
+    for part_val in parts {
+        let part_path = PathBuf::from(part_val.as_str().expect("part path is string"));
+        assert!(
+            part_path.is_file(),
+            "split part must exist on disk: {}",
+            part_path.display()
+        );
+        let probe = command(&data)
+            .args(["--probe", part_path.to_str().unwrap()])
+            .output()
+            .expect("probe runs");
+        assert!(
+            probe.status.success(),
+            "disc-library --probe failed on live split part {}: {}",
+            part_path.display(),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&part_path)
+            .expect("live split part is readable MP4");
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .expect("live split part has video track");
+        assert!(
+            !video.sizes.is_empty(),
+            "live split part {} has video frames",
+            part_path.display()
+        );
+    }
 }
 
 #[test]
@@ -1034,6 +1311,7 @@ fn the_operations_widget_declares_the_scheduler() {
         "folder:path",
         "mode:choice:automatic|studio",
         "split:bool",
+        "episode_title:text",
     ] {
         assert!(
             fields.iter().any(|value| value == field),

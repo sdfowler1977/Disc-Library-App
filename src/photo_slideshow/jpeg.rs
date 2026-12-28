@@ -1,5 +1,9 @@
-//! Baseline sequential JPEG, interleaved grayscale or YCbCr. Decode one MCU
-//! at a time and apply camera orientation as pixels enter the canvas.
+//! JPEG pictures for the photo slideshow.
+//!
+//! A baseline sequential stream, interleaved grayscale or YCbCr, is decoded
+//! one MCU at a time with the camera orientation applied as pixels enter the
+//! canvas. A progressive stream is read by the product's own reader, which
+//! takes every kind of stream the format defines.
 use super::{Picture, R};
 use crate::capture_select::{jpeg_basis, JPEG_ZIGZAG};
 
@@ -178,7 +182,52 @@ fn block(
     Ok(out)
 }
 
-pub(super) fn decode(mut data: &[u8]) -> R<Picture> {
+/// The frame marker the stream carries.
+///
+/// The marker names the kind of stream: `0xc0` for a baseline picture and
+/// `0xc2` for a progressive one.
+fn frame_marker(data: &[u8]) -> Option<u8> {
+    let mut body = data;
+    if marker(&mut body).ok()? != 0xd8 {
+        return None;
+    }
+    loop {
+        let id = marker(&mut body).ok()?;
+        match id {
+            0xc0 | 0xc1 | 0xc2 => return Some(id),
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+        let len = word(&mut body).ok()?.checked_sub(2)?;
+        take(&mut body, len).ok()?;
+    }
+}
+
+/// Read one JPEG picture.
+///
+/// The baseline stream is read by the decoder below. A progressive stream is
+/// read by the product's own reader, which takes every kind of stream the
+/// format defines, so a sequence the exporter writes comes back whole.
+pub(crate) fn decode(data: &[u8]) -> R<Picture> {
+    match frame_marker(data) {
+        Some(0xc1) | Some(0xc2) => decode_progressive(data),
+        Some(0xc0) => decode_baseline(data),
+        Some(_) => Err("Unsupported JPEG process. Use a baseline JPEG or PNG".into()),
+        None => decode_baseline(data),
+    }
+}
+
+/// Read a progressive picture with the product's own reader.
+///
+/// The reader does not read the camera orientation. The exporter writes no
+/// orientation tag, so the pictures a sequence carries come back as they
+/// went in.
+fn decode_progressive(data: &[u8]) -> R<Picture> {
+    let (width, height, samples) = crate::jpeg::decode_to_rgba16(data)?;
+    Picture::new(width, height, samples)
+}
+
+fn decode_baseline(mut data: &[u8]) -> R<Picture> {
     if marker(&mut data)? != 0xd8 {
         return Err("Invalid JPEG start".into());
     }

@@ -10,7 +10,8 @@ use std::{
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("bloat/tmp")
+        .join("bloat")
+        .join("tmp")
         .join(format!(
             "scene-collections-{tag}-{}-{}",
             std::process::id(),
@@ -190,10 +191,11 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     assert_eq!(imported["scenes"], 2);
     assert_eq!(imported["sources"], 3);
     let unmapped = imported["unmapped_sources"].as_array().unwrap();
-    assert_eq!(unmapped.len(), 1);
-    assert_eq!(unmapped[0]["name"], "Overlay");
-    assert_eq!(unmapped[0]["source_id"], "browser_source");
-    assert_eq!(unmapped[0]["scene"], "Live");
+    assert_eq!(
+        unmapped.len(),
+        0,
+        "browser_source must be mapped on import, not unmapped: {unmapped:?}"
+    );
     assert_eq!(imported["unassigned_sources"].as_array().unwrap().len(), 0);
 
     // Import refuses to replace an existing collection unless asked.
@@ -242,7 +244,7 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     assert_eq!(items[0]["crop"]["bottom"], 5);
     assert_eq!(items[0]["item_preserved"]["custom"], "kept");
     assert_eq!(items[1]["visible"], false);
-    assert_eq!(items[2]["kind"], "unrecorded");
+    assert_eq!(items[2]["kind"], "browser");
     assert_eq!(items[2]["source_id"], "browser_source");
     let transitions = shown["collection"]["transitions"].as_array().unwrap();
     assert!(transitions.iter().any(|entry| entry["slot"] == "Fade" && entry["kind"] == "fade"));
@@ -332,7 +334,7 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     );
     assert_eq!(reimport["scenes"], 2);
     assert_eq!(reimport["sources"], 3);
-    assert_eq!(reimport["unmapped_sources"].as_array().unwrap().len(), 1);
+    assert_eq!(reimport["unmapped_sources"].as_array().unwrap().len(), 0);
 
     // Duplicate, rename, delete, with collisions refused.
     let duplicated = scene_op(
@@ -626,9 +628,10 @@ fn missing_file_detector_and_relinker_repair_and_report() {
     );
     assert_eq!(after["all_present"], true);
     assert_eq!(after["count"], 0);
-    let stored = fs::read_to_string(dir.join("collections/Show.json")).unwrap();
-    assert!(stored.contains(&path_text(&nested.join("show-clip.mp4")).replace('/', "\\/")) || stored.contains(&path_text(&nested.join("show-clip.mp4"))));
-    assert!(stored.contains(&path_text(&replacement_lut).replace('/', "\\/")) || stored.contains(&path_text(&replacement_lut)));
+    let stored = fs::read_to_string(dir.join("collections").join("Show.json")).unwrap();
+    for path in [nested.join("show-clip.mp4"), replacement_lut] {
+        assert!(stored.contains(&serde_json::to_string(&path_text(&path)).unwrap()));
+    }
 
     // A replacement path that does not exist is refused and stays missing,
     // and a path with no candidate is still reported.
@@ -700,6 +703,14 @@ impl Rpc {
     }
 
     fn start_with_cwd(dir: &Path, cwd: Option<&Path>) -> (Server, Rpc) {
+        let mut cmd = process(dir);
+        if let Some(work_dir) = cwd {
+            cmd.current_dir(work_dir);
+        }
+        Self::start_command(dir, cmd)
+    }
+
+    fn start_command(dir: &Path, mut cmd: Command) -> (Server, Rpc) {
         if !dir.join("settings").is_file() {
             fs::write(
                 dir.join("settings"),
@@ -712,10 +723,6 @@ impl Rpc {
             .local_addr()
             .unwrap()
             .port();
-        let mut cmd = process(dir);
-        if let Some(work_dir) = cwd {
-            cmd.current_dir(work_dir);
-        }
         let mut server = Server(
             cmd.args(["--serve", &port.to_string()])
                 .stdout(Stdio::piped())
@@ -763,6 +770,80 @@ impl Rpc {
     fn call(&self, name: &str, args: Value) -> Value {
         self.rpc("tools/call", json!({"name": name, "arguments": args}))
     }
+}
+
+#[test]
+fn unreadable_scenes_are_scoped_and_recoverable_in_one_server() {
+    let dir = scratch("recovery");
+    let standalone = dir.join("standalone");
+    fs::create_dir(&standalone).unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let executable = standalone.join(binary.file_name().unwrap());
+    fs::copy(binary, &executable).unwrap();
+    let mut cmd = Command::new(executable);
+    cmd.current_dir(&standalone).env("DISC_LIBRARY_DATA", &dir);
+    let scenes = dir.join("capture-scenes");
+    fs::write(&scenes, "not json at all").unwrap();
+    let (server, rpc) = Rpc::start_command(&dir, cmd);
+    let call = |name: &str, args: Value| {
+        let result = rpc.call(name, args);
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        result["structuredContent"].clone()
+    };
+    let scene_error = |name: &str, args: Value| {
+        let result = rpc.call(name, args);
+        assert_eq!(result["isError"], true, "{name}: {result}");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("unreadable JSON"),
+            "{name}: {result}");
+    };
+    scene_error("studio_status", json!({}));
+    scene_error("capture_start", json!({"name":"sample"}));
+    scene_error("scene_switch", json!({"scene":"0"}));
+    scene_error("scene_new", json!({"name":"Replacement"}));
+    let key = "audio.ceiling_db";
+    assert_eq!(call("settings.get", json!({"key":key}))["value"], -1.0);
+    call("settings.set", json!({"key":key,"value":-6.0}));
+    assert_eq!(call("settings_get", json!({"key":key}))["value"], -6.0);
+    call("settings_set", json!({"key":key,"value":-9.0}));
+    assert_eq!(rpc.rpc("settings.get", json!({"key":key}))["value"], -9.0);
+    call("memory_budget", json!({"action":"status"}));
+    let shortcut = call("hotkey_macros", json!({
+        "stroke":"control+k", "bindings":{"control+k":{"kind":"toggle_source_mute"}}
+    }));
+    assert_eq!(shortcut["actions_run"], 1);
+    call("studio_events", json!({}));
+    call("restore_presets", json!({
+        "action":"duplicate", "id":"film-grain", "new_id":"show-preset", "label":"Show preset"
+    }));
+    call("settings.set", json!({"key":"restore_presets.default_preset","value":"show-preset"}));
+    let reset = call("restore_presets", json!({"action":"delete","id":"show-preset"}));
+    assert_eq!(reset["default_preset_reset"], true);
+    let recovery = rpc.call("recover_recording", json!({"path":dir.join("missing.mp4")}));
+    assert_eq!(recovery["isError"], true);
+    let reason = recovery["content"][0]["text"].as_str().unwrap();
+    assert!(!reason.is_empty() && !reason.contains("scene file"), "{reason}");
+    call("scene_collections", json!({"action":"list"}));
+    call("scene_collections", json!({"action":"create","name":"Standby"}));
+    let source = dir.join("show.json");
+    write_json(&source, &obs_collection_fixture(&dir.join("clip.mp4"), &dir.join("lut.cube")));
+    call("scene_collections", json!({"action":"import","path":source,"name":"Show"}));
+    scene_error("studio_status", json!({}));
+    assert_eq!(fs::read_to_string(&scenes).unwrap(), "not json at all");
+    call("scene_collections", json!({"action":"switch","collection":"Show"}));
+    let status = call("studio_status", json!({}));
+    assert_eq!(status["scene"]["count"], 2);
+    call("scene_switch", json!({"scene":"BRB"}));
+    assert_eq!(call("studio_status", json!({}))["scene"]["name"], "BRB");
+    assert_eq!(call("settings.get", json!({"key":key}))["value"], -9.0);
+    // Re-read edits made after a healthy snapshot, including a repair in place.
+    let valid = fs::read(&scenes).unwrap();
+    fs::write(&scenes, "[").unwrap();
+    scene_error("scene_switch", json!({"scene":"0"}));
+    call("memory_budget", json!({}));
+    fs::write(&scenes, valid).unwrap();
+    assert_eq!(call("studio_status", json!({}))["scene"]["name"], "BRB");
+    drop(server);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1289,8 +1370,8 @@ fn obs_xshm_group_switch_hotkeys_roundtrip_and_lut_image_path_relink() {
     let dir = scratch("xshm-group-lut");
     let collection_dir = dir.join("collections");
     fs::create_dir_all(&collection_dir).unwrap();
-    let missing_lut = dir.join("missing/grade.cube");
-    let found_lut = dir.join("found/grade.cube");
+    let missing_lut = dir.join("missing").join("grade.cube");
+    let found_lut = dir.join("found").join("grade.cube");
     fs::create_dir_all(found_lut.parent().unwrap()).unwrap();
     fs::write(&found_lut, b"TITLE \"Grade\"\n").unwrap();
 
@@ -2215,6 +2296,164 @@ fn neutral_format_identifiers_and_legacy_alias_compatibility_across_cli_settings
         );
         assert_eq!(rpc_bad["isError"], true, "{rpc_bad}");
     }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn obs_browser_source_imports_as_live_browser_layer_and_preserves_unknown_plugins() {
+    let dir = scratch("browser-import");
+    let col_dir = dir.join("collections");
+    let overlay_dir = dir.join("overlay");
+    fs::create_dir_all(&overlay_dir).unwrap();
+    let html_path = overlay_dir.join("alert.html");
+    fs::write(
+        &html_path,
+        "<!doctype html><html><body><div class='alert'>LIVE</div></body></html>",
+    )
+    .unwrap();
+
+    let obs_path = dir.join("browser-obs.json");
+    write_json(
+        &obs_path,
+        &json!({
+            "current_scene": "Main",
+            "current_program_scene": "Main",
+            "scene_order": [{"name": "Main"}],
+            "sources": [
+                {
+                    "id": "scene",
+                    "name": "Main",
+                    "versioned_id": "scene",
+                    "settings": {
+                        "items": [
+                            {"name": "Remote Alert", "visible": true, "pos": {"x": 20, "y": 30}, "scale": {"x": 1.0, "y": 1.0}},
+                            {"name": "Local Overlay", "visible": true, "pos": {"x": 40, "y": 60}, "scale": {"x": 1.0, "y": 1.0}},
+                            {"name": "Unknown Widget", "visible": true, "pos": {"x": 0, "y": 0}, "scale": {"x": 1.0, "y": 1.0}}
+                        ]
+                    }
+                },
+                {
+                    "id": "browser_source",
+                    "name": "Remote Alert",
+                    "versioned_id": "browser_source",
+                    "settings": {
+                        "url": "https://alerts.example.invalid?channel=main&theme=dark",
+                        "width": 640,
+                        "height": 180,
+                        "css": "body { background: transparent; }"
+                    }
+                },
+                {
+                    "id": "browser_source",
+                    "name": "Local Overlay",
+                    "versioned_id": "browser_source",
+                    "settings": {
+                        "is_local_file": true,
+                        "local_file": path_text(&html_path),
+                        "width": 400,
+                        "height": 120
+                    }
+                },
+                {
+                    "id": "vendor_unknown_plugin",
+                    "name": "Unknown Widget",
+                    "versioned_id": "vendor_unknown_plugin",
+                    "settings": {"custom_flag": true}
+                }
+            ]
+        }),
+    );
+
+    let imported = scene_op(
+        &dir,
+        json!({
+            "action": "import",
+            "path": path_text(&obs_path),
+            "name": "Stream Overlays",
+            "directory": path_text(&col_dir)
+        }),
+    );
+    assert_eq!(imported["scenes"], 1);
+    assert_eq!(imported["sources"], 3);
+    // Only the genuinely unknown foreign plugin is unmapped; both browser_source entries are mapped.
+    let unmapped = imported["unmapped_sources"].as_array().unwrap();
+    assert_eq!(unmapped.len(), 1, "{unmapped:?}");
+    assert_eq!(unmapped[0]["name"], "Unknown Widget");
+    assert_eq!(unmapped[0]["source_id"], "vendor_unknown_plugin");
+
+    let shown = scene_op(
+        &dir,
+        json!({
+            "action": "show",
+            "collection": "Stream Overlays",
+            "directory": path_text(&col_dir)
+        }),
+    );
+    let items = shown["collection"]["scenes"][0]["items"].as_array().unwrap();
+    assert_eq!(items[0]["kind"], "browser");
+    assert_eq!(items[0]["source_id"], "browser_source");
+    assert_eq!(items[1]["kind"], "browser");
+    assert_eq!(items[1]["source_id"], "browser_source");
+    assert_eq!(items[2]["kind"], "unrecorded");
+    assert_eq!(items[2]["source_id"], "vendor_unknown_plugin");
+
+    // Switching to the imported collection loads both browser_source items into
+    // Capture Studio's live scenes.json as live "browser" layers with full settings.
+    let _switched = scene_op(
+        &dir,
+        json!({
+            "action": "switch",
+            "collection": "Stream Overlays",
+            "directory": path_text(&col_dir)
+        }),
+    );
+    let studio_scenes_path = dir.join("capture-scenes");
+    let scenes_doc: Value =
+        serde_json::from_slice(&fs::read(&studio_scenes_path).expect("capture-scenes")).unwrap();
+    let layers = scenes_doc["scenes"][0]["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 2, "both browser_source items must load as live studio layers: {layers:?}");
+    assert_eq!(layers[0]["name"], "Remote Alert");
+    assert_eq!(layers[0]["source"]["kind"], "browser");
+    assert_eq!(layers[0]["width"], 640);
+    assert_eq!(layers[0]["height"], 180);
+    let remote_spec: Value =
+        serde_json::from_str(layers[0]["source"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        remote_spec["url"],
+        "https://alerts.example.invalid?channel=main&theme=dark"
+    );
+    assert_eq!(remote_spec["css"], "body { background: transparent; }");
+
+    assert_eq!(layers[1]["name"], "Local Overlay");
+    assert_eq!(layers[1]["source"]["kind"], "browser");
+    assert_eq!(layers[1]["width"], 400);
+    assert_eq!(layers[1]["height"], 120);
+    let local_spec: Value =
+        serde_json::from_str(layers[1]["source"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(local_spec["url"], path_text(&html_path));
+
+    // Exporting back to OBS interchange JSON preserves browser_source ids and settings.
+    let exported_obs = dir.join("exported-browser.json");
+    let _exp = scene_op(
+        &dir,
+        json!({
+            "action": "export",
+            "collection": "Stream Overlays",
+            "path": path_text(&exported_obs),
+            "format": "interchange_json",
+            "directory": path_text(&col_dir)
+        }),
+    );
+    let obs_doc: Value = serde_json::from_slice(&fs::read(&exported_obs).unwrap()).unwrap();
+    let sources = obs_doc["sources"].as_array().unwrap();
+    let remote = sources.iter().find(|s| s["name"] == "Remote Alert").unwrap();
+    assert_eq!(remote["id"], "browser_source");
+    assert_eq!(remote["versioned_id"], "browser_source");
+    assert_eq!(
+        remote["settings"]["url"],
+        "https://alerts.example.invalid?channel=main&theme=dark"
+    );
 
     fs::remove_dir_all(&dir).unwrap();
 }
