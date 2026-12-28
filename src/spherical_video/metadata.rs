@@ -49,8 +49,12 @@ fn full(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
     atom(tag, &[&[0; 4][..], data].concat())
 }
 
-pub fn visual_boxes(meta: &SphericalMeta) -> Vec<u8> {
+pub fn visual_boxes(meta: &SphericalMeta, width: usize, height: usize) -> Vec<u8> {
+    let custom_mesh = meta.projection == Projection::Mesh
+        && meta.stereo.is_stereo()
+        && (meta.stereo_half || meta.swapped_eyes);
     let mode = match (meta.stereo, meta.swapped_eyes) {
+        _ if custom_mesh => 3,
         (StereoLayout::Monoscopic, _) => 0,
         (StereoLayout::TopBottom, false) => 1,
         (StereoLayout::SideBySide, false) => 2,
@@ -69,7 +73,26 @@ pub fn visual_boxes(meta: &SphericalMeta) -> Vec<u8> {
             full(b"equi", &bounds)
         }
         Projection::Cubemap => full(b"cbmp", &[0; 8]),
-        Projection::Mesh => full(b"mshp", &mesh::encode()),
+        Projection::Mesh => {
+            let areas = custom_mesh.then(|| {
+                [false, true].map(|right| {
+                    let rect = projection::EyeRect::of(
+                        width,
+                        height,
+                        meta.stereo,
+                        meta.stereo_half,
+                        right ^ meta.swapped_eyes,
+                    );
+                    [
+                        rect.x as f64 / width as f64,
+                        (height - rect.y - rect.height) as f64 / height as f64,
+                        rect.width as f64 / width as f64,
+                        rect.height as f64 / height as f64,
+                    ]
+                })
+            });
+            full(b"mshp", &mesh::encode(areas))
+        }
     });
     sphere.extend(atom(b"proj", &proj));
     out.extend(atom(b"sv3d", &sphere));
@@ -309,9 +332,8 @@ fn parse(movie: &[u8], aux: Option<SphericalMeta>) -> Result<Option<Mapping>, St
             ]) {
                 let text = std::str::from_utf8(xml).map_err(|_| "Invalid spherical XML")?;
                 let field = |name: &str| {
-                    text.split_once(&format!(":{}", name))?
+                    text.split_once(&format!(":{name}>"))?
                         .1
-                        .strip_prefix('>')?
                         .split('<')
                         .next()
                         .map(str::trim)

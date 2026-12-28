@@ -573,6 +573,7 @@ fn inspect(options: &Options) -> Result<Value, String> {
         .map_err(|e| format!("spherical_video: cannot read {}: {e}", source.display()))?;
     let fallback = options.settings.fallback();
     let layout = carried.as_ref().unwrap_or(&fallback).layout;
+    let _index = pipeline::index_budget(source, false)?;
     let info = crate::footage::probe_precision_header(source)?;
     let duration = pipeline::duration(&info);
     Ok(json!({

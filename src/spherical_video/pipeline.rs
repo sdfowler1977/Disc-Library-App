@@ -94,6 +94,45 @@ fn graphic(settings: &Settings) -> Result<(Option<overlay::Overlay>, BudgetLease
     Ok((layer, raster))
 }
 
+/// Reserve the presentation index before opening the decoder. The MP4 reader
+/// materializes sample tables and sorts display times. HEVC can additionally
+/// retain a whole group of pictures while decoding a non-sync sample.
+pub(super) fn index_budget(path: &Path, decode: bool) -> Result<BudgetLease, String> {
+    let tracks = match mp4::read_tracks_budgeted(path, false) {
+        Ok(t) => t,
+        Err(e) if e == "Not an MP4 file" => return Ok(BudgetLease::empty()),
+        Err(e) => return Err(e),
+    };
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The source contains no video")?;
+    // PTS / decode pairs, sort scratch, display-to-decode and inverse maps,
+    // and both copies of the presentation clock.
+    let mut bytes = tracks
+        .reserved_bytes()
+        .saturating_add((video.sizes.len() as u64).saturating_mul(128));
+    if decode {
+        let mut largest = u64::from(video.sizes.iter().copied().max().unwrap_or(0));
+        if matches!(video.codec.as_str(), "hvc1" | "hev1") {
+            let decoded = u64::from(video.width) * u64::from(video.height) * 8;
+            let mut group = 0u64;
+            for (i, &size) in video.sizes.iter().enumerate() {
+                if video.sync_samples.binary_search(&(i as u32 + 1)).is_ok() {
+                    group = 0;
+                }
+                group = group
+                    .saturating_add(decoded)
+                    .saturating_add(u64::from(size));
+                largest = largest.max(group);
+            }
+        }
+        bytes = bytes.saturating_add(largest);
+    }
+    drop(tracks);
+    reserve(bytes)
+}
+
 // Per-frame workspace includes the precision decoder, its two cached frames,
 // RGB conversion, codec reference surfaces, sample buffers and PNG assembly.
 // Only input/output RGB and one horizon grid are replicated per in-flight frame.
@@ -109,7 +148,7 @@ fn batch_budget(
     let fixed = input
         .saturating_mul(64)
         .saturating_add(output.saturating_mul(48))
-        .saturating_add((h.frame_count as u64).saturating_mul(128))
+        .saturating_add(2 * 128 * 64 * 8) // current and previous horizon grids
         .saturating_add(if h.supports_streaming {
             0
         } else {
@@ -119,7 +158,7 @@ fn batch_budget(
                 .saturating_add(source_len.saturating_mul(2))
                 .saturating_add(h.estimated_audio_bytes.saturating_mul(2))
         });
-    let per = (input + output).saturating_mul(3);
+    let per = input.saturating_add(output).saturating_mul(3);
     let mut n = wanted;
     loop {
         let bytes = fixed
@@ -293,7 +332,12 @@ fn audio(
     }
     // Preserve AAC packet bytes, channel configuration, declared order and
     // clock. Trim the first packet via an edit and the last via its duration.
-    if let Ok(tracks) = mp4::read_tracks_budgeted(path, false) {
+    let tracks = match mp4::read_tracks_budgeted(path, false) {
+        Ok(tracks) => Some(tracks),
+        Err(error) if error == "Not an MP4 file" => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(tracks) = tracks {
         let sounds: Vec<_> = tracks.tracks().iter().filter(|t| t.is_audio()).collect();
         if !sounds.is_empty()
             && sounds.iter().all(|t| {
@@ -302,6 +346,9 @@ fn audio(
         {
             let mut file = File::open(path).map_err(|e| e.to_string())?;
             for t in sounds {
+                if t.sizes.is_empty() {
+                    continue;
+                }
                 let (rate, ch) =
                     crate::media_pipeline::aac_lc::validate_aac_lc_config(t.aac_config())?;
                 if rate != t.timescale {
@@ -427,6 +474,7 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
     let mapping = metadata::read(source)
         .map_err(|e| format!("spherical_video: cannot read {}: {e}", source.display()))?
         .unwrap_or_else(|| settings.fallback());
+    let index_lease = index_budget(source, true)?;
     let probe = crate::footage::probe_precision_header(source)?;
     let flat = matches!(shape, Shape::Still | Shape::Preview | Shape::Reframe);
     let still = matches!(shape, Shape::Still);
@@ -460,6 +508,9 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
     } else {
         settings.height as usize
     };
+    if probe.fps.0 == 0 || probe.fps.1 == 0 {
+        return Err("Invalid source clock".into());
+    }
     if width == 0 || height == 0 || probe.width == 0 || probe.height == 0 {
         return Err("Empty video dimensions".into());
     }
@@ -609,7 +660,7 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
                 settings.stereo_half_size,
                 settings.swapped_eyes,
             );
-            writer.set_spherical_boxes(metadata::visual_boxes(&meta));
+            writer.set_spherical_boxes(metadata::visual_boxes(&meta, width, height));
             if meta.stereo_half || meta.swapped_eyes {
                 writer.set_xmp(metadata::build_xmp(&meta).into_bytes());
             }
@@ -712,7 +763,9 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
     let mut result = result_json(options, &shape, &path, width, height, fps, count, report);
     result["render_threads"] = json!(measured);
     result["batch_frames"] = json!(batch.min(count));
-    result["workspace_reserved_bytes"] = json!(budget.reserved_bytes());
+    result["workspace_reserved_bytes"] = json!(
+        budget.reserved_bytes() + index_lease.reserved_bytes() + _layer_budget.reserved_bytes()
+    );
     result["streaming_decode"] = json!(reader.is_streaming());
     if !still {
         result["bitrate_kbps"] = json!(bitrate);

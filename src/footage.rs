@@ -3570,19 +3570,30 @@ mod tests {
             ["French", "English commentary", "Spanish", "English"]);
         assert!(sound.iter().all(|track| track.alternate_group == 1));
         assert!(sound.iter().skip(1).all(|track| !track.enabled));
-        // A label-only reorder would pair the default track with French PCM.
-        let mut file = std::fs::File::open(&path).unwrap();
-        for (track, source) in sound.iter().zip([3, 1, 0, 2]) {
-            let pcm: Vec<_> = clip.audio[source].samples.iter()
-                .map(|value| (value * 32767.0).round() as i16).collect();
-            let packets = AacEncoder::new(48_000, 2, 500 / 8).encode_pcm(&pcm, 0);
-            assert_eq!(track.sizes.len(), packets.len());
-            for (index, packet) in packets.iter().enumerate() {
-                let actual = mp4::read_sample(&mut file, track, index).unwrap();
-                assert!(actual == packet.data, "audio mismatch for {} at {index}", track.name);
+        // Compare each label with its actual encoded PCM, both when keeping
+        // the declared order and when selecting the preferred main mix.
+        let check_audio = |file_path: &Path, tracks: &[&mp4::Mp4Track], order: [usize; 4]| {
+            let mut file = std::fs::File::open(file_path).unwrap();
+            assert_eq!(tracks.len(), order.len());
+            for (track, source) in tracks.iter().zip(order) {
+                assert_eq!(track.name, clip.audio[source].name);
+                let pcm: Vec<_> = clip.audio[source].samples.iter()
+                    .map(|value| (value * 32767.0).round() as i16).collect();
+                let packets = AacEncoder::new(48_000, 2, 500 / 8).encode_pcm(&pcm, 0);
+                assert_eq!(track.sizes.len(), packets.len());
+                for (index, packet) in packets.iter().enumerate() {
+                    let actual = mp4::read_sample(&mut file, track, index).unwrap();
+                    assert!(actual == packet.data, "audio mismatch for {} at {index}", track.name);
+                }
             }
-        }
-        drop(file);
+        };
+        check_audio(&path, &sound, [0, 1, 2, 3]);
+        let preferred = dir.join(format!("preferred-{stamp}.mp4"));
+        write_with_tags(&preferred, &clip, 500, &MediaTags::default()).unwrap();
+        let preferred_tracks = mp4::read_tracks(&preferred).unwrap();
+        let mixes: Vec<_> = preferred_tracks.iter().filter(|t| t.is_audio()).collect();
+        check_audio(&preferred, &mixes, [3, 1, 0, 2]);
+        std::fs::remove_file(preferred).unwrap();
         let reopened = read(&path).unwrap();
         assert_eq!(reopened.audio.len(), 4);
         assert_eq!(reopened.audio.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),

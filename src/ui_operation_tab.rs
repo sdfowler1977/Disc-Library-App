@@ -12446,10 +12446,17 @@ mod operation_tests {
         app.action("op:action:convert").unwrap();
         app.action("op:choice:source_projection:equirectangular").unwrap();
         app.action("op:choice:projection:mesh").unwrap();
-        for (key, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap()),("view_fov","200")] {
+        for (key, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap())] {
             app.action(&format!("op:field:{key}")).unwrap();
             app.input(value);
         }
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"projections.png");
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:field:view_fov"));
+        app.action("op:field:view_fov").unwrap();
+        app.input("200");
         execute(&mut app, &mut canvas);
         app.draw(&mut canvas);
         snapshot(&mut canvas,"refusal.png");
