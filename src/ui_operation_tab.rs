@@ -5177,6 +5177,43 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let bit_depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let endianness = response["endianness"].as_str().unwrap_or("unknown");
+    let descriptor = response["descriptor"].as_str().unwrap_or("unknown");
+    let transfer = response["transfer"].as_str().unwrap_or("unknown");
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {bit_depth}-bit {endianness}-endian {descriptor}"
+    ));
+    lines.push(format!("Transfer: {transfer}"));
+    let first = response["first"].as_u64().unwrap_or(0);
+    let last = response["last"].as_u64().unwrap_or(0);
+    let name_start = response["name_start"].as_i64().unwrap_or(0);
+    lines.push(format!(
+        "Frames {first} to {last} · numbering from {name_start}"
+    ));
+    let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+    lines.push(format!("Bytes written: {bytes}"));
+    if let Some(mode) = response["resource_mode"].as_str() {
+        let workers = response["workers"].as_u64().unwrap_or(1);
+        let frame_workers = response["frame_workers"].as_u64().unwrap_or(1);
+        let row_workers = response["row_workers"].as_u64().unwrap_or(1);
+        let read_cache = response["read_cache_frames"].as_u64().unwrap_or(0);
+        let probe_cache = response["probe_cache_frames"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "Resources: {mode} · {workers} workers ({frame_workers} frame x {row_workers} row) · cache {read_cache}/{probe_cache}"
+        ));
+    }
+    if let Some(directory) = response["directory"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Directory: {directory}"));
+    }
+    lines
+}
+
 fn format_png_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -9216,6 +9253,12 @@ fn operation_result_lines(
         }
         if kind == "alpha_channel_export" {
             let lines = format_alpha_channel_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "dpx_sequence_export" {
+            let lines = format_dpx_sequence_export_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -31300,6 +31343,116 @@ mod operation_tests {
             crate::engine_cli::operation_input("game_capture", &payload, true)
                 .expect("switching back from capture must remain valid");
         }
+    }
+
+    #[test]
+    fn dpx_sequence_export_gui_writes_the_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dpx-sequence-export-gui");
+        let source = data.path.join("dpx-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for _ in 0..32usize {
+                    rgba.extend_from_slice(&[60_000u16, 30_000, 10_000, 65_535]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dpx_sequence_export").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the dpx sequence export panel exposes the source field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:bit_depth:")),
+            "the dpx sequence export panel exposes the bit depth choice"
+        );
+
+        let output = data.path.join("gui-dpx");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:bit_depth:16").unwrap();
+        app.action("op:choice:endianness:big").unwrap();
+        app.action("op:choice:descriptor:rgb").unwrap();
+        execute(&mut app, &mut canvas);
+        let first = output.with_file_name("gui-dpx_0000.dpx");
+        assert!(
+            first.is_file(),
+            "the GUI dpx sequence export must write the first frame"
+        );
+        let bytes = std::fs::read(&first).unwrap();
+        let decoded = disc_library::preview_stills::decode_dpx_bytes(&bytes, 0)
+            .expect("the GUI DPX export must decode cleanly");
+        assert_eq!((decoded.width, decoded.height), (8, 4));
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the dpx sequence export response");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["bit_depth"], 16);
+        assert_eq!(response["endianness"], "big");
+        assert_eq!(response["descriptor"], "rgb");
+        assert!(
+            response["workers"].as_u64().unwrap_or(0) >= 1,
+            "the GUI response reports resolved CPU workers: {response}"
+        );
+        assert!(
+            response["resource_mode"].as_str().is_some(),
+            "the GUI response reports active resource_mode: {response}"
+        );
+
+        let (lines, label) =
+            operation_result_lines("dpx_sequence_export", Some(response), "")
+                .expect("the dpx sequence export details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("16-bit big-endian rgb")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Resources:")),
+            "the details report active resource mode and workers: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
     }
 
     #[test]
