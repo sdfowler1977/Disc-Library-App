@@ -234,6 +234,8 @@ pub struct Detection {
     pub rejected: Vec<Rejected>,
     /// Detected silence runs `(start_ms, duration_ms)` across the recording.
     pub silence_runs: Vec<(u64, u64)>,
+    /// Actual concurrent worker count used by this detection run.
+    pub workers_used: usize,
 }
 
 /// A place the detection saw a boundary and would not keep.
@@ -278,25 +280,34 @@ pub(crate) fn detect_with_policy_and_workers(
     requested_workers: Option<u32>,
 ) -> R<Detection> {
     super::check_detect_settings(settings)?;
-    let workers = super::worker_count(policy, requested_workers, 2);
-    let (sound, pictures) = if workers >= 2 {
+    let (configured_workers, _) = super::resolve_configured_workers(policy, requested_workers);
+    let configured_workers = configured_workers.max(1);
+    let (sound, pictures, workers_used) = if configured_workers >= 2 {
+        let video_worker_cap = configured_workers.saturating_sub(1).max(1);
         std::thread::scope(|scope| {
             let sound_handle = scope.spawn(|| analyse_sound(path, settings, policy));
-            let picture_result = analyse_pictures(path, settings, policy);
+            let picture_result = analyse_pictures(path, settings, policy, video_worker_cap);
             let sound_result = sound_handle
                 .join()
                 .unwrap_or_else(|_| Err("music_video_rip: audio analysis worker panicked".into()));
-            Ok::<_, String>((sound_result?, picture_result?))
+            let sound = sound_result?;
+            let pictures = picture_result?;
+            let used = 1usize
+                .saturating_add(pictures.workers_used.max(1))
+                .min(configured_workers);
+            Ok::<_, String>((sound, pictures, used))
         })?
     } else {
         let sound = analyse_sound(path, settings, policy)?;
-        let pictures = analyse_pictures(path, settings, policy)?;
-        (sound, pictures)
+        let pictures = analyse_pictures(path, settings, policy, 1)?;
+        (sound, pictures, 1)
     };
     if !sound.available && !pictures.available {
         return Err("music_video_rip: no decodable audio or video in the recording".into());
     }
-    Ok(join(&sound, &pictures, settings))
+    let mut detection = join(&sound, &pictures, settings);
+    detection.workers_used = workers_used;
+    Ok(detection)
 }
 
 // ---------------------------------------------------------------------------
@@ -1967,6 +1978,7 @@ struct PictureAnalysis {
     available: bool,
     frame_count: u64,
     duration_ms: u64,
+    workers_used: usize,
     shot_changes: Vec<u64>,
     title_cards: Vec<u64>,
     letterbox_changes: Vec<u64>,
@@ -1984,50 +1996,347 @@ fn analyse_pictures(
     path: &Path,
     settings: &DetectSettings,
     policy: &BudgetPolicy,
+    max_workers: usize,
 ) -> R<PictureAnalysis> {
     match super::detect_file_format(path) {
         Some(InputFormat::Mkv) => analyse_pictures_mkv(path, settings, policy),
-        Some(InputFormat::Mp4) => analyse_pictures_mp4(path, settings, policy),
+        Some(InputFormat::Mp4) => analyse_pictures_mp4(path, settings, policy, max_workers),
         _ => Ok(PictureAnalysis::default()),
     }
+}
+
+/// Check whether an AVCC (or Annex-B fallback) H.264 sample contains an IDR
+/// picture slice (NAL unit type 5), which clears the decoded picture buffer.
+fn avc_sample_has_idr(sample: &[u8], nal_len_size: usize) -> bool {
+    if sample.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut valid_len = (1..=4).contains(&nal_len_size);
+    let mut found_nal = false;
+    while valid_len && pos < sample.len() {
+        if pos + nal_len_size > sample.len() {
+            valid_len = false;
+            break;
+        }
+        let mut nlen = 0usize;
+        for k in 0..nal_len_size {
+            nlen = (nlen << 8) | usize::from(sample[pos + k]);
+        }
+        if nlen == 0 || pos + nal_len_size + nlen > sample.len() {
+            valid_len = false;
+            break;
+        }
+        found_nal = true;
+        if (sample[pos + nal_len_size] & 0x1F) == 5 {
+            return true;
+        }
+        pos += nal_len_size + nlen;
+    }
+    if valid_len && found_nal {
+        return false;
+    }
+    // Annex-B fallback
+    let mut i = 0usize;
+    while i + 3 < sample.len() {
+        if sample[i] == 0 && sample[i + 1] == 0 {
+            if sample[i + 2] == 1 && i + 3 < sample.len() {
+                if (sample[i + 3] & 0x1F) == 5 {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+            if i + 4 < sample.len() && sample[i + 2] == 0 && sample[i + 3] == 1 {
+                if (sample[i + 4] & 0x1F) == 5 {
+                    return true;
+                }
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Partition an MP4 H.264 track into verified closed GOP sample ranges
+/// `(start, end)` whose display timestamps do not overlap across boundaries
+/// and whose starting sample contains an IDR slice. Decoding each GOP with a
+/// fresh luma-only decoder produces bit-exact identical frames in display order.
+fn closed_avc_gops(
+    file: &mut File,
+    video: &Mp4Track,
+    display_ticks: &[i128],
+) -> Vec<(usize, usize)> {
+    let total = video.sizes.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    if video.sync_samples.len() < 2 || display_ticks.len() != total {
+        return vec![(0, total)];
+    }
+    let mut prefix_max = vec![i128::MIN; total];
+    let mut cur_max = i128::MIN;
+    for (i, &tick) in display_ticks.iter().enumerate() {
+        cur_max = cur_max.max(tick);
+        prefix_max[i] = cur_max;
+    }
+    let mut suffix_min = vec![i128::MAX; total];
+    let mut cur_min = i128::MAX;
+    for (i, &tick) in display_ticks.iter().enumerate().rev() {
+        cur_min = cur_min.min(tick);
+        suffix_min[i] = cur_min;
+    }
+    let nal_len_size = if video.avcc_record.len() >= 5 && video.avcc_record[0] == 1 {
+        usize::from((video.avcc_record[4] & 0x03) + 1)
+    } else {
+        4
+    };
+    let mut starts: Vec<usize> = Vec::with_capacity(video.sync_samples.len() + 1);
+    starts.push(0);
+    let mut sample_buf = Vec::new();
+    for &sync_1based in &video.sync_samples {
+        let s = sync_1based.saturating_sub(1) as usize;
+        if s == 0 || s >= total {
+            continue;
+        }
+        if prefix_max[s - 1] > suffix_min[s] {
+            continue;
+        }
+        if mp4::read_sample_into(file, video, s, &mut sample_buf).is_ok()
+            && avc_sample_has_idr(&sample_buf, nal_len_size)
+        {
+            starts.push(s);
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let mut ranges = Vec::with_capacity(starts.len());
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(total);
+        if start < end {
+            ranges.push((start, end));
+        }
+    }
+    ranges
 }
 
 fn analyse_pictures_mp4(
     path: &Path,
     settings: &DetectSettings,
     policy: &BudgetPolicy,
+    max_workers: usize,
 ) -> R<PictureAnalysis> {
     let tracks = super::mp4_tracks(path)?;
     let Some(video) = tracks.iter().find(|track| track.is_video()) else {
         return Ok(PictureAnalysis::default());
     };
-    let frame_bytes = u64::from(video.width.max(16))
-        .saturating_mul(u64::from(video.height.max(16)))
-        .saturating_mul(3)
-        / 2;
+    let total = video.sizes.len();
+    let luma_frame_bytes = u64::from(video.width.max(16))
+        .saturating_mul(u64::from(video.height.max(16)));
     let grid = picture_grid(settings, video.width, video.height);
-    let work_bytes = frame_bytes.saturating_mul(4)
+    let max_sample_bytes = video.sizes.iter().copied().max().unwrap_or(0) as u64;
+    let base_work_bytes = luma_frame_bytes
+        .saturating_mul(4)
         .saturating_add((grid as u64).saturating_pow(2).saturating_mul(3))
-        .saturating_add(video.sizes.iter().copied().max().unwrap_or(0) as u64)
-        .saturating_add((video.sizes.len() as u64).saturating_mul(96))
+        .saturating_add(max_sample_bytes)
+        .saturating_add((total as u64).saturating_mul(96))
         .saturating_add(128 * 1024);
-    let _lease = super::acquire_budget(policy, "detect_video_mp4", work_bytes)?;
+    let mut lease = super::acquire_budget(policy, "detect_video_mp4", base_work_bytes)?;
 
-    let times = display_times_ms(video);
+    let timescale = u64::from(video.timescale.max(1));
+    let mut display_ticks: Vec<i128> = Vec::with_capacity(total);
+    let mut decode_tick = 0i128;
+    for index in 0..total {
+        let offset = i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+        display_ticks.push(decode_tick + offset);
+        let duration = video
+            .sample_durations
+            .get(index)
+            .copied()
+            .unwrap_or(video.sample_delta.max(1))
+            .max(1);
+        decode_tick += i128::from(duration);
+    }
+
     let mut analysis = PictureAnalysis {
         available: true,
-        duration_ms: video.sample_durations.iter().map(|&d| u64::from(d)).sum::<u64>()
-            .saturating_mul(1000) / u64::from(video.timescale.max(1)),
+        duration_ms: video
+            .sample_durations
+            .iter()
+            .map(|&d| u64::from(d))
+            .sum::<u64>()
+            .saturating_mul(1000)
+            / timescale,
+        workers_used: 1,
         ..PictureAnalysis::default()
     };
-    let mut measure = PictureMeasure::new(settings);
+
     let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    analysis::stream_ordered_avc_frames(&mut file, video, |index, frame| {
-        let picture = analysis::gray_plane(&frame.y, frame.width, frame.height, grid, grid);
-        let time_ms = times.get(index).copied().unwrap_or(0);
-        measure.push(&picture, time_ms);
-        Ok(true)
-    })?;
+    let mut measure = PictureMeasure::new(settings);
+
+    // Parallelize across verified closed GOPs when multiple CPU workers are
+    // configured and the track contains independent IDR GOPs.
+    let gops = if max_workers >= 2 && matches!(video.codec.as_str(), "avc1" | "avc3") {
+        closed_avc_gops(&mut file, video, &display_ticks)
+    } else {
+        Vec::new()
+    };
+    let parallel_workers = if gops.len() >= 2 && max_workers >= 2 {
+        let desired = max_workers.min(gops.len());
+        let per_worker_bytes = luma_frame_bytes
+            .saturating_mul(6)
+            .saturating_add(max_sample_bytes)
+            .saturating_add(128 * 1024);
+        if policy.mode.is_yolo() {
+            desired
+        } else {
+            let ceiling = policy.system_ceiling();
+            let extra_cap = ceiling
+                .saturating_sub(base_work_bytes)
+                / per_worker_bytes.max(1);
+            desired.min((extra_cap as usize).saturating_add(1)).max(1)
+        }
+    } else {
+        1
+    };
+
+    let mut parallel_ok = false;
+    if parallel_workers >= 2 {
+        let per_worker_bytes = luma_frame_bytes
+            .saturating_mul(6)
+            .saturating_add(max_sample_bytes)
+            .saturating_add(128 * 1024);
+        let batch_gops = (parallel_workers * 4).clamp(parallel_workers, 64);
+        let max_gop_frames = gops
+            .iter()
+            .map(|&(s, e)| e.saturating_sub(s))
+            .max()
+            .unwrap_or(1) as u64;
+        let batch_grid_bytes = (batch_gops as u64)
+            .saturating_mul(max_gop_frames.min(300))
+            .saturating_mul((grid as u64).saturating_pow(2));
+        let pool_bytes = base_work_bytes
+            .saturating_add(per_worker_bytes.saturating_mul((parallel_workers - 1) as u64))
+            .saturating_add(batch_grid_bytes);
+        if lease
+            .ensure(policy, "detect_video_mp4_workers", pool_bytes, EVENT_BUDGET_CHUNK_BYTES)
+            .is_ok()
+        {
+            analysis.workers_used = parallel_workers;
+            let mut all_ok = true;
+            for batch in gops.chunks(batch_gops) {
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let batch_len = batch.len();
+                let worker_count = parallel_workers.min(batch_len);
+                let mut slots: Vec<std::sync::Mutex<Option<R<Vec<(u64, Vec<u8>)>>>>> =
+                    (0..batch_len).map(|_| std::sync::Mutex::new(None)).collect();
+
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for _ in 0..worker_count {
+                        let next_idx = &next_idx;
+                        let slots = &slots;
+                        let display_ticks = &display_ticks;
+                        handles.push(scope.spawn(move || {
+                            let mut worker_file = match File::open(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    // Record failure on remaining unclaimed slot if any
+                                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if idx < batch_len {
+                                        if let Ok(mut slot) = slots[idx].lock() {
+                                            *slot = Some(Err(format!("Cannot open {}: {e}", path.display())));
+                                        }
+                                    }
+                                    return;
+                                }
+                            };
+                            let mut sample_buf = Vec::new();
+                            loop {
+                                let local = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if local >= batch_len {
+                                    break;
+                                }
+                                let (g_start, g_end) = batch[local];
+                                let res = (|| -> R<Vec<(u64, Vec<u8>)>> {
+                                    let mut decoder =
+                                        BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+                                    let mut ordered: Vec<(i128, usize, Vec<u8>)> =
+                                        Vec::with_capacity(g_end.saturating_sub(g_start));
+                                    for sample_idx in g_start..g_end {
+                                        mp4::read_sample_into(
+                                            &mut worker_file,
+                                            video,
+                                            sample_idx,
+                                            &mut sample_buf,
+                                        )?;
+                                        let (y, w, h) =
+                                            decoder.decode_avcc_sample_luma(&sample_buf)?;
+                                        let picture = analysis::gray_plane(&y, w, h, grid, grid);
+                                        ordered.push((
+                                            display_ticks[sample_idx],
+                                            sample_idx,
+                                            picture,
+                                        ));
+                                    }
+                                    ordered.sort_by_key(|(tick, idx, _)| (*tick, *idx));
+                                    Ok(ordered
+                                        .into_iter()
+                                        .map(|(tick, _, pic)| {
+                                            ((tick.max(0) as u64 * 1000) / timescale, pic)
+                                        })
+                                        .collect())
+                                })();
+                                if let Ok(mut slot) = slots[local].lock() {
+                                    *slot = Some(res);
+                                }
+                            }
+                        }));
+                    }
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                });
+
+                for slot in &mut slots {
+                    match slot.get_mut().ok().and_then(Option::take) {
+                        Some(Ok(frames)) => {
+                            for (time_ms, picture) in frames {
+                                measure.push(&picture, time_ms);
+                            }
+                        }
+                        _ => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+            if all_ok {
+                parallel_ok = true;
+            } else {
+                // Fall back cleanly to single-stream decode on any non-closed-GOP edge case.
+                measure = PictureMeasure::new(settings);
+                analysis.workers_used = 1;
+            }
+        }
+    }
+
+    if !parallel_ok {
+        let times = display_times_ms(video);
+        analysis::stream_ordered_avc_luma(&mut file, video, |index, y, width, height| {
+            let picture = analysis::gray_plane(y, width, height, grid, grid);
+            let time_ms = times.get(index).copied().unwrap_or(0);
+            measure.push(&picture, time_ms);
+            Ok(true)
+        })?;
+    }
+
     analysis.frame_count = measure.frames;
     analysis.available = measure.frames > 0;
     let measure = measure.finish();
@@ -2110,8 +2419,8 @@ fn analyse_pictures_mkv(
                     .saturating_add(seq.saturating_mul(64)), EVENT_BUDGET_CHUNK_BYTES)?;
             let norm = mkv::normalize_video_nal_lengths(raw, nal_len_size);
             let cleaned = crate::media_pipeline::h264::strip_non_playback_sei(&norm);
-            let frame = decoder.decode_avcc_sample(&cleaned)?;
-            let picture = analysis::gray_plane(&frame.y, frame.width, frame.height, grid, grid);
+            let (y, width, height) = decoder.decode_avcc_sample_luma(&cleaned)?;
+            let picture = analysis::gray_plane(&y, width, height, grid, grid);
             let pts_ms = blk.pts_ms.saturating_add(per_frame_ms * idx as u64);
             max_pts_ms = max_pts_ms.max(pts_ms.saturating_add(per_frame_ms));
             reorder.push_back((pts_ms, seq, picture));
@@ -2143,6 +2452,7 @@ fn analyse_pictures_mkv(
         available: frame_count > 0,
         frame_count,
         duration_ms: max_pts_ms,
+        workers_used: 1,
         shot_changes: measure.shot_changes,
         title_cards: measure.title_cards,
         letterbox_changes: measure.letterbox_changes,
@@ -2573,6 +2883,7 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
         segments: kept,
         rejected,
         silence_runs: sound.silence_runs.clone(),
+        workers_used: 1,
     }
 }
 
@@ -3061,6 +3372,7 @@ mod tests {
             available: false,
             frame_count: 0,
             duration_ms: 0,
+            workers_used: 1,
             shot_changes: Vec::new(),
             title_cards: Vec::new(),
             letterbox_changes: Vec::new(),
@@ -3087,6 +3399,7 @@ mod tests {
             available: false,
             frame_count: 0,
             duration_ms: 30_000,
+            workers_used: 1,
             shot_changes: Vec::new(),
             title_cards: Vec::new(),
             letterbox_changes: Vec::new(),

@@ -863,8 +863,8 @@ fn status(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
 fn detect_action(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     let input = input_path(request)?;
     let policy = crate::memory_budget::shared_system_policy();
-    let workers = worker_count(&policy, request.workers, 2);
     let detection = detect::detect_with_policy_and_workers(&input, settings, &policy, request.workers)?;
+    let workers = detection.workers_used.max(1);
     Ok(json!({
         "action": "detect",
         "input": input.display().to_string(),

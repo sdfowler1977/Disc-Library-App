@@ -5098,6 +5098,132 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => {
+            let workers = response["workers"].as_u64().unwrap_or(1);
+            let engine = response["engine"].as_str().unwrap_or("in-house");
+            push_wrapped(
+                &mut lines,
+                format!("Motion tracking masks  ·  Engine: {engine}  ·  Workers: {workers}"),
+            );
+            for (label, key) in [
+                ("Actions", "actions"),
+                ("Shapes", "shapes"),
+                ("Effects", "effects"),
+                ("Directions", "directions"),
+                ("Easings", "easings"),
+            ] {
+                if let Some(items) = response[key].as_array() {
+                    let names: Vec<_> = items
+                        .iter()
+                        .filter_map(OperationValue::as_str)
+                        .collect();
+                    if !names.is_empty() {
+                        push_wrapped(&mut lines, format!("{label}: {}", names.join(", ")));
+                    }
+                }
+            }
+            if let Some(tracker) = response["tracker"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Tracker: {tracker}"));
+            }
+        }
+        "track" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Tracking report  ·  {width}x{height}  ·  {frames} frames"),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            for point in response["points"].as_array().into_iter().flatten() {
+                let id = point["id"].as_str().unwrap_or("?");
+                let anchor_x = point["anchor_x"].as_f64().unwrap_or(0.0);
+                let anchor_y = point["anchor_y"].as_f64().unwrap_or(0.0);
+                let samples = point["samples"].as_array().map_or(0, Vec::len);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Point {id}: anchored at ({anchor_x:.1}, {anchor_y:.1})  ·  {samples} samples"
+                    ),
+                );
+            }
+            for region in response["regions"].as_array().into_iter().flatten() {
+                let id = region["id"].as_str().unwrap_or("?");
+                let samples = region["samples"].as_array().map_or(0, Vec::len);
+                push_wrapped(&mut lines, format!("Region {id}: {samples} samples"));
+            }
+            if let Some(path) = response["track_file"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Track file: {path}"));
+            }
+        }
+        "save_masks" => {
+            let count = response["masks"].as_u64().unwrap_or(0);
+            let path = response["path"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Saved {count} masks to {path}"));
+        }
+        "load_masks" => {
+            let path = response["path"].as_str().unwrap_or("");
+            let masks = response["masks"].as_array();
+            let count = masks.map_or(0, Vec::len);
+            push_wrapped(&mut lines, format!("Loaded {count} masks from {path}"));
+            if let Some(masks) = masks {
+                let names: Vec<String> = masks
+                    .iter()
+                    .filter_map(|mask| {
+                        let id = mask["id"].as_str()?;
+                        let shape = mask["shape"].as_str().unwrap_or("?");
+                        Some(format!("{id} ({shape})"))
+                    })
+                    .collect();
+                if !names.is_empty() {
+                    push_wrapped(&mut lines, format!("Masks: {}", names.join(", ")));
+                }
+            }
+        }
+        "apply" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            let audio = if response["audio_preserved"].as_bool().unwrap_or(false) {
+                "preserved"
+            } else {
+                "absent"
+            };
+            let depth = response["bit_depth"].as_u64().unwrap_or(8);
+            let codec = response["codec"].as_str().unwrap_or("h264");
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Applied masks  ·  {width}x{height}  ·  {frames} frames  ·  {depth}-bit {codec}  ·  audio {audio}"
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            for mask in response["masks"].as_array().into_iter().flatten() {
+                let id = mask["id"].as_str().unwrap_or("?");
+                let shape = mask["shape"].as_str().unwrap_or("?");
+                let covered = mask["covered_mean"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Mask {id} ({shape}): covers {covered:.3} of the picture on average"),
+                );
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -8449,6 +8575,12 @@ fn operation_result_lines(
                 return Some((lines, "Scopes"));
             }
         }
+        if kind == "motion_tracking_masks" {
+            let lines = format_motion_tracking_masks_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "clip_color_match" {
             let lines = format_clip_color_match_lines(resp);
             if !lines.is_empty() {
@@ -8692,6 +8824,7 @@ fn operation_result_lines(
                 | "video_stabilizer"
                 | "library_export"
                 | "timecode_slate"
+                | "animated_gif"
                 | "render_delay"
                 | "streaming_outputs"
                 | "transport_rist"
@@ -8706,6 +8839,7 @@ fn operation_result_lines(
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
+                | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
         ) {
@@ -9833,6 +9967,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "motion_tracking_masks" {
+            if let Ok(allowed) = crate::motion_tracking_masks::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "scene_cut" {
             if let Ok(allowed) = crate::scene_cut::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -10068,6 +10210,7 @@ impl OperationPanel {
                 | "library_export"
                 | "captions"
                 | "timecode_slate"
+                | "animated_gif"
                 | "render_delay"
                 | "streaming_outputs"
                 | "stream_health"
@@ -10082,6 +10225,7 @@ impl OperationPanel {
                 | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
+                | "motion_tracking_masks"
                 | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
@@ -10578,11 +10722,42 @@ impl OperationPanel {
                 continue;
             }
             if !rows.is_empty() {
-                if matches!(self.kind, "timeline_edl" | "qoi_sequence" | "cineon_sequence_export") && key == "sources" {
+                if matches!(
+                    self.kind,
+                    "timeline_edl" | "nested_sequences" | "qoi_sequence" | "cineon_sequence_export"
+                ) && key == "sources"
+                {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
                             row["path"].as_str().ok_or("Enter reel path")?.into());
+                    }
+                    values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "nested_sequences" && key == "sequences" {
+                    let mut map = serde_json::Map::new();
+                    for row in rows {
+                        map.insert(
+                            row["name"].as_str().ok_or("Enter the name of the sequence")?.into(),
+                            row["text_file"]
+                                .as_str()
+                                .ok_or("Enter the edit list of the sequence")?
+                                .into(),
+                        );
+                    }
+                    values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "nested_sequences" && key == "changes" {
+                    let mut map = serde_json::Map::new();
+                    for row in rows {
+                        map.insert(
+                            row["sequence"]
+                                .as_str()
+                                .ok_or("Enter the name of the changed sequence")?
+                                .into(),
+                            row["text_file"]
+                                .as_str()
+                                .ok_or("Enter the edit list of the changed sequence")?
+                                .into(),
+                        );
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
                 } else if self.kind == "live_chapter_markers" && key == "markers" {
@@ -11729,6 +11904,8 @@ impl App {
                 "analyze"
             } else if value == "timecode_slate" {
                 "burn"
+            } else if value == "animated_gif" {
+                "export"
             } else if value == "captions" {
                 "report"
             } else if value == "render_delay" {
@@ -11753,6 +11930,8 @@ impl App {
                 // recording, cut each one out and write what is known of
                 // it into the file that was produced.
                 "rip"
+            } else if value == "motion_tracking_masks" {
+                "track"
             } else if value == "scene_cut" {
                 "analyze"
             } else if value == "cineon_sequence_export" {
@@ -12118,6 +12297,19 @@ impl App {
                 self.operation.workers.clear();
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for key in ["preserve_timecode", "strict_header_validation", "demux_extract_audio"] {
+                    if let Some(enabled) = defaults[key].as_bool() {
+                        self.operation.bool_defaults.insert(key.into(), enabled);
+                    }
+                }
+            }
+            if value == "nested_sequences" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for key in [
+                    "carry_markers",
+                    "carry_effects",
+                    "mix_audio",
+                    "follow_source_length",
+                ] {
                     if let Some(enabled) = defaults[key].as_bool() {
                         self.operation.bool_defaults.insert(key.into(), enabled);
                     }
@@ -14292,6 +14484,10 @@ impl App {
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
+                ("motion_tracking_masks", "track") => "Track",
+                ("motion_tracking_masks", "save_masks") => "Save masks",
+                ("motion_tracking_masks", "load_masks") => "Load masks",
+                ("motion_tracking_masks", "apply") => "Apply",
                 ("clip_color_match", "analyze") => "Analyse",
                 ("clip_color_match", "preview") => "Preview",
                 ("clip_color_match", "match") => "Match",
@@ -14359,6 +14555,8 @@ impl App {
                 ("timecode_slate", "burn") => "Burn in",
                 ("timecode_slate", "slate") => "Slate card",
                 ("timecode_slate", "guides") => "Safe areas",
+                ("animated_gif", "export") => "Export",
+                ("animated_gif", "probe") => "Probe",
                 ("render_delay", "set") => "Set delay",
                 ("render_delay", "clear") => "Clear delay",
                 ("render_delay", "list") => "List sources",
@@ -15775,6 +15973,7 @@ impl App {
                                     | "video_stabilizer"
                                     | "library_export"
                                     | "timecode_slate"
+                                    | "animated_gif"
                                     | "render_delay"
                                     | "streaming_outputs"
                                     | "transport_rist"
@@ -17815,6 +18014,280 @@ mod operation_tests {
         let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+M"]["kind"], "run_macro");
         assert_eq!(payload["macros"][0]["steps"][0]["operation"]["scene"], "Main");
+    }
+    #[test]
+    fn the_nested_sequences_control_builds_its_placement_payload() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("nested-sequences-fields");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:nested_sequences").unwrap();
+
+        // The declared control carries the three lists the operation reads.
+        let columns = |key: &str| list_columns("nested_sequences", key);
+        assert!(columns("sequences").contains(&("name", "text")));
+        assert!(columns("sequences").contains(&("text_file", "path")));
+        assert!(columns("changes").contains(&("sequence", "text")));
+        assert!(columns("placements").contains(&("parent", "text")));
+        assert!(columns("placements").contains(&("track", "uint")));
+        assert!(columns("placements").contains(&("at", "float")));
+        assert!(columns("sources").contains(&("reel", "text")));
+
+        app.action("op:field:root").unwrap(); app.input("Root");
+        app.action("op:field:fps").unwrap(); app.input("25");
+
+        app.action("op:list:sequences").unwrap();
+        for (name, value) in [("name", "Inner"), ("text_file", "/media/inner.edl")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+
+        app.action("op:list:changes").unwrap();
+        for (name, value) in [("sequence", "Inner"), ("text_file", "/media/inner-new.edl")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+
+        app.action("op:list:placements").unwrap();
+        for (name, value) in [("parent", "Root"), ("sequence", "Inner"), ("track", "0"), ("at", "2.5")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+
+        app.action("op:list:sources").unwrap();
+        for (name, value) in [("reel", "REEL01"), ("path", "/media/film.mp4")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+
+        app.draw(&mut canvas);
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["root"], serde_json::json!("Root"));
+        assert_eq!(payload["fps"], serde_json::json!(25));
+        assert_eq!(payload["sequences"]["Inner"], serde_json::json!("/media/inner.edl"));
+        assert_eq!(payload["changes"]["Inner"], serde_json::json!("/media/inner-new.edl"));
+        assert_eq!(payload["sources"]["REEL01"], serde_json::json!("/media/film.mp4"));
+        assert_eq!(payload["placements"][0]["parent"], serde_json::json!("Root"));
+        assert_eq!(payload["placements"][0]["sequence"], serde_json::json!("Inner"));
+        assert_eq!(payload["placements"][0]["track"], serde_json::json!(0));
+        assert_eq!(payload["placements"][0]["at"], serde_json::json!(2.5));
+    }
+    #[test]
+    fn the_nested_sequences_control_defaults_toggle_and_run_on_real_media() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nested-sequences-gui-e2e");
+        let dir = &data.path;
+
+        // Write real MP4 and WAV sources + real EDL files (with 'T'-prefixed filename).
+        let dark_path = dir.join("dark.mp4");
+        let bright_path = dir.join("bright.mp4");
+        let tone_path = dir.join("tone.wav");
+        let out_path = dir.join("gui_nested.mp4");
+        let make_movie = |path: &std::path::Path, level: u8| {
+            let clip = crate::footage::Clip {
+                width: 64,
+                height: 32,
+                fps: (25, 1),
+                frames: (0..50).map(|_| vec![level; 64 * 32 * 3]).collect(),
+                audio: vec![],
+            };
+            crate::footage::write(path, &clip, 600).unwrap();
+        };
+        make_movie(&dark_path, 40);
+        make_movie(&bright_path, 200);
+        let samples: Vec<f32> = (0..96_000)
+            .map(|i| ((i as f32 / 48_000.0) * 440.0 * std::f32::consts::TAU).sin() * 0.25)
+            .collect();
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 1, samples);
+        crate::audio_mastering::write_wave(
+            &tone_path,
+            &track,
+            crate::audio_mastering::WaveFormat::Float32,
+        )
+        .unwrap();
+
+        let root_edl = dir.join("TimelineRoot.edl");
+        let inner_edl = dir.join("TimelineInner.edl");
+        std::fs::write(
+            &root_edl,
+            "TITLE: Root\nFCM: NON-DROP FRAME\n\n\
+             001  REEL01   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &inner_edl,
+            "TITLE: Inner\nFCM: NON-DROP FRAME\n\n\
+             001  REEL03   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n\
+             002  REEL02   AA    C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:nested_sequences").unwrap();
+
+        // All four boolean switches start from their true built-in defaults.
+        for flag in ["carry_markers", "carry_effects", "mix_audio", "follow_source_length"] {
+            assert!(
+                app.operation.effective_bool(flag),
+                "{flag} must default to true in GUI"
+            );
+        }
+
+        // Clicking mix_audio once flips it from true to false and emits mix_audio=false.
+        app.action("op:toggle:mix_audio").unwrap();
+        assert!(!app.operation.effective_bool("mix_audio"));
+
+        app.action("op:field:source").unwrap();
+        app.input(&dark_path.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&out_path.to_string_lossy());
+        app.action("op:field:root").unwrap();
+        app.input("Root");
+        app.action("op:field:fps").unwrap();
+        app.input("25");
+        app.action("op:field:bitrate_kbps").unwrap();
+        app.input("600");
+
+        for (name, path) in [("Root", &root_edl), ("Inner", &inner_edl)] {
+            app.action("op:list:sequences").unwrap();
+            app.action("op:cell:name").unwrap();
+            app.input(name);
+            app.action("op:cell:text_file").unwrap();
+            app.input(&path.to_string_lossy());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+        }
+        app.action("op:list:placements").unwrap();
+        for (col, val) in [("parent", "Root"), ("sequence", "Inner"), ("track", "0"), ("at", "2.0")] {
+            app.action(&format!("op:cell:{col}")).unwrap();
+            app.input(val);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        for (reel, path) in [("REEL01", &dark_path), ("REEL02", &tone_path), ("REEL03", &bright_path)] {
+            app.action("op:list:sources").unwrap();
+            app.action("op:cell:reel").unwrap();
+            app.input(reel);
+            app.action("op:cell:path").unwrap();
+            app.input(&path.to_string_lossy());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+        }
+
+        let payload = app.operation.payload().unwrap();
+        let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["mix_audio"], serde_json::json!(false));
+
+        // Execute through gui_operation and verify the GUI toggle overrides the true default.
+        let receipt = crate::engine_cli::gui_operation("nested_sequences", &payload).unwrap();
+        assert_eq!(receipt["frames"], serde_json::json!(100), "{receipt}");
+        assert_eq!(receipt["audio_tracks"], serde_json::json!(0), "{receipt}");
+        let rendered = crate::footage::read(&out_path).unwrap();
+        assert_eq!(rendered.frames.len(), 100);
+        assert_eq!(rendered.audio.len(), 0);
+    }
+    #[test]
+    fn the_nested_sequences_control_composites_secondary_video_track_on_real_media() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nested-sequences-gui-track1");
+        let dir = &data.path;
+
+        let dark_path = dir.join("dark.mp4");
+        let bright_path = dir.join("bright.mp4");
+        let out_path = dir.join("gui_track1.mp4");
+        let make_movie = |path: &std::path::Path, level: u8| {
+            let clip = crate::footage::Clip {
+                width: 64,
+                height: 32,
+                fps: (25, 1),
+                frames: (0..50).map(|_| vec![level; 64 * 32 * 3]).collect(),
+                audio: vec![],
+            };
+            crate::footage::write(path, &clip, 600).unwrap();
+        };
+        make_movie(&dark_path, 40);
+        make_movie(&bright_path, 200);
+
+        let root_xml = dir.join("RootMultiTrack.xml");
+        let inner_edl = dir.join("InnerTrack1.edl");
+        std::fs::write(
+            &root_xml,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <timeline format=\"timeline.interchange\" title=\"Root\" frame-rate=\"25/1\">\n\
+               <track kind=\"video\" name=\"Picture 1\" timebase=\"25/1\">\n\
+                 <clip name=\"Base\" reel=\"REEL01\" source-in=\"0/1\" source-out=\"2/1\" timeline-in=\"0/1\"/>\n\
+               </track>\n\
+               <track kind=\"video\" name=\"Picture 2\" timebase=\"25/1\"></track>\n\
+             </timeline>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &inner_edl,
+            "TITLE: Inner\nFCM: NON-DROP FRAME\n\n\
+             001  REEL03   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:nested_sequences").unwrap();
+
+        app.action("op:field:source").unwrap();
+        app.input(&dark_path.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&out_path.to_string_lossy());
+        app.action("op:field:root").unwrap();
+        app.input("Root");
+        app.action("op:field:fps").unwrap();
+        app.input("25");
+        app.action("op:field:bitrate_kbps").unwrap();
+        app.input("600");
+
+        for (name, path) in [("Root", &root_xml), ("Inner", &inner_edl)] {
+            app.action("op:list:sequences").unwrap();
+            app.action("op:cell:name").unwrap();
+            app.input(name);
+            app.action("op:cell:text_file").unwrap();
+            app.input(&path.to_string_lossy());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+        }
+        app.action("op:list:placements").unwrap();
+        for (col, val) in [("parent", "Root"), ("sequence", "Inner"), ("track", "1"), ("at", "2.0")] {
+            app.action(&format!("op:cell:{col}")).unwrap();
+            app.input(val);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        for (reel, path) in [("REEL01", &dark_path), ("REEL03", &bright_path)] {
+            app.action("op:list:sources").unwrap();
+            app.action("op:cell:reel").unwrap();
+            app.input(reel);
+            app.action("op:cell:path").unwrap();
+            app.input(&path.to_string_lossy());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+        }
+
+        let payload = app.operation.payload().unwrap();
+        let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["placements"][0]["track"], serde_json::json!(1));
+
+        let receipt = crate::engine_cli::gui_operation("nested_sequences", &payload).unwrap();
+        assert_eq!(receipt["frames"], serde_json::json!(100), "{receipt}");
+        assert_eq!(receipt["clips"], serde_json::json!(2), "{receipt}");
+
+        let rendered = crate::footage::read(&out_path).unwrap();
+        assert_eq!(rendered.frames.len(), 100);
+        let mean = |frame: &Vec<u8>| -> f64 {
+            frame.iter().map(|v| *v as f64).sum::<f64>() / frame.len() as f64
+        };
+        assert!(mean(&rendered.frames[10]) < 80.0);
+        assert!(mean(&rendered.frames[75]) > 160.0);
     }
     #[test]
     fn streaming_shortcut_and_macro_rows_keep_endpoint() {

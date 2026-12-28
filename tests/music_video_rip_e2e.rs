@@ -3210,3 +3210,130 @@ fn reencode_uses_accelerator_scheduling_and_truthful_cpu_fallback_on_real_media(
     assert!(m2m_receipt["frames_encoded"].as_u64().unwrap_or(0) >= 15, "{m2m_receipt}");
     assert!(m2m_receipt["bytes_processed"].as_u64().unwrap_or(0) > 0, "{m2m_receipt}");
 }
+
+#[test]
+fn multi_gop_parallel_detect_matches_sequential_bit_exact_and_scales_workers() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("multi-gop-parallel-detect");
+    let source = scratch.path().join("multi_gop_recording.mp4");
+
+    // Encode a multi-song H.264 + AAC recording with 9 closed IDR GOPs (every 16 frames)
+    // spanning 3 distinct textured moving scenes separated by silence gaps.
+    let total_frames = (CAPTURE_MS * u64::from(FPS) / 1_000) as usize;
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        WIDTH as usize,
+        HEIGHT as usize,
+        FPS,
+        600,
+    ));
+    let mut writer =
+        Mp4Writer::create(&source, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    let track = writer.add_audio(AudioTrackSpec::aac(
+        "Sound",
+        *b"eng",
+        RATE,
+        CHANNELS,
+        aac_config(),
+    ));
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let neutral = vec![128u8; (WIDTH * HEIGHT / 4) as usize];
+    for f in 0..total_frames {
+        let time_ms = f as u64 * 1_000 / u64::from(FPS);
+        let shot = video_at(time_ms);
+        let plane: Vec<u8> = (0..WIDTH * HEIGHT)
+            .map(|p| {
+                let stripe = ((p / WIDTH) + ((p % WIDTH) + f as u32) / 4) % 16;
+                LUMAS[shot].saturating_add(stripe as u8)
+            })
+            .collect();
+        let force_idr = f % 16 == 0 || time_ms == VIDEO_STARTS[1] || time_ms == VIDEO_STARTS[2];
+        let (sample, _) = encoder
+            .try_encode_yuv420p(
+                &topology,
+                &plane,
+                &neutral,
+                &neutral,
+                time_ms * 1_000,
+                force_idr,
+            )
+            .unwrap();
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    for frame in AacEncoder::new(RATE, CHANNELS, 192).encode_pcm(&sound(), 0) {
+        writer.set_audio_frame_samples(track, frame.samples_per_channel);
+        writer.write_audio_sample(track, &frame.data).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let tracks = mp4::read_tracks(&source).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert!(
+        video.sync_samples.len() >= 6,
+        "expected multi-GOP MP4 fixture, got {} sync samples",
+        video.sync_samples.len()
+    );
+
+    let seq = music_video_rip::operation(&json!({
+        "action": "detect",
+        "input": source,
+        "min_clip_ms": MIN_CLIP_MS,
+        "workers": 1,
+    }))
+    .unwrap();
+    let par = music_video_rip::operation(&json!({
+        "action": "detect",
+        "input": source,
+        "min_clip_ms": MIN_CLIP_MS,
+        "workers": 4,
+    }))
+    .unwrap();
+
+    assert_eq!(seq["resource_budget"]["workers"], json!(1), "{seq}");
+    assert_eq!(par["resource_budget"]["workers"], json!(4), "{par}");
+    assert_eq!(seq["duration_ms"], par["duration_ms"], "duration mismatch");
+    assert_eq!(
+        seq["segments"], par["segments"],
+        "parallel closed-GOP detection must match sequential detection bit-for-bit"
+    );
+    assert_eq!(
+        seq["rejected"], par["rejected"],
+        "parallel closed-GOP rejected candidates must match sequential bit-for-bit"
+    );
+    assert_eq!(par["segments"].as_array().unwrap().len(), 3, "{par}");
+
+    // Optional real-recording verification hook when a longer local MP4 is supplied
+    // via DISC_MUSIC_TEST_REAL_MP4 (never required for ordinary offline CI runs).
+    if let Some(real_path) = std::env::var_os("DISC_MUSIC_TEST_REAL_MP4") {
+        let real_path = PathBuf::from(real_path);
+        assert!(real_path.is_file(), "real test recording not found: {}", real_path.display());
+        let started = std::time::Instant::now();
+        let report = music_video_rip::operation(&json!({
+            "action": "detect",
+            "input": real_path,
+        }))
+        .unwrap();
+        let elapsed = started.elapsed();
+        let duration_ms = report["duration_ms"].as_u64().unwrap_or(0);
+        let segments = report["segments"].as_array().unwrap();
+        assert!(duration_ms > 0, "{report}");
+        assert!(!segments.is_empty(), "{report}");
+        assert_eq!(segments[0]["start_ms"], json!(0), "{report}");
+        assert_eq!(
+            segments.last().unwrap()["end_ms"],
+            json!(duration_ms),
+            "{report}"
+        );
+        for pair in segments.windows(2) {
+            assert_eq!(pair[0]["end_ms"], pair[1]["start_ms"], "{report}");
+        }
+        // Even unoptimized debug builds must run faster than real-time on long recordings.
+        let max_allowed = Duration::from_millis(duration_ms.max(60_000));
+        assert!(
+            elapsed < max_allowed,
+            "real recording detection took {elapsed:?} for {duration_ms} ms source (budget {max_allowed:?})"
+        );
+    }
+}

@@ -2404,6 +2404,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "motion_tracking_masks" => {
+            crate::motion_tracking_masks::validate_request(fields)?;
+        }
         "clip_color_match" => {
             crate::clip_color_match::validate_request(&Value::Object(fields.clone()))?;
         }
@@ -6610,6 +6613,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "per_app_audio"
             | "game_capture"
             | "broadcast_capture"
+            | "motion_tracking_masks"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
     ) {
@@ -7094,6 +7098,9 @@ fn operation_defaults_inner(
     if name == "music_video_rip" {
         crate::music_video_rip::validate_defaults(&values)?;
     }
+    if name == "motion_tracking_masks" {
+        crate::motion_tracking_masks::validate_defaults(&values)?;
+    }
     if name == "spectral_audio_editor" {
         crate::spectral_audio_editor::validate_defaults(&values)?;
     }
@@ -7213,6 +7220,9 @@ fn operation_defaults_inner(
     if name == "timecode_slate" {
         crate::timecode_slate::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "animated_gif" {
+        crate::animated_gif::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -7280,6 +7290,11 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::timecode_slate::validate_defaults(&Value::Object(map))?;
+    }
+    if let Some(field) = key.strip_prefix("animated_gif.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::animated_gif::validate_defaults(&Value::Object(map))?;
     }
     if let Some(field) = key.strip_prefix("time_remap.") {
         let mut map = serde_json::Map::new();
@@ -7706,6 +7721,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "motion_tracking_masks"
             | "game_capture"
             | "loudness_normalizer"
             | "video_stabilizer"
@@ -7726,7 +7742,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         .map_err(|error| operation_error(name, request, error))?;
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
-        | "multicam_sync" | "scene_transitions" | "spherical_video")
+        | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"
+        | "spherical_video")
     {
         if let Some(source) = explicit.remove("source_path") {
             if explicit.get("source").is_some_and(|other| other != &source) {
@@ -7877,6 +7894,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "video_stabilizer"
                 | "time_remap"
                 | "interchange_atoms"
+                | "nested_sequences"
                 | "autopilot"
                 | "chroma_key"
         )
@@ -7939,6 +7957,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "per_app_audio"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "spectral_audio_editor"
                 | "cd_rip"
@@ -7961,6 +7980,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
                 "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
+                "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
@@ -7977,6 +7997,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "music_video_rip" {
                 crate::music_video_rip::validate_defaults(&saved_map)?;
+            }
+            if name == "motion_tracking_masks" {
+                crate::motion_tracking_masks::validate_defaults(&saved_map)?;
             }
             if name == "loudness_normalizer" {
                 crate::loudness_normalizer::validate_defaults(&saved_map)?;
@@ -8075,6 +8098,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "timecode_slate" => Some("timecode_slate."),
+        "animated_gif" => Some("animated_gif."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
@@ -8093,6 +8117,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
+        "nested_sequences" => Some("nested_sequences."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -8814,7 +8839,8 @@ pub(crate) fn run_operation(
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
         }
-        "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
+        "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer"
+        | "nested_sequences" => {
             edit::operation(name, &x)
         }
         "autopilot" => autopilot::operation(&x),
@@ -8981,6 +9007,11 @@ pub(crate) fn run_operation(
             register_scope_codecs();
             color_scopes::operation(&x)
         }
+        "motion_tracking_masks" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            crate::motion_tracking_masks::operation(&x)
+        }
         "spherical_video" => {
             sync_memory_budget_settings()?;
             crate::spherical_video::operation(&x)
@@ -9004,6 +9035,10 @@ pub(crate) fn run_operation(
         "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
+        "animated_gif" => {
+            sync_memory_budget_settings()?;
+            crate::animated_gif::operation(&x)
+        }
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {
