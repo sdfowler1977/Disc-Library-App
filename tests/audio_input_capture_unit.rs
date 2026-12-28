@@ -20,12 +20,13 @@ mod tests {
         measure_level, measure_level_f64, read_wav_f64, remap_channels_f64, resolve_device,
         run_capture_from_source, target_frames_for_duration, wav_header, wav_header_for_format,
         Capture, CaptureConfig, CaptureError, InputBackend, InputDevice, Resampler, ResamplerF64,
-        SampleFormat, WavWriter,
+        SampleFormat, StallTimeouts, WavWriter, DEFAULT_MID_STREAM_STALL_TIMEOUT_MS,
+        DEFAULT_STALL_TIMEOUT_MS,
     };
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -131,7 +132,7 @@ mod tests {
                 SampleFormat::S24Le,
                 "test-multichannel",
                 InputBackend::Alsa,
-                Duration::from_millis(500),
+                StallTimeouts::from_ms(500, 500),
                 None,
                 || {
                     if !sent {
@@ -279,7 +280,7 @@ mod tests {
             SampleFormat::S24Le,
             "exact-test-mic",
             InputBackend::Wasapi,
-            Duration::from_millis(500),
+            StallTimeouts::from_ms(500, 500),
             Some(&mut writer),
             || Ok(chunks.pop_front().unwrap_or_default()),
         )
@@ -311,13 +312,40 @@ mod tests {
             "sample_rate": 768_000,
             "channels": 32,
             "sample_format": "s24le",
-            "gain_db": -18.5
+            "gain_db": -18.5,
+            "stall_timeout_ms": 25,
+            "mid_stream_stall_timeout_ms": 90_000
         }))
-        .expect("high sample rate and >8 channels must not be artificially capped");
+        .expect("high sample rate, >8 channels, and uncapped stall timeouts must not be artificially capped");
         assert_eq!(cfg.sample_rate, 768_000);
         assert_eq!(cfg.channels, 32);
         assert_eq!(cfg.sample_format, SampleFormat::S24Le);
         assert_eq!(cfg.gain_db, -18.5);
+        assert_eq!(cfg.stall_timeout_ms, 25);
+        assert_eq!(cfg.mid_stream_stall_timeout_ms, 90_000);
+        assert_eq!(
+            cfg.stall_timeouts(),
+            StallTimeouts {
+                initial: Some(Duration::from_millis(25)),
+                mid_stream: Some(Duration::from_millis(90_000)),
+            }
+        );
+
+        // Zero disables each stall timeout independently; omission uses the defaults.
+        let disabled = config_from_request(&json!({
+            "stall_timeout_ms": 0,
+            "mid_stream_stall_timeout_ms": 0
+        }))
+        .expect("0 ms disables stall timeouts");
+        assert_eq!(disabled.stall_timeouts(), StallTimeouts { initial: None, mid_stream: None });
+        let defaults = config_from_request(&json!({})).unwrap();
+        assert_eq!(defaults.stall_timeout_ms, DEFAULT_STALL_TIMEOUT_MS);
+        assert_eq!(
+            defaults.mid_stream_stall_timeout_ms,
+            DEFAULT_MID_STREAM_STALL_TIMEOUT_MS
+        );
+        assert!(config_from_request(&json!({"stall_timeout_ms": -1})).is_err());
+        assert!(config_from_request(&json!({"mid_stream_stall_timeout_ms": -5})).is_err());
 
         assert_eq!(
             duration_from_request(&json!({"duration_ms": 7_200_000})).unwrap(),
@@ -326,6 +354,86 @@ mod tests {
         assert!(config_from_request(&json!({"channels": 0})).is_err());
         assert!(config_from_request(&json!({"sample_rate": 0})).is_err());
         assert!(duration_from_request(&json!({"duration_ms": 0})).is_err());
+    }
+
+    #[test]
+    fn runtime_configurable_initial_and_mid_stream_stall_timeouts_have_no_hardcoded_bounds() {
+        // 1. Initial stall timeout below the old 250 ms clamp (25 ms) triggers promptly.
+        let started = Instant::now();
+        let err = run_capture_from_source(
+            480,
+            48_000,
+            2,
+            SampleFormat::S16Le,
+            "silent-start-mic",
+            InputBackend::Alsa,
+            StallTimeouts::from_ms(25, 5_000),
+            None,
+            || Ok(Vec::new()),
+        )
+        .expect_err("initial stall at 25 ms must fail without waiting 250 ms");
+        assert!(err.contains("delivered no audio"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "25 ms initial stall timeout took {:?} (clamped?)",
+            started.elapsed()
+        );
+
+        // 2. Mid-stream stall timeout below the old 5000 ms floor (30 ms) triggers promptly
+        //    after delivering the first block.
+        let mut sent_first = false;
+        let mid_started = Instant::now();
+        let err = run_capture_from_source(
+            1_000,
+            48_000,
+            2,
+            SampleFormat::S16Le,
+            "mid-stall-mic",
+            InputBackend::Alsa,
+            StallTimeouts::from_ms(5_000, 30),
+            None,
+            || {
+                if !sent_first {
+                    sent_first = true;
+                    Ok(vec![0.25; 100 * 2])
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+        )
+        .expect_err("mid-stream stall at 30 ms must fail without being forced to 5 s");
+        assert!(
+            err.contains("stalled after 100 of 1000 frames"),
+            "unexpected mid-stream stall error: {err}"
+        );
+        assert!(
+            mid_started.elapsed() < Duration::from_millis(1_000),
+            "30 ms mid-stream stall timeout took {:?} (forced to 5s?)",
+            mid_started.elapsed()
+        );
+
+        // 3. Disabling timeouts (0 ms -> None) lets a paused stream finish cleanly.
+        let mut polls = 0u32;
+        let report = run_capture_from_source(
+            200,
+            48_000,
+            2,
+            SampleFormat::S16Le,
+            "paused-then-resumed-mic",
+            InputBackend::Alsa,
+            StallTimeouts::from_ms(0, 0),
+            None,
+            || {
+                polls += 1;
+                if polls == 5 || polls == 10 {
+                    Ok(vec![0.5; 100 * 2])
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+        )
+        .expect("0 ms disabled stall timeouts must allow delayed blocks to complete");
+        assert_eq!(report.frames, 200);
     }
 
     #[test]
@@ -413,7 +521,7 @@ mod tests {
             SampleFormat::S24Le,
             "streaming-probe-mic",
             InputBackend::Alsa,
-            Duration::from_millis(500),
+            StallTimeouts::from_ms(500, 500),
             None,
             || {
                 let base_frame = produced * block_frames as u64;
@@ -459,7 +567,7 @@ mod tests {
             SampleFormat::S16Le,
             "oversized-block-mic",
             InputBackend::Alsa,
-            Duration::from_millis(500),
+            StallTimeouts::from_ms(500, 500),
             None,
             || Ok(vec![0.5f64; 1_024 * 2]), // 16 KiB > 4 KiB ceiling
         )
@@ -491,7 +599,7 @@ mod tests {
             SampleFormat::S16Le,
             "yolo-block-mic",
             InputBackend::Alsa,
-            Duration::from_millis(500),
+            StallTimeouts::from_ms(500, 500),
             None,
             || Ok(vec![0.5f64; 1_024 * 2]),
         )

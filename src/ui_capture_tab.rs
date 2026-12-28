@@ -47,7 +47,7 @@ impl App {
         if editing
             && !self.pb_open
             && !self.hk_open
-            && (key != "capedit:" || (!self.is_professional() && self.capture.is_none()))
+            && (key != "capedit:" || (!self.is_professional() && !self.has_active_capture()))
         {
             self.record_text_caret(
                 c,
@@ -840,7 +840,18 @@ impl App {
         } else {
             (resolved.width, resolved.height, resolved.grab.x, resolved.grab.y)
         };
-        format!("Crop {w}x{h} at {x},{y} · {scale}% · {mode_label}")
+        let (effective_method, method_fallback) = self
+            .cap_window_method
+            .resolve_for_target(selection.is_window());
+        if method_fallback.is_some() {
+            format!(
+                "Crop {w}x{h} at {x},{y} · {scale}% · {mode_label} · {} -> {}",
+                self.cap_window_method.label(),
+                effective_method.label()
+            )
+        } else {
+            format!("Crop {w}x{h} at {x},{y} · {scale}% · {mode_label}")
+        }
     }
 
     fn draw_capture_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {
@@ -926,17 +937,95 @@ impl App {
             );
         }
 
-        c.txt(left_x, top + 192, 64, "Title", 12, true, SOFT);
+        c.txt(left_x, top + 192, 40, "Title", 12, true, SOFT);
         let title = self.cap_title.clone();
+        let inner_w = lw - pad * 2;
+        let cursor_node = self
+            .cap_picker_decl
+            .node("control.disc-library.capture-monitor-picker.capture-cursor");
+        let cursor_binding = cursor_node
+            .and_then(|n| n.text("binding"))
+            .unwrap_or("cap_capture_cursor")
+            .to_owned();
+        let cursor_label = if self.cap_capture_cursor {
+            cursor_node
+                .and_then(|n| n.text("on_state"))
+                .unwrap_or("Pointer: On")
+                .to_owned()
+        } else {
+            cursor_node
+                .and_then(|n| n.text("off_state"))
+                .unwrap_or("Pointer: Off")
+                .to_owned()
+        };
+        let method_binding = self
+            .cap_picker_decl
+            .node("control.disc-library.capture-monitor-picker.window-method")
+            .and_then(|n| n.text("binding"))
+            .unwrap_or("cap_window_method")
+            .to_owned();
+        let cursor_w = 78;
+        let title_w = ((inner_w * 28) / 100).clamp(108, 220);
+        let title_x = left_x + 42;
         self.cap_field(
             c,
-            left_x + 70,
+            title_x,
             top + 190,
-            lw - pad * 2 - 70,
+            title_w,
             18,
             "capedit:",
             &title,
             "Stream Capture",
+        );
+        let method_x = title_x + title_w + 6;
+        let cursor_x = left_x + inner_w - cursor_w;
+        let method_total_w = (cursor_x - method_x - 4).max(80);
+        let methods = disc_os_ffi::capture_devices::WindowCaptureMethod::available_for_platform();
+        let seg_count = methods.len().max(1) as i32;
+        let seg_gap = 2;
+        let seg_w = ((method_total_w - seg_gap * (seg_count - 1)) / seg_count).max(24);
+        let compact_labels = seg_w < 54;
+        for (i, &method) in methods.iter().enumerate() {
+            let sx = method_x + i as i32 * (seg_w + seg_gap);
+            let sw = if i + 1 == methods.len() {
+                (method_x + method_total_w - sx).max(20)
+            } else {
+                seg_w
+            };
+            let lbl = if compact_labels {
+                match method {
+                    disc_os_ffi::capture_devices::WindowCaptureMethod::Auto => "Auto",
+                    disc_os_ffi::capture_devices::WindowCaptureMethod::Wgc => "WGC",
+                    disc_os_ffi::capture_devices::WindowCaptureMethod::DxgiDwm => "DXGI",
+                    disc_os_ffi::capture_devices::WindowCaptureMethod::BitBlt => "Blt",
+                    disc_os_ffi::capture_devices::WindowCaptureMethod::PrintWindow => "Prt",
+                    disc_os_ffi::capture_devices::WindowCaptureMethod::X11XImage => "X11",
+                    disc_os_ffi::capture_devices::WindowCaptureMethod::X11Composite => "Comp",
+                    disc_os_ffi::capture_devices::WindowCaptureMethod::WaylandPipeWire => "PW",
+                }
+            } else {
+                method.label()
+            };
+            self.cap_btn(
+                c,
+                sx,
+                top + 190,
+                sw,
+                18,
+                &format!("{method_binding}:{}", method.as_str()),
+                lbl,
+                if self.cap_window_method == method { 2 } else { 0 },
+            );
+        }
+        self.cap_btn(
+            c,
+            cursor_x,
+            top + 190,
+            cursor_w,
+            18,
+            &cursor_binding,
+            &cursor_label,
+            if self.cap_capture_cursor { 2 } else { 0 },
         );
 
         c.txt(left_x, top + 212, 64, "Library", 12, true, SOFT);
@@ -961,16 +1050,17 @@ impl App {
             if self.cap_is_tv { 2 } else { 0 },
         );
 
-        let capture_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let active_capture = self.active_capture();
+        let capture_pause = active_capture.as_ref().and_then(|cap| cap.pause.clone());
         let capture_paused = capture_pause
             .as_ref()
             .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
-        let status_line = if let Some(ref cap) = self.capture {
+        let status_line = if let Some(ref cap) = active_capture {
             let secs = capture_pause
                 .as_ref()
                 .map(|status| status.recorded_duration.as_secs())
-                .unwrap_or_else(|| cap.elapsed().as_secs());
-            let frames = cap.frames();
+                .unwrap_or_else(|| cap.elapsed.as_secs());
+            let frames = cap.frames;
             if frames == 0 {
                 "Waiting for playback or sound".to_owned()
             } else if capture_paused {
@@ -994,7 +1084,7 @@ impl App {
         let start_x = left + lw - pad - start_w;
         let pause_w = 84;
         let pause_gap = 6;
-        let pause_x = if self.capture.is_some() {
+        let pause_x = if active_capture.is_some() {
             start_x - pause_gap - pause_w
         } else {
             start_x
@@ -1008,7 +1098,7 @@ impl App {
             false,
             SOFT,
         );
-        if self.capture.is_some() {
+        if active_capture.is_some() {
             self.cap_btn(
                 c,
                 pause_x,
@@ -1027,8 +1117,8 @@ impl App {
             start_w,
             18,
             "capture_toggle",
-            if self.capture.is_some() { "Stop capture" } else { "Start capture" },
-            if self.capture.is_some() { 4 } else { 1 },
+            if active_capture.is_some() { "Stop capture" } else { "Start capture" },
+            if active_capture.is_some() { 4 } else { 1 },
         );
 
         if !self.capture_details {
@@ -1161,7 +1251,7 @@ impl App {
         let cs_track_count = self.capture_studio.audio_tracks().len();
         let cs_transition = self.capture_studio.transition();
         let cs_retention = self.capture_studio.retention_window_seconds();
-        let cs_recording = self.capture_studio.recording();
+        let cs_recording = active_capture.is_some();
         let cs_streaming = self.capture_studio.streaming();
         let cs_frame_rate = self.capture_studio.frame_rate();
         let cs_bitrate = self.capture_studio.bitrate_kbps();
@@ -1171,11 +1261,11 @@ impl App {
         } else {
             "Standard Mode"
         };
-        let cs_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let cs_pause = active_capture.as_ref().and_then(|cap| cap.pause.clone());
         let cs_paused = cs_pause
             .as_ref()
             .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
-        let cs_badge = if self.capture.as_ref().is_some_and(|cap| cap.frames() == 0) {
+        let cs_badge = if active_capture.as_ref().is_some_and(|cap| cap.frames == 0) {
             "WAITING"
         } else if cs_paused {
             "PAUSED"
@@ -1238,25 +1328,59 @@ impl App {
         );
 
         if self.capture_details {
-            // Rate / Bitrate / CFR / Multi-audio row
+            // Rate / Bitrate / CFR / Multi-audio / Web page source row
             let fy = cs_body + 38;
             let mut fx = cs_ix;
             for field in crate::capture_studio_widgets::CAPTURE_STUDIO_FIELDS.iter().copied() {
+                if field == "web_page_url" {
+                    continue;
+                }
                 let buf: String = match field {
                     "frame_rate" => self.cs_frame_rate_buf.clone(),
                     "bitrate" => self.cs_bitrate_buf.clone(),
                     _ => String::new(),
                 };
                 let (placeholder, fw) = match field {
-                    "frame_rate" => ("30 fps", 64),
-                    "bitrate" => ("8000 kbps", 82),
-                    _ => ("", 64),
+                    "frame_rate" => ("30 fps", 60),
+                    "bitrate" => ("8000 kbps", 76),
+                    _ => ("", 60),
                 };
                 self.cap_field(c, fx, fy, fw, 26, &format!("capedit:cs_{field}"), &buf, placeholder);
                 fx += fw + 6;
             }
-            self.btn(c, fx, fy, 48, 26, "cs_cfr", "CFR", if cs_cfr { 2 } else { 0 });
-            self.btn(c, fx + 54, fy, 88, 26, "cs_multi", "Multi audio", if cs_multi { 2 } else { 0 });
+            self.btn(c, fx, fy, 44, 26, "cs_cfr", "CFR", if cs_cfr { 2 } else { 0 });
+            fx += 50;
+            self.btn(c, fx, fy, 80, 26, "cs_multi", "Multi audio", if cs_multi { 2 } else { 0 });
+            fx += 86;
+            let set_w = 40;
+            let url_w = (cs_ix + cs_iw - fx - set_w - 4).max(76);
+            let web_buf = self.cs_web_page_url_buf.clone();
+            self.cap_field(
+                c,
+                fx,
+                fy,
+                url_w,
+                26,
+                "capedit:cs_web_page_url",
+                &web_buf,
+                "Web page URL / path",
+            );
+            self.btn(
+                c,
+                fx + url_w + 4,
+                fy,
+                set_w,
+                26,
+                "cs_web_page_apply",
+                "Set",
+                if self.capture_studio.selected_source().kind
+                    == crate::capture_studio_widgets::SourceKind::WebPage
+                {
+                    2
+                } else {
+                    0
+                },
+            );
 
             // Codec & Transition segmented tracks
             let ey = cs_body + 72;
@@ -1289,6 +1413,42 @@ impl App {
                 ],
             );
 
+        } else if self.capture_studio.selected_source().kind
+            == crate::capture_studio_widgets::SourceKind::WebPage
+        {
+            let fy = cs_body + 38;
+            let set_w = 56;
+            let url_w = (cs_iw - set_w - 6).max(80);
+            let web_buf = self.cs_web_page_url_buf.clone();
+            self.cap_field(
+                c,
+                cs_ix,
+                fy,
+                url_w,
+                26,
+                "capedit:cs_web_page_url",
+                &web_buf,
+                "Web page URL / path",
+            );
+            self.btn(
+                c,
+                cs_ix + url_w + 6,
+                fy,
+                set_w,
+                26,
+                "cs_web_page_apply",
+                "Set",
+                2,
+            );
+            c.txt(
+                cs_ix,
+                cs_body + 74,
+                cs_iw,
+                "Enter a local HTML document, image, or http(s) URL, then press Set.",
+                11,
+                false,
+                SOFT,
+            );
         } else {
             self.draw_automation(c, cs_ix, cs_body + 38, cs_iw, 3);
         }

@@ -613,6 +613,94 @@ pub fn alsa_input_device_from_probe(
     }
 }
 
+/// Build a PipeWire/PulseAudio [`InputDevice`] reporting only the backend's
+/// actual source capabilities without inflating channel counts, sample rates,
+/// or unprobed sample formats.
+pub fn pulse_input_device_from_source(
+    id: String,
+    name: String,
+    pipewire: bool,
+    channels: u16,
+    sample_rate: u32,
+    sample_format: SampleFormat,
+    is_default: bool,
+) -> InputDevice {
+    let backend = if pipewire {
+        InputBackend::PipeWire
+    } else {
+        InputBackend::PulseAudio
+    };
+    if channels == 0 || sample_rate == 0 {
+        return InputDevice {
+            id,
+            name,
+            backend,
+            channels: 0,
+            sample_rate: 0,
+            is_default,
+            min_channels: 0,
+            max_channels: 0,
+            min_sample_rate: 0,
+            max_sample_rate: 0,
+            sample_formats: Vec::new(),
+        };
+    }
+    InputDevice {
+        id,
+        name,
+        backend,
+        channels,
+        sample_rate,
+        is_default,
+        min_channels: channels,
+        max_channels: channels,
+        min_sample_rate: sample_rate,
+        max_sample_rate: sample_rate,
+        sample_formats: vec![sample_format],
+    }
+}
+
+/// Build a WASAPI [`InputDevice`] reporting only the endpoint's actual
+/// `GetMixFormat` capabilities without inflating channel counts, sample rates,
+/// or unprobed sample formats.
+pub fn wasapi_input_device_from_endpoint(
+    id: String,
+    name: String,
+    channels: u16,
+    sample_rate: u32,
+    sample_format: SampleFormat,
+    is_default: bool,
+) -> InputDevice {
+    if channels == 0 || sample_rate == 0 {
+        return InputDevice {
+            id,
+            name,
+            backend: InputBackend::Wasapi,
+            channels: 0,
+            sample_rate: 0,
+            is_default,
+            min_channels: 0,
+            max_channels: 0,
+            min_sample_rate: 0,
+            max_sample_rate: 0,
+            sample_formats: Vec::new(),
+        };
+    }
+    InputDevice {
+        id,
+        name,
+        backend: InputBackend::Wasapi,
+        channels,
+        sample_rate,
+        is_default,
+        min_channels: channels,
+        max_channels: channels,
+        min_sample_rate: sample_rate,
+        max_sample_rate: sample_rate,
+        sample_formats: vec![sample_format],
+    }
+}
+
 /// Enumerate every audio input device the host offers.
 ///
 /// A host with no input device returns an empty list; the caller decides how
@@ -773,25 +861,15 @@ mod platform {
             } else {
                 source.description.clone()
             };
-            let channels = source.channels;
-            let rate = source.rate;
-            devices.push(InputDevice {
-                id: source.name.clone(),
+            devices.push(super::pulse_input_device_from_source(
+                source.name.clone(),
                 name,
-                backend: if pipewire {
-                    InputBackend::PipeWire
-                } else {
-                    InputBackend::PulseAudio
-                },
-                channels,
-                sample_rate: rate,
-                is_default: source.is_default,
-                min_channels: 1,
-                max_channels: channels.max(32),
-                min_sample_rate: 1,
-                max_sample_rate: rate.max(384_000),
-                sample_formats: SampleFormat::ALL.to_vec(),
-            });
+                pipewire,
+                source.channels,
+                source.rate,
+                source.sample_format,
+                source.is_default,
+            ));
         }
         // ALSA PCM devices the kernel exposes, probing real hardware
         // capabilities via `SNDRV_PCM_IOCTL_HW_REFINE` and `/proc/asound`.
@@ -890,25 +968,14 @@ mod platform {
         open_capture_endpoints()
             .into_iter()
             .map(|endpoint| {
-                let channels = endpoint.channels.max(1);
-                let rate = endpoint.sample_rate.max(1);
-                let mut formats = SampleFormat::ALL.to_vec();
-                if !formats.contains(&endpoint.sample_format) {
-                    formats.push(endpoint.sample_format);
-                }
-                InputDevice {
-                    id: endpoint.id,
-                    name: endpoint.name,
-                    backend: InputBackend::Wasapi,
-                    channels,
-                    sample_rate: rate,
-                    is_default: endpoint.is_default,
-                    min_channels: 1,
-                    max_channels: channels.max(8),
-                    min_sample_rate: 1,
-                    max_sample_rate: rate,
-                    sample_formats: formats,
-                }
+                super::wasapi_input_device_from_endpoint(
+                    endpoint.id,
+                    endpoint.name,
+                    endpoint.channels,
+                    endpoint.sample_rate,
+                    endpoint.sample_format,
+                    endpoint.is_default,
+                )
             })
             .collect()
     }
@@ -1234,5 +1301,85 @@ buffer_size: 4096
             partial.sample_formats.is_empty(),
             "empty discovered format set must not be backfilled with fabricated S16Le"
         );
+    }
+
+    #[test]
+    fn pulse_and_wasapi_capability_reporting_never_inflates_backend_values() {
+        let pulse_mono = pulse_input_device_from_source(
+            "alsa_input.usb-mic".to_owned(),
+            "USB Mic".to_owned(),
+            true,
+            1,
+            16_000,
+            SampleFormat::S16Le,
+            true,
+        );
+        assert_eq!(pulse_mono.backend, InputBackend::PipeWire);
+        assert_eq!(pulse_mono.channels, 1);
+        assert_eq!(pulse_mono.min_channels, 1);
+        assert_eq!(pulse_mono.max_channels, 1, "must not inflate to 32");
+        assert_eq!(pulse_mono.sample_rate, 16_000);
+        assert_eq!(pulse_mono.min_sample_rate, 16_000);
+        assert_eq!(
+            pulse_mono.max_sample_rate, 16_000,
+            "must not inflate to 384000"
+        );
+        assert_eq!(pulse_mono.sample_formats, vec![SampleFormat::S16Le]);
+
+        let pulse_multich = pulse_input_device_from_source(
+            "alsa_input.interface".to_owned(),
+            "18ch Interface".to_owned(),
+            false,
+            18,
+            192_000,
+            SampleFormat::S24Le,
+            false,
+        );
+        assert_eq!(pulse_multich.backend, InputBackend::PulseAudio);
+        assert_eq!(pulse_multich.max_channels, 18);
+        assert_eq!(pulse_multich.max_sample_rate, 192_000);
+        assert_eq!(pulse_multich.sample_formats, vec![SampleFormat::S24Le]);
+
+        let pulse_unknown = pulse_input_device_from_source(
+            "unknown".to_owned(),
+            "Unknown".to_owned(),
+            true,
+            0,
+            0,
+            SampleFormat::S16Le,
+            false,
+        );
+        assert_eq!(pulse_unknown.max_channels, 0);
+        assert_eq!(pulse_unknown.max_sample_rate, 0);
+        assert!(pulse_unknown.sample_formats.is_empty());
+
+        let wasapi_stereo = wasapi_input_device_from_endpoint(
+            "{0.0.1.00000000}.{abc}".to_owned(),
+            "Headset Mic".to_owned(),
+            2,
+            48_000,
+            SampleFormat::F32Le,
+            true,
+        );
+        assert_eq!(wasapi_stereo.backend, InputBackend::Wasapi);
+        assert_eq!(wasapi_stereo.channels, 2);
+        assert_eq!(wasapi_stereo.min_channels, 2);
+        assert_eq!(wasapi_stereo.max_channels, 2, "must not inflate to 8");
+        assert_eq!(wasapi_stereo.sample_rate, 48_000);
+        assert_eq!(wasapi_stereo.min_sample_rate, 48_000);
+        assert_eq!(wasapi_stereo.max_sample_rate, 48_000);
+        assert_eq!(wasapi_stereo.sample_formats, vec![SampleFormat::F32Le]);
+
+        let wasapi_unknown = wasapi_input_device_from_endpoint(
+            "{0.0.1.00000000}.{def}".to_owned(),
+            "Unqueried Mic".to_owned(),
+            0,
+            0,
+            SampleFormat::S16Le,
+            false,
+        );
+        assert_eq!(wasapi_unknown.max_channels, 0);
+        assert_eq!(wasapi_unknown.max_sample_rate, 0);
+        assert!(wasapi_unknown.sample_formats.is_empty());
     }
 }

@@ -1,13 +1,17 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
+pub use disc_library::audio_ducking;
+pub use disc_library::audials_autotag;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
+pub use disc_library::music_video_rip;
 pub use disc_library::memory_budget;
 pub use disc_library::spectral_editor_defaults;
 pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
+pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
 
 #[path = "../src/settings_registry.rs"]
@@ -1355,6 +1359,57 @@ fn output_projector_settings_bounds_match_projector_limits() {
 }
 
 #[test]
+fn music_video_rip_settings_match_effective_defaults() {
+    let status = music_video_rip::operation(&json!({"action":"status"})).unwrap();
+    let mut fields = std::collections::BTreeSet::new();
+    for descriptor in built_in_descriptors().iter() {
+        if let Some(field) = descriptor.key.strip_prefix("music_video_rip.") {
+            assert_eq!(descriptor.default.to_json(), status["defaults"][field], "{field}");
+            fields.insert(field);
+        }
+    }
+    assert_eq!(fields, music_video_rip::SAVED_DEFAULT_FIELDS.iter().copied().collect());
+
+    let mut registry = SettingsRegistry::new();
+    registry.set_mode(Mode::Professional);
+    for (name, number) in [
+        ("fft_size", 300),
+        ("frame_hop_ms", 0),
+        ("peak_tolerance", 256),
+        ("title_card_extreme_percent", 101),
+    ] {
+        let key = format!("music_video_rip.{name}");
+        assert!(registry.set_user(&key, SettingValue::Int(number)).is_err(), "{name}");
+    }
+    for duration in [0, i64::from(u32::MAX) + 1] {
+        registry.set_user("music_video_rip.max_clip_ms", SettingValue::Int(duration)).unwrap();
+        assert_eq!(registry.get_int("music_video_rip.max_clip_ms").unwrap(), duration);
+    }
+}
+
+#[test]
+fn desktop_audio_loopback_ships_a_valid_saved_default() {
+    let (_, _, default) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "desktop_audio_loopback")
+        .expect("the desktop audio loopback operation is registered");
+    let saved: serde_json::Map<String, Value> =
+        serde_json::from_str(default).expect("the saved default is a JSON object");
+    // Request fields are supplied per call and are never persisted.
+    for request_field in ["action", "source", "source_path", "output", "second", "id"] {
+        assert!(
+            !saved.contains_key(request_field),
+            "the saved default carries the request field {request_field}"
+        );
+    }
+    // The capture defaults the operation documents.
+    assert_eq!(saved["sample_rate"].as_u64(), Some(48000));
+    assert_eq!(saved["channels"].as_u64(), Some(2));
+    assert_eq!(saved["bit_depth"].as_u64(), Some(16));
+    assert_eq!(saved["sync_offset_ms"].as_u64(), Some(0));
+}
+
+#[test]
 fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
     use std::collections::BTreeSet;
 
@@ -1981,4 +2036,327 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
             "premiere_ingest.mkv_metadata_limit_bytes must accept {valid_bytes}"
         );
     }
+}
+
+#[test]
+fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
+    use std::collections::BTreeSet;
+
+    // The dotted registry keys and the built-in operation defaults name the
+    // same fields, so a saved dotted value and a saved whole-operation default
+    // can never disagree about which fields exist.
+    let registry_fields: BTreeSet<&str> = built_in_descriptors()
+        .iter()
+        .filter_map(|d| d.key.strip_prefix("radiance_hdr_export."))
+        .collect();
+
+    let (_, _, built_in_json) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(key, _, _)| *key == "radiance_hdr_export")
+        .expect("radiance_hdr_export registered in OPERATIONS");
+    let built_in_map: serde_json::Map<String, Value> =
+        serde_json::from_str(built_in_json).expect("valid built-in defaults JSON");
+    radiance_hdr::validate_defaults(&built_in_map)
+        .expect("built-in defaults pass validate_defaults");
+    let built_in_keys: BTreeSet<&str> = built_in_map.keys().map(String::as_str).collect();
+    assert_eq!(
+        built_in_keys, registry_fields,
+        "radiance_hdr_export.* registry keys must match the built-in defaults"
+    );
+
+    let mut registry = SettingsRegistry::new();
+
+    // Every supported compression and row order is accepted by the registry.
+    for choice in ["rle", "none"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.compression",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept compression={choice:?}: {e}"));
+    }
+    for choice in ["top_down", "bottom_up"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.row_order",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept row_order={choice:?}: {e}"));
+    }
+    for choice in ["black", "white"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.background",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept background={choice:?}: {e}"));
+    }
+
+    // The number digits stay inside the one-to-twelve padding range and the
+    // exposure stays at zero or above.
+    assert!(
+        registry
+            .set_user("radiance_hdr_export.number_digits", SettingValue::Int(8))
+            .is_ok()
+    );
+    assert!(registry
+        .set_user("radiance_hdr_export.number_digits", SettingValue::Int(0))
+        .is_err());
+    assert!(registry
+        .set_user("radiance_hdr_export.number_digits", SettingValue::Int(13))
+        .is_err());
+    assert!(registry
+        .set_user("radiance_hdr_export.exposure", SettingValue::Float(2.5))
+        .is_ok());
+    assert!(registry
+        .set_user("radiance_hdr_export.exposure", SettingValue::Float(-1.0))
+        .is_err());
+
+    // Unsupported choices and out-of-range numbers are refused everywhere the
+    // settings can enter.
+    for bad in [
+        ("radiance_hdr_export.compression", "lz4"),
+        ("radiance_hdr_export.row_order", "sideways"),
+        ("radiance_hdr_export.background", "grey"),
+    ] {
+        assert!(
+            registry
+                .set_user(bad.0, SettingValue::Text(bad.1.to_owned()))
+                .is_err(),
+            "set_user must refuse {}={:?}",
+            bad.0,
+            bad.1
+        );
+        let doc = json!({"overrides": {bad.0: bad.1}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse {}={:?}",
+            bad.0,
+            bad.1
+        );
+    }
+
+    // Valid dotted values persist, audit cleanly, and round-trip through JSON,
+    // including number_start values above u32::MAX (matching validate_defaults)
+    // and the overwrite boolean switch.
+    assert!(
+        registry
+            .set_user("radiance_hdr_export.number_start", SettingValue::Int(-1))
+            .is_err(),
+        "number_start must reject negative values"
+    );
+    let above_u32_max = i64::from(u32::MAX) + 1;
+    for valid_start in [0i64, 100, above_u32_max, 5_000_000_000, i64::MAX] {
+        registry
+            .set_user(
+                "radiance_hdr_export.number_start",
+                SettingValue::Int(valid_start),
+            )
+            .unwrap_or_else(|e| {
+                panic!("registry must accept radiance_hdr_export.number_start={valid_start}: {e}")
+            });
+    }
+    assert_eq!(
+        registry.get_bool("radiance_hdr_export.overwrite").unwrap(),
+        false,
+        "overwrite must default to false"
+    );
+    assert!(
+        SettingsRegistry::from_json(r#"{"overrides":{"radiance_hdr_export.overwrite":"yes"}}"#)
+            .is_err(),
+        "overwrite must reject non-boolean values"
+    );
+    registry
+        .set_user(
+            "radiance_hdr_export.compression",
+            SettingValue::Text("none".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.row_order",
+            SettingValue::Text("bottom_up".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.name_prefix",
+            SettingValue::Text("radiance".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.number_start",
+            SettingValue::Int(above_u32_max),
+        )
+        .unwrap();
+    registry
+        .set_user("radiance_hdr_export.overwrite", SettingValue::Bool(true))
+        .unwrap();
+    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_text("radiance_hdr_export.compression").unwrap(), "none");
+    assert_eq!(reloaded.get_text("radiance_hdr_export.row_order").unwrap(), "bottom_up");
+    assert_eq!(reloaded.get_text("radiance_hdr_export.name_prefix").unwrap(), "radiance");
+    assert_eq!(
+        reloaded.get_int("radiance_hdr_export.number_start").unwrap(),
+        above_u32_max
+    );
+    assert_eq!(
+        reloaded.get_bool("radiance_hdr_export.overwrite").unwrap(),
+        true
+    );
+}
+
+#[test]
+fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_text("cineon_sequence_export.text_file").unwrap(), "");
+    assert_eq!(reg.get_text("cineon_sequence_export.sources").unwrap(), "");
+
+    reg.set_user(
+        "cineon_sequence_export.text_file",
+        SettingValue::Text("/media/edit.edl".into()),
+    )
+    .expect("text_file accepts path text");
+    reg.set_user(
+        "cineon_sequence_export.sources",
+        SettingValue::Text(r#"{"REELA":"/media/a.mov","REELB":"/media/b.mov"}"#.into()),
+    )
+    .expect("sources accepts JSON object");
+    reg.set_user(
+        "cineon_sequence_export.sources",
+        SettingValue::Text(r#"[{"reel":"REELA","path":"/media/a.mov"}]"#.into()),
+    )
+    .expect("sources accepts JSON array of reel rows");
+    reg.set_user(
+        "cineon_sequence_export.sources",
+        SettingValue::Text(String::new()),
+    )
+    .expect("sources accepts empty string");
+
+    for bad in [
+        "not json",
+        "123",
+        r#"{"REELA":42}"#,
+        r#"{"":"/media/a.mov"}"#,
+        r#"[{"reel":"REELA"}]"#,
+        r#"[{"path":"/media/a.mov"}]"#,
+    ] {
+        assert!(
+            reg.set_user(
+                "cineon_sequence_export.sources",
+                SettingValue::Text(bad.into()),
+            )
+            .is_err(),
+            "cineon_sequence_export.sources must reject {bad}"
+        );
+    }
+}
+
+#[test]
+fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compression() {
+    let mut reg = SettingsRegistry::new();
+
+    // Defaults must match TIFF 6.0 and the export backend.
+    assert_eq!(reg.get_int("tiff_sequence.bits_per_sample").unwrap(), 8);
+    assert_eq!(reg.get_int("tiff_sequence.step").unwrap(), 1);
+    assert_eq!(reg.get_int("tiff_sequence.resolution_unit").unwrap(), 2);
+    assert_eq!(reg.get_float("tiff_sequence.resolution_x").unwrap(), 0.0);
+    assert_eq!(reg.get_float("tiff_sequence.resolution_y").unwrap(), 0.0);
+    assert_eq!(reg.get_text("tiff_sequence.channel_bits").unwrap(), "");
+    assert_eq!(
+        reg.get_text("tiff_sequence.channel_sample_formats").unwrap(),
+        ""
+    );
+
+    // step = 0 and negative values must be rejected.
+    for bad_step in [-1, 0] {
+        assert!(
+            reg.set_user("tiff_sequence.step", SettingValue::Int(bad_step))
+                .is_err(),
+            "tiff_sequence.step must reject {bad_step}"
+        );
+    }
+    reg.set_user("tiff_sequence.step", SettingValue::Int(3))
+        .expect("positive step accepted");
+
+    // bits_per_sample accepts only 1, 8, 16, 32, 64 and rejects invalid widths like 2 or 10.
+    for bad_bits in [0, 2, 4, 10, 12, 24, 65] {
+        assert!(
+            reg.set_user("tiff_sequence.bits_per_sample", SettingValue::Int(bad_bits))
+                .is_err(),
+            "tiff_sequence.bits_per_sample must reject {bad_bits}"
+        );
+    }
+    for good_bits in [1, 8, 16, 32, 64] {
+        reg.set_user("tiff_sequence.bits_per_sample", SettingValue::Int(good_bits))
+            .unwrap_or_else(|e| panic!("bits_per_sample={good_bits} must succeed: {e}"));
+    }
+
+    // Resolution settings validate domain accurately.
+    for unit in [1, 2, 3] {
+        reg.set_user("tiff_sequence.resolution_unit", SettingValue::Int(unit))
+            .unwrap();
+    }
+    for bad_unit in [0, 4, -1] {
+        assert!(
+            reg.set_user("tiff_sequence.resolution_unit", SettingValue::Int(bad_unit))
+                .is_err()
+        );
+    }
+    reg.set_user("tiff_sequence.resolution_x", SettingValue::Float(300.0))
+        .unwrap();
+    reg.set_user("tiff_sequence.resolution_y", SettingValue::Float(200.0))
+        .unwrap();
+    assert!(reg
+        .set_user("tiff_sequence.resolution_x", SettingValue::Float(-1.0))
+        .is_err());
+    assert!(reg
+        .set_user("tiff_sequence.resolution_y", SettingValue::Float(f64::NAN))
+        .is_err());
+
+    // Per-channel bit widths and sample formats validate cleanly.
+    reg.set_user(
+        "tiff_sequence.channel_bits",
+        SettingValue::Text("5,6,5".into()),
+    )
+    .unwrap();
+    reg.set_user(
+        "tiff_sequence.channel_sample_formats",
+        SettingValue::Text("float,float,float,unsigned".into()),
+    )
+    .unwrap();
+    for bad_cb in ["0,8,8", "65", "8,,8", "abc"] {
+        assert!(reg
+            .set_user("tiff_sequence.channel_bits", SettingValue::Text(bad_cb.into()))
+            .is_err());
+    }
+    for bad_sf in ["bogus", "unsigned,,float"] {
+        assert!(reg
+            .set_user(
+                "tiff_sequence.channel_sample_formats",
+                SettingValue::Text(bad_sf.into())
+            )
+            .is_err());
+    }
+
+    // Neutral compression choice (R15): deflate_legacy accepted, unknown choices refused.
+    reg.set_user(
+        "tiff_sequence.compression",
+        SettingValue::Text("deflate_legacy".into()),
+    )
+    .expect("deflate_legacy accepted");
+    assert!(
+        reg.set_user(
+            "tiff_sequence.compression",
+            SettingValue::Text("unknown_codec".into())
+        )
+        .is_err(),
+        "unknown compression choice must not be accepted"
+    );
+    assert_eq!(
+        disc_library::tiff::Compression::labels(),
+        vec!["none", "lzw", "deflate", "deflate_legacy", "packbits"]
+    );
 }

@@ -19,20 +19,16 @@
 
 use crate::disc::{clean, Io, R};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Bytes read per digest chunk while a file is hashed.
 const CHUNK: usize = 1024 * 1024;
-/// The window sampled at the head, the middle and the tail of a file for
-/// its structural fingerprint.
-const FINGERPRINT_WINDOW: u64 = 64 * 1024;
 /// The staging directory created inside a destination root.
 pub const STAGING_DIR: &str = ".catalog-staging";
 /// The name of the catalog state file inside the catalog directory.
@@ -334,51 +330,17 @@ fn season_from_folder(name: &str) -> Option<u32> {
 // Content hashes
 // ---------------------------------------------------------------------------
 
-/// The full content digest of a file: the SHA-256 of every byte, read in
-/// fixed-size chunks so a large rip is never held in memory.
-pub fn content_digest(path: &Path) -> R<String> {
-    let mut file = File::open(path).msg()?;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0u8; CHUNK];
-    loop {
-        let read = file.read(&mut buffer).msg()?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
-
-/// The structural fingerprint of a file: its size together with the
-/// digest of a window at the head, the middle and the tail.
+/// The full content digest of a file.
 ///
-/// Two files with the same fingerprint and size share those sampled
-/// regions byte for byte. The fingerprint proves that much and no more:
-/// bytes outside the windows may differ, and a re-encoded file shares
-/// nothing with its source. It is a cheap first pass over a large
-/// library; the content digest is the final word.
-pub fn fingerprint(path: &Path, size: u64) -> R<String> {
-    let mut file = File::open(path).msg()?;
-    let mut digest = Sha256::new();
-    digest.update(size.to_be_bytes());
-    let middle = size / 2;
-    let windows = [
-        0u64,
-        middle.saturating_sub(FINGERPRINT_WINDOW / 2),
-        size.saturating_sub(FINGERPRINT_WINDOW),
-    ];
-    for start in windows {
-        let len = FINGERPRINT_WINDOW.min(size.saturating_sub(start));
-        let mut window = vec![0u8; len as usize];
-        if len > 0 {
-            file.seek(SeekFrom::Start(start)).msg()?;
-            file.read_exact(&mut window).msg()?;
-        }
-        digest.update(&window);
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
+/// The digest is computed by the shared hashing module, so the catalog and
+/// the music-video ripper read the same bytes the same way.
+pub use disc_library::content_fingerprint::content_digest;
+
+/// The structural fingerprint of a file.
+///
+/// The fingerprint is computed by the shared hashing module, so the catalog
+/// and the music-video ripper read the same bytes the same way.
+pub use disc_library::content_fingerprint::fingerprint;
 
 // ---------------------------------------------------------------------------
 // Catalog state types
@@ -2420,6 +2382,7 @@ fn modified_ns(meta: &fs::Metadata) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     /// A scratch folder for one test, emptied before the test uses it.
     fn scratch(name: &str) -> PathBuf {

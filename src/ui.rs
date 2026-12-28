@@ -106,7 +106,6 @@ struct App {
     notice_tx: Sender<(String, Option<Vec<(String, String)>>)>,
     notice_rx: Receiver<(String, Option<Vec<(String, String)>>)>,
     search: String,
-    capture: Option<crate::capture::ActiveCapture>,
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
@@ -140,6 +139,10 @@ struct App {
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
     cap_region_mode: crate::capture_select::RegionMode,
+    /// Selected window/display capture method in the Capture tab.
+    cap_window_method: disc_os_ffi::capture_devices::WindowCaptureMethod,
+    /// Whether mouse cursor capture is enabled in the Capture tab.
+    cap_capture_cursor: bool,
     /// Current display list page index so >= 6 displays paginate cleanly without overlap.
     cap_display_page: usize,
     /// Current capture source list page index for `cap_src:i` pagination.
@@ -170,6 +173,7 @@ struct App {
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
     cs_bitrate_buf: String,
+    cs_web_page_url_buf: String,
     pad_clip_window_buf: String,
     /// Macro Pad key pagination, selected key index for assignment, and
     /// selected command index into `PAD_KEY_COMMANDS`.
@@ -288,7 +292,6 @@ struct App {
     /// overload monitor, and `.dclip` save adapter fed continuously by real
     /// capture packets through a byte-accounted tap drainer.
     tray_replay: std::sync::Arc<std::sync::Mutex<crate::capture_tray_replay::TrayReplayController>>,
-    tray_drainer: Option<crate::capture_tray_replay::ReplayTapDrainer>,
     tray_last_feed: crate::capture_tray_replay::FeedState,
     tray_last_save_count: u64,
     tray_last_retention_ms: u64,
@@ -296,6 +299,10 @@ struct App {
     tray_reported_error: Option<String>,
     tray_quit_requested: bool,
     tray_open_window_count: u64,
+    #[cfg(test)]
+    test_before_poll_reconcile_stop: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    test_before_guided_reconcile_stop: Option<Box<dyn FnOnce()>>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -334,6 +341,7 @@ impl App {
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
+        let cs_web_page_url_buf = capture_studio.web_page_url().to_owned();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
@@ -367,7 +375,7 @@ impl App {
                 crate::replay_buffer::CaptureMode::Professional
             }
         };
-        let mut tray_replay = crate::capture_tray_replay::TrayReplayController::new(tray_mode);
+        let tray_replay = mcp.studio_tray_replay();
         let tray_dir = studio_settings
             .get_text("output.replay_directory")
             .ok()
@@ -375,23 +383,26 @@ impl App {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home().join("replay-clips"));
-        tray_replay.set_save_directory(tray_dir);
-        if let Ok(ms) = studio_settings.get_int("replay.retention_ms") {
-            if ms > 0 {
-                let _ = tray_replay.set_retention(ms as u64);
+        let (tray_last_retention_ms, tray_last_feed) = {
+            let mut tray = tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tray.set_mode(tray_mode);
+            tray.set_save_directory(tray_dir);
+            if let Ok(ms) = studio_settings.get_int("replay.retention_ms") {
+                if ms > 0 {
+                    let _ = tray.set_retention(ms as u64);
+                }
             }
-        }
-        if let Ok(budget) = studio_settings.get_int("replay.budget_bytes") {
-            if budget > 0 {
-                let bounded = crate::memory_budget::capture_ring_budget(
-                    &crate::memory_budget::shared_system_policy(),
-                    budget as u64,
-                );
-                let _ = tray_replay.set_budget_bytes(bounded);
+            if let Ok(budget) = studio_settings.get_int("replay.budget_bytes") {
+                if budget > 0 {
+                    let bounded = crate::memory_budget::capture_ring_budget(
+                        &crate::memory_budget::shared_system_policy(),
+                        budget as u64,
+                    );
+                    let _ = tray.set_budget_bytes(bounded);
+                }
             }
-        }
-        let tray_last_retention_ms = tray_replay.retention_ms();
-        let tray_last_feed = tray_replay.feed_state();
+            (tray.retention_ms(), tray.feed_state())
+        };
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -448,7 +459,6 @@ impl App {
                 })
                 .unwrap_or_else(|_| "Choose a paired worker or a shared exchange folder.".into()),
             search: String::new(),
-            capture: None,
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
@@ -468,6 +478,8 @@ impl App {
             cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
+            cap_window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+            cap_capture_cursor: true,
             cap_display_page: 0,
             cap_src_page: 0,
             accelerator_editing: None,
@@ -481,6 +493,7 @@ impl App {
             stream_deck,
             cs_frame_rate_buf,
             cs_bitrate_buf,
+            cs_web_page_url_buf,
             pad_clip_window_buf,
             pad_key_page: 0,
             pad_selected_key: 0,
@@ -581,8 +594,7 @@ impl App {
             text_cursor: None,
             remote_window: None,
             stream_scheduler,
-            tray_replay: std::sync::Arc::new(std::sync::Mutex::new(tray_replay)),
-            tray_drainer: None,
+            tray_replay,
             tray_last_feed,
             tray_last_save_count: 0,
             tray_last_retention_ms,
@@ -590,6 +602,10 @@ impl App {
             tray_reported_error: None,
             tray_quit_requested: false,
             tray_open_window_count: 0,
+            #[cfg(test)]
+            test_before_poll_reconcile_stop: None,
+            #[cfg(test)]
+            test_before_guided_reconcile_stop: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -597,6 +613,7 @@ impl App {
         a.load_cap_selection();
         a.mcp.update(&a.jobs);
         a.connect();
+        if let Err(e) = a.mcp.sync_remote(&a.studio_settings) { a.status = e; }
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.refresh_midi_state();
@@ -611,6 +628,9 @@ impl App {
             .find(|(idx, s)| *idx != init_active && s.3 > 0)
             .map(|(idx, _)| idx)
             .unwrap_or_else(|| init_active.min(init_scenes.len().saturating_sub(1)));
+        if let Some((preview_name, ..)) = init_scenes.get(a.pro_preview_scene) {
+            let _ = a.mcp.set_preview_scene(Some(preview_name));
+        }
         Ok(a)
     }
     #[cfg(test)]
@@ -644,7 +664,14 @@ impl App {
             Ok(result) if result["matched"] == true => {
                 let stroke = result["stroke"].as_str().unwrap_or("");
                 let ran = result["actions_run"].as_u64().unwrap_or(0);
-                self.status = format!("Hotkey {stroke} ran {ran} action(s).");
+                self.status = if result["builtin_action"] == "studio_status" {
+                    let state = &result["results"][0];
+                    format!("{} · Recording {} · Stream {} · {}",
+                        state["scene"]["name"].as_str().unwrap_or("Studio"),
+                        if state["capture"]["running"] == true { "on" } else { "off" },
+                        if state["stream"]["running"] == true { "on" } else { "off" },
+                        state["workspace"]["virtual_camera"]["status"].as_str().unwrap_or(""))
+                } else { format!("Hotkey {stroke} ran {ran} action(s).") };
                 true
             }
             Ok(_) => false,
@@ -658,12 +685,21 @@ impl App {
         let should_grab_global = self.hk_enabled
             && self.hk_suppress_source
             && self.hk_focus_policy != "focused";
-        let strokes: Vec<crate::hotkey_macros::KeyStroke> = self
+        let mut strokes: Vec<crate::hotkey_macros::KeyStroke> = self
             .hk_profile
             .bindings
             .iter()
             .map(|b| b.stroke.clone())
             .collect();
+        for action in crate::hotkey_macros::STUDIO_BINDINGS {
+            if let Ok(text) = self.studio_settings.get_text(&format!("hotkeys.{action}")) {
+                if let Ok(stroke) = crate::hotkey_macros::KeyStroke::parse(&text) {
+                    if !strokes.contains(&stroke) {
+                        strokes.push(stroke);
+                    }
+                }
+            }
+        }
         let registered = sync_global_hotkeys(self.win, &strokes, should_grab_global);
         if should_grab_global && !strokes.is_empty() && registered == 0 {
             self.status = "Background hotkeys unavailable. No shortcuts registered.".into();
@@ -1024,12 +1060,19 @@ impl App {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
         let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
+        let workspace_changed = ["scene_collections.active_collection", "scene_collections.active_profile"]
+            .iter().any(|key| self.studio_settings.get_text(key).ok() != refreshed.get_text(key).ok());
         self.studio_settings = refreshed;
         self.sync_transition_selection();
         if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
+        if workspace_changed {
+            if let Err(e) = self.mcp.studio_reload_scenes() { self.status = e; }
+        }
+        if let Err(e) = self.mcp.sync_remote(&self.studio_settings) { self.status = e; }
+        self.sync_platform_hotkeys();
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
@@ -1101,15 +1144,13 @@ impl App {
                 }
             }
         }
-        if let (Some(drainer), Some(bounded)) = (self.tray_drainer.as_ref(), bounded_budget) {
-            drainer.set_budget_bytes(bounded);
+        if let Some(bounded) = bounded_budget {
+            self.mcp.studio_tray_set_budget_bytes(bounded);
         }
     }
 
     fn drain_tray_capture_packets(&mut self) -> bool {
-        if let Some(drainer) = self.tray_drainer.as_ref() {
-            drainer.drain_now();
-        }
+        self.mcp.studio_tray_drain_now();
         let total = self
             .tray_replay
             .lock()
@@ -1138,7 +1179,7 @@ impl App {
             changed = true;
             match feed_now {
                 FeedState::Running => {
-                    if self.capture.is_none() {
+                    if !self.has_active_capture() {
                         if let Err(e) = self.start_real_studio_capture() {
                             self.tray_replay
                                 .lock()
@@ -1149,7 +1190,7 @@ impl App {
                     }
                 }
                 FeedState::Stopped => {
-                    if self.capture.is_some() {
+                    if self.has_active_capture() {
                         self.stop_real_capture();
                     }
                 }
@@ -1291,8 +1332,47 @@ impl App {
         self.apply_loaded_studio_settings(refreshed, stamp);
         true
     }
+    fn capture_snapshot(&self) -> Option<crate::bridge::CaptureSnapshot> {
+        self.mcp.studio_capture_snapshot()
+    }
+
+    fn active_capture(&self) -> Option<crate::bridge::CaptureSnapshot> {
+        self.mcp.studio_capture_snapshot().filter(|c| !c.finished)
+    }
+
+    fn has_active_capture(&self) -> bool {
+        self.active_capture().is_some()
+    }
+
+    fn sync_capture_widget_state(&mut self) -> bool {
+        let live = self.has_active_capture();
+        let mut changed = false;
+        if live && !self.capture_studio.recording() {
+            let _ = self.capture_studio.start_recording();
+            changed = true;
+        } else if !live && self.capture_studio.recording() {
+            let _ = self.capture_studio.stop_recording();
+            changed = true;
+        }
+        if changed {
+            crate::capture_studio_widgets::sync_tallies(
+                &self.capture_studio,
+                &mut self.stream_deck,
+            );
+        }
+        changed
+    }
+
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        let recording = self.has_active_capture();
+        let streaming = self.mcp.studio_streaming();
+        if recording != self.capture_studio.recording() || streaming != self.capture_studio.streaming() {
+            let (packets, bytes) = self.mcp.replay_stats().unwrap_or_default();
+            self.capture_studio.sync_live_state(recording, streaming, packets, bytes);
+            crate::capture_studio_widgets::sync_tallies(&self.capture_studio, &mut self.stream_deck);
+            change = true;
+        }
         if let Some(mut session) = self.remote_window.take() {
             match session.step() {
                 Ok(None) => {
@@ -1332,13 +1412,29 @@ impl App {
             self.studio_settings_checked = Some(Instant::now());
             change |= self.refresh_studio_settings_from_disk();
         }
+        // Reconcile a capture worker that exited mid-flight so the GUI never
+        // stays stuck showing a recording in progress after a worker stops.
+        if let Some(finished_id) = self.mcp.studio_finished_capture_id() {
+            #[cfg(test)]
+            if let Some(hook) = self.test_before_poll_reconcile_stop.take() {
+                hook();
+            }
+            if self.reconcile_finished_capture(finished_id, false) {
+                change = true;
+            }
+        }
+        // Keep Capture Studio and Macro Pad recording tallies synchronized with
+        // the shared Studio capture state (including RPC-started or RPC-stopped captures).
+        if self.sync_capture_widget_state() {
+            change = true;
+        }
         // Poll the headless tray replay controller: drain real capture packets
         // and frame timings into the save adapter, drain OS tray events, and
         // reconcile feed lifecycle / retention / owner actions.
         change |= self.poll_tray_replay();
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
-        if self.capture.is_some() {
+        if self.has_active_capture() {
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
                 self.capture_studio.set_retained(packets, bytes);
                 self.stream_deck.set_retained(packets, bytes);
@@ -2669,8 +2765,9 @@ impl App {
         // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
         c.fill_rect(0, 0, w, header_h, CHROME);
         c.fill_rect(0, header_h, w, 1, LINE);
-        let recording_or_streaming =
-            self.capture.is_some() || self.mcp.studio_streaming() || self.capture_studio.streaming();
+        let recording_or_streaming = self.has_active_capture()
+            || self.mcp.studio_streaming()
+            || self.capture_studio.streaming();
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -4443,7 +4540,7 @@ mod ui_tests {
         }
         // Start real recording via Macro Pad key 0 (start_capture).
         relaunched.action("pad_key:0").unwrap();
-        assert!(relaunched.capture.is_some(), "live capture did not start: {}", relaunched.status);
+        assert!(relaunched.has_active_capture(), "live capture did not start: {}", relaunched.status);
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
@@ -4491,7 +4588,7 @@ mod ui_tests {
 
         // Stop real capture via Macro Pad key 1 (stop_capture).
         relaunched.action("pad_key:1").unwrap();
-        assert!(relaunched.capture.is_none());
+        assert!(!relaunched.has_active_capture());
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
@@ -4505,6 +4602,299 @@ mod ui_tests {
             App::try_new(start(true)).is_err(),
             "corrupt studio.json must fail GUI startup"
         );
+    }
+
+    #[test]
+    fn capture_studio_gui_configures_live_web_page_source() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-studio-gui-web-page");
+        let page = data.path.join("overlay.html");
+        let page2 = data.path.join("scoreboard.html");
+        let page3 = data.path.join("pro-lower-third.html");
+        fs::write(
+            &page,
+            "<!DOCTYPE html><html><body style=\"background:#00ff00\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page2,
+            "<!DOCTYPE html><html><body style=\"background:#0000ff\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page3,
+            "<!DOCTYPE html><html><body style=\"background:#ff00ff\"></body></html>",
+        )
+        .unwrap();
+        let page_url = page.display().to_string();
+        let page2_url = page2.display().to_string();
+        let page3_url = page3.display().to_string();
+
+        let assert_web_controls = |app: &App, context: &str| {
+            let url_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "capedit:cs_web_page_url")
+                .unwrap_or_else(|| panic!("{context}: missing capedit:cs_web_page_url"));
+            let apply_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "cs_web_page_apply")
+                .unwrap_or_else(|| panic!("{context}: missing cs_web_page_apply"));
+            for hit in [url_hit, apply_hit] {
+                assert!(
+                    hit.w >= 24
+                        && hit.h >= 24
+                        && hit.x >= 0
+                        && hit.y >= 0
+                        && hit.x + hit.w <= 1200
+                        && hit.y + hit.h <= 750,
+                    "{context}: invalid hit geometry for {:?}: ({},{},{}x{})",
+                    hit.action,
+                    hit.x,
+                    hit.y,
+                    hit.w,
+                    hit.h
+                );
+                for other in &app.hits {
+                    if other.action == hit.action {
+                        continue;
+                    }
+                    let overlap = hit.x < other.x + other.w
+                        && other.x < hit.x + hit.w
+                        && hit.y < other.y + other.h
+                        && other.y < hit.y + hit.h;
+                    assert!(
+                        !overlap,
+                        "{context}: hit {:?} overlaps {:?}",
+                        hit.action,
+                        other.action
+                    );
+                }
+            }
+        };
+
+        // Path 1: Normal user opens Capture page (capture_details starts false), clicks
+        // the rendered "Manual setup" (`guided:details`) button to reveal the Capture Studio
+        // details controls, types a URL, and presses Set.
+        let mut app = App::try_new(start(true)).expect("load fresh GUI app");
+        let mut canvas = Canvas::new(1200, 750);
+        assert!(!app.capture_details, "capture_details starts false");
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        let manual_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "guided:details")
+            .expect("Manual setup (guided:details) button must be rendered on initial Capture page");
+        assert!(manual_hit.w >= 24 && manual_hit.h >= 24);
+        app.action("guided:details").unwrap();
+        assert!(app.capture_details, "clicking guided:details must open Capture Studio details");
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode after clicking Manual setup (guided:details)");
+
+        app.action("capedit:cs_web_page_url").unwrap();
+        app.input(&page_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(app.capture_studio.web_page_url(), page_url);
+
+        let (_, _, layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            layers.iter().any(|(_, id, visible)| id == &page_url && *visible),
+            "live Studio scene must carry visible web_page layer for {page_url}: {layers:?}"
+        );
+
+        // Path 2: Return to Standard Auto (`capture_details == false`) via `guided:details`,
+        // cycle Capture Studio sources with `cs_src_next` until Web Page is selected, and verify
+        // the Web Page URL control is directly reachable without enabling Manual setup.
+        app.action("guided:details").unwrap();
+        assert!(!app.capture_details);
+        app.action("cs_src_next").unwrap();
+        assert_ne!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::WebPage
+            {
+                break;
+            }
+            app.action("cs_src_next").unwrap();
+        }
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode with Web Page source selected directly");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page2_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page2_url);
+
+        // Path 3: Switch to Professional Mode via the top-bar toggle (`capmode:professional`)
+        // and verify the Sources & Layers dock exposes the Web Page URL control with clean
+        // non-overlapping geometry and updates the live scene.
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Professional mode Sources & Layers dock");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page3_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page3_url);
+        let (_, _, pro_layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            pro_layers
+                .iter()
+                .any(|(_, id, visible)| id == &page3_url && *visible),
+            "Professional mode must wire live web_page layer for {page3_url}: {pro_layers:?}"
+        );
+
+        drop(app);
+        let relaunched = App::try_new(start(true)).expect("relaunch GUI with saved web page");
+        assert_eq!(
+            relaunched.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(relaunched.capture_studio.web_page_url(), page3_url);
+        assert_eq!(relaunched.cs_web_page_url_buf, page3_url);
+    }
+
+    #[test]
+    fn operations_tab_gui_wires_web_page_javascript_controls() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-tab-web-page-js");
+        let page = data.path.join("script_overlay.html");
+        std::fs::write(
+            &page,
+            r##"<!DOCTYPE html><html><body style="margin:0;background:#ff0000">
+                <div id="box" style="width:32px;height:32px;background:#ff0000"></div>
+                <script>document.getElementById("box").style.backgroundColor = "#00ff00";</script>
+            </body></html>"##,
+        )
+        .unwrap();
+        let page_url = page.to_str().unwrap().to_owned();
+        let out_ppm = data.path.join("gui_js.ppm");
+
+        let mut app = App::try_new(start(true)).expect("open GUI");
+        app.action("operations_page").unwrap();
+        app.action("op:kind:web_page").unwrap();
+        assert_eq!(app.operation.bool_defaults.get("javascript"), Some(&true));
+        assert_eq!(app.operation.bool_defaults.get("transparent"), Some(&true));
+
+        let visible = app.operation.visible_fields();
+        for expected in [
+            "javascript:bool",
+            "max_js_ops:uint",
+            "js_timeout_ms:uint",
+            "js_time_advance_ms:uint",
+            "max_js_string_bytes:uint",
+            "max_js_iterable_items:uint",
+        ] {
+            assert!(
+                visible.iter().any(|spec| *spec == expected),
+                "web_page operation panel missing GUI field {expected}: {visible:?}"
+            );
+        }
+
+        // Fill fields through real GUI actions and render the script-driven page.
+        app.action("op:action:render").unwrap();
+        app.action("op:field:url").unwrap();
+        app.input(&page_url);
+        app.action("op:field:width").unwrap();
+        app.input("32");
+        app.action("op:field:height").unwrap();
+        app.input("32");
+        app.action("op:field:output").unwrap();
+        app.input(out_ppm.to_str().unwrap());
+
+        let req_json = app.operation.payload().expect("build web_page JSON from GUI");
+        let resp = crate::engine_cli::gui_operation("web_page", &req_json)
+            .expect("GUI-built web_page request renders");
+        assert_eq!(resp["scripts"], 1);
+        assert_eq!(resp["scripts_executed"], 1);
+        let ppm = std::fs::read(&out_ppm).expect("GUI render wrote ppm");
+        let off = 13 + (16 * 32 + 16) * 3;
+        assert_eq!(&ppm[off..off + 3], &[0, 255, 0], "JS-mutated box must be green");
+
+        // Exercise runtime-configurable JS string & iterable limits directly via GUI fields.
+        let repeat_page = data.path.join("repeat_limit.html");
+        std::fs::write(
+            &repeat_page,
+            r##"<!DOCTYPE html><html><head><title>init</title></head><body><script>
+                document.title = "x".repeat(100001).length + "," + Array.from({ length: 100001 }).length;
+            </script></body></html>"##,
+        )
+        .unwrap();
+        let repeat_url = repeat_page.to_str().unwrap().to_owned();
+
+        let mut app_lim = App::try_new(start(true)).expect("open GUI for JS limits");
+        app_lim.action("operations_page").unwrap();
+        app_lim.action("op:kind:web_page").unwrap();
+        app_lim.action("op:action:inspect").unwrap();
+        app_lim.action("op:field:url").unwrap();
+        app_lim.input(&repeat_url);
+        app_lim.action("op:field:max_js_string_bytes").unwrap();
+        app_lim.input("100000");
+        app_lim.action("op:field:max_js_iterable_items").unwrap();
+        app_lim.input("100000");
+        let capped_json = app_lim
+            .operation
+            .payload()
+            .expect("build capped web_page JSON from GUI");
+        let capped_resp = crate::engine_cli::gui_operation("web_page", &capped_json)
+            .expect("GUI-built capped inspect succeeds with scoped error");
+        assert_eq!(capped_resp["title"], "init", "must never silently truncate");
+        assert!(
+            capped_resp["script_errors"].as_array().is_some_and(|arr| {
+                arr.iter().any(|e| {
+                    e.as_str()
+                        .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_string_bytes"))
+                })
+            }),
+            "expected scoped max_js_string_bytes RangeError: {capped_resp}"
+        );
+
+        let mut app_ok = App::try_new(start(true)).expect("open GUI for raised JS limits");
+        app_ok.action("operations_page").unwrap();
+        app_ok.action("op:kind:web_page").unwrap();
+        app_ok.action("op:action:inspect").unwrap();
+        app_ok.action("op:field:url").unwrap();
+        app_ok.input(&repeat_url);
+        app_ok.action("op:field:max_js_string_bytes").unwrap();
+        app_ok.input("100001");
+        app_ok.action("op:field:max_js_iterable_items").unwrap();
+        app_ok.input("100001");
+        let raised_json = app_ok
+            .operation
+            .payload()
+            .expect("build raised web_page JSON from GUI");
+        let raised_resp = crate::engine_cli::gui_operation("web_page", &raised_json)
+            .expect("GUI-built raised inspect succeeds");
+        assert_eq!(raised_resp["title"], "100001,100001");
+        assert_eq!(raised_resp["script_errors"], serde_json::json!([]));
+
+        // Persisted web_page.javascript=false overrides the GUI default on reload.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "web_page.javascript=false".into(),
+        ])
+        .unwrap();
+        let mut app2 = App::try_new(start(true)).expect("reopen GUI");
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:web_page").unwrap();
+        assert_eq!(app2.operation.bool_defaults.get("javascript"), Some(&false));
     }
 
     #[test]
@@ -4536,13 +4926,13 @@ mod ui_tests {
             tray.set_save_directory(save_dir.clone());
             assert_eq!(tray.feed_state(), FeedState::Stopped);
         }
-        assert!(app.capture.is_none());
+        assert!(!app.has_active_capture());
 
         // 1. Start real capture through the tray menu (`MENU_START_STOP`).
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
         assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Running);
         assert!(
-            app.capture.is_some(),
+            app.has_active_capture(),
             "tray MENU_START_STOP must start real capture: {}",
             app.status
         );
@@ -4659,7 +5049,7 @@ mod ui_tests {
             "unexpected status: {}",
             app.status
         );
-        assert!(app.capture.is_some(), "scoped tray error must not stop capture");
+        assert!(app.has_active_capture(), "scoped tray error must not stop capture");
 
         // 7. Restore save directory and stop real capture through tray menu
         //    (`MENU_START_STOP`); retained packets survive stop and save under
@@ -4670,7 +5060,7 @@ mod ui_tests {
             .set_save_directory(save_dir.clone());
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
         assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Stopped);
-        assert!(app.capture.is_none());
+        assert!(!app.has_active_capture());
         assert!(!app.capture_studio.recording());
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
         let second_saved = {
@@ -4731,7 +5121,7 @@ mod ui_tests {
         app.action("guided:details").unwrap();
         app.action("cs_record").unwrap();
         assert!(
-            app.capture.is_some(),
+            app.has_active_capture(),
             "live capture must start: {}",
             app.status
         );
@@ -4856,7 +5246,7 @@ mod ui_tests {
             "zero-second request must report scoped failure: {}",
             app.status
         );
-        assert!(app.capture.is_some(), "scoped refusal must not stop live capture");
+        assert!(app.has_active_capture(), "scoped refusal must not stop live capture");
         assert_eq!(
             app.stream_deck.last_clip().and_then(|r| r.duration_ms),
             Some(cs_duration_ms),
@@ -4865,7 +5255,7 @@ mod ui_tests {
 
         // Stop real capture cleanly.
         app.action("cs_record").unwrap();
-        assert!(app.capture.is_none());
+        assert!(!app.has_active_capture());
     }
 
     pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {
@@ -5276,6 +5666,142 @@ mod ui_tests {
     }
 
     #[test]
+    fn studio_remote_settings_reject_busy_port_and_keep_the_preview_in_sync() {
+        use std::net::{TcpListener, TcpStream};
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-remote-settings");
+        let scenes = serde_json::json!({"version":1,"active":0,"scenes":[
+            {"name":"Front","width":128,"height":96,"layers":[{"name":"Red","source":{"kind":"color","id":"FF0000"}}]},
+            {"name":"Side","width":128,"height":96,"layers":[{"name":"Blue","source":{"kind":"color","id":"0000FF"}}]}
+        ]});
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capmode:professional").unwrap();
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        app.apply_studio_json_setting("studio.remote_port", &port.to_string()).unwrap();
+        app.apply_studio_json_setting("studio.remote_enabled", "true").unwrap();
+        app.apply_studio_json_setting("studio.remote_max_connections", "3").unwrap();
+        let error = app.apply_studio_json_setting("studio.remote_port",
+            &busy.local_addr().unwrap().port().to_string()).unwrap_err();
+        assert!(error.contains("Studio control unavailable"), "{error}");
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_int("studio.remote_port").unwrap(), i64::from(port));
+        assert_eq!(disk.get_int("studio.remote_max_connections").unwrap(), 3);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let mut canvas = Canvas::new(1200, 750);
+        for (name, index) in [("Front", 0), ("Side", 1)] {
+            app.mcp.set_preview_scene(Some(name)).unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.pro_preview_scene, index);
+        }
+        for source in ["preview", "scene", "program"] {
+            let action = format!("pro:camera:{source}");
+            assert!(app.hits.iter().any(|hit| hit.action == action));
+            app.action(&action).unwrap();
+            let camera = app.mcp.studio_camera(serde_json::json!({})).unwrap();
+            assert_eq!(camera["source"], source);
+            assert_eq!(camera["enabled"], false);
+            if source == "scene" {
+                assert_eq!(camera["scene"], "Side");
+                app.mcp.set_preview_scene(Some("Front")).unwrap();
+                app.draw(&mut canvas);
+                assert_eq!(app.pro_preview_scene, 0);
+                assert_eq!(app.studio_settings.get_text("output.virtual_camera_scene").unwrap(), "Side");
+            }
+        }
+        app.apply_studio_json_setting("studio.remote_enabled", "false").unwrap();
+    }
+
+    #[test]
+    fn settings_ui_failed_camera_configuration_preserves_previous_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("settings-ui-camera-atomic");
+        let scenes = serde_json::json!({
+            "version": 1,
+            "active": 0,
+            "scenes": [
+                {"name": "Front", "width": 128, "height": 96, "layers": []},
+                {"name": "Side", "width": 128, "height": 96, "layers": []}
+            ]
+        });
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+
+        let mut app = App::try_new(start(true)).expect("load app");
+        app.apply_studio_json_setting("output.virtual_camera_scene", "Front")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .unwrap();
+
+        let prev_status = app.status.clone();
+        let err = app
+            .apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .expect_err("nonexistent pinned scene must fail while camera is enabled");
+        assert!(err.contains("DoesNotExist"), "{err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_scene")
+                .unwrap(),
+            "Front"
+        );
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "scene"
+        );
+        assert!(app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        assert_eq!(app.status, prev_status);
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_scene").unwrap(), "Front");
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "scene");
+        assert!(disk.get_bool("output.virtual_camera_enabled").unwrap());
+
+        // Switching to "program", setting a missing scene name while inactive, then attempting
+        // to switch source back to "scene" must fail and keep "program" in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_source", "program")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .unwrap();
+        let source_err = app
+            .apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .expect_err("switching source to scene with missing target must fail");
+        assert!(source_err.contains("DoesNotExist"), "{source_err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "program"
+        );
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "program");
+
+        // Disabling camera, switching source to scene with missing target, then trying to
+        // enable must fail and leave output.virtual_camera_enabled = false in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "false")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        let enable_err = app
+            .apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .expect_err("enabling camera with missing pinned scene must fail");
+        assert!(enable_err.contains("DoesNotExist"), "{enable_err}");
+        assert!(!app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert!(!disk.get_bool("output.virtual_camera_enabled").unwrap());
+    }
+
+    #[test]
     fn capture_tab_picker_wiring_controls_coordinates_and_six_plus_displays_no_overlap() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("capture-picker-gui");
@@ -5352,6 +5878,8 @@ mod ui_tests {
                     "cap_dpi_framing",
                     "cap_region_mode:manual",
                     "cap_region_mode:ai",
+                    "cap_window_method:auto",
+                    "cap_capture_cursor",
                     "cap_assist_toggle",
                     "cap_assist_share_dec",
                     "cap_assist_share_inc",
@@ -5392,6 +5920,59 @@ mod ui_tests {
         assert!(a.cap_crop_line().contains("1280x720"), "{}", a.cap_crop_line());
         a.action("cap_dpi_framing").unwrap();
         assert!(a.cap_dpi_framing);
+
+        // Window capture method segmented buttons and cursor capture switch persist to studio.json.
+        assert_eq!(
+            a.cap_window_method,
+            disc_os_ffi::capture_devices::WindowCaptureMethod::Auto
+        );
+        assert!(a.cap_capture_cursor);
+        let chosen_method = disc_os_ffi::capture_devices::WindowCaptureMethod::available_for_platform()
+            .iter()
+            .copied()
+            .find(|&m| m != disc_os_ffi::capture_devices::WindowCaptureMethod::Auto)
+            .unwrap_or(disc_os_ffi::capture_devices::WindowCaptureMethod::Auto);
+        a.action(&format!("cap_window_method:{}", chosen_method.as_str())).unwrap();
+        assert_eq!(a.cap_window_method, chosen_method);
+        a.action("cap_capture_cursor").unwrap();
+        assert!(!a.cap_capture_cursor);
+        {
+            let reg = crate::capture_select::load_registry().unwrap();
+            let saved = crate::capture_select::load_capture_settings(&reg).unwrap();
+            assert_eq!(saved.window_method, chosen_method);
+            assert!(!saved.capture_cursor);
+        }
+        a.action("cap_window_method:auto").unwrap();
+        a.action("cap_capture_cursor").unwrap();
+        assert_eq!(
+            a.cap_window_method,
+            disc_os_ffi::capture_devices::WindowCaptureMethod::Auto
+        );
+        assert!(a.cap_capture_cursor);
+
+        // Selecting a window-only method while a display source is active must surface
+        // the truthful effective backend + fallback metadata in UI status and readout.
+        let window_only_method = if cfg!(windows) {
+            disc_os_ffi::capture_devices::WindowCaptureMethod::PrintWindow
+        } else {
+            disc_os_ffi::capture_devices::WindowCaptureMethod::X11Composite
+        };
+        let (expected_effective, expected_fallback) = window_only_method.resolve_for_target(false);
+        assert!(expected_fallback.is_some());
+        a.action(&format!("cap_window_method:{}", window_only_method.as_str()))
+            .unwrap();
+        assert!(
+            a.cap_crop_line()
+                .contains(&format!("{} -> {}", window_only_method.label(), expected_effective.label())),
+            "UI crop line must report display fallback backend: {}",
+            a.cap_crop_line()
+        );
+        assert!(
+            a.status.contains(expected_effective.label()),
+            "UI status must report fallback backend for display target: {}",
+            a.status
+        );
+        a.action("cap_window_method:auto").unwrap();
 
         // Live region mode switch and declared assist-toggle / assist-share controls
         // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist
@@ -7516,6 +8097,734 @@ audio_mute track=3 mute=true
             app.mcp.endpoint_mask(),
             crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
         );
+    }
+
+    #[test]
+    fn gui_and_rpc_share_unified_capture_state_status_stop_pause_and_duplicate_guard() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gui-rpc-unified-capture");
+        let dest_root = data.path.join("library");
+        let captures_dir = data.path.join("captures");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&captures_dir).unwrap();
+
+        let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+        studio_reg
+            .set(
+                "capture.mode",
+                crate::settings_registry::SettingValue::Text("professional".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.directory",
+                crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("mp4".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "capture.auto_start",
+                crate::settings_registry::SettingValue::Bool(false),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("App::try_new failed");
+        app.cfg.dest = dest_root.display().to_string();
+        app.edit.dest = app.cfg.dest.clone();
+        app.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        let port = app
+            .mcp
+            .bound_port()
+            .expect("App must bind live MCP server when MCP is toggled on");
+        let key_file = data.path.join("gui-rpc-capture.peer");
+        fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
+        let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
+            app.pad_selected_key = key_idx;
+            app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
+            app.action("pad_assign").unwrap();
+        };
+        app.action("capture_page").unwrap();
+        assign_via_gui(&mut app, 0, "start_capture");
+        assign_via_gui(&mut app, 1, "stop_capture");
+
+        let call_mcp = |name: &str, args: serde_json::Value| -> (bool, serde_json::Value) {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            });
+            let raw = peer
+                .http(
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    body.to_string().as_bytes(),
+                )
+                .expect("MCP HTTP round-trip failed");
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&raw).expect("valid JSON-RPC response");
+            let result = envelope
+                .get("result")
+                .unwrap_or_else(|| panic!("expected result envelope for {name}: {envelope}"));
+            let is_err = result["isError"].as_bool().unwrap_or(false);
+            let text = result["content"][0]["text"].as_str().unwrap_or("");
+            let parsed = serde_json::from_str::<serde_json::Value>(text)
+                .unwrap_or_else(|_| serde_json::json!({"text": text}));
+            (is_err, parsed)
+        };
+
+        // Baseline: neither GUI nor RPC sees a running capture.
+        let (err, baseline) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "baseline studio_status failed: {baseline}");
+        assert_eq!(baseline["capture"]["running"], serde_json::json!(false));
+        assert!(!app.has_active_capture());
+
+        // 1. Start capture from the GUI (Macro Pad key 0 -> start_real_studio_capture).
+        app.cap_title = "GUI Cross Surface".into();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+        app.action("pad_key:0").unwrap();
+        assert!(
+            app.has_active_capture(),
+            "GUI capture must be active in shared state: {}",
+            app.status
+        );
+        assert!(app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::OnAir
+        );
+
+        // RPC studio_status must immediately report the GUI-started recording.
+        let (err, gui_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "studio_status during GUI capture failed: {gui_status}");
+        assert_eq!(
+            gui_status["capture"]["running"],
+            serde_json::json!(true),
+            "studio_status must report running=true during a GUI-started recording: {gui_status}"
+        );
+        assert_eq!(gui_status["capture"]["mode"], serde_json::json!("Studio"));
+        assert_eq!(
+            gui_status["capture"]["name"],
+            serde_json::json!("GUI Cross Surface")
+        );
+        assert_eq!(
+            gui_status["tray_replay"]["feed"],
+            serde_json::json!("running"),
+            "RPC studio_status must report running tray_replay feed during GUI capture: {gui_status}"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Running,
+            "GUI tray_replay must share live feed state with Studio"
+        );
+
+        // RPC capture_start must refuse a duplicate recording while the GUI capture is active.
+        let (dup_err, dup_resp) = call_mcp(
+            "capture_start",
+            serde_json::json!({"name": "duplicate-attempt"}),
+        );
+        assert!(
+            dup_err,
+            "RPC capture_start must refuse a duplicate during an active GUI capture: {dup_resp}"
+        );
+        assert!(
+            dup_resp["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("already running"),
+            "duplicate refusal must report already running: {dup_resp}"
+        );
+
+        // Wait for real encoded frames, then verify pause/resume consistency across GUI and RPC.
+        let frame_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < frame_deadline {
+            app.poll();
+            if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            app.active_capture().is_some_and(|cap| cap.frames >= 1),
+            "GUI capture produced zero frames before pause check"
+        );
+
+        app.action("capture_pause_toggle").unwrap();
+        let (err, paused_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "studio_status while paused failed: {paused_status}");
+        assert_eq!(
+            paused_status["capture"]["paused"],
+            serde_json::json!(true),
+            "RPC studio_status must reflect GUI pause: {paused_status}"
+        );
+
+        let (err, resumed) = call_mcp("capture_resume", serde_json::json!({}));
+        assert!(!err, "RPC capture_resume of GUI capture failed: {resumed}");
+        assert_eq!(
+            app.active_capture()
+                .and_then(|cap| cap.pause)
+                .map(|p| p.state),
+            Some(crate::recording_pause::PauseState::Recording),
+            "GUI snapshot must reflect RPC resume immediately"
+        );
+        thread::sleep(Duration::from_millis(120));
+
+        // Stop the GUI-started recording via RPC capture_stop and verify real playable MP4 output.
+        let (err, rpc_stopped) = call_mcp("capture_stop", serde_json::json!({}));
+        assert!(
+            !err,
+            "RPC capture_stop must stop a GUI-started recording cleanly: {rpc_stopped}"
+        );
+        assert_eq!(rpc_stopped["stopped"], serde_json::json!(true));
+        let gui_mp4 = PathBuf::from(
+            rpc_stopped["output"]
+                .as_str()
+                .expect("capture_stop must return output path"),
+        );
+        assert!(
+            gui_mp4.is_file(),
+            "RPC-stopped GUI capture must write a real output file: {}",
+            gui_mp4.display()
+        );
+        let decoded_gui = crate::footage::read(&gui_mp4)
+            .expect("RPC-stopped GUI capture MP4 must decode as real media");
+        assert!(
+            !decoded_gui.frames.is_empty(),
+            "RPC-stopped GUI capture must contain decoded video frames"
+        );
+
+        // GUI poll must reconcile recording widget state and tallies after RPC stop.
+        app.poll();
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::Off
+        );
+        let (err, after_rpc_stop) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err);
+        assert_eq!(after_rpc_stop["capture"]["running"], serde_json::json!(false));
+        assert_eq!(
+            after_rpc_stop["tray_replay"]["feed"],
+            serde_json::json!("stopped"),
+            "tray_replay feed must stop after RPC capture_stop: {after_rpc_stop}"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Stopped
+        );
+
+        // 2. Start capture via RPC capture_start -> GUI observes, guards duplicates, and stops.
+        let (err, rpc_started) = call_mcp(
+            "capture_start",
+            serde_json::json!({"name": "rpc-cross-surface"}),
+        );
+        assert!(!err, "RPC capture_start failed: {rpc_started}");
+        assert_eq!(rpc_started["running"], serde_json::json!(true));
+
+        app.poll();
+        assert!(
+            app.has_active_capture(),
+            "GUI must immediately reflect an RPC-started recording"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Running,
+            "GUI tray_replay must reflect an RPC-started capture feed"
+        );
+        assert!(app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::OnAir
+        );
+
+        // GUI start must refuse a duplicate recording while the RPC capture is active.
+        let gui_dup = app.start_real_studio_capture();
+        assert!(
+            gui_dup.is_err(),
+            "GUI start_real_studio_capture must refuse duplicate during RPC capture"
+        );
+
+        let rpc_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < rpc_deadline {
+            app.poll();
+            if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        // Stop the RPC-started recording via GUI Macro Pad key 1 (stop_capture).
+        let jobs_before = app.jobs.len();
+        app.action("pad_key:1").unwrap();
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::Off
+        );
+        assert!(
+            app.jobs.len() > jobs_before,
+            "GUI stopping an RPC capture must record the saved capture job: {}",
+            app.status
+        );
+        let rpc_mp4 = app.jobs[0].saved.clone();
+        assert!(
+            rpc_mp4.is_file(),
+            "GUI-stopped RPC capture must leave a real MP4 on disk: {}",
+            rpc_mp4.display()
+        );
+        let decoded_rpc = crate::footage::read(&rpc_mp4)
+            .expect("GUI-stopped RPC capture MP4 must decode as real media");
+        assert!(
+            !decoded_rpc.frames.is_empty(),
+            "GUI-stopped RPC capture must contain decoded video frames"
+        );
+
+        // RPC studio_status and capture_stop must agree the capture is now stopped.
+        let (err, final_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err);
+        assert_eq!(final_status["capture"]["running"], serde_json::json!(false));
+        assert_eq!(
+            final_status["tray_replay"]["feed"],
+            serde_json::json!("stopped")
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Stopped
+        );
+        let (stop_err, _) = call_mcp("capture_stop", serde_json::json!({}));
+        assert!(
+            stop_err,
+            "RPC capture_stop must refuse after GUI already stopped the capture"
+        );
+    }
+
+    fn setup_rpc_capture_test_app(
+        label: &str,
+    ) -> (
+        crate::overrides::TestDataDir,
+        App,
+        crate::net::Client,
+        PathBuf,
+    ) {
+        let data = crate::overrides::TestDataDir::new(label);
+        let dest_root = data.path.join("library");
+        let captures_dir = data.path.join("captures");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&captures_dir).unwrap();
+
+        let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+        studio_reg
+            .set(
+                "capture.mode",
+                crate::settings_registry::SettingValue::Text("professional".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.directory",
+                crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("mp4".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "capture.auto_start",
+                crate::settings_registry::SettingValue::Bool(false),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+
+        // Back the active Studio scene with a real playable MP4 clip so every
+        // replacement RPC recording captures real frames.
+        let real_media = crate::guided::tests::playback(&data.path, true);
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 192;
+        scenes.scenes[0].height = 128;
+        scenes.scenes[0].layers.push(
+            crate::screen_capture::studio::scene::Layer::full_canvas(
+                "clip",
+                crate::screen_capture::studio::scene::SourceSpec {
+                    kind: crate::screen_capture::studio::sources::SourceKind::MediaFile,
+                    id: real_media.to_string_lossy().into_owned(),
+                },
+                192,
+                128,
+            ),
+        );
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("App::try_new failed");
+        app.cfg.dest = dest_root.display().to_string();
+        app.edit.dest = app.cfg.dest.clone();
+        app.serve_controls
+            .toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        let port = app
+            .mcp
+            .bound_port()
+            .expect("App must bind live MCP server when MCP is toggled on");
+        let key_file = data.path.join("rpc-reconcile.peer");
+        fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+        (data, app, peer, real_media)
+    }
+
+    fn call_mcp_tool(
+        peer: &crate::net::Client,
+        name: &str,
+        args: serde_json::Value,
+    ) -> (bool, serde_json::Value) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        });
+        let raw = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                body.to_string().as_bytes(),
+            )
+            .expect("MCP HTTP round-trip failed");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&raw).expect("valid JSON-RPC response");
+        let result = envelope
+            .get("result")
+            .unwrap_or_else(|| panic!("expected result envelope for {name}: {envelope}"));
+        let is_err = result["isError"].as_bool().unwrap_or(false);
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        let parsed = serde_json::from_str::<serde_json::Value>(text)
+            .unwrap_or_else(|_| serde_json::json!({"text": text}));
+        (is_err, parsed)
+    }
+
+    #[test]
+    fn gui_poll_completion_reconciliation_does_not_stop_rpc_replacement_capture() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let (data, mut app, peer, real_media) =
+            setup_rpc_capture_test_app("gui-poll-reconcile-race");
+        let peer_path = data.path.join("rpc-reconcile.peer");
+
+        // Start a direct window capture (is_engine == false so poll_guided skips it
+        // and App::poll's own completion-reconciliation branch handles it) whose
+        // worker writes a real MP4 and finishes cleanly.
+        let first_out = data.path.join("captures").join("window-finished-1.mp4");
+        let first_out_worker = first_out.clone();
+        let real_media_worker = real_media.clone();
+        let (worker_done_tx, worker_done_rx) = mpsc::sync_channel::<()>(0);
+        app.mcp
+            .studio_start_window_capture("window-finished-1", || {
+                let worker = thread::spawn(move || {
+                    fs::copy(&real_media_worker, &first_out_worker)
+                        .map_err(|e| e.to_string())?;
+                    let _ = worker_done_tx.send(());
+                    Ok(crate::capture::CaptureSummary {
+                        output: first_out_worker,
+                        frames: 12,
+                        duration_ms: 1000,
+                        backend: "Window Capture".into(),
+                    })
+                });
+                Ok(crate::capture::CaptureHandle::from_worker_for_test(
+                    first_out.clone(),
+                    12,
+                    worker,
+                ))
+            })
+            .expect("start finished window capture");
+        worker_done_rx.recv().unwrap();
+        while !app.mcp.studio_capture_finished() {
+            thread::yield_now();
+        }
+
+        // Synchronize deterministically right between App::poll's completion
+        // check and its stop call: an RPC client thread reaps the completed
+        // capture and starts a fresh replacement capture backed by real media.
+        let (enter_tx, enter_rx) = mpsc::sync_channel::<()>(0);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let rpc_peer = crate::net::Client::load(&peer_path).unwrap();
+        let rpc_thread = thread::spawn(move || {
+            enter_rx.recv().unwrap();
+            let (stop_err, reaped) = call_mcp_tool(&rpc_peer, "capture_stop", serde_json::json!({}));
+            assert!(!stop_err, "RPC capture_stop must reap finished capture: {reaped}");
+            assert_eq!(reaped["name"], serde_json::json!("window-finished-1"));
+
+            let (start_err, started) = call_mcp_tool(
+                &rpc_peer,
+                "capture_start",
+                serde_json::json!({"name": "rpc-replacement-poll"}),
+            );
+            assert!(
+                !start_err,
+                "RPC capture_start must launch replacement capture: {started}"
+            );
+            assert_eq!(started["running"], serde_json::json!(true));
+            done_tx.send(()).unwrap();
+        });
+
+        app.test_before_poll_reconcile_stop = Some(Box::new(move || {
+            enter_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }));
+
+        app.poll();
+        rpc_thread.join().unwrap();
+        assert!(
+            app.test_before_poll_reconcile_stop.is_none(),
+            "App::poll must reach its completion-reconciliation hook"
+        );
+
+        // The replacement RPC capture must still be running untouched.
+        let (status_err, status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err, "studio_status failed: {status}");
+        assert_eq!(
+            status["capture"]["running"],
+            serde_json::json!(true),
+            "App::poll completion reconciliation must not stop replacement RPC capture: {status}"
+        );
+        assert_eq!(
+            status["capture"]["name"],
+            serde_json::json!("rpc-replacement-poll")
+        );
+        assert!(
+            app.has_active_capture(),
+            "GUI must still report the replacement capture as active"
+        );
+        assert!(
+            app.capture_studio.recording(),
+            "GUI capture widget must stay in recording state for replacement capture"
+        );
+
+        // Let the replacement capture record real frames and stop cleanly via RPC.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.active_capture().is_some_and(|c| c.frames < 2) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let (stop_err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+        assert!(!stop_err, "replacement RPC capture must stop cleanly: {stopped}");
+        assert_eq!(stopped["name"], serde_json::json!("rpc-replacement-poll"));
+        let out_mp4 = PathBuf::from(stopped["output"].as_str().unwrap());
+        let decoded = crate::footage::read(&out_mp4).expect("replacement MP4 must decode");
+        assert!(
+            !decoded.frames.is_empty(),
+            "replacement capture must write real decoded frames"
+        );
+
+        // Non-raced completion: when no replacement arrives, App::poll still
+        // reconciles a finished capture cleanly.
+        let solo_out = data.path.join("captures").join("window-finished-solo.mp4");
+        let solo_out_worker = solo_out.clone();
+        let real_media_solo = real_media.clone();
+        let (solo_tx, solo_rx) = mpsc::sync_channel::<()>(0);
+        app.mcp
+            .studio_start_window_capture("window-finished-solo", || {
+                let worker = thread::spawn(move || {
+                    fs::copy(&real_media_solo, &solo_out_worker)
+                        .map_err(|e| e.to_string())?;
+                    let _ = solo_tx.send(());
+                    Ok(crate::capture::CaptureSummary {
+                        output: solo_out_worker,
+                        frames: 12,
+                        duration_ms: 1000,
+                        backend: "Window Capture".into(),
+                    })
+                });
+                Ok(crate::capture::CaptureHandle::from_worker_for_test(
+                    solo_out.clone(),
+                    12,
+                    worker,
+                ))
+            })
+            .expect("start solo finished window capture");
+        solo_rx.recv().unwrap();
+        while !app.mcp.studio_capture_finished() {
+            thread::yield_now();
+        }
+        app.poll();
+        let (status_err, solo_status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err);
+        assert_eq!(solo_status["capture"]["running"], serde_json::json!(false));
+        assert!(!app.capture_studio.recording());
+        assert!(
+            app.status.starts_with("Saved capture "),
+            "non-raced App::poll reconciliation must report saved capture: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn guided_poll_completion_reconciliation_does_not_stop_rpc_replacement_capture() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let (data, mut app, peer, _real_media) =
+            setup_rpc_capture_test_app("guided-poll-reconcile-race");
+        let peer_path = data.path.join("rpc-reconcile.peer");
+
+        // Start a real guided live capture (is_engine == true) whose media source
+        // exits immediately, leaving a finished engine capture waiting for
+        // poll_guided() reconciliation.
+        let corrupt_media = data.path.join("corrupt-guided.mp4");
+        fs::write(&corrupt_media, b"not a valid mp4 container").unwrap();
+        let reg = crate::engine_cli::runtime_settings().unwrap();
+        let plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt_media.clone()),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg.clone())
+        .unwrap();
+        assert!(plan.live());
+        app.mcp
+            .studio_start_guided_plan(&plan)
+            .expect("start guided capture");
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
+            assert!(
+                Instant::now() < finish_deadline,
+                "guided capture worker did not finish in time"
+            );
+            thread::yield_now();
+        }
+
+        // Synchronize deterministically right between poll_guided()'s finished
+        // snapshot check and its stop call: an RPC client thread starts a new
+        // capture (which atomically reaps the finished guided capture) backed
+        // by real media.
+        let (enter_tx, enter_rx) = mpsc::sync_channel::<()>(0);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let rpc_peer = crate::net::Client::load(&peer_path).unwrap();
+        let rpc_thread = thread::spawn(move || {
+            enter_rx.recv().unwrap();
+            let (start_err, started) = call_mcp_tool(
+                &rpc_peer,
+                "capture_start",
+                serde_json::json!({"name": "rpc-replacement-guided"}),
+            );
+            assert!(
+                !start_err,
+                "RPC capture_start must reap finished guided capture and start replacement: {started}"
+            );
+            assert_eq!(started["running"], serde_json::json!(true));
+            done_tx.send(()).unwrap();
+        });
+
+        app.test_before_guided_reconcile_stop = Some(Box::new(move || {
+            enter_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }));
+
+        let reconciled = app.poll_guided();
+        rpc_thread.join().unwrap();
+        assert!(
+            app.test_before_guided_reconcile_stop.is_none(),
+            "poll_guided() must reach its completion-reconciliation hook"
+        );
+
+        // The replacement RPC capture must still be running untouched.
+        let (status_err, status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err, "studio_status failed: {status}");
+        assert_eq!(
+            status["capture"]["running"],
+            serde_json::json!(true),
+            "poll_guided() completion reconciliation must not stop replacement RPC capture: {status}"
+        );
+        assert_eq!(
+            status["capture"]["name"],
+            serde_json::json!("rpc-replacement-guided")
+        );
+        assert!(
+            !reconciled,
+            "poll_guided() must not report reconciling a replacement capture it did not stop"
+        );
+        assert!(
+            app.has_active_capture(),
+            "GUI must still report the replacement capture as active"
+        );
+
+        // Let the replacement capture record real frames and stop cleanly via RPC.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.active_capture().is_some_and(|c| c.frames < 2) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let (stop_err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+        assert!(!stop_err, "replacement RPC capture must stop cleanly: {stopped}");
+        assert_eq!(stopped["name"], serde_json::json!("rpc-replacement-guided"));
+        let out_mp4 = PathBuf::from(stopped["output"].as_str().unwrap());
+        let decoded = crate::footage::read(&out_mp4).expect("replacement MP4 must decode");
+        assert!(
+            !decoded.frames.is_empty(),
+            "replacement capture must write real decoded frames"
+        );
+
+        // Non-raced guided completion: when no replacement arrives, poll_guided()
+        // still reconciles a finished guided capture cleanly.
+        let solo_plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt_media),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg)
+        .unwrap();
+        app.mcp
+            .studio_start_guided_plan(&solo_plan)
+            .expect("start solo guided capture");
+        let solo_deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
+            assert!(
+                Instant::now() < solo_deadline,
+                "solo guided capture worker did not finish in time"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            app.poll_guided(),
+            "non-raced poll_guided() must reconcile a finished guided capture"
+        );
+        let (status_err, solo_status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err);
+        assert_eq!(solo_status["capture"]["running"], serde_json::json!(false));
+        assert!(!app.capture_studio.recording());
     }
 
     #[test]

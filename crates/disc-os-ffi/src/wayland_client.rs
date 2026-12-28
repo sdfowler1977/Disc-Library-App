@@ -124,7 +124,7 @@ extern "C" {
     fn mmap(addr: P, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> P;
     fn munmap(addr: P, len: usize) -> i32;
     fn close(fd: i32) -> i32;
-    fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
 }
 
@@ -811,7 +811,7 @@ pub fn close_fd(fd: i32) -> i32 {
 /// Read up to buf.len() bytes from fd, returning the byte count or -1.
 pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
     // SAFETY: buf is valid for buf.len() bytes; fd is open.
-    let n = unsafe { read(fd, buf.as_mut_ptr(), buf.len()) };
+    let n = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
     if n < 0 {
         -1
     } else {

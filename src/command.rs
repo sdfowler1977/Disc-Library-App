@@ -117,10 +117,13 @@ pub fn cli(a: &[String]) -> R<String> {
             .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         crate::scaling_widgets::validate_shipped_scaling_declarations()
             .map_err(|e| format!("display scale declaration: {e}"))?;
+        disc_library::sdi_widgets::diagnose_shipped_declaration()
+            .map_err(|e| format!("the shipped SDI input widget declaration drifted: {e}"))?;
         return Ok("Widget declarations verified".to_owned());
     }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
+    a = crate::engine_cli::configure_and_strip_streaming_limits_cli(&a)?;
     a = crate::engine_cli::configure_and_strip_hardware_decode_cli(&a)?;
     a = capture_cli_overrides(&a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
@@ -140,6 +143,9 @@ pub fn cli(a: &[String]) -> R<String> {
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
                 .is_ok_and(|value| value["action"] == "watch_start");
+        let dlna_start = name == "dlna"
+            && serde_json::from_str::<serde_json::Value>(&input)
+                .is_ok_and(|value| value["action"] == "start");
         let watch_folder_stream = name == "watch_folder_auto_convert"
             && serde_json::from_str::<serde_json::Value>(&input).is_ok_and(|value| {
                 value["action"] == "watch" && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
@@ -148,6 +154,9 @@ pub fn cli(a: &[String]) -> R<String> {
             let resolved = crate::engine_cli::operation_input(name, &input, false)?;
             let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
             return Ok(summary.to_string());
+        }
+        if name == "tiff_sequence_export" {
+            disc_os_ffi::fs::install_shutdown_handler();
         }
         let run = || crate::engine_cli::operation(name, &input);
         // The GNU startup thread on x86 Windows uses extended x87 precision.
@@ -170,10 +179,34 @@ pub fn cli(a: &[String]) -> R<String> {
             // A one-shot process must retain the endpoint and writer until interruption.
             return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
         }
+        if name == "desktop_audio_loopback" && result["running"] == true {
+            // A one-shot CLI process cannot leave a process-local worker alive after exit:
+            // complete the requested duration or stay alive until SIGINT/SIGTERM/Ctrl-C,
+            // finalize the WAV on disk, and return the truthful final capture report.
+            let label = result["label"]
+                .as_str()
+                .ok_or("Missing desktop audio session label")?;
+            return disc_library::desktop_audio_loopback::wait_for_console(label)
+                .map(|r| r.to_string());
+        }
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
             return crate::render::watch_console();
+        }
+        if dlna_start && matches!(result["status"].as_str(), Some("running" | "degraded")) {
+            // A one-shot CLI process holds the media server alive until a stop
+            // reaches it, without blocking GUI or MCP in-process operations.
+            // Emit the start report immediately so callers observe readiness
+            // and any scoped SSDP failure while the server is running.
+            println!("{result}");
+            std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+            if let Some(error) = result["ssdp_error"].as_str() {
+                eprintln!("{error}");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            }
+            crate::dlna::wait_for_stop();
+            return Ok(String::new());
         }
         return Ok(result.to_string());
     }
@@ -193,6 +226,8 @@ pub fn cli(a: &[String]) -> R<String> {
             | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
+            | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
+            | "scene_collections" | "settings_get" | "settings_set"
             | "replay_save" | "tray_replay" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
@@ -200,7 +235,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "preview_viewport" | "autopilot"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles") {
+            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -758,6 +793,8 @@ pub fn cli(a: &[String]) -> R<String> {
  "--capture-region"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_KEY, a),
  "--capture-region-mode"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_MODE_KEY, a),
  "--capture-dpi-framing"=>crate::capture_select::cli_set_setting_args(crate::capture_select::DPI_FRAMING_KEY, a),
+ "--capture-window-method"=>crate::capture_select::cli_set_setting_args(crate::capture_select::WINDOW_METHOD_KEY, a),
+ "--capture-cursor"=>crate::capture_select::cli_set_setting_args(crate::capture_select::CAPTURE_CURSOR_KEY, a),
  "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
  "--upscale"=>{
      let cfg=Config::load();let ex=&cfg.extra;

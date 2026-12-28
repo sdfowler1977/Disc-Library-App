@@ -421,6 +421,8 @@ fn the_served_catalog_publishes_the_operation_with_its_fields() {
         "gain_db",
         "duration_ms",
         "frames",
+        "stall_timeout_ms",
+        "mid_stream_stall_timeout_ms",
         "output",
         "overwrite",
     ] {
@@ -809,6 +811,8 @@ fn saved_capture_preferences_fill_the_omitted_request_fields() {
         "capture.audio_input_sample_rate_hz=48000".to_owned(),
         "capture.audio_input_channels=2".to_owned(),
         "capture.audio_input_gain_db=-6".to_owned(),
+        "capture.audio_input_stall_timeout_ms=7500".to_owned(),
+        "capture.audio_input_mid_stream_stall_timeout_ms=9000".to_owned(),
     ] {
         let output = scratch
             .command()
@@ -1022,6 +1026,88 @@ fn default_device_and_direct_alsa_capture_deliver_real_24bit_audio() {
         assert!(
             alsa_succeeded,
             "at least one enumerated ALSA capture device must deliver real 24-bit audio: {alsa_devices:?}"
+        );
+    }
+}
+
+/// Stall timeout settings persist without artificial bounds, are rejected when
+/// negative, and are accepted by CLI capture/probe dispatch (never rejected as
+/// unknown fields).
+#[test]
+fn stall_timeout_settings_round_trip_and_cli_accepts_them() {
+    let scratch = Scratch::new();
+
+    for (key, value) in [
+        ("capture.audio_input_stall_timeout_ms", "25"),
+        ("capture.audio_input_mid_stream_stall_timeout_ms", "90000"),
+        ("capture.audio_input_stall_timeout_ms", "0"),
+        ("capture.audio_input_mid_stream_stall_timeout_ms", "0"),
+    ] {
+        let out = scratch
+            .command()
+            .arg("--settings-set")
+            .arg(format!("{key}={value}"))
+            .output()
+            .expect("the shipped binary runs");
+        assert!(
+            out.status.success(),
+            "--settings-set {key}={value} must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let get = scratch
+            .command()
+            .arg("--settings-get")
+            .arg(key)
+            .output()
+            .expect("the shipped binary runs");
+        assert!(
+            get.status.success(),
+            "--settings-get {key} must succeed: {}",
+            String::from_utf8_lossy(&get.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&get.stdout);
+        assert!(
+            stdout.contains(value),
+            "expected {key}={value} in output, got: {stdout}"
+        );
+    }
+
+    // Negative timeout values must be rejected.
+    let bad = scratch
+        .command()
+        .arg("--settings-set")
+        .arg("capture.audio_input_stall_timeout_ms=-10")
+        .output()
+        .expect("the shipped binary runs");
+    assert!(
+        !bad.status.success(),
+        "negative stall timeout must be rejected"
+    );
+
+    // CLI dispatch must accept stall_timeout_ms and mid_stream_stall_timeout_ms on
+    // capture and probe (failing only on the missing device, never as an unknown field).
+    let out_path = scratch.recordings.join("timeout-probe.wav");
+    for req in [
+        json!({
+            "action": "capture",
+            "device": "definitely-missing-timeout-mic",
+            "stall_timeout_ms": 30,
+            "mid_stream_stall_timeout_ms": 60,
+            "output": out_path.display().to_string(),
+        }),
+        json!({
+            "action": "probe",
+            "device": "definitely-missing-timeout-mic",
+            "stall_timeout_ms": 0,
+            "mid_stream_stall_timeout_ms": 120_000,
+        }),
+    ] {
+        let err = scratch
+            .try_operation(req)
+            .expect_err("missing device must fail scoped capture/probe");
+        assert!(
+            !err.contains("Unknown") && !err.contains("does not accept"),
+            "CLI must accept stall timeout fields, got: {err}"
         );
     }
 }

@@ -1502,8 +1502,11 @@ mod linux_impl {
     const EINTR: i32 = 4;
     const O_NONBLOCK: i32 = 0x800;
 
-    const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> std::ffi::c_ulong {
-        ((dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)) as std::ffi::c_ulong
+    const fn ioc(dir: std::ffi::c_ulong, ty: u8, nr: u8, size: usize) -> std::ffi::c_ulong {
+        (dir << 30)
+            | ((size as std::ffi::c_ulong) << 16)
+            | ((ty as std::ffi::c_ulong) << 8)
+            | (nr as std::ffi::c_ulong)
     }
 
     const SNDRV_PCM_IOCTL_HW_REFINE: std::ffi::c_ulong =

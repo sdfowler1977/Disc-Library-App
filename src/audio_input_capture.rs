@@ -26,6 +26,50 @@ pub type R<T> = Result<T, String>;
 /// The rate the studio mixes, records and monitors in.
 pub const PIPELINE_RATE: u32 = 48_000;
 
+/// Default initial stall timeout in milliseconds when not overridden (`0` disables).
+pub const DEFAULT_STALL_TIMEOUT_MS: u64 = 5_000;
+
+/// Default mid-stream stall timeout in milliseconds when not overridden (`0` disables).
+pub const DEFAULT_MID_STREAM_STALL_TIMEOUT_MS: u64 = 5_000;
+
+/// Runtime-configurable initial and mid-stream stall timeouts for audio input capture.
+///
+/// `None` disables the corresponding stall timeout (`0` ms in CLI/RPC/UI/settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StallTimeouts {
+    /// Maximum wait for the first audio block before refusing the capture.
+    pub initial: Option<Duration>,
+    /// Maximum wait between subsequent audio blocks after audio begins flowing.
+    pub mid_stream: Option<Duration>,
+}
+
+impl StallTimeouts {
+    /// Build stall timeouts from millisecond values without clamping; `0` disables.
+    pub const fn from_ms(initial_ms: u64, mid_stream_ms: u64) -> Self {
+        Self {
+            initial: if initial_ms == 0 {
+                None
+            } else {
+                Some(Duration::from_millis(initial_ms))
+            },
+            mid_stream: if mid_stream_ms == 0 {
+                None
+            } else {
+                Some(Duration::from_millis(mid_stream_ms))
+            },
+        }
+    }
+}
+
+impl Default for StallTimeouts {
+    fn default() -> Self {
+        Self::from_ms(
+            DEFAULT_STALL_TIMEOUT_MS,
+            DEFAULT_MID_STREAM_STALL_TIMEOUT_MS,
+        )
+    }
+}
+
 /// The failure a capture reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureError {
@@ -74,6 +118,17 @@ pub struct CaptureConfig {
     pub sample_format: SampleFormat,
     /// The input gain in decibels applied to the captured samples.
     pub gain_db: f64,
+    /// Maximum wait in milliseconds for the first audio block (`0` disables).
+    pub stall_timeout_ms: u64,
+    /// Maximum wait in milliseconds between subsequent audio blocks (`0` disables).
+    pub mid_stream_stall_timeout_ms: u64,
+}
+
+impl CaptureConfig {
+    /// Resolve the configured initial and mid-stream stall timeouts with zero clamping.
+    pub const fn stall_timeouts(&self) -> StallTimeouts {
+        StallTimeouts::from_ms(self.stall_timeout_ms, self.mid_stream_stall_timeout_ms)
+    }
 }
 
 impl Default for CaptureConfig {
@@ -84,6 +139,8 @@ impl Default for CaptureConfig {
             channels: 2,
             sample_format: SampleFormat::S16Le,
             gain_db: 0.0,
+            stall_timeout_ms: DEFAULT_STALL_TIMEOUT_MS,
+            mid_stream_stall_timeout_ms: DEFAULT_MID_STREAM_STALL_TIMEOUT_MS,
         }
     }
 }
@@ -820,12 +877,26 @@ pub fn config_from_request(request: &Value) -> R<CaptureConfig> {
             .filter(|gain| gain.is_finite())
             .ok_or_else(|| "The audio input gain must be a number of decibels")?,
     };
+    let stall_timeout_ms = match request.get("stall_timeout_ms") {
+        None | Some(Value::Null) => DEFAULT_STALL_TIMEOUT_MS,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            "The audio input stall_timeout_ms must be a non-negative integer number of milliseconds"
+        })?,
+    };
+    let mid_stream_stall_timeout_ms = match request.get("mid_stream_stall_timeout_ms") {
+        None | Some(Value::Null) => DEFAULT_MID_STREAM_STALL_TIMEOUT_MS,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            "The audio input mid_stream_stall_timeout_ms must be a non-negative integer number of milliseconds"
+        })?,
+    };
     Ok(CaptureConfig {
         device,
         sample_rate,
         channels,
         sample_format,
         gain_db,
+        stall_timeout_ms,
+        mid_stream_stall_timeout_ms,
     })
 }
 
@@ -848,7 +919,7 @@ pub fn capture_to_file(
     overwrite: bool,
 ) -> R<CaptureReport> {
     let target_frames = target_frames_for_duration(config.sample_rate, duration_ms);
-    capture_frames_to_file(config, output, target_frames, duration_ms, overwrite)
+    capture_frames_to_file(config, output, target_frames, overwrite)
 }
 
 /// Capture an exact number of frames from the device into `output`.
@@ -856,7 +927,6 @@ pub fn capture_frames_to_file(
     config: &CaptureConfig,
     output: &Path,
     target_frames: u64,
-    stall_hint_ms: u64,
     overwrite: bool,
 ) -> R<CaptureReport> {
     if target_frames == 0 {
@@ -881,8 +951,8 @@ pub fn capture_frames_to_file(
         config.sample_format,
     )
     .map_err(|e| format!("{}: {e}", output.display()))?;
-    let stall_timeout = Duration::from_millis(stall_hint_ms.clamp(250, 5_000));
-    let report = match run_capture(&mut capture, target_frames, stall_timeout, Some(&mut writer)) {
+    let stall_timeouts = config.stall_timeouts();
+    let report = match run_capture(&mut capture, target_frames, stall_timeouts, Some(&mut writer)) {
         Ok(report) => report,
         Err(reason) => {
             // Close the handle before removing so cleanup never fails on Windows.
@@ -899,7 +969,7 @@ pub fn capture_frames_to_file(
 /// Capture the device for the requested time without writing a file.
 pub fn capture_level(config: &CaptureConfig, duration_ms: u64) -> R<CaptureReport> {
     let target_frames = target_frames_for_duration(config.sample_rate, duration_ms);
-    capture_frames_level(config, target_frames, duration_ms)
+    capture_frames_level(config, target_frames)
 }
 
 /// Capture an exact number of frames without writing a file.
@@ -909,21 +979,20 @@ pub fn capture_level(config: &CaptureConfig, duration_ms: u64) -> R<CaptureRepor
 pub fn capture_frames_level(
     config: &CaptureConfig,
     target_frames: u64,
-    stall_hint_ms: u64,
 ) -> R<CaptureReport> {
     if target_frames == 0 {
         return Err("The audio input capture frame count must be at least 1".into());
     }
     let mut capture = Capture::open(config.clone()).map_err(|e| e.to_string())?;
-    let stall_timeout = Duration::from_millis(stall_hint_ms.clamp(250, 5_000));
-    run_capture(&mut capture, target_frames, stall_timeout, None)
+    let stall_timeouts = config.stall_timeouts();
+    run_capture(&mut capture, target_frames, stall_timeouts, None)
 }
 
 /// Run the capture loop until `target_frames` frames have been captured.
 fn run_capture(
     capture: &mut Capture,
     target_frames: u64,
-    stall_timeout: Duration,
+    stall_timeouts: StallTimeouts,
     writer: Option<&mut WavWriter>,
 ) -> R<CaptureReport> {
     let device_label = capture.device_label().to_owned();
@@ -938,7 +1007,7 @@ fn run_capture(
         sample_format,
         &device_label,
         backend,
-        stall_timeout,
+        stall_timeouts,
         writer,
         || {
             capture
@@ -951,8 +1020,8 @@ fn run_capture(
 
 /// Core frame-exact capture loop decoupled from the OS stream handle so unit
 /// tests can verify exact frame capture, multichannel RMS, 24-bit WAV writing,
-/// R16 streaming memory-budget accounting, and stall refusal on real output
-/// files.
+/// R16 streaming memory-budget accounting, and runtime-configurable stall refusal
+/// on real output files.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_capture_from_source<F>(
     target_frames: u64,
@@ -961,7 +1030,7 @@ pub(crate) fn run_capture_from_source<F>(
     sample_format: SampleFormat,
     device_label: &str,
     backend: InputBackend,
-    stall_timeout: Duration,
+    stall_timeouts: StallTimeouts,
     mut writer: Option<&mut WavWriter>,
     mut read_next: F,
 ) -> R<CaptureReport>
@@ -979,7 +1048,6 @@ where
     let mut acc = LevelAccumulator::default();
     let mut frames_captured = 0u64;
     let mut last_audio_at = Instant::now();
-    let mid_stream_stall = stall_timeout.max(Duration::from_secs(5));
 
     while frames_captured < target_frames {
         let block = read_next()?;
@@ -988,21 +1056,24 @@ where
             drop(block);
             block_lease.release();
             let limit = if frames_captured == 0 {
-                stall_timeout
+                stall_timeouts.initial
             } else {
-                mid_stream_stall
+                stall_timeouts.mid_stream
             };
-            if last_audio_at.elapsed() >= limit {
-                if frames_captured == 0 {
+            if let Some(limit) = limit {
+                if last_audio_at.elapsed() >= limit {
+                    if frames_captured == 0 {
+                        return Err(format!(
+                            "The audio input device '{device_label}' delivered no audio"
+                        ));
+                    }
                     return Err(format!(
-                        "The audio input device '{device_label}' delivered no audio"
+                        "The audio input device '{device_label}' stalled after {frames_captured} of {target_frames} frames"
                     ));
                 }
-                return Err(format!(
-                    "The audio input device '{device_label}' stalled after {frames_captured} of {target_frames} frames"
-                ));
             }
-            std::thread::sleep(Duration::from_millis(5));
+            let sleep_for = limit.map_or(Duration::from_millis(5), |l| l.min(Duration::from_millis(5)));
+            std::thread::sleep(sleep_for);
             continue;
         }
         last_audio_at = Instant::now();
@@ -1100,7 +1171,7 @@ pub fn operation(request: &Value) -> R<Value> {
                 .ok_or_else(|| {
                     "The audio input capture action needs an output path".to_string()
                 })?;
-            let (target_frames, stall_hint_ms) = capture_length_from_request(request, config.sample_rate)?;
+            let target_frames = capture_length_from_request(request, config.sample_rate)?;
             let overwrite = request
                 .get("overwrite")
                 .map(|value| value.as_bool().unwrap_or(false))
@@ -1109,7 +1180,6 @@ pub fn operation(request: &Value) -> R<Value> {
                 &config,
                 Path::new(output),
                 target_frames,
-                stall_hint_ms,
                 overwrite,
             )?;
             report.output = Some(output.to_owned());
@@ -1117,8 +1187,8 @@ pub fn operation(request: &Value) -> R<Value> {
         }
         "probe" => {
             let config = config_from_request(request)?;
-            let (target_frames, stall_hint_ms) = capture_length_from_request(request, config.sample_rate)?;
-            Ok(capture_frames_level(&config, target_frames, stall_hint_ms)?.to_json())
+            let target_frames = capture_length_from_request(request, config.sample_rate)?;
+            Ok(capture_frames_level(&config, target_frames)?.to_json())
         }
         "" => Err(
             "The audio input capture operation needs an action: list_devices, capture or probe."
@@ -1130,8 +1200,8 @@ pub fn operation(request: &Value) -> R<Value> {
     }
 }
 
-/// Resolve the requested frame count and stall hint from `frames` and/or `duration_ms`.
-fn capture_length_from_request(request: &Value, sample_rate: u32) -> R<(u64, u64)> {
+/// Resolve the requested frame count from `frames` and/or `duration_ms`.
+fn capture_length_from_request(request: &Value, sample_rate: u32) -> R<u64> {
     let explicit_frames = match request.get("frames") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -1145,17 +1215,9 @@ fn capture_length_from_request(request: &Value, sample_rate: u32) -> R<(u64, u64
     };
     let duration_ms = duration_from_request(request)?;
     if let Some(frames) = explicit_frames {
-        let hint_ms = if request.get("duration_ms").is_some_and(|v| !v.is_null()) {
-            duration_ms
-        } else {
-            ((u128::from(frames) * 1_000) / u128::from(sample_rate.max(1))).max(250) as u64
-        };
-        Ok((frames, hint_ms))
+        Ok(frames)
     } else {
-        Ok((
-            target_frames_for_duration(sample_rate, duration_ms),
-            duration_ms,
-        ))
+        Ok(target_frames_for_duration(sample_rate, duration_ms))
     }
 }
 
