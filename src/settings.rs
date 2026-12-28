@@ -412,7 +412,11 @@ pub fn apply_studio(
         let (value, origin) = registry.get_with_origin(key).map_err(|e| e.to_string())?;
         let always_sync = matches!(
             key,
-            "capture.region" | "capture.region_mode" | "capture.dpi_framing"
+            "capture.region"
+                | "capture.region_mode"
+                | "capture.dpi_framing"
+                | "capture.window_method"
+                | "capture.capture_cursor"
         );
         if !always_sync
             && !matches!(
@@ -447,6 +451,14 @@ pub fn apply_studio(
             ("capture.dpi_framing", SettingValue::Bool(v)) => {
                 engine.basic.dpi_framing = v;
             }
+            ("capture.window_method", SettingValue::Text(v)) => {
+                let parsed = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&v)
+                    .map_err(|e| format!("studio.json: {key}: {e}"))?;
+                engine.basic.window_method = parsed.as_str().to_owned();
+            }
+            ("capture.capture_cursor", SettingValue::Bool(v)) => {
+                engine.basic.capture_cursor = v;
+            }
             ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(key, v)?,
             ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(key, v)?,
             ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(key, v)?,
@@ -462,6 +474,25 @@ pub fn apply_studio(
             ("cap.pro.endpoint", SettingValue::Text(v)) => studio.stream_endpoint = v,
             ("cap.pro.camera_effects", SettingValue::Bool(v)) => studio.camera_effects = v,
             ("cap.pro.mic_effects", SettingValue::Bool(v)) => studio.mic_effects = v,
+            ("cap.pro.sdi_device", SettingValue::Text(v)) => studio.sdi_device = v,
+            ("cap.pro.sdi_key_device", SettingValue::Text(v)) => studio.sdi_key_device = v,
+            ("cap.pro.sdi_input_format", SettingValue::Text(v)) => studio.sdi_input_format = v,
+            ("cap.pro.sdi_timecode", SettingValue::Bool(v)) => studio.sdi_timecode = v,
+            ("cap.pro.sdi_timecode_source", SettingValue::Text(v)) => studio.sdi_timecode_source = v,
+            ("cap.pro.sdi_timecode_drop_frame", SettingValue::Text(v)) => studio.sdi_timecode_drop_frame = v,
+            ("cap.pro.sdi_key_fill", SettingValue::Bool(v)) => studio.sdi_key_fill = v,
+            ("cap.pro.sdi_key_fill_mode", SettingValue::Text(v)) => studio.sdi_key_fill_mode = v,
+            ("cap.pro.sdi_audio_channels", SettingValue::Text(v)) => studio.sdi_audio_channels = v,
+            ("cap.pro.sdi_fixture_path", SettingValue::Text(v)) => studio.sdi_fixture_path = v,
+            ("cap.pro.sdi_key_fixture_path", SettingValue::Text(v)) => studio.sdi_key_fixture_path = v,
+            ("cap.pro.sdi_workers", SettingValue::Int(v)) => studio.sdi_workers = v.max(0) as usize,
+            ("cap.pro.sdi_yolo", SettingValue::Bool(v)) => studio.sdi_yolo = v,
+            ("cap.pro.sdi_key_fill_max_skew_ms", SettingValue::Int(v)) => {
+                studio.sdi_key_fill_max_skew_ms = v.max(0) as u64;
+            }
+            ("cap.pro.sdi_key_fill_sync_policy", SettingValue::Text(v)) => {
+                studio.sdi_key_fill_sync_policy = v;
+            }
             _ => {}
         }
     }
@@ -570,6 +601,22 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
         match v.trim().to_ascii_lowercase().as_str() {
             "true" | "on" | "yes" | "1" => b.dpi_framing = true,
             "false" | "off" | "no" | "0" => b.dpi_framing = false,
+            _ => {}
+        }
+    }
+    if let Some(v) = top_layer("capture_window_method", "DISC_CAPTURE_WINDOW_METHOD")
+        .or_else(|| top_layer("capture_window_method", "DISC_LIBRARY_CAPTURE_WINDOW_METHOD"))
+    {
+        if let Ok(parsed) = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&v) {
+            b.window_method = parsed.as_str().to_owned();
+        }
+    }
+    if let Some(v) = top_layer("capture_cursor", "DISC_CAPTURE_CURSOR")
+        .or_else(|| top_layer("capture_cursor", "DISC_LIBRARY_CAPTURE_CURSOR"))
+    {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => b.capture_cursor = true,
+            "false" | "off" | "no" | "0" => b.capture_cursor = false,
             _ => {}
         }
     }

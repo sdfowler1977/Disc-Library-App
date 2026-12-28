@@ -23,9 +23,8 @@
 //!   RFC 9725 `WhipStreamSink` (HTTP/HTTPS SDP + chunked decoding + ICE/STUN +
 //!   DTLS 1.2 `use_srtp` + SRTP/SRTCP + `DELETE` teardown + negotiated codec
 //!   verification).
-//! - **Virtual camera**: persistent process-wide `VirtualCamera` ring shared
-//!   with `capture::studio::recorder`, plus Linux `v4l2loopback` and Windows
-//!   `WindowsVirtualCamera` OS output sinks when present.
+//! - **Virtual camera**: shared publication ring with device priority
+//!   for the continuous Studio program camera.
 //! - **Hotkeys**: live `Studio` control dispatch when invoked from `--serve` /
 //!   GUI, plus persisted studio control state updates when invoked standalone.
 
@@ -65,7 +64,7 @@ use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
 mod camera;
-pub(crate) use camera::publish_live_recorder_vcam_frame;
+pub(crate) use camera::{publish_live_recorder_vcam_frame, publish_recorder_frame};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -87,7 +86,7 @@ pub(crate) struct LiveStudioAudioFeed {
 pub(crate) trait LiveStudioBridge: Sync {
     fn latest_program_frame(&self) -> Option<StudioBgraFrame>;
     fn live_audio_feed(&self) -> Option<LiveStudioAudioFeed>;
-    fn record_vcam_publish(&self, status: String);
+    fn camera_status(&self) -> crate::program_camera::Status;
     fn dispatch_hotkey_live(
         &self,
         action: HotkeyAction,
@@ -2037,6 +2036,9 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         height: u32,
         source: &MediaSourceSelection,
     ) -> R<(Frame, String)> {
+        let _scratch = (!self.yolo)
+            .then(|| picture_memory(width, height))
+            .transpose()?;
         match source {
             MediaSourceSelection::LiveStudio => {
                 if let Some(studio) = self.live_studio {
@@ -2088,8 +2090,11 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         config: &CameraConfig,
         media_source: &MediaSourceSelection,
     ) -> R<VcamPublishReport> {
+        let _scratch = (!self.yolo)
+            .then(|| picture_memory(config.width, config.height))
+            .transpose()?;
         let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
-            .map_or(0, |r| r.frames_published);
+            .map_or(0, |receipt| receipt.frames_published);
         let format = config.preferred_format;
         let (bgra_bytes, source) = match media_source {
             MediaSourceSelection::LiveStudio => {
@@ -2141,18 +2146,9 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 i420_to_nv12(&i420, config.width, config.height)
             }
         };
-        let at_ms = now_ms();
         let receipt = disc_library::streaming_outputs::publish_live_vcam_frame_with_config(
-            config,
-            at_ms,
-            frame_pixels,
-            &bgra_bytes,
+            config, now_ms(), frame_pixels, &bgra_bytes,
         )?;
-
-        if let Some(studio) = self.live_studio {
-            studio.record_vcam_publish(receipt.sink_status.clone());
-        }
-
         Ok(VcamPublishReport {
             accepted: receipt.accepted,
             overwrote: receipt.overwrote,
@@ -2196,7 +2192,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         // every hotkey dispatch produces an observable, durable state change.
         let (summary, details) = match dispatch.action {
             HotkeyAction::ToggleRecord => {
-                state.hotkey_state.recording_active = !state.hotkey_state.recording_active;
+                state.hotkey_state.recording_active = live_result.as_ref()
+                    .map_or(!state.hotkey_state.recording_active, |(_, v)| v["running"] == true);
                 let active = state.hotkey_state.recording_active;
                 (
                     if active {
@@ -2212,7 +2209,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 )
             }
             HotkeyAction::ToggleStream => {
-                state.hotkey_state.streaming_active = !state.hotkey_state.streaming_active;
+                state.hotkey_state.streaming_active = live_result.as_ref()
+                    .map_or(!state.hotkey_state.streaming_active, |(_, v)| v["running"] == true);
                 let active = state.hotkey_state.streaming_active;
                 (
                     if active {
@@ -2229,7 +2227,9 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 )
             }
             HotkeyAction::ToggleReplay => {
-                state.hotkey_state.replay_active = !state.hotkey_state.replay_active;
+                if !live_studio {
+                    state.hotkey_state.replay_active = !state.hotkey_state.replay_active;
+                }
                 let active = state.hotkey_state.replay_active;
                 (
                     if active {
@@ -2247,21 +2247,20 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             HotkeyAction::ToggleScene => {
                 let mut switched_scene = None;
                 if !live_studio {
-                    if let Ok(mut scenes) = crate::screen_capture::studio::scene::SceneSet::load() {
-                        if !scenes.scenes.is_empty() {
-                            scenes.active = (scenes.active + 1) % scenes.scenes.len();
-                            let name = scenes.scenes[scenes.active].name.clone();
-                            let _ = scenes.save();
-                            switched_scene = Some(name);
-                        }
+                    let mut scenes = crate::screen_capture::studio::scene::SceneSet::load()?;
+                    if scenes.scenes.is_empty() {
+                        return Err("No scene is available to switch to".into());
                     }
+                    scenes.active = (scenes.active + 1) % scenes.scenes.len();
+                    scenes.save()?;
+                    switched_scene = Some(scenes.scenes[scenes.active].name.clone());
                 }
                 let summary = if let Some((ref live_msg, _)) = live_result {
                     live_msg.clone()
                 } else if let Some(ref name) = switched_scene {
                     format!("Switched active scene to {name}")
                 } else {
-                    "Scene toggle dispatched".to_string()
+                    return Err("No scene was selected".into());
                 };
                 (
                     summary,
@@ -2273,7 +2272,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 )
             }
             HotkeyAction::ToggleSource => {
-                state.hotkey_state.source_muted = !state.hotkey_state.source_muted;
+                state.hotkey_state.source_muted = live_result.as_ref()
+                    .map_or(!state.hotkey_state.source_muted, |(_, v)| v["muted"] == true);
                 let muted = state.hotkey_state.source_muted;
                 (
                     if muted {
@@ -2329,7 +2329,7 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         Ok(HotkeyDispatchReport {
             executed: true,
             live_studio,
-            summary,
+            summary: live_result.map_or(summary, |(message, _)| message),
             details,
         })
     }
@@ -2807,6 +2807,7 @@ fn failover_policy_from_runtime_settings() -> FailoverPolicy {
 }
 
 struct ProductDestinationSink {
+    _picture_memory: disc_library::memory_budget::BudgetLease,
     transport: ProductTransport,
     encoder_pool: Arc<SharedEncoderPool>,
     share_key: String,
@@ -2882,6 +2883,14 @@ fn encoder_preference_from_settings() -> EncoderPreference {
     }
 }
 
+fn picture_memory(width: u32, height: u32) -> R<disc_library::memory_budget::BudgetLease> {
+    // Working BGRA picture and conversion/output buffers. Reserve only for
+    // live work, never for the configured maximum number of queued frames.
+    let bytes = u64::from(width).checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(8)).ok_or("Picture size overflow")?;
+    disc_library::memory_budget::BudgetLease::reserve("studio.stream_picture", bytes, false)
+}
+
 impl ProductDestinationSink {
     #[cfg(test)]
     fn connect(
@@ -2919,6 +2928,7 @@ impl ProductDestinationSink {
         let stream_cfg = StreamEncoderSettings::from_runtime_settings();
         let target_width = target.effective_width();
         let target_height = target.effective_height();
+        let picture_memory = picture_memory(target_width, target_height)?;
         let fps = fps.max(1);
         // Apply independent `stream.*` encoder settings as the authoritative
         // streaming defaults while preserving explicit per-target overrides.
@@ -2983,7 +2993,8 @@ impl ProductDestinationSink {
         } else {
             target.keyframe_interval_seconds.max(1)
         };
-        let gop = fps.saturating_mul(keyframe_interval_seconds);
+        let gop = fps.checked_mul(keyframe_interval_seconds)
+            .ok_or("The keyframe interval exceeds the encoder frame counter")?;
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let cpu_mv_threads = (cores / parallel_targets.max(1)).max(1);
         let effective_codec_str = if target.codec.trim().is_empty()
@@ -3134,6 +3145,7 @@ impl ProductDestinationSink {
         };
 
         Ok(Self {
+            _picture_memory: picture_memory,
             transport,
             encoder_pool: Arc::clone(encoder_pool),
             share_key,
@@ -4865,5 +4877,40 @@ mod tests {
         let _ = srv_a.join();
         let _ = srv_b.join();
         let _ = srv_c.join();
+    }
+
+    #[test]
+    fn streaming_backend_camera_module_publishes_real_bgra_frames_and_rejects_bad_payloads() {
+        disc_library::streaming_outputs::reset_live_vcam_ring();
+        // Mismatched BGRA buffer length must be refused locally without
+        // corrupting subsequent valid frames.
+        let err = publish_live_recorder_vcam_frame(1, 64, 48, 30, 0, &[0u8; 12])
+            .expect_err("short BGRA payload must be refused");
+        assert!(
+            err.contains("does not match"),
+            "unexpected payload length error: {err}"
+        );
+
+        let mut bgra = vec![0u8; 64 * 48 * 4];
+        for (idx, px) in bgra.chunks_exact_mut(4).enumerate() {
+            px[0] = (idx % 251) as u8;
+            px[1] = ((idx * 3) % 251) as u8;
+            px[2] = ((idx * 7) % 251) as u8;
+            px[3] = 255;
+        }
+        let r1 = publish_live_recorder_vcam_frame(1, 64, 48, 30, 33, &bgra)
+            .expect("streaming_backend::camera publishes into shared vcam ring");
+        assert!(r1.accepted);
+        assert_eq!(r1.width, 64);
+        assert_eq!(r1.height, 48);
+        assert_eq!(r1.pts_ms, 33);
+        assert_eq!(r1.frames_published, 1);
+
+        let r2 = publish_recorder_frame(2, 64, 48, 30, 66, &bgra, 8)
+            .expect("streaming_backend::camera honors explicit ring capacity");
+        assert!(r2.accepted);
+        assert_eq!(r2.frames_published, 2);
+        assert!(r2.ring_depth <= 8);
+        disc_library::streaming_outputs::reset_live_vcam_ring();
     }
 }
