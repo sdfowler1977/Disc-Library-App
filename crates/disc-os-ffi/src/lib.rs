@@ -4,6 +4,7 @@
 pub mod accel;
 pub mod audio_input;
 pub mod capture_devices;
+pub mod cdda;
 pub mod compute;
 pub mod drives;
 pub mod encode_settings;
@@ -32,6 +33,7 @@ pub mod wayland_client;
 pub mod audio_linux;
 pub mod audio_out;
 pub mod h264_annexb;
+pub mod midi;
 pub mod vcam_com;
 pub mod vcam_win;
 pub mod wayland_pipewire;
