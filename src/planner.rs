@@ -736,6 +736,7 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         // over by hand.
         audio_out:if elementary{None}else{Some(&audio_path)},
         neural:if use_neural_callback{Some(&mut neural)}else{None},
+        reframe:None,
         progress:&mut progress_report,
     };
     let report=match parallel_pool.as_ref() {
@@ -1929,6 +1930,7 @@ pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
     "studio_audio_mixer", "scene_transitions", "time_remap", "multicam_sync",
     "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
     "audio_restoration", "live_voice_chain", "mixer_widgets", "media_organizer",
+    "nested_sequences",
 ];
 
 /// A media chain owns its input and output paths. Validate the entire list

@@ -496,7 +496,7 @@ fn collect_block(bytes: &[u8], block: &Elem, track_number: u64, packets: &mut Ve
 }
 
 /// Split Xiph-laced CodecPrivate bytes into their packets.
-fn xiph_lace_packets(data: &[u8]) -> Option<Vec<&[u8]>> {
+pub(crate) fn xiph_lace_packets(data: &[u8]) -> Option<Vec<&[u8]>> {
     let mut pos = 0usize;
     let count = usize::from(*data.get(pos)?) + 1;
     pos += 1;
