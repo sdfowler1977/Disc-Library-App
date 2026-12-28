@@ -3905,6 +3905,12 @@ pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<&'static str> {
     Ok(format)
 }
 
+/// Encode straight-alpha 8-bit RGBA pixels (`width * height * 4` bytes) as a
+/// standards-compliant 8-bit RGBA PNG (`color_type = 6`) with zero metadata.
+pub(crate) fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> R<Vec<u8>> {
+    media::encode_rgba8_png_direct(width, height, rgba)
+}
+
 fn stage_cube(path: &Path, table: &CubeLut) -> R<Staged> {
     validate_cube_output_path(path)?;
     let _buffer = reserve_budget(8192)?;

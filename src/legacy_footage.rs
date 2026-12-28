@@ -1684,15 +1684,141 @@ pub(crate) fn mkv_avc_colour(
     (matrix, full_range)
 }
 fn read_matroska(path: &Path) -> Result<Clip, String> {
-    read_matroska_inner(path, true, true)
+    Ok(read_matroska_inner(path, true, true, false)?.0)
 }
 
 pub(crate) fn read_matroska_picture_only(path: &Path) -> Result<Clip, String> {
-    read_matroska_inner(path, true, false)
+    Ok(read_matroska_inner(path, true, false, false)?.0)
 }
 
 pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
     read_matroska_audio_tracks(path, &mut ParseBudget::system())
+}
+
+pub(crate) fn read_matroska_rgba(
+    path: &Path,
+    decode_sound: bool,
+) -> Result<crate::footage::RgbaClip, String> {
+    let (clip, rgba_frames) = read_matroska_inner(path, true, decode_sound, true)?;
+    let frames = match rgba_frames {
+        Some(frames) => frames,
+        None => {
+            let mut budget = ParseBudget::system();
+            let frame_bytes = picture_bytes(clip.width, clip.height, 4)?;
+            budget.claim(
+                frame_bytes
+                    .checked_mul(clip.frames.len())
+                    .ok_or("Matroska RGBA clip size overflow")?,
+            )?;
+            let mut out = Vec::new();
+            budget.reserve(&mut out, clip.frames.len())?;
+            for rgb in clip.frames {
+                let mut rgba = Vec::new();
+                rgba.try_reserve_exact(frame_bytes)
+                    .map_err(|_| "Matroska RGBA frame allocation failed")?;
+                for p in rgb.chunks_exact(3) {
+                    rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+                }
+                out.push(rgba);
+            }
+            out
+        }
+    };
+    Ok(crate::footage::RgbaClip {
+        width: clip.width,
+        height: clip.height,
+        fps: clip.fps,
+        frames,
+        audio: clip.audio,
+    })
+}
+
+fn ffv1_planes_to_rgb_and_rgba(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    alpha: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    cfg: &crate::media_pipeline::ffv1::Ffv1Config,
+    colour: MatroskaColour,
+    keep_rgba: bool,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let count = width
+        .checked_mul(height)
+        .ok_or("Matroska FFV1 dimensions overflow")?;
+    if cfg.log2_h_chroma_subsample == 0 && cfg.log2_v_chroma_subsample == 0 {
+        let mut rgb = Vec::new();
+        if !keep_rgba {
+            rgb.try_reserve_exact(count.checked_mul(3).ok_or("Matroska FFV1 RGB size overflow")?)
+                .map_err(|_| "Matroska FFV1 RGB allocation failed")?;
+        }
+        let mut rgba = if keep_rgba {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(count.checked_mul(4).ok_or("Matroska FFV1 RGBA size overflow")?)
+                .map_err(|_| "Matroska FFV1 RGBA allocation failed")?;
+            Some(buf)
+        } else {
+            None
+        };
+        let studio_range = colour.range == Some(1);
+        for i in 0..count {
+            let (yv, cb, cr) = if studio_range {
+                (
+                    (f64::from(y[i]) - 16.0) / 219.0,
+                    (f64::from(u[i]) - 128.0) / 224.0,
+                    (f64::from(v[i]) - 128.0) / 224.0,
+                )
+            } else {
+                (
+                    f64::from(y[i]) / 255.0,
+                    f64::from(u[i]) / 255.0 - 0.5,
+                    f64::from(v[i]) / 255.0 - 0.5,
+                )
+            };
+            let r = (yv + 1.5748 * cr).clamp(0.0, 1.0);
+            let b = (yv + 1.8556 * cb).clamp(0.0, 1.0);
+            let g = ((yv - 0.2126 * r - 0.0722 * b) / 0.7152).clamp(0.0, 1.0);
+            let rb = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+            let gb = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            let bb = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            if let Some(ref mut out) = rgba {
+                let ab = alpha.map_or(255, |plane| plane[i]);
+                out.extend_from_slice(&[rb, gb, bb, ab]);
+            } else {
+                rgb.extend_from_slice(&[rb, gb, bb]);
+            }
+        }
+        Ok((rgb, rgba))
+    } else if cfg.log2_h_chroma_subsample == 1 && cfg.log2_v_chroma_subsample == 1 {
+        let matrix = colour
+            .matrix
+            .and_then(|m| u16::try_from(m).ok())
+            .filter(|&m| m != 2)
+            .unwrap_or(1);
+        let full_range = colour.range == Some(2);
+        let rgb = crate::media_pipeline::color::yuv420p_matrix_to_rgb24(
+            y, u, v, width, height, matrix, full_range,
+        )?;
+        let rgba = if keep_rgba {
+            let mut out = Vec::new();
+            out.try_reserve_exact(count.checked_mul(4).ok_or("Matroska FFV1 RGBA size overflow")?)
+                .map_err(|_| "Matroska FFV1 RGBA allocation failed")?;
+            for (i, px) in rgb.chunks_exact(3).enumerate() {
+                let ab = alpha.map_or(255, |plane| plane[i]);
+                out.extend_from_slice(&[px[0], px[1], px[2], ab]);
+            }
+            Some(out)
+        } else {
+            None
+        };
+        Ok((if keep_rgba { Vec::new() } else { rgb }, rgba))
+    } else {
+        Err(format!(
+            "Unsupported Matroska FFV1 chroma subsampling {}x{}",
+            cfg.log2_h_chroma_subsample, cfg.log2_v_chroma_subsample
+        ))
+    }
 }
 
 fn read_matroska_audio_tracks(path: &Path, budget: &mut ParseBudget) -> Result<Vec<Soundtrack>, String> {
@@ -2176,16 +2302,21 @@ fn read_matroska_inner(
     path: &Path,
     decode_video: bool,
     decode_sound: bool,
-) -> Result<Clip, String> {
+    keep_rgba: bool,
+) -> Result<(Clip, Option<Vec<Vec<u8>>>), String> {
     let mut budget = ParseBudget::system();
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let header = scan_matroska_header_and_clusters(&mut file, &mut budget)?;
     let mut frames = Vec::new();
+    let mut rgba_frames: Option<Vec<Vec<u8>>> = None;
     let (width, height, fps) = if let Some(video) = header.tracks.iter().find(|t| decode_video && t.kind == 1) {
         let timeline = matroska_timeline(&mut file, &header, video, &mut budget, |_| Ok(()))?;
-        let bytes = picture_bytes(video.width, video.height, 3)?;
+        let channels = if keep_rgba && video.codec == "V_FFV1" { 4 } else { 3 };
+        let bytes = picture_bytes(video.width, video.height, channels)?;
         budget.claim(bytes.checked_mul(timeline.frames.len()).ok_or("Matroska clip size overflow")?)?;
-        budget.reserve(&mut frames, timeline.frames.len())?;
+        if !(keep_rgba && video.codec == "V_FFV1") {
+            budget.reserve(&mut frames, timeline.frames.len())?;
+        }
         let mut shape = None;
         match video.codec.as_str() {
             "V_MPEG4/ISO/AVC" => {
@@ -2209,6 +2340,48 @@ fn read_matroska_inner(
                 shape = Some((width, height));
                 frames = decoded;
             }
+            "V_FFV1" => {
+                let w = video.width;
+                let h = video.height;
+                if w == 0 || h == 0 {
+                    return Err("Matroska FFV1 track has no picture geometry".into());
+                }
+                shape = Some((w, h));
+                let mut decoded_rgba = if keep_rgba {
+                    let mut out = Vec::new();
+                    budget.reserve(&mut out, timeline.frames.len())?;
+                    Some(out)
+                } else {
+                    None
+                };
+                for &(off, len, _) in &timeline.frames {
+                    let packet = MediaSpan { start: off, end: off + len as u64 }.read(&mut file, &budget)?;
+                    let (y, u, v, alpha_opt, cfg) =
+                        crate::media_pipeline::ffv1::decode_ffv1_frame_with_alpha(
+                            &video.private,
+                            &packet,
+                            w,
+                            h,
+                        )?;
+                    let (rgb, rgba) = ffv1_planes_to_rgb_and_rgba(
+                        &y,
+                        &u,
+                        &v,
+                        alpha_opt.as_deref(),
+                        w,
+                        h,
+                        &cfg,
+                        video.colour,
+                        keep_rgba,
+                    )?;
+                    if let (Some(ref mut out), Some(rgba)) = (&mut decoded_rgba, rgba) {
+                        out.push(rgba);
+                    } else {
+                        frames.push(rgb);
+                    }
+                }
+                rgba_frames = decoded_rgba;
+            }
             "V_UNCOMPRESSED" => {
                 let color = video.color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
                 shape = Some((video.width, video.height));
@@ -2229,7 +2402,11 @@ fn read_matroska_inner(
             other => return Err(format!("Unsupported Matroska video codec {other}")),
         }
         let (w, h) = shape.ok_or("Matroska has no picture geometry")?;
-        display_order(&mut frames, &timeline.order, &mut budget.clone())?;
+        if let Some(ref mut rgba) = rgba_frames {
+            display_order(rgba, &timeline.order, &mut budget.clone())?;
+        } else {
+            display_order(&mut frames, &timeline.order, &mut budget.clone())?;
+        }
         (w, h, timeline.fps)
     } else if decode_sound && header.tracks.iter().any(|t| t.kind == 2) {
         (0, 0, (0, 1))
@@ -2239,7 +2416,7 @@ fn read_matroska_inner(
     let audio = if decode_sound {
         read_matroska_audio_tracks(path, &mut budget)?
     } else { Vec::new() };
-    Ok(Clip { width, height, fps, frames, audio })
+    Ok((Clip { width, height, fps, frames, audio }, rgba_frames))
 }
 
 fn display_order<T>(frames: &mut [T], order: &[usize], budget: &mut ParseBudget) -> Result<(), String> {

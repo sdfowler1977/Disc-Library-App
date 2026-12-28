@@ -27,6 +27,17 @@ pub struct Clip {
     pub audio: Vec<Soundtrack>,
 }
 
+/// Decoded video clip carrying straight-alpha RGBA8 frames (`width * height * 4`
+/// bytes per frame) alongside its soundtrack tracks.
+#[derive(Debug, Clone)]
+pub(crate) struct RgbaClip {
+    pub width: usize,
+    pub height: usize,
+    pub fps: (u32, u32),
+    pub frames: Vec<Vec<u8>>,
+    pub audio: Vec<Soundtrack>,
+}
+
 /// Decoded high-precision picture preserved across container I/O without 8-bit
 /// RGB24 truncation.
 #[derive(Debug, Clone)]
@@ -539,13 +550,116 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
 }
 
 fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> {
+    let (clip, _) = read_mp4_inner(path, decode_sound, false)?;
+    Ok(clip)
+}
+
+fn expand_rgb_frames_to_rgba(
+    width: usize,
+    height: usize,
+    rgb_frames: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>, String> {
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or("RGBA clip dimensions overflow")?;
+    let frame_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or("RGBA frame byte length overflows")?;
+    let total_bytes = u64::try_from(
+        frame_bytes
+            .checked_mul(rgb_frames.len())
+            .ok_or("RGBA clip byte length overflows")?,
+    )
+    .map_err(|_| "RGBA clip byte length overflows")?;
+    let policy = disc_library::memory_budget::shared_system_policy();
+    let _lease = disc_library::memory_budget::reserve_dispatch(&policy, total_bytes, None)
+        .map_err(|err| {
+            format!(
+                "RGBA video conversion requires {total_bytes} bytes under the {} memory policy: {err}",
+                policy.mode.label()
+            )
+        })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(rgb_frames.len())
+        .map_err(|e| format!("Could not allocate RGBA frame list: {e}"))?;
+    for rgb in rgb_frames {
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(frame_bytes)
+            .map_err(|e| format!("Could not allocate RGBA video frame: {e}"))?;
+        for p in rgb.chunks_exact(3) {
+            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        out.push(rgba);
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_rgba(path: &Path, decode_sound: bool) -> Result<RgbaClip, String> {
+    if path.extension().is_some_and(|ext| {
+        ["mov", "m4v", "mp4", "3gp", "3g2"]
+            .iter()
+            .any(|alias| ext.eq_ignore_ascii_case(alias))
+    }) && mp4::read_tracks(path).is_ok()
+    {
+        let (clip, rgba_frames) = read_mp4_inner(path, decode_sound, true)?;
+        let frames = match rgba_frames {
+            Some(frames) => frames,
+            None => expand_rgb_frames_to_rgba(clip.width, clip.height, clip.frames)?,
+        };
+        return Ok(RgbaClip {
+            width: clip.width,
+            height: clip.height,
+            fps: clip.fps,
+            frames,
+            audio: clip.audio,
+        });
+    }
+    match source::detect(path) {
+        Ok(SourceKind::Mp4) => {
+            let (clip, rgba_frames) = read_mp4_inner(path, decode_sound, true)?;
+            let frames = match rgba_frames {
+                Some(frames) => frames,
+                None => expand_rgb_frames_to_rgba(clip.width, clip.height, clip.frames)?,
+            };
+            Ok(RgbaClip {
+                width: clip.width,
+                height: clip.height,
+                fps: clip.fps,
+                frames,
+                audio: clip.audio,
+            })
+        }
+        Ok(SourceKind::Matroska) => crate::legacy_footage::read_matroska_rgba(path, decode_sound),
+        _ => {
+            let clip = if decode_sound {
+                read(path)?
+            } else {
+                read_picture_only(path)?
+            };
+            let frames = expand_rgb_frames_to_rgba(clip.width, clip.height, clip.frames)?;
+            Ok(RgbaClip {
+                width: clip.width,
+                height: clip.height,
+                fps: clip.fps,
+                frames,
+                audio: clip.audio,
+            })
+        }
+    }
+}
+
+fn read_mp4_inner(
+    path: &Path,
+    decode_sound: bool,
+    keep_rgba: bool,
+) -> Result<(Clip, Option<Vec<Vec<u8>>>), String> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let (width, height, fps, frames) = if let Some(video) = video {
+    let (width, height, fps, frames, rgba_frames) = if let Some(video) = video {
         if !matches!(
             video.codec.as_str(),
-            "avc1" | "avc3" | "hvc1" | "hev1" | "v210" | "b64a" | "P016" | "Y216" | "Y416"
+            "avc1" | "avc3" | "hvc1" | "hev1" | "png " | "v210" | "b64a" | "P016" | "Y216" | "Y416"
         ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
@@ -555,7 +669,27 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
         {
             return Err("The movie has an invalid picture clock".into());
         }
-        let mut timed = Vec::with_capacity(video.sizes.len());
+        let channels: usize = if keep_rgba && video.codec == "png " { 4 } else { 3 };
+        let clip_frame_bytes = u64::try_from(
+            (video.width as usize)
+                .checked_mul(video.height as usize)
+                .and_then(|n| n.checked_mul(channels))
+                .and_then(|n| n.checked_mul(video.sizes.len()))
+                .ok_or("MP4 decoded clip size overflows")?,
+        )
+        .map_err(|_| "MP4 decoded clip size overflows")?;
+        let policy = disc_library::memory_budget::shared_system_policy();
+        let _decode_lease = disc_library::memory_budget::reserve_dispatch(
+            &policy,
+            clip_frame_bytes,
+            None,
+        )
+        .map_err(|err| {
+            format!(
+                "MP4 video decode requires {clip_frame_bytes} bytes under the {} memory policy: {err}",
+                policy.mode.label()
+            )
+        })?;
         let mut decode_tick = 0i128;
         let color_meta = video
             .color_nclx
@@ -566,70 +700,152 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
                 full_range: f,
             })
             .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
-        let pictures = if video.codec == "v210" {
-            let mut pictures = Vec::with_capacity(video.sizes.len());
-            for index in 0..video.sizes.len() {
-                let sample = mp4::read_sample(&mut file, video, index)?;
-                let yuv = unpack_v210(&sample, video.width as usize, video.height as usize, color_meta)?;
-                pictures.push(yuv.to_rgb24());
-            }
-            pictures
-        } else if let Some(chroma) = yuv16_chroma_for_fourcc(video.codec.as_bytes()) {
-            let mut pictures = Vec::with_capacity(video.sizes.len());
-            for index in 0..video.sizes.len() {
-                let sample = mp4::read_sample(&mut file, video, index)?;
-                let yuv = unpack_yuv16(
-                    &sample,
-                    video.width as usize,
-                    video.height as usize,
-                    chroma,
-                    color_meta,
-                )?;
-                pictures.push(yuv.to_rgb24());
-            }
-            pictures
-        } else if video.codec == "b64a" {
-            let mut pictures = Vec::with_capacity(video.sizes.len());
-            for index in 0..video.sizes.len() {
-                let sample = mp4::read_sample(&mut file, video, index)?;
-                let pic = unpack_b64a(&sample, video.width as usize, video.height as usize)?;
-                pictures.push(pic.to_rgb24());
-            }
-            pictures
-        } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
-            let mut samples = Vec::with_capacity(video.sizes.len());
-            for index in 0..video.sizes.len() {
-                samples.push(mp4::read_sample(&mut file, video, index)?);
-            }
-            let (width, height, pictures) = crate::legacy_footage::hevc::decode_hvcc_samples(&video.avcc_record, &samples)?;
-            if width != video.width as usize || height != video.height as usize {
-                return Err("HEVC picture dimensions differ from the track".into());
-            }
-            pictures
-        } else {
-            let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
-            let mut pictures = Vec::with_capacity(video.sizes.len());
-            for index in 0..video.sizes.len() {
-                let sample = mp4::read_sample(&mut file, video, index)?;
-                let frame = decoder.decode_avcc_sample(&sample)?;
-                pictures.push(color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
-            }
-            pictures
-        };
+        let (pictures, alpha_pictures): (Vec<Vec<u8>>, Option<Vec<Vec<u8>>>) =
+            if video.codec == "png " {
+                let mut rgb_out = Vec::with_capacity(video.sizes.len());
+                let mut rgba_out = if keep_rgba {
+                    Some(Vec::with_capacity(video.sizes.len()))
+                } else {
+                    None
+                };
+                for index in 0..video.sizes.len() {
+                    let sample = mp4::read_sample(&mut file, video, index)?;
+                    let (decoded, _) =
+                        crate::color_scopes::decode_still_picture(path, &sample, true)?;
+                    if decoded.width != video.width as usize
+                        || decoded.height != video.height as usize
+                    {
+                        return Err("PNG picture dimensions differ from the track".into());
+                    }
+                    let count = decoded.width * decoded.height;
+                    let mut rgb = if keep_rgba {
+                        Vec::new()
+                    } else {
+                        let mut buf = Vec::new();
+                        buf.try_reserve_exact(count * 3)
+                            .map_err(|e| format!("Could not allocate PNG RGB frame: {e}"))?;
+                        buf
+                    };
+                    let mut rgba = if keep_rgba {
+                        let mut buf = Vec::new();
+                        buf.try_reserve_exact(count * 4)
+                            .map_err(|e| format!("Could not allocate PNG RGBA frame: {e}"))?;
+                        buf
+                    } else {
+                        Vec::new()
+                    };
+                    for i in 0..count {
+                        let r = ((u32::from(decoded.red[i]) + 128) / 257) as u8;
+                        let g = ((u32::from(decoded.green[i]) + 128) / 257) as u8;
+                        let b = ((u32::from(decoded.blue[i]) + 128) / 257) as u8;
+                        if keep_rgba {
+                            let a = decoded
+                                .alpha
+                                .as_ref()
+                                .map_or(255, |plane| ((u32::from(plane[i]) + 128) / 257) as u8);
+                            rgba.extend_from_slice(&[r, g, b, a]);
+                        } else {
+                            rgb.extend_from_slice(&[r, g, b]);
+                        }
+                    }
+                    rgb_out.push(rgb);
+                    if let Some(ref mut out) = rgba_out {
+                        out.push(rgba);
+                    }
+                }
+                (rgb_out, rgba_out)
+            } else if video.codec == "v210" {
+                let mut pictures = Vec::with_capacity(video.sizes.len());
+                for index in 0..video.sizes.len() {
+                    let sample = mp4::read_sample(&mut file, video, index)?;
+                    let yuv = unpack_v210(
+                        &sample,
+                        video.width as usize,
+                        video.height as usize,
+                        color_meta,
+                    )?;
+                    pictures.push(yuv.to_rgb24());
+                }
+                (pictures, None)
+            } else if let Some(chroma) = yuv16_chroma_for_fourcc(video.codec.as_bytes()) {
+                let mut pictures = Vec::with_capacity(video.sizes.len());
+                for index in 0..video.sizes.len() {
+                    let sample = mp4::read_sample(&mut file, video, index)?;
+                    let yuv = unpack_yuv16(
+                        &sample,
+                        video.width as usize,
+                        video.height as usize,
+                        chroma,
+                        color_meta,
+                    )?;
+                    pictures.push(yuv.to_rgb24());
+                }
+                (pictures, None)
+            } else if video.codec == "b64a" {
+                let mut pictures = Vec::with_capacity(video.sizes.len());
+                for index in 0..video.sizes.len() {
+                    let sample = mp4::read_sample(&mut file, video, index)?;
+                    let pic = unpack_b64a(&sample, video.width as usize, video.height as usize)?;
+                    pictures.push(pic.to_rgb24());
+                }
+                (pictures, None)
+            } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
+                let mut samples = Vec::with_capacity(video.sizes.len());
+                for index in 0..video.sizes.len() {
+                    samples.push(mp4::read_sample(&mut file, video, index)?);
+                }
+                let (width, height, pictures) =
+                    crate::legacy_footage::hevc::decode_hvcc_samples(&video.avcc_record, &samples)?;
+                if width != video.width as usize || height != video.height as usize {
+                    return Err("HEVC picture dimensions differ from the track".into());
+                }
+                (pictures, None)
+            } else {
+                let mut decoder =
+                    crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+                let mut pictures = Vec::with_capacity(video.sizes.len());
+                for index in 0..video.sizes.len() {
+                    let sample = mp4::read_sample(&mut file, video, index)?;
+                    let frame = decoder.decode_avcc_sample(&sample)?;
+                    pictures.push(color::yuv420p_to_rgb24(
+                        &frame.y,
+                        &frame.u,
+                        &frame.v,
+                        frame.width,
+                        frame.height,
+                    )?);
+                }
+                (pictures, None)
+            };
         if pictures.len() != video.sizes.len() {
             return Err("Video decoder returned an incomplete picture sequence".into());
         }
+        let mut timed = Vec::with_capacity(video.sizes.len());
+        let mut alpha_iter = alpha_pictures.map(Vec::into_iter);
         for (index, picture) in pictures.into_iter().enumerate() {
             let display_tick = decode_tick
                 + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
-            timed.push((display_tick, index, picture));
+            let rgba = alpha_iter.as_mut().and_then(Iterator::next);
+            timed.push((display_tick, index, picture, rgba));
             decode_tick += i128::from(video.sample_durations[index]);
         }
         if timed.is_empty() {
             return Err("The movie contains no decodable pictures".into());
         }
-        timed.sort_by_key(|(tick, index, _)| (*tick, *index));
-        let frames = timed.into_iter().map(|(_, _, picture)| picture).collect();
+        timed.sort_by_key(|(tick, index, _, _)| (*tick, *index));
+        let has_rgba = timed.first().is_some_and(|(_, _, _, rgba)| rgba.is_some());
+        let mut frames = Vec::with_capacity(timed.len());
+        let mut rgba_frames = if has_rgba {
+            Some(Vec::with_capacity(timed.len()))
+        } else {
+            None
+        };
+        for (_, _, picture, rgba) in timed {
+            frames.push(picture);
+            if let (Some(ref mut out), Some(rgba)) = (&mut rgba_frames, rgba) {
+                out.push(rgba);
+            }
+        }
         let uniform = video
             .sample_durations
             .iter()
@@ -654,9 +870,15 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
                     .map_err(|_| "Picture duration exceeds clip precision")?,
             )
         };
-        (video.width as usize, video.height as usize, fps, frames)
+        (
+            video.width as usize,
+            video.height as usize,
+            fps,
+            frames,
+            rgba_frames,
+        )
     } else {
-        (0, 0, (0, 1), Vec::new())
+        (0, 0, (0, 1), Vec::new(), None)
     };
     let mut audio = Vec::new();
     if decode_sound {
@@ -777,13 +999,16 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
     if frames.is_empty() && audio.is_empty() {
         return Err("The file has no decodable picture or sound track".into());
     }
-    Ok(Clip {
-        width,
-        height,
-        fps,
-        frames,
-        audio,
-    })
+    Ok((
+        Clip {
+            width,
+            height,
+            fps,
+            frames,
+            audio,
+        },
+        rgba_frames,
+    ))
 }
 
 pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
@@ -3718,6 +3943,31 @@ fn write_movie(
             return Err("The soundtrack contains a nonfinite sample".into());
         }
     }
+    let policy = disc_library::memory_budget::shared_system_policy();
+    let row_bytes = clip
+        .width
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(1))
+        .ok_or("MOV PNG row size overflows")?;
+    let png_workspace = u64::try_from(
+        row_bytes
+            .checked_mul(clip.height)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or("MOV PNG encoder size overflows")?,
+    )
+    .ok()
+    .and_then(|n| n.checked_add(8192 * std::mem::size_of::<usize>() as u64))
+    .ok_or("MOV PNG encoder memory accounting overflow")?;
+    // Verify per-frame PNG encode budget before creating the output container.
+    let probe_lease = disc_library::memory_budget::reserve_dispatch(&policy, png_workspace, None)
+        .map_err(|err| {
+            format!(
+                "MOV RGBA PNG writer requires {png_workspace} bytes under the {} memory policy: {err}",
+                policy.mode.label()
+            )
+        })?;
+    drop(probe_lease);
+
     let fps = (u64::from(clip.fps.0) + u64::from(clip.fps.1) / 2) / u64::from(clip.fps.1);
     let fps = u32::try_from(fps.max(1)).map_err(|_| "Picture rate exceeds encoder range")?;
     let mut encoder = RealH264Encoder::new(clip.width, clip.height, fps, bitrate_kbps);
@@ -3809,6 +4059,393 @@ fn write_movie(
         }
     }
     writer.finish()
+}
+
+/// Write a QuickTime `.mov` carrying lossless straight-alpha 32-bit RGBA PNG
+/// video frames (`png ` sample entry, depth 32) and preserved audio tracks.
+pub(crate) fn write_rgba_mov_with_audio(
+    path: &Path,
+    clip: &RgbaClip,
+    bitrate_kbps: u32,
+    tags: &MediaTags,
+    compressed: Option<&[CompressedAudioTrack]>,
+) -> Result<(), String> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err("The output already exists".into());
+    }
+    if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
+        return Err("Video has no pictures".into());
+    }
+    if clip.width > u16::MAX as usize || clip.height > u16::MAX as usize {
+        return Err("Video dimensions exceed QuickTime sample entry range".into());
+    }
+    if clip.fps.0 == 0 || clip.fps.1 == 0 {
+        return Err("The picture rate is invalid".into());
+    }
+    let expected = clip
+        .width
+        .checked_mul(clip.height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("Picture dimensions overflow")?;
+    if clip.frames.iter().any(|frame| frame.len() != expected) {
+        return Err("A picture has invalid RGBA8 length".into());
+    }
+    for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+        if !matches!(sound.channels, 1 | 2 | 6)
+            || sound.sample_rate == 0
+            || sound.samples.len() % sound.channels != 0
+        {
+            return Err("The soundtrack format is unsupported by the AAC encoder".into());
+        }
+        if sound.samples.iter().any(|sample| !sample.is_finite()) {
+            return Err("The soundtrack contains a nonfinite sample".into());
+        }
+    }
+    let policy = disc_library::memory_budget::shared_system_policy();
+    let row_bytes = clip
+        .width
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(1))
+        .ok_or("MOV PNG row size overflows")?;
+    let png_workspace = u64::try_from(
+        row_bytes
+            .checked_mul(clip.height)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or("MOV PNG encoder size overflows")?,
+    )
+    .ok()
+    .and_then(|n| n.checked_add(8192 * std::mem::size_of::<usize>() as u64))
+    .ok_or("MOV PNG encoder memory accounting overflow")?;
+    // Verify per-frame PNG encode budget before creating the output container.
+    let probe_lease = disc_library::memory_budget::reserve_dispatch(&policy, png_workspace, None)
+        .map_err(|err| {
+            format!(
+                "MOV RGBA PNG writer requires {png_workspace} bytes under the {} memory policy: {err}",
+                policy.mode.label()
+            )
+        })?;
+    drop(probe_lease);
+
+    let fps = (u64::from(clip.fps.0) + u64::from(clip.fps.1) / 2) / u64::from(clip.fps.1);
+    let fps = u32::try_from(fps.max(1)).map_err(|_| "Picture rate exceeds encoder range")?;
+    let mut writer = Mp4Writer::create_exclusive(
+        path,
+        clip.width as u32,
+        clip.height as u32,
+        fps,
+        tags,
+        &[],
+    )?;
+    writer.set_brand(mp4::Mp4Brand::QuickTime);
+    writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
+    writer.set_video_codec(*b"png ", *b"glbl", Vec::new());
+    writer.set_video_sample_depth(0x0020);
+
+    let mut audio_encoders = Vec::new();
+    for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+        let rate = if matches!(
+            track.sample_rate,
+            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+        ) {
+            track.sample_rate
+        } else {
+            48_000
+        };
+        let enc = AacEncoder::new(rate, track.channels as u16, bitrate_kbps / 8);
+        let index = writer.add_audio(AudioTrackSpec::aac(
+            &track.name,
+            track.language,
+            enc.sample_rate,
+            enc.channels,
+            enc.audio_specific_config(),
+        ));
+        audio_encoders.push((index, enc));
+    }
+    if let Some(tracks) = compressed {
+        if let Some(first) = tracks.first() {
+            writer.set_video_delay_ms(first.video_delay_ms)?;
+        }
+        for track in tracks {
+            let index = writer.add_audio(track.spec.clone());
+            writer.set_audio_media_start(index, track.media_start)?;
+        }
+    }
+    for rgba in &clip.frames {
+        let png = crate::color_scopes::encode_rgba8_png(
+            clip.width as u32,
+            clip.height as u32,
+            rgba,
+        )?;
+        writer.write_video_sample(&png, true)?;
+    }
+    for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
+        let mut pcm: Vec<i16> = sound
+            .samples
+            .iter()
+            .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect();
+        if enc.sample_rate != sound.sample_rate {
+            pcm = crate::media_pipeline::aac::resample_pcm_i16(
+                &pcm,
+                sound.channels,
+                sound.sample_rate,
+                enc.sample_rate,
+            );
+        }
+        let frame_len = 1024 * sound.channels;
+        if pcm.len() % frame_len != 0 {
+            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+        }
+        for sample in enc.encode_pcm(&pcm, 0) {
+            writer.set_audio_frame_samples(*track, sample.samples_per_channel as u32);
+            writer.write_audio_sample(*track, &sample.data)?;
+        }
+    }
+    if let Some(tracks) = compressed {
+        for (index, track) in tracks.iter().enumerate() {
+            for (sample, duration) in track.samples.iter().zip(&track.durations) {
+                let mut sample = sample.clone();
+                mp4::clean_aac_sample(&mut sample)?;
+                writer.write_audio_sample_with_duration(index, &sample, *duration)?;
+            }
+        }
+    }
+    writer.finish()
+}
+
+/// Write a Matroska `.mkv` carrying lossless RFC 9043 FFV1 Version 3 YUVA444p
+/// video frames (`V_FFV1`, `alpha_plane = 1`, `AlphaMode = 1`) and preserved
+/// audio tracks.
+pub(crate) fn write_rgba_mkv_with_audio(
+    path: &Path,
+    clip: &RgbaClip,
+    bitrate_kbps: u32,
+    compressed: Option<&[CompressedAudioTrack]>,
+) -> Result<(), String> {
+    use crate::media_pipeline::{
+        ffv1::Ffv1Encoder,
+        mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter},
+        profile::Colour,
+    };
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err("The output already exists".into());
+    }
+    if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
+        return Err("Video has no pictures".into());
+    }
+    if clip.width > u32::MAX as usize || clip.height > u32::MAX as usize {
+        return Err("Video dimensions exceed Matroska range".into());
+    }
+    if clip.fps.0 == 0 || clip.fps.1 == 0 {
+        return Err("The picture rate is invalid".into());
+    }
+    let expected = clip
+        .width
+        .checked_mul(clip.height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("Picture dimensions overflow")?;
+    if clip.frames.iter().any(|frame| frame.len() != expected) {
+        return Err("A picture has invalid RGBA8 length".into());
+    }
+    for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+        if !matches!(sound.channels, 1 | 2 | 6)
+            || sound.sample_rate == 0
+            || sound.samples.len() % sound.channels != 0
+        {
+            return Err("The soundtrack format is unsupported by the AAC encoder".into());
+        }
+        if sound.samples.iter().any(|sample| !sample.is_finite()) {
+            return Err("The soundtrack contains a nonfinite sample".into());
+        }
+    }
+
+    let mut encoder = Ffv1Encoder::new_yuva444p(clip.width, clip.height);
+    let default_duration_ns =
+        (u128::from(clip.fps.1) * 1_000_000_000 / u128::from(clip.fps.0)) as u64;
+    let colour = Colour {
+        primaries: Some("bt709".into()),
+        transfer: Some("bt709".into()),
+        space: Some("bt709".into()),
+        range: Some("pc".into()),
+    };
+    let mut specs = vec![MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_FFV1".into(),
+        codec_private: encoder.codec_private.clone(),
+        language: *b"und",
+        name: String::new(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: clip.width as u32,
+            height: clip.height as u32,
+            default_duration_ns,
+            colour,
+            bits_per_channel: 8,
+        },
+    }];
+
+    let mut audio_encoders = Vec::new();
+    if let Some(tracks) = compressed {
+        for (idx, track) in tracks.iter().enumerate() {
+            let (codec_id, codec_private) = match &track.spec.codec {
+                mp4::AudioCodec::Aac {
+                    audio_specific_config,
+                } => ("A_AAC", audio_specific_config.to_vec()),
+                mp4::AudioCodec::Alac { magic_cookie } => ("A_ALAC", magic_cookie.clone()),
+                mp4::AudioCodec::Ac3 => ("A_AC3", Vec::new()),
+                mp4::AudioCodec::Pcm { depth } => (
+                    if *depth == mp4::PcmDepth::Bits24 {
+                        "A_PCM/INT/BIG"
+                    } else {
+                        "A_PCM/INT/LIT"
+                    },
+                    Vec::new(),
+                ),
+            };
+            specs.push(MkvTrackSpec {
+                track_number: 2 + idx as u64,
+                codec_id: codec_id.into(),
+                codec_private,
+                language: track.spec.language_iso639_2,
+                name: track.spec.name.clone(),
+                default_track: idx == 0,
+                kind: MkvTrackKind::Audio {
+                    sample_rate: track.spec.sample_rate,
+                    channels: track.spec.channels,
+                },
+            });
+        }
+    } else {
+        for (idx, track) in clip.audio.iter().enumerate() {
+            let rate = if matches!(
+                track.sample_rate,
+                32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+            ) {
+                track.sample_rate
+            } else {
+                48_000
+            };
+            let enc = AacEncoder::new(rate, track.channels as u16, bitrate_kbps / 8);
+            specs.push(MkvTrackSpec {
+                track_number: 2 + idx as u64,
+                codec_id: "A_AAC".into(),
+                codec_private: enc.audio_specific_config().to_vec(),
+                language: track.language,
+                name: track.name.clone(),
+                default_track: idx == 0,
+                kind: MkvTrackKind::Audio {
+                    sample_rate: enc.sample_rate,
+                    channels: enc.channels,
+                },
+            });
+            audio_encoders.push((2 + idx as u64, enc));
+        }
+    }
+
+    let pixel_count = clip
+        .width
+        .checked_mul(clip.height)
+        .ok_or("Matroska FFV1 frame dimensions overflow")?;
+    let planes_bytes = u64::try_from(
+        pixel_count
+            .checked_mul(4)
+            .ok_or("Matroska FFV1 plane byte size overflows")?,
+    )
+    .map_err(|_| "Matroska FFV1 plane byte size overflows")?;
+    let policy = disc_library::memory_budget::shared_system_policy();
+    let _planes_lease = disc_library::memory_budget::reserve_dispatch(&policy, planes_bytes, None)
+        .map_err(|err| {
+            format!(
+                "Matroska FFV1 writer requires {planes_bytes} bytes under the {} memory policy: {err}",
+                policy.mode.label()
+            )
+        })?;
+    let mut y_plane = Vec::new();
+    y_plane
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("Could not allocate FFV1 Y plane: {e}"))?;
+    y_plane.resize(pixel_count, 0);
+    let mut u_plane = Vec::new();
+    u_plane
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("Could not allocate FFV1 U plane: {e}"))?;
+    u_plane.resize(pixel_count, 0);
+    let mut v_plane = Vec::new();
+    v_plane
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("Could not allocate FFV1 V plane: {e}"))?;
+    v_plane.resize(pixel_count, 0);
+    let mut a_plane = Vec::new();
+    a_plane
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("Could not allocate FFV1 alpha plane: {e}"))?;
+    a_plane.resize(pixel_count, 0);
+
+    let mut mkv = MkvWriter::create(path, "", &specs)?;
+    for (index, rgba) in clip.frames.iter().enumerate() {
+        for (i, px) in rgba.chunks_exact(4).enumerate() {
+            let r = f64::from(px[0]) / 255.0;
+            let g = f64::from(px[1]) / 255.0;
+            let b = f64::from(px[2]) / 255.0;
+            let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+            let cb = ((b - y) / 1.8556 + 0.5).clamp(0.0, 1.0);
+            let cr = ((r - y) / 1.5748 + 0.5).clamp(0.0, 1.0);
+            y_plane[i] = (y * 255.0).round().clamp(0.0, 255.0) as u8;
+            u_plane[i] = (cb * 255.0).round().clamp(0.0, 255.0) as u8;
+            v_plane[i] = (cr * 255.0).round().clamp(0.0, 255.0) as u8;
+            a_plane[i] = px[3];
+        }
+        let packet = encoder.encode_yuva444p(&y_plane, &u_plane, &v_plane, &a_plane);
+        let pts_ms =
+            (index as u128 * 1000 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
+        mkv.write_block(1, pts_ms, true, &packet)?;
+    }
+
+    if let Some(tracks) = compressed {
+        for (idx, track) in tracks.iter().enumerate() {
+            let track_num = 2 + idx as u64;
+            let rate = u128::from(track.spec.sample_rate.max(1));
+            let mut ticks = 0u128;
+            for (sample, duration) in track.samples.iter().zip(&track.durations) {
+                let mut sample = sample.clone();
+                mp4::clean_aac_sample(&mut sample)?;
+                let pts_ms = (ticks * 1000 / rate) as u64;
+                mkv.write_block(track_num, pts_ms, true, &sample)?;
+                ticks += u128::from(*duration);
+            }
+        }
+    } else {
+        for ((track_num, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
+            let mut pcm: Vec<i16> = sound
+                .samples
+                .iter()
+                .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                .collect();
+            if enc.sample_rate != sound.sample_rate {
+                pcm = crate::media_pipeline::aac::resample_pcm_i16(
+                    &pcm,
+                    sound.channels,
+                    sound.sample_rate,
+                    enc.sample_rate,
+                );
+            }
+            let frame_len = 1024 * sound.channels;
+            if pcm.len() % frame_len != 0 {
+                pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+            }
+            let rate = u128::from(enc.sample_rate.max(1));
+            let mut ticks = 0u128;
+            for sample in enc.encode_pcm(&pcm, 0) {
+                let pts_ms = (ticks * 1000 / rate) as u64;
+                mkv.write_block(*track_num, pts_ms, true, &sample.data)?;
+                ticks += sample.samples_per_channel as u128;
+            }
+        }
+    }
+
+    let total_duration_ms =
+        (clip.frames.len() as u128 * 1000 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
+    mkv.finish(Some(total_duration_ms))
 }
 
 /// Incremental in-process MP4 writer for capture and replay operations.

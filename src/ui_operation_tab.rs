@@ -8636,6 +8636,20 @@ impl OperationPanel {
                         );
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "chroma_key" && key == "key_colors" {
+                    let colours: Vec<OperationValue> = rows
+                        .iter()
+                        .map(|row| {
+                            OperationValue::String(
+                                row.as_object()
+                                    .and_then(|entry| entry.get("color"))
+                                    .and_then(OperationValue::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            )
+                        })
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(colours));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
             }
         }
@@ -9430,6 +9444,18 @@ impl App {
                         self.operation.configured_bools.insert(key.into());
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "chroma_key" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [("enabled", true), ("invert", false)] {
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
                 }
             }
             if value == "cd_rip" {
@@ -21384,6 +21410,215 @@ mod operation_tests {
         assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
         assert_eq!(res2["horizontal"], 16);
         assert_eq!(res2["vertical"], 9);
+    }
+
+    #[test]
+    fn chroma_key_gui_panel_input_takes_precedence_over_saved_defaults_on_real_still() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("chroma-key-gui-precedence");
+        let source = data.path.join("real-backdrop.ppm");
+        let mut ppm = b"P6\n4 1\n255\n".to_vec();
+        // pure green, pure blue, warm subject, green edge
+        ppm.extend_from_slice(&[0, 255, 0, 0, 0, 255, 200, 160, 140, 64, 255, 0]);
+        std::fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        app.action(
+            r##"cfg:set:chroma_key:{"space":"ycbcr","key_color":"#0000ff","key_colors":["#0000ff"],"similarity":0.45,"smoothness":0.25,"spill_strength":0.9,"spill_mode":"blue","preview":"matte","invert":true,"workers":1}"##,
+        )
+        .unwrap();
+
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = std::fs::read(&studio_path).unwrap();
+        for invalid in [
+            r##"cfg:set:chroma_key:{"key_color":"nothex"}"##,
+            r##"cfg:set:chroma_key:{"clip_black":0.8,"clip_white":0.2}"##,
+            r##"cfg:set:chroma_key:{"enabled":false,"clip_black":0.9,"clip_white":0.1}"##,
+        ] {
+            assert!(
+                app.action(invalid).is_err(),
+                "Settings tab must reject invalid chroma_key default: {invalid}"
+            );
+            assert_eq!(
+                std::fs::read(&studio_path).unwrap(),
+                saved_bytes,
+                "rejected settings write must leave studio.json unchanged"
+            );
+        }
+
+        // 1. Omitting panel overrides inherits the saved defaults.
+        let inherited = data.path.join("gui-inherited.png");
+        app.action("operations_page").unwrap();
+        app.action("op:kind:chroma_key").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(inherited.to_str().unwrap());
+        let inherited_payload = app.operation.payload().unwrap();
+        let inherited_res =
+            crate::engine_cli::gui_operation("chroma_key", &inherited_payload).unwrap();
+        assert_eq!(inherited_res["key"]["space"], "ycbcr");
+        assert_eq!(inherited_res["key"]["key"], "#0000ff");
+        assert_eq!(inherited_res["key"]["preview"], "matte");
+        assert_eq!(inherited_res["key"]["workers"], 1);
+        assert!(inherited.exists());
+
+        // 2. Explicit values entered in the native Operations panel must take
+        // precedence over saved defaults, including alias pairs (key_color over
+        // saved key_colors, spill over saved spill_strength) and bool toggles.
+        let overridden = data.path.join("gui-overridden.png");
+        let mut app2 = App::new(start(true));
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:chroma_key").unwrap();
+        app2.action("op:field:source").unwrap();
+        app2.input(source.to_str().unwrap());
+        app2.action("op:field:output").unwrap();
+        app2.input(overridden.to_str().unwrap());
+        app2.action("op:field:key_color").unwrap();
+        app2.input("#00ff00");
+        app2.action("op:choice:space:chebyshev").unwrap();
+        app2.action("op:field:similarity").unwrap();
+        app2.input("0.2");
+        app2.action("op:field:smoothness").unwrap();
+        app2.input("0.1");
+        app2.action("op:field:spill").unwrap();
+        app2.input("0.0");
+        app2.action("op:choice:spill_mode:none").unwrap();
+        app2.action("op:choice:preview:keyed").unwrap();
+        app2.action("op:toggle:invert").unwrap();
+        app2.action("op:field:workers").unwrap();
+        app2.input("2");
+
+        let payload2 = app2.operation.payload().unwrap();
+        let res2 = crate::engine_cli::gui_operation("chroma_key", &payload2).unwrap();
+        assert_eq!(res2["key"]["space"], "chebyshev");
+        assert_eq!(res2["key"]["key"], "#00ff00");
+        assert_eq!(res2["key"]["preview"], "keyed");
+        assert_eq!(res2["key"]["keyed"], 1);
+        assert_eq!(res2["key"]["kept"], 2);
+        assert_eq!(res2["key"]["partial"], 1);
+        assert_eq!(res2["key"]["spill_corrected"], 0);
+        assert_eq!(res2["alpha"], true);
+        assert!(overridden.exists());
+    }
+
+    #[test]
+    fn chroma_key_gui_bitrate_kbps_inherits_saved_setting_and_overrides_on_real_video() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("chroma-key-gui-bitrate");
+
+        // Build a real multi-frame textured MP4 source (green backdrop + varied subject).
+        let width = 64usize;
+        let height = 64usize;
+        let mut frames = Vec::with_capacity(12);
+        for f in 0..12usize {
+            let mut rgb = vec![0u8; width * height * 3];
+            for y in 0..height {
+                for x in 0..width {
+                    let off = (y * width + x) * 3;
+                    if x < 24 {
+                        rgb[off] = 0;
+                        rgb[off + 1] = 255;
+                        rgb[off + 2] = 0;
+                    } else {
+                        let checker = ((x / 2 + y / 2 + f) & 1) as u8;
+                        rgb[off] = if checker == 0 {
+                            220u8.saturating_sub(((x * 7 + f * 13) % 90) as u8)
+                        } else {
+                            80u8.saturating_add(((y * 5 + f * 11) % 110) as u8)
+                        };
+                        rgb[off + 1] = ((x * 3 + y * 5 + f * 17) % 140) as u8;
+                        rgb[off + 2] = 190u8.saturating_sub(((x * 11 + y * 3 + f * 7) % 130) as u8);
+                    }
+                }
+            }
+            frames.push(rgb);
+        }
+        let clip = crate::footage::Clip {
+            width,
+            height,
+            fps: (24, 1),
+            frames,
+            audio: Vec::new(),
+        };
+        let source = data.path.join("textured-backdrop.mp4");
+        crate::footage::write_with_audio(
+            &source,
+            &clip,
+            12_000,
+            &crate::media_pipeline::types::MediaTags::default(),
+            None,
+        )
+        .unwrap();
+
+        // Save high default bitrate in Settings and confirm invalid bitrates are refused.
+        let mut app = App::new(start(true));
+        app.action(r##"cfg:set:chroma_key:{"key_color":"#00ff00","bitrate_kbps":12000}"##)
+            .unwrap();
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = std::fs::read(&studio_path).unwrap();
+        for invalid in [
+            r##"cfg:set:chroma_key:{"bitrate_kbps":0}"##,
+            r##"cfg:set:chroma_key:{"bitrate_kbps":-500}"##,
+            r##"cfg:set:chroma_key:{"bitrate_kbps":"fast"}"##,
+        ] {
+            assert!(
+                app.action(invalid).is_err(),
+                "Settings tab must reject invalid chroma_key bitrate_kbps: {invalid}"
+            );
+            assert_eq!(std::fs::read(&studio_path).unwrap(), saved_bytes);
+        }
+
+        // Verify the native Operations panel exposes bitrate_kbps:uint.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:chroma_key").unwrap();
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|spec| *spec == "bitrate_kbps:uint"),
+            "chroma_key Operations panel must expose bitrate_kbps:uint"
+        );
+
+        // 1. Omitting bitrate_kbps inherits saved 12,000 kbps default on real MP4.
+        let high_out = data.path.join("gui-high-bitrate.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(high_out.to_str().unwrap());
+        let high_payload = app.operation.payload().unwrap();
+        let high_res = crate::engine_cli::gui_operation("chroma_key", &high_payload).unwrap();
+        assert_eq!(high_res["bitrate_kbps"], 12_000);
+        assert_eq!(high_res["frames"], 12);
+
+        // 2. Typing bitrate_kbps in the native Operations panel overrides saved default.
+        let low_out = data.path.join("gui-low-bitrate.mp4");
+        let mut app2 = App::new(start(true));
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:chroma_key").unwrap();
+        app2.action("op:field:source").unwrap();
+        app2.input(source.to_str().unwrap());
+        app2.action("op:field:output").unwrap();
+        app2.input(low_out.to_str().unwrap());
+        app2.action("op:field:bitrate_kbps").unwrap();
+        app2.input("150");
+        let low_payload = app2.operation.payload().unwrap();
+        let low_res = crate::engine_cli::gui_operation("chroma_key", &low_payload).unwrap();
+        assert_eq!(low_res["bitrate_kbps"], 150);
+        assert_eq!(low_res["frames"], 12);
+
+        // Measure actual encoded video payload bytes in both MP4 files.
+        let video_bytes = |path: &std::path::Path| -> u64 {
+            let tracks = crate::media_pipeline::mp4::read_tracks(path).unwrap();
+            let vtrack = tracks.iter().find(|t| t.is_video()).expect("video track");
+            vtrack.sizes.iter().map(|&n| u64::from(n)).sum()
+        };
+        let high_video_bytes = video_bytes(&high_out);
+        let low_video_bytes = video_bytes(&low_out);
+        assert!(
+            low_video_bytes < high_video_bytes,
+            "GUI-configured 150 kbps MP4 ({low_video_bytes} B) must encode smaller than saved 12000 kbps MP4 ({high_video_bytes} B)"
+        );
     }
 
     #[test]

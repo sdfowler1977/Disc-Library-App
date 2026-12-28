@@ -1662,6 +1662,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "chroma_key" => {
+            crate::chroma_key::validate_request_object(fields)?;
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -6611,6 +6614,9 @@ fn operation_defaults_inner(
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
     }
+    if name == "chroma_key" {
+        crate::chroma_key::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
@@ -6992,6 +6998,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "scene_collections"
             | "whep_studio"
             | "radio_podcast"
+            | "chroma_key"
             | "broadcast_capture"
             | "audio_loudness"
             | "audio_mastering"
@@ -7132,6 +7139,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "time_remap"
                 | "interchange_atoms"
                 | "autopilot"
+                | "chroma_key"
         )
     {
         if name == "capture_studio_widgets" {
@@ -7569,6 +7577,18 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             fields.remove("timecode");
         }
     }
+    if name == "chroma_key" {
+        if explicit.contains_key("key_color") && !explicit.contains_key("key_colors") {
+            fields.remove("key_colors");
+        } else if explicit.contains_key("key_colors") && !explicit.contains_key("key_color") {
+            fields.remove("key_color");
+        }
+        if explicit.contains_key("spill") && !explicit.contains_key("spill_strength") {
+            fields.remove("spill_strength");
+        } else if explicit.contains_key("spill_strength") && !explicit.contains_key("spill") {
+            fields.remove("spill");
+        }
+    }
     if name == "capture_studio_widgets" {
         merge_widget_state_layer(&mut fields, explicit);
     } else {
@@ -7930,7 +7950,8 @@ pub(crate) fn run_operation(
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
-        "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
+        "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
+        | "chroma_key" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),

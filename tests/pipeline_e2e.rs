@@ -3680,6 +3680,9 @@ mod readers {
 #[cfg(windows)]
 use readers::legacy_footage;
 #[cfg(windows)]
+#[path = "../src/color_scopes.rs"]
+mod color_scopes;
+#[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
 #[cfg(windows)]
