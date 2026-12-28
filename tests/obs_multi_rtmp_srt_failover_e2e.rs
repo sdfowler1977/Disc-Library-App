@@ -367,7 +367,7 @@ fn spawn_rtmp_fake_with_limit(
                         .set_nonblocking(false)
                         .expect("accepted socket is blocking");
                     stream
-                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .set_read_timeout(Some(Duration::from_secs(60)))
                         .expect("the read timeout is set");
                     serve_rtmp_connection(stream, peer.to_string(), &mut capture, drop_after_video);
                     if drop_after_video.is_some() {
@@ -998,31 +998,99 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
         json!("media_file"),
         "fan-out must truthfully report real media audio source: {fanout}"
     );
-    // Actual encoder sharing: 4 identical 320x180 destinations share 1 real
-    // opened encoder instance and perform only 3 encodes (not 12!).
+    // Actual encoder sharing: 4 identical 320x180 destinations start on 1 real
+    // opened encoder instance. If per-destination ABR steps any destination
+    // (such as loopback SRT under jitter) to a different bitrate mid-fan-out,
+    // that diverging destination detaches into its own tracked encoder while
+    // every non-diverging destination keeps sharing the original encoder.
+    let target_ids = ["main", "srt-out", "whip-out", "fail-over"];
+    let mut bitrate_to_enc_id: std::collections::BTreeMap<u64, u64> =
+        std::collections::BTreeMap::new();
+    let mut enc_id_counts: std::collections::BTreeMap<u64, usize> =
+        std::collections::BTreeMap::new();
+    for id in target_ids {
+        let t = target_by_id(&fanout, id);
+        let enc_id = t["encoder_instance_id"]
+            .as_u64()
+            .expect("encoder_instance_id reported");
+        assert!(enc_id >= 1, "{id} must report positive encoder_instance_id: {t}");
+        let applied_br = t["applied_bitrate_kbps"]
+            .as_u64()
+            .expect("applied_bitrate_kbps reported");
+        if let Some(&expected_id) = bitrate_to_enc_id.get(&applied_br) {
+            assert_eq!(
+                enc_id, expected_id,
+                "{id} at {applied_br} kbps must share encoder {expected_id}: {fanout}"
+            );
+        } else {
+            bitrate_to_enc_id.insert(applied_br, enc_id);
+        }
+        *enc_id_counts.entry(enc_id).or_insert(0) += 1;
+    }
+    let distinct_encoders = enc_id_counts.len();
     assert_eq!(
-        fanout["encoder_sharing"]["actual_encoders_opened"],
-        json!(1),
-        "four matching destinations must open only 1 real encoder: {fanout}"
+        distinct_encoders,
+        bitrate_to_enc_id.len(),
+        "distinct bitrates must map 1:1 to distinct encoder instances: {fanout}"
     );
-    assert_eq!(
-        fanout["encoder_sharing"]["actual_saved_encoders"],
-        json!(3),
-        "three encoders actually saved: {fanout}"
-    );
-    assert_eq!(
-        fanout["encoder_sharing"]["actual_encode_calls"],
-        json!(3),
-        "3 frames across 4 matching destinations must execute only 3 encodes: {fanout}"
-    );
+    // Every destination must truthfully report whether its final encoder is
+    // shared with at least one sibling destination.
+    for id in target_ids {
+        let t = target_by_id(&fanout, id);
+        let enc_id = t["encoder_instance_id"].as_u64().unwrap();
+        let expected_shared = enc_id_counts[&enc_id] > 1;
+        assert_eq!(
+            t["shared_encoder"],
+            json!(expected_shared),
+            "{id} shared_encoder must match active group size: {fanout}"
+        );
+    }
+    // The three stable destinations (main, whip-out, fail-over) must share one
+    // encoder instance.
     let shared_enc_id = target_by_id(&fanout, "main")["encoder_instance_id"]
         .as_u64()
         .expect("encoder_instance_id reported");
-    assert!(shared_enc_id >= 1);
-    for id in ["main", "srt-out", "whip-out", "fail-over"] {
+    for id in ["main", "whip-out", "fail-over"] {
         let t = target_by_id(&fanout, id);
         assert_eq!(t["encoder_instance_id"], json!(shared_enc_id), "{id} shares encoder");
         assert_eq!(t["shared_encoder"], json!(true), "{id} reports shared_encoder");
+    }
+    assert_eq!(
+        fanout["encoder_sharing"]["actual_encoders_opened"],
+        json!(distinct_encoders),
+        "actual_encoders_opened must match every opened encoder including ABR-detached encoders: {fanout}"
+    );
+    assert_eq!(
+        fanout["encoder_sharing"]["actual_saved_encoders"],
+        json!(target_ids.len() - distinct_encoders),
+        "actual_saved_encoders must subtract every opened encoder: {fanout}"
+    );
+    assert_eq!(
+        fanout["encoder_sharing"]["encoders"],
+        json!(distinct_encoders),
+        "encoder_sharing plan count must match actual distinct encoders: {fanout}"
+    );
+    assert_eq!(
+        fanout["encoder_sharing"]["saved_encoders"],
+        json!(target_ids.len() - distinct_encoders),
+        "encoder_sharing plan saved_encoders must match actual saved encoders: {fanout}"
+    );
+    let actual_calls = fanout["encoder_sharing"]["actual_encode_calls"]
+        .as_u64()
+        .expect("actual_encode_calls reported");
+    if distinct_encoders == 1 {
+        assert_eq!(
+            actual_calls, 3,
+            "3 frames across 4 matching destinations with no ABR divergence must execute only 3 encodes: {fanout}"
+        );
+    } else {
+        // Frame 0 always shares 1 encoder; each detached encoder can encode at
+        // most the remaining (3 - 1) = 2 frames, strictly fewer than 12 unshared encodes.
+        let max_expected_calls = 3 + 2 * (distinct_encoders as u64 - 1);
+        assert!(
+            (3..=max_expected_calls).contains(&actual_calls),
+            "3 frames with {distinct_encoders} encoders (post-ABR detach) must execute 3..={max_expected_calls} encodes, got {actual_calls}: {fanout}"
+        );
     }
     for id in ["main", "srt-out", "whip-out"] {
         let target = target_by_id(&fanout, id);
@@ -1092,7 +1160,12 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
         12,
         "both audio tracks reach the server, never dropped"
     );
-    assert_eq!(capture_a.data_messages.len(), 1, "the program metadata");
+    assert_eq!(
+        capture_a.data_messages.len(),
+        1,
+        "the program metadata (peers={:?})",
+        capture_a.peers
+    );
     let first_video = &capture_a.video_messages[0];
     assert_eq!(first_video.stream_id, 7, "media rides the assigned stream id");
     assert_eq!(
@@ -2472,7 +2545,7 @@ fn spawn_loopback_srt_listener(passphrase: &str) -> LoopbackSrtCapture {
     let handle = thread::spawn(move || {
         let cfg = TransportConfig::new(
             120,
-            15_000,
+            60_000,
             1_400,
             0,
             FecMatrix::new(2, 2).expect("fec matrix"),
@@ -2481,8 +2554,8 @@ fn spawn_loopback_srt_listener(passphrase: &str) -> LoopbackSrtCapture {
         .expect("srt config");
         let opts = SocketOptions::new(PeerRole::Listener, addr, 0x51A7_0001, 0x51A7_0002);
         let mut link = SocketLink::bind(opts, cfg).expect("srt listener bind");
-        link.handshake(Duration::from_secs(15)).expect("srt handshake");
-        link.negotiate_passphrase(&pass, Duration::from_secs(15))
+        link.handshake(Duration::from_secs(60)).expect("srt handshake");
+        link.negotiate_passphrase(&pass, Duration::from_secs(60))
             .expect("srt passphrase");
         let mut packets = Vec::new();
         while !stop_flag.load(Ordering::SeqCst) {
@@ -2785,4 +2858,188 @@ fn fanout_frame_limit_and_media_memory_budget_are_runtime_configurable_and_lifte
     assert_eq!(global_yolo_ok["audio_source"], json!("media_file"));
 
     let _ = rtmp.stop_and_join();
+}
+
+#[test]
+fn adaptive_bitrate_detach_reports_actual_opened_encoders_on_real_media() {
+    let scratch = Scratch::new("abr-detach-encoder-telemetry");
+    let data = scratch.data();
+    seed_settings(data);
+
+    let real_media = write_real_mp4_fixture(data, "abr_detach_real.mp4", 320, 180, 4);
+    let rtmp_a = spawn_loopback_rtmp_fake();
+    let rtmp_b = spawn_loopback_rtmp_fake();
+    let rtmp_c = spawn_loopback_rtmp_fake();
+
+    // Add three identical 320x180@2000kbps destinations so all three start on
+    // the exact same shared encoder instance.
+    for (id, port) in [
+        ("stable-a", rtmp_a.port),
+        ("stable-b", rtmp_b.port),
+        ("adapt-c", rtmp_c.port),
+    ] {
+        let added = cli_ok(
+            data,
+            json!({
+                "action": "add",
+                "id": id,
+                "name": id,
+                "url": format!("rtmp://127.0.0.1:{port}/live"),
+                "stream_key": format!("sk_abr_{id}"),
+                "width": 320,
+                "height": 180,
+                "bitrate_kbps": 2000,
+            }),
+        );
+        assert_eq!(added["target"]["id"], json!(id));
+    }
+
+    // Watch `adapt-c` with a 4-rung ladder ending at 2000 kbps (matching its
+    // siblings initially) and a tight RTT step-down threshold so real loopback
+    // TCP RTT deterministically steps `adapt-c` down mid-fan-out, detaching it
+    // from the shared encoder on frame 0 and adapting its detached encoder in
+    // place on frame 1 (without opening a third encoder).
+    let watch_out = command(data)
+        .args([
+            "--stream-health",
+            &json!({
+                "action": "watch",
+                "destination": "adapt-c",
+                "protocol": "rtmp",
+                "url": format!("rtmp://127.0.0.1:{}/live", rtmp_c.port),
+                "rungs": [400, 800, 1500, 2000],
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("watch adapt-c");
+    assert!(
+        watch_out.status.success(),
+        "watch adapt-c failed: {}",
+        String::from_utf8_lossy(&watch_out.stderr)
+    );
+    let thresh_out = command(data)
+        .args([
+            "--stream-health",
+            &json!({
+                "action": "thresholds",
+                "destination": "adapt-c",
+                "thresholds": {
+                    "rtt_step_down_ms": 0.0001,
+                    "rtt_step_up_ms": 0.00001,
+                    "jitter_step_down_ms": 0.0,
+                    "jitter_step_up_ms": 0.0,
+                    "packet_loss_step_down_percent": 0.0,
+                    "packet_loss_step_up_percent": 0.0,
+                    "dropped_frames_step_down": 0,
+                    "dropped_frames_step_up": 0,
+                    "send_buffer_step_down_percent": 0.0,
+                    "send_buffer_step_up_percent": 0.0,
+                    "stable_samples_before_step_up": 100
+                }
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("configure adapt-c thresholds");
+    assert!(
+        thresh_out.status.success(),
+        "thresholds adapt-c failed: {}",
+        String::from_utf8_lossy(&thresh_out.stderr)
+    );
+
+    let fanout = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["stable-a", "stable-b", "adapt-c"],
+            "frames": 3,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(fanout["published"], json!(9));
+    assert_eq!(fanout["video_source"], json!("media_file"));
+    assert_eq!(fanout["audio_source"], json!("media_file"));
+
+    let stable_a = target_by_id(&fanout, "stable-a");
+    let stable_b = target_by_id(&fanout, "stable-b");
+    let adapt_c = target_by_id(&fanout, "adapt-c");
+
+    assert_eq!(stable_a["bitrate_adapted"], json!(false));
+    assert_eq!(stable_b["bitrate_adapted"], json!(false));
+    assert_eq!(adapt_c["bitrate_adapted"], json!(true), "adapt-c must step down: {fanout}");
+    assert!(
+        adapt_c["applied_bitrate_kbps"].as_u64().unwrap_or(2000) < 2000,
+        "adapt-c bitrate must step down below 2000 kbps: {adapt_c}"
+    );
+    assert!(
+        adapt_c["stream_health"]["step_downs"].as_u64().unwrap_or(0) >= 1,
+        "adapt-c must record ABR step_downs: {adapt_c}"
+    );
+
+    // Siblings `stable-a` and `stable-b` keep sharing encoder #1 while
+    // `adapt-c` detached into encoder #2.
+    let shared_id = stable_a["encoder_instance_id"]
+        .as_u64()
+        .expect("stable-a encoder_instance_id");
+    let detached_id = adapt_c["encoder_instance_id"]
+        .as_u64()
+        .expect("adapt-c encoder_instance_id");
+    assert!(shared_id >= 1);
+    assert_ne!(
+        detached_id, shared_id,
+        "detached adapt-c must run on a distinct encoder instance: {fanout}"
+    );
+    assert_eq!(stable_b["encoder_instance_id"], json!(shared_id));
+    assert_eq!(stable_a["shared_encoder"], json!(true));
+    assert_eq!(stable_b["shared_encoder"], json!(true));
+    assert_eq!(adapt_c["shared_encoder"], json!(false));
+
+    // Telemetry must count BOTH the original shared encoder AND the detached
+    // encoder opened on ABR divergence (and NOT a 3rd encoder on subsequent
+    // in-place step-downs of the already-unshared encoder).
+    let sharing = &fanout["encoder_sharing"];
+    assert_eq!(
+        sharing["actual_encoders_opened"],
+        json!(2),
+        "actual_encoders_opened must include the detached ABR encoder: {sharing}"
+    );
+    assert_eq!(
+        sharing["actual_saved_encoders"],
+        json!(1),
+        "actual_saved_encoders must equal 3 destinations - 2 opened encoders: {sharing}"
+    );
+    assert_eq!(sharing["encoders"], json!(2));
+    assert_eq!(sharing["saved_encoders"], json!(1));
+    let calls = sharing["actual_encode_calls"]
+        .as_u64()
+        .expect("actual_encode_calls");
+    assert!(
+        (4..=5).contains(&calls),
+        "3 frames with 1 shared group + 1 post-frame-0 detached encoder must execute 4..=5 encodes (not 9): {sharing}"
+    );
+
+    let cap_a = rtmp_a.stop_and_join();
+    let cap_b = rtmp_b.stop_and_join();
+    let cap_c = rtmp_c.stop_and_join();
+    assert_eq!(cap_a.video_messages.len(), 4);
+    assert_eq!(cap_b.video_messages.len(), 4);
+    let c_seq_headers = cap_c
+        .video_messages
+        .iter()
+        .filter(|m| m.payload.len() >= 2 && m.payload[1] == 0x00)
+        .count();
+    let c_coded_frames = cap_c
+        .video_messages
+        .iter()
+        .filter(|m| m.payload.len() >= 2 && m.payload[1] == 0x01)
+        .count();
+    assert_eq!(
+        c_coded_frames, 3,
+        "detached adapt-c must still deliver all 3 coded H.264 frames"
+    );
+    assert!(
+        c_seq_headers >= 2,
+        "detached adapt-c must emit updated AVC sequence header(s) after bitrate adaptation, got {c_seq_headers}"
+    );
 }

@@ -1466,11 +1466,28 @@ fn soundtrack_to_48k_stereo_i16(track: &crate::audio_mastering::Soundtrack) -> V
     out
 }
 
+fn encoder_share_key(
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: LiveVideoCodec,
+    bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    rate_control: &str,
+    gop: u32,
+) -> String {
+    format!(
+        "{width}x{height}@{fps} {} {bitrate_kbps}k max{max_bitrate_kbps:?} rc:{rate_control} gop{gop}",
+        codec_id_str(codec),
+    )
+}
+
 /// Pool of live encoders shared across destinations whose resolved picture
 /// signature (width, height, fps, codec, bitrate, peak bitrate, rate control,
 /// and keyframe interval) matches.
 struct SharedEncoderPool {
     encoders: Mutex<BTreeMap<String, Arc<SharedVideoEncoder>>>,
+    next_encoder_id: AtomicUsize,
     opened_count: AtomicUsize,
     total_encode_calls: Arc<AtomicU64>,
 }
@@ -1479,6 +1496,7 @@ impl SharedEncoderPool {
     fn new() -> Self {
         Self {
             encoders: Mutex::new(BTreeMap::new()),
+            next_encoder_id: AtomicUsize::new(1),
             opened_count: AtomicUsize::new(0),
             total_encode_calls: Arc::new(AtomicU64::new(0)),
         }
@@ -1516,7 +1534,8 @@ impl SharedEncoderPool {
             requested,
             cpu_mv_threads,
         )?;
-        let encoder_id = self.opened_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let encoder_id = self.next_encoder_id.fetch_add(1, Ordering::SeqCst);
+        self.opened_count.fetch_add(1, Ordering::SeqCst);
         let shared = Arc::new(SharedVideoEncoder::new(
             encoder_id,
             encoder,
@@ -1534,13 +1553,112 @@ impl SharedEncoderPool {
         Ok(shared)
     }
 
-    fn release(&self, share_key: &str, encoder: &Arc<SharedVideoEncoder>) {
+    /// Adapt one consumer from `old_share_key` to `new_share_key`.
+    ///
+    /// - If another live encoder already matches `new_share_key`, the consumer
+    ///   detaches from `current` and joins that encoder without opening another.
+    /// - Otherwise, if `current` is shared with sibling destinations, this
+    ///   consumer detaches from `current` and opens a fresh encoder tracked in
+    ///   this pool (incrementing `opened_count`).
+    /// - Otherwise (`current` has only this consumer), `current` adapts in
+    ///   place and is re-keyed to `new_share_key` without opening another
+    ///   encoder.
+    #[allow(clippy::too_many_arguments)]
+    fn adapt_bitrate(
+        &self,
+        old_share_key: &str,
+        new_share_key: &str,
+        current: &Arc<SharedVideoEncoder>,
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
+        gop: u32,
+        preference: EncoderPreference,
+        requested: LiveVideoCodec,
+        cpu_mv_threads: usize,
+    ) -> R<Arc<SharedVideoEncoder>> {
+        let mut map = self.encoders.lock().unwrap_or_else(|e| e.into_inner());
+        if old_share_key == new_share_key {
+            return Ok(Arc::clone(current));
+        }
+        if let Some(existing) = map.get(new_share_key).cloned() {
+            if !Arc::ptr_eq(&existing, current) {
+                existing.attach_consumer();
+                if current.detach_consumer() == 0
+                    && map
+                        .get(old_share_key)
+                        .is_some_and(|entry| Arc::ptr_eq(entry, current))
+                {
+                    map.remove(old_share_key);
+                }
+                return Ok(existing);
+            }
+        }
+        if current.is_shared() {
+            let fresh = SendLiveEncoder::open_strict_codec(
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                max_bitrate_kbps,
+                rate_control,
+                gop,
+                preference,
+                requested,
+                cpu_mv_threads,
+            )?;
+            current.detach_consumer();
+            let encoder_id = self.next_encoder_id.fetch_add(1, Ordering::SeqCst);
+            self.opened_count.fetch_add(1, Ordering::SeqCst);
+            let shared = Arc::new(SharedVideoEncoder::new(
+                encoder_id,
+                fresh,
+                requested,
+                rate_control.to_string(),
+                width as u32,
+                height as u32,
+                fps,
+                bitrate_kbps,
+                max_bitrate_kbps,
+                gop,
+                cpu_mv_threads,
+            ));
+            map.insert(new_share_key.to_string(), Arc::clone(&shared));
+            return Ok(shared);
+        }
+
+        current.set_bitrate_in_place(bitrate_kbps, max_bitrate_kbps)?;
+        if map
+            .get(old_share_key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, current))
+        {
+            map.remove(old_share_key);
+        }
+        map.insert(new_share_key.to_string(), Arc::clone(current));
+        Ok(Arc::clone(current))
+    }
+
+    fn release_unused(&self, share_key: &str, encoder: &Arc<SharedVideoEncoder>) {
         let mut map = self.encoders.lock().unwrap_or_else(|e| e.into_inner());
         if encoder.detach_consumer() == 0 {
             if map.get(share_key).is_some_and(|e| Arc::ptr_eq(e, encoder)) {
                 map.remove(share_key);
-                self.opened_count.fetch_sub(1, Ordering::SeqCst);
+                if encoder.encode_calls() == 0 {
+                    self.opened_count.fetch_sub(1, Ordering::SeqCst);
+                }
             }
+        }
+    }
+
+    fn detach_on_drop(&self, share_key: &str, encoder: &Arc<SharedVideoEncoder>) {
+        let mut map = self.encoders.lock().unwrap_or_else(|e| e.into_inner());
+        if encoder.detach_consumer() == 0
+            && map.get(share_key).is_some_and(|e| Arc::ptr_eq(e, encoder))
+        {
+            map.remove(share_key);
         }
     }
 
@@ -1572,6 +1690,7 @@ struct SharedEncoderState {
 struct SharedVideoEncoder {
     encoder_id: usize,
     consumers: AtomicUsize,
+    encode_calls: AtomicU64,
     state: Mutex<SharedEncoderState>,
 }
 
@@ -1593,6 +1712,7 @@ impl SharedVideoEncoder {
         Self {
             encoder_id,
             consumers: AtomicUsize::new(1),
+            encode_calls: AtomicU64::new(0),
             state: Mutex::new(SharedEncoderState {
                 encoder,
                 rate_control,
@@ -1623,6 +1743,10 @@ impl SharedVideoEncoder {
 
     fn encoder_id(&self) -> usize {
         self.encoder_id
+    }
+
+    fn encode_calls(&self) -> u64 {
+        self.encode_calls.load(Ordering::SeqCst)
     }
 
     fn is_shared(&self) -> bool {
@@ -1748,6 +1872,7 @@ impl SharedVideoEncoder {
                 st.encoder.encode_i420(topo, y, u, v, fps, pts_ms, true)?
             }
         };
+        self.encode_calls.fetch_add(1, Ordering::SeqCst);
         encode_counter.fetch_add(1, Ordering::SeqCst);
         for encoded in &encoded_frames {
             if let Some(ref cfg) = encoded.config_record {
@@ -1759,18 +1884,17 @@ impl SharedVideoEncoder {
         Ok((encoded_frames, st.cached_config_record.clone()))
     }
 
-    fn set_bitrate_in_place(&self, safe_bitrate: u32) -> R<()> {
+    fn set_bitrate_in_place(&self, safe_bitrate: u32, max_bitrate_kbps: Option<u32>) -> R<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let width = st.target_width as usize;
         let height = st.target_height as usize;
         let fps = st.fps;
-        let max_br = st.max_bitrate_kbps;
         let rc = st.rate_control.clone();
         let gop = st.gop;
         let mv_threads = st.cpu_mv_threads;
         st.encoder.set_bitrate_kbps(
             safe_bitrate,
-            max_br,
+            max_bitrate_kbps,
             &rc,
             width,
             height,
@@ -1779,6 +1903,7 @@ impl SharedVideoEncoder {
             mv_threads,
         )?;
         st.bitrate_kbps = safe_bitrate;
+        st.max_bitrate_kbps = max_bitrate_kbps;
         st.last_sequence = None;
         st.last_frames.clear();
         if !st.encoder.is_hardware() {
@@ -1812,7 +1937,7 @@ pub(crate) struct ProductStreamingRuntime<'a> {
     live_studio: Option<&'a dyn LiveStudioBridge>,
     parallel_targets: usize,
     yolo: bool,
-    encoder_pool: SharedEncoderPool,
+    encoder_pool: Arc<SharedEncoderPool>,
     media_cache: Mutex<Option<(String, u64, bool, Arc<StreamingMediaSource>)>>,
 }
 
@@ -1833,7 +1958,7 @@ impl<'a> ProductStreamingRuntime<'a> {
             live_studio,
             parallel_targets: parallel_targets.max(1),
             yolo,
-            encoder_pool: SharedEncoderPool::new(),
+            encoder_pool: Arc::new(SharedEncoderPool::new()),
             media_cache: Mutex::new(None),
         }
     }
@@ -2674,6 +2799,8 @@ fn failover_policy_from_runtime_settings() -> FailoverPolicy {
 
 struct ProductDestinationSink {
     transport: ProductTransport,
+    encoder_pool: Arc<SharedEncoderPool>,
+    share_key: String,
     encoder: Arc<SharedVideoEncoder>,
     total_encode_calls: Arc<AtomicU64>,
     requested_codec: LiveVideoCodec,
@@ -2756,7 +2883,7 @@ impl ProductDestinationSink {
         timeout: Duration,
         audio_feed: Option<LiveStudioAudioFeed>,
     ) -> R<Self> {
-        let pool = SharedEncoderPool::new();
+        let pool = Arc::new(SharedEncoderPool::new());
         Self::connect_shared(
             target,
             bitrate_kbps,
@@ -2778,7 +2905,7 @@ impl ProductDestinationSink {
         timeout: Duration,
         audio_feed: Option<LiveStudioAudioFeed>,
         media_source: Option<Arc<StreamingMediaSource>>,
-        encoder_pool: &SharedEncoderPool,
+        encoder_pool: &Arc<SharedEncoderPool>,
     ) -> R<Self> {
         let stream_cfg = StreamEncoderSettings::from_runtime_settings();
         let target_width = target.effective_width();
@@ -2870,10 +2997,15 @@ impl ProductDestinationSink {
         // Acquire a shared encoder for this resolved picture signature so
         // destinations asking for the same picture share ONE real encoder
         // instance rather than opening one per destination.
-        let share_key = format!(
-            "{target_width}x{target_height}@{fps} {} {safe_bitrate}k max{max_bitrate_kbps:?} rc:{} gop{gop}",
-            codec_id_str(requested_codec),
-            stream_cfg.rate_control
+        let share_key = encoder_share_key(
+            target_width,
+            target_height,
+            fps,
+            requested_codec,
+            safe_bitrate,
+            max_bitrate_kbps,
+            &stream_cfg.rate_control,
+            gop,
         );
         let encoder = encoder_pool.acquire(
             &share_key,
@@ -2892,7 +3024,7 @@ impl ProductDestinationSink {
         let endpoint = match build_endpoint(target, safe_bitrate) {
             Ok(ep) => ep,
             Err(err) => {
-                encoder_pool.release(&share_key, &encoder);
+                encoder_pool.release_unused(&share_key, &encoder);
                 return Err(err);
             }
         };
@@ -2964,7 +3096,7 @@ impl ProductDestinationSink {
         let transport = match transport_res {
             Ok(t) => t,
             Err(err) => {
-                encoder_pool.release(&share_key, &encoder);
+                encoder_pool.release_unused(&share_key, &encoder);
                 return Err(err);
             }
         };
@@ -2977,6 +3109,8 @@ impl ProductDestinationSink {
 
         Ok(Self {
             transport,
+            encoder_pool: Arc::clone(encoder_pool),
+            share_key,
             encoder,
             total_encode_calls: Arc::clone(&encoder_pool.total_encode_calls),
             requested_codec,
@@ -3389,46 +3523,39 @@ impl FrameSink for ProductDestinationSink {
         if safe_bitrate == self.bitrate_kbps {
             return Ok(());
         }
-        if self.encoder.is_shared() {
-            // Detach this diverging destination into its own encoder at the
-            // adapted bitrate so sibling destinations sharing the previous
-            // encoder keep their configured bitrate untouched.
-            let preference = encoder_preference_from_settings();
-            let fresh = SendLiveEncoder::open_strict_codec(
-                self.target_width as usize,
-                self.target_height as usize,
-                self.fps,
-                safe_bitrate,
-                self.max_bitrate_kbps,
-                &self.rate_control,
-                self.gop,
-                preference,
-                self.requested_codec,
-                self.cpu_mv_threads,
-            )?;
-            let next_id = self.encoder.encoder_id().saturating_add(1_000);
-            self.encoder = Arc::new(SharedVideoEncoder::new(
-                next_id,
-                fresh,
-                self.requested_codec,
-                self.rate_control.clone(),
-                self.target_width,
-                self.target_height,
-                self.fps,
-                safe_bitrate,
-                self.max_bitrate_kbps,
-                self.gop,
-                self.cpu_mv_threads,
-            ));
-        } else {
-            self.encoder.set_bitrate_in_place(safe_bitrate)?;
-        }
+        let next_max_bitrate =
+            StreamEncoderSettings::from_runtime_settings().effective_max_bitrate_kbps(safe_bitrate);
+        let new_share_key = encoder_share_key(
+            self.target_width,
+            self.target_height,
+            self.fps,
+            self.requested_codec,
+            safe_bitrate,
+            next_max_bitrate,
+            &self.rate_control,
+            self.gop,
+        );
+        let preference = encoder_preference_from_settings();
+        let next_encoder = self.encoder_pool.adapt_bitrate(
+            &self.share_key,
+            &new_share_key,
+            &self.encoder,
+            self.target_width as usize,
+            self.target_height as usize,
+            self.fps,
+            safe_bitrate,
+            next_max_bitrate,
+            &self.rate_control,
+            self.gop,
+            preference,
+            self.requested_codec,
+            self.cpu_mv_threads,
+        )?;
+        self.encoder = next_encoder;
+        self.share_key = new_share_key;
         self.bitrate_kbps = safe_bitrate;
+        self.max_bitrate_kbps = next_max_bitrate;
         self.force_next_keyframe = true;
-        if !self.encoder.is_hardware() {
-            self.config_sent = false;
-            self.cached_config_record = None;
-        }
         Ok(())
     }
 
@@ -3452,6 +3579,7 @@ impl Drop for ProductDestinationSink {
                 let _ = self.emit_encoded_video_frames(trailing, shared_cfg, self.last_pts_ms);
             }
         }
+        self.encoder_pool.detach_on_drop(&self.share_key, &self.encoder);
         self.transport.finish();
     }
 }
@@ -4341,5 +4469,297 @@ mod tests {
 
         apply_shared_config(prev_cfg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_loopback_rtmp_collector() -> (u16, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut c0c1 = vec![0u8; 1537];
+            s.read_exact(&mut c0c1).unwrap();
+            let mut s0s1s2 = vec![3u8];
+            let s1 = vec![0x42u8; 1536];
+            s0s1s2.extend_from_slice(&s1);
+            s0s1s2.extend_from_slice(&c0c1[1..]);
+            s.write_all(&s0s1s2).unwrap();
+            let mut c2 = vec![0u8; 1536];
+            s.read_exact(&mut c2).unwrap();
+
+            let mut chunk_size = 128usize;
+            let mut headers: std::collections::HashMap<u32, (usize, u8, u32)> =
+                std::collections::HashMap::new();
+            let mut video_tags: Vec<Vec<u8>> = Vec::new();
+            let read_basic = |st: &mut std::net::TcpStream| -> Option<(u8, u32)> {
+                let mut b = [0u8; 1];
+                st.read_exact(&mut b).ok()?;
+                let fmt = b[0] >> 6;
+                let low = (b[0] & 0x3F) as u32;
+                let csid = if low == 0 {
+                    let mut x = [0u8; 1];
+                    st.read_exact(&mut x).ok()?;
+                    u32::from(x[0]) + 64
+                } else if low == 1 {
+                    let mut x = [0u8; 2];
+                    st.read_exact(&mut x).ok()?;
+                    u32::from(u16::from_le_bytes(x)) + 64
+                } else {
+                    low
+                };
+                Some((fmt, csid))
+            };
+            let send_reply = |st: &mut std::net::TcpStream, csid: u8, sid: u32, payload: &[u8]| {
+                let len = payload.len() as u32;
+                let mut out = vec![
+                    csid,
+                    0,
+                    0,
+                    0,
+                    (len >> 16) as u8,
+                    (len >> 8) as u8,
+                    len as u8,
+                    0x14,
+                ];
+                out.extend_from_slice(&sid.to_le_bytes());
+                for (i, ch) in payload.chunks(128).enumerate() {
+                    if i > 0 {
+                        out.push(0xC0 | csid);
+                    }
+                    out.extend_from_slice(ch);
+                }
+                let _ = st.write_all(&out);
+            };
+
+            while let Some((fmt, csid)) = read_basic(&mut s) {
+                let prev = headers.get(&csid).copied();
+                let (len, mtype, sid) = match fmt {
+                    0 => {
+                        let mut raw = [0u8; 11];
+                        if s.read_exact(&mut raw).is_err() {
+                            break;
+                        }
+                        let ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                        if ts == 0x00FF_FFFF {
+                            let mut ext = [0u8; 4];
+                            let _ = s.read_exact(&mut ext);
+                        }
+                        (
+                            u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                            raw[6],
+                            u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]),
+                        )
+                    }
+                    1 => {
+                        let mut raw = [0u8; 7];
+                        if s.read_exact(&mut raw).is_err() {
+                            break;
+                        }
+                        let (_, _, psid) = prev.unwrap();
+                        (
+                            u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                            raw[6],
+                            psid,
+                        )
+                    }
+                    2 => {
+                        let mut raw = [0u8; 3];
+                        if s.read_exact(&mut raw).is_err() {
+                            break;
+                        }
+                        prev.unwrap()
+                    }
+                    _ => prev.unwrap(),
+                };
+                headers.insert(csid, (len, mtype, sid));
+                let mut payload = Vec::with_capacity(len);
+                while payload.len() < len {
+                    if !payload.is_empty() && read_basic(&mut s).is_none() {
+                        break;
+                    }
+                    let want = (len - payload.len()).min(chunk_size);
+                    let mut part = vec![0u8; want];
+                    if s.read_exact(&mut part).is_err() {
+                        break;
+                    }
+                    payload.extend_from_slice(&part);
+                }
+                match mtype {
+                    0x01 if payload.len() >= 4 => {
+                        chunk_size =
+                            (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                & 0x7FFF_FFFF) as usize;
+                    }
+                    0x14 => {
+                        if payload.windows(7).any(|w| w == b"connect") {
+                            let mut rep = Vec::new();
+                            rep.extend_from_slice(&[0x02, 0x00, 0x07]);
+                            rep.extend_from_slice(b"_result");
+                            rep.push(0x00);
+                            rep.extend_from_slice(&1.0f64.to_be_bytes());
+                            rep.push(0x05);
+                            rep.push(0x05);
+                            send_reply(&mut s, 3, 0, &rep);
+                        } else if payload.windows(12).any(|w| w == b"createStream") {
+                            let mut rep = Vec::new();
+                            rep.extend_from_slice(&[0x02, 0x00, 0x07]);
+                            rep.extend_from_slice(b"_result");
+                            rep.push(0x00);
+                            rep.extend_from_slice(&2.0f64.to_be_bytes());
+                            rep.push(0x05);
+                            rep.push(0x00);
+                            rep.extend_from_slice(&1.0f64.to_be_bytes());
+                            send_reply(&mut s, 3, 0, &rep);
+                        } else if payload.windows(7).any(|w| w == b"publish") {
+                            let mut rep = Vec::new();
+                            rep.extend_from_slice(&[0x02, 0x00, 0x08]);
+                            rep.extend_from_slice(b"onStatus");
+                            rep.push(0x00);
+                            rep.extend_from_slice(&0.0f64.to_be_bytes());
+                            rep.push(0x05);
+                            rep.push(0x05);
+                            send_reply(&mut s, 5, 1, &rep);
+                        }
+                    }
+                    0x09 => video_tags.push(payload),
+                    _ => {}
+                }
+            }
+            video_tags
+        });
+        (port, srv)
+    }
+
+    #[test]
+    fn shared_encoder_pool_tracks_detached_rejoined_and_in_place_bitrate_adaptations() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("streaming-backend-encoder-pool-abr");
+        let _ = crate::engine_cli::settings_command(&[
+            "--settings-set".to_string(),
+            "enc.device=cpu".to_string(),
+        ]);
+
+        let (port_a, srv_a) = spawn_loopback_rtmp_collector();
+        let (port_b, srv_b) = spawn_loopback_rtmp_collector();
+        let (port_c, srv_c) = spawn_loopback_rtmp_collector();
+
+        let pool = Arc::new(SharedEncoderPool::new());
+        let mk_target = |id: &str, port: u16| {
+            let mut t = sample_target(
+                id,
+                StreamProtocol::Rtmp,
+                &format!("rtmp://127.0.0.1:{port}/live"),
+                "k",
+            );
+            t.width = 64;
+            t.height = 48;
+            t.bitrate_kbps = 2000;
+            t.audio_tracks = 0;
+            t
+        };
+
+        let ta = mk_target("a", port_a);
+        let tb = mk_target("b", port_b);
+        let tc = mk_target("c", port_c);
+
+        let mut sink_a = ProductDestinationSink::connect_shared(
+            &ta,
+            2000,
+            30,
+            3,
+            Duration::from_secs(5),
+            None,
+            None,
+            &pool,
+        )
+        .unwrap();
+        let mut sink_b = ProductDestinationSink::connect_shared(
+            &tb,
+            2000,
+            30,
+            3,
+            Duration::from_secs(5),
+            None,
+            None,
+            &pool,
+        )
+        .unwrap();
+        let mut sink_c = ProductDestinationSink::connect_shared(
+            &tc,
+            2000,
+            30,
+            3,
+            Duration::from_secs(5),
+            None,
+            None,
+            &pool,
+        )
+        .unwrap();
+
+        // Initially all three matching destinations share 1 opened encoder.
+        assert_eq!(pool.opened_count(), 1);
+        let enc_1 = sink_a.negotiation().unwrap().encoder_instance_id;
+        assert_eq!(sink_b.negotiation().unwrap().encoder_instance_id, enc_1);
+        assert_eq!(sink_c.negotiation().unwrap().encoder_instance_id, enc_1);
+        assert!(sink_a.negotiation().unwrap().shared_encoder);
+        assert!(sink_b.negotiation().unwrap().shared_encoder);
+        assert!(sink_c.negotiation().unwrap().shared_encoder);
+
+        let f0 = generate_structured_i420_frame(0, 64, 48);
+        sink_a.submit(&f0).unwrap();
+        sink_b.submit(&f0).unwrap();
+        sink_c.submit(&f0).unwrap();
+        assert_eq!(pool.total_encode_calls(), 1);
+
+        // Detach sink_c via ABR step-down to 1200 kbps: opens encoder #2 and
+        // updates pool.opened_count() from 1 -> 2.
+        sink_c.set_bitrate_kbps(1200).unwrap();
+        assert_eq!(pool.opened_count(), 2);
+        let enc_2 = sink_c.negotiation().unwrap().encoder_instance_id;
+        assert_ne!(enc_2, enc_1);
+        assert!(!sink_c.negotiation().unwrap().shared_encoder);
+        assert!(sink_a.negotiation().unwrap().shared_encoder);
+        assert!(sink_b.negotiation().unwrap().shared_encoder);
+        assert_eq!(sink_a.negotiation().unwrap().video_bitrate_kbps, 2000);
+        assert_eq!(sink_c.negotiation().unwrap().video_bitrate_kbps, 1200);
+
+        let f1 = generate_structured_i420_frame(1, 64, 48);
+        sink_a.submit(&f1).unwrap();
+        sink_b.submit(&f1).unwrap();
+        sink_c.submit(&f1).unwrap();
+        assert_eq!(pool.total_encode_calls(), 3);
+
+        // Stepping sink_c down again (1200 -> 800 kbps) adapts its unshared
+        // encoder in place without opening a 3rd encoder.
+        sink_c.set_bitrate_kbps(800).unwrap();
+        assert_eq!(pool.opened_count(), 2);
+        assert_eq!(sink_c.negotiation().unwrap().encoder_instance_id, enc_2);
+        assert!(!sink_c.negotiation().unwrap().shared_encoder);
+
+        // Stepping sink_b down to 800 kbps detaches from enc_1 and joins
+        // sink_c's active 800 kbps encoder (enc_2): opened_count stays 2,
+        // sink_b and sink_c now share enc_2, and sink_a truthfully becomes
+        // unshared on enc_1.
+        sink_b.set_bitrate_kbps(800).unwrap();
+        assert_eq!(pool.opened_count(), 2);
+        assert_eq!(sink_b.negotiation().unwrap().encoder_instance_id, enc_2);
+        assert!(sink_b.negotiation().unwrap().shared_encoder);
+        assert!(sink_c.negotiation().unwrap().shared_encoder);
+        assert_eq!(sink_a.negotiation().unwrap().encoder_instance_id, enc_1);
+        assert!(!sink_a.negotiation().unwrap().shared_encoder);
+
+        let f2 = generate_structured_i420_frame(2, 64, 48);
+        sink_a.submit(&f2).unwrap();
+        sink_b.submit(&f2).unwrap();
+        sink_c.submit(&f2).unwrap();
+        assert_eq!(pool.total_encode_calls(), 5);
+
+        drop(sink_a);
+        drop(sink_b);
+        drop(sink_c);
+        let _ = srv_a.join();
+        let _ = srv_b.join();
+        let _ = srv_c.join();
     }
 }

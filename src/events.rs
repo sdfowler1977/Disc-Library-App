@@ -163,6 +163,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     }
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let _radio_podcast_scheduler = crate::radio_podcast::SchedulerGuard::start(
+        crate::queue::home(),
+        crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
+    );
+    let _radio_recorder_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     {
         let poll_ms = crate::bridge::configured_broadcast_schedule_poll_ms();
         let mode = crate::engine_cli::effective_memory_budget_policy()
@@ -205,12 +210,22 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true
                     }
                     cursor(ix.is_some());
+                    if msg.id == 0x200 && a.preview_pointer_drag(&c, a.hover.0, a.hover.1) {
+                        dirty = true;
+                    }
                     if msg.id == 0x201 {
-                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
-                        down_pt = a.hover;
+                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1) {
+                            down = None;
+                            dirty = true;
+                        } else {
+                            down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
+                            down_pt = a.hover;
+                        }
                     }
                     if msg.id == 0x202 {
-                        if down.as_deref() == Some("cap_overlay_preview")
+                        if a.preview_pointer_release() {
+                            dirty = true;
+                        } else if down.as_deref() == Some("cap_overlay_preview")
                             && ((a.hover.0 - down_pt.0).abs() >= 4
                                 || (a.hover.1 - down_pt.1).abs() >= 4)
                         {
@@ -318,6 +333,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                                 13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
                                     if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
                                 }
+                                37 if a.preview_view_command("pv:step_back") => {}
+                                39 if a.preview_view_command("pv:step_forward") => {}
                                 9 | 13 | 32 if msg.wp == 9 || a.focus < a.hits.len() => {
                                     hit = keyboard_target(&mut a, msg.wp, shift);
                                 }
@@ -365,7 +382,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         } else if a.page == Page::Operations {
                             a.operation.preview = None;
                             a.operation.last_response = None;
-                            a.operation.menu_frame = None;
+                            a.operation.picture_frame = None;
                             a.operation.job_page = 0;
                             a.operation.result = format!("Error: {}", a.status);
                         } else if !matches!(

@@ -30,6 +30,11 @@ pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
+pub mod legacy_intake;
+pub mod radio_podcast;
+pub mod tape_media;
+pub mod vhs_restore;
+pub mod vhs_tbc;
 pub mod live_chapter_markers;
 pub mod media_organizer;
 pub mod media_hub;
@@ -38,11 +43,14 @@ pub mod audio_codecs;
 pub mod audio_restoration;
 pub mod tape_audio;
 pub mod audio_track_splitter;
+pub mod radio_recorder;
 pub mod broadcast_capture;
 pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
 pub mod hevc_av1;
+pub mod hdr_color;
+pub mod color_scopes;
 pub mod overrides;
 pub mod pgs_subtitles;
 #[path = "legacy_footage"]
@@ -72,6 +80,8 @@ pub mod media_pipeline {
     pub mod deinterlace;
     #[path = "ffv1.rs"]
     pub mod ffv1;
+    #[path = "flv1.rs"]
+    pub mod flv1;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]
@@ -83,6 +93,8 @@ pub mod media_pipeline {
     pub mod legacy;
     #[path = "metadata.rs"]
     pub mod metadata;
+    #[path = "mezzanine.rs"]
+    pub mod mezzanine;
     #[path = "mkv.rs"]
     pub mod mkv;
     #[path = "mp2.rs"]
@@ -117,10 +129,18 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
+    #[path = "vp9.rs"]
+    pub mod vp9;
+    #[path = "av1.rs"]
+    pub mod av1;
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};
     pub use types::{MarkerSpan, MediaTags};
+
+    #[path = "topology.rs"]
+    mod topology;
+    pub use topology::{active_memory_policy, active_topology};
 
     /// A scratch directory for a test, emptied before the test uses it.
     ///
@@ -140,6 +160,20 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+#[cfg(windows)]
+#[path = "win_platform.rs"]
+pub mod native;
+#[cfg(target_os = "linux")]
+#[path = "linux_platform.rs"]
+pub mod native;
+pub mod snapshot_png;
+pub mod paint;
+pub mod design_widgets;
+pub mod mezzanine_codecs;
+pub mod preview_av_codecs;
+pub mod preview_media_io;
+pub mod preview_stills;
+pub mod preview_viewport;
 pub mod bdmv_reader;
 pub mod disc_optical;
 pub mod dvd_remote;
