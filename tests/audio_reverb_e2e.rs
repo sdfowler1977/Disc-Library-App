@@ -1318,3 +1318,346 @@ fn an_unknown_action_is_refused_and_named() {
         "the failure names the field and the actions it reads: {failure}"
     );
 }
+
+#[test]
+fn the_served_mcp_surface_recovers_after_a_scoped_failure() {
+    let scratch = Scratch::new("mcp-recover");
+    let root = scratch.path();
+    let source = programme_wav(root);
+    let refused_out = root.join("refused.wav");
+    let refused_mode_out = root.join("refused-mode.wav");
+    let recovered_out = root.join("recovered.wav");
+    let yolo_out = root.join("yolo.wav");
+    let after_yolo_out = root.join("after-yolo.wav");
+
+    let server = Server::start(&scratch.data());
+
+    // Verify published schema includes resource_mode and has no 256 worker cap.
+    let tools = server.tools_list();
+    let entry = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == json!("audio_reverb"))
+        .expect("audio_reverb tool");
+    let props = entry["inputSchema"]["properties"]
+        .as_object()
+        .expect("schema properties");
+    assert!(
+        props.contains_key("resource_mode"),
+        "schema must publish resource_mode"
+    );
+    assert!(
+        props["workers"].get("maximum").is_none(),
+        "schema must not cap workers at 256: {}",
+        props["workers"]
+    );
+
+    // 1. Trigger a scoped failure (out-of-range diffusion on a valid WAV).
+    let failed = server.call(
+        "audio_reverb",
+        json!({
+            "source": source,
+            "output": refused_out,
+            "diffusion": 1.5,
+        }),
+    );
+    assert_eq!(failed["isError"], json!(true), "scoped failure must report isError=true: {failed}");
+    let err_text = failed["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        err_text.contains("diffusion"),
+        "scoped failure must name offending field: {err_text}"
+    );
+    assert!(
+        !refused_out.exists(),
+        "scoped failure must not write a delivery"
+    );
+
+    // 2. Trigger a second scoped failure (invalid resource_mode).
+    let bad_mode = server.call(
+        "audio_reverb",
+        json!({
+            "source": source,
+            "output": refused_mode_out,
+            "resource_mode": "bogus",
+        }),
+    );
+    assert_eq!(bad_mode["isError"], json!(true), "{bad_mode}");
+    assert!(!refused_mode_out.exists());
+
+    // 3. Retry a valid operation on the exact same live server without restart.
+    let recovered = server.call(
+        "audio_reverb",
+        json!({
+            "source": source,
+            "output": recovered_out,
+            "room": "chamber",
+            "mix": 0.5,
+            "resource_mode": "performance",
+        }),
+    );
+    assert_eq!(
+        recovered["isError"],
+        json!(false),
+        "same server must recover immediately after scoped failures: {recovered}"
+    );
+    let rec_json: Value = serde_json::from_str(
+        recovered["content"][0]["text"]
+            .as_str()
+            .expect("recovered response text"),
+    )
+    .expect("recovered response JSON");
+    assert_eq!(rec_json["processed"], json!(1));
+    assert_eq!(rec_json["room"], json!("chamber"));
+    assert_eq!(rec_json["resource_mode"], json!("performance"));
+    assert!(recovered_out.exists(), "recovered delivery must be written");
+    let rec_wav = read_wav(&recovered_out);
+    assert_eq!(rec_wav.channels, 2);
+    assert!(rec_wav.samples.len() / 2 > PROGRAMME_SECONDS * RATE as usize);
+
+    // 4. Per-request YOLO override + workers > 256 succeeds and does not mutate
+    //    the server's global resource_mode for subsequent requests.
+    let yolo = server.call(
+        "audio_reverb",
+        json!({
+            "source": source,
+            "output": yolo_out,
+            "room": "studio",
+            "resource_mode": "yolo",
+            "workers": 300,
+        }),
+    );
+    assert_eq!(yolo["isError"], json!(false), "{yolo}");
+    let yolo_json: Value =
+        serde_json::from_str(yolo["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(yolo_json["resource_mode"], json!("yolo"));
+    assert!(yolo_out.exists());
+
+    let follow_up = server.call(
+        "audio_reverb",
+        json!({
+            "source": source,
+            "output": after_yolo_out,
+            "room": "studio",
+        }),
+    );
+    assert_eq!(follow_up["isError"], json!(false), "{follow_up}");
+    let follow_json: Value =
+        serde_json::from_str(follow_up["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        follow_json["resource_mode"],
+        json!("standard"),
+        "per-request yolo must not mutate the server's global resource mode"
+    );
+    assert!(after_yolo_out.exists());
+}
+
+#[test]
+fn multichannel_programme_is_reverberated_without_forced_downmix() {
+    let scratch = Scratch::new("multichannel");
+    let root = scratch.path();
+    let channels = 6u16;
+    let frames = RATE as usize / 2;
+    let mut samples = Vec::with_capacity(frames * usize::from(channels));
+    for frame in 0..frames {
+        let t = frame as f64 / f64::from(RATE);
+        let env = if t < 0.15 { 1.0 } else { 0.0 };
+        for ch in 0..usize::from(channels) {
+            let hz = 220.0 + 110.0 * ch as f64;
+            let v = env * 0.35 * (std::f64::consts::TAU * hz * t).sin();
+            samples.push((v * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16);
+        }
+    }
+    let source = root.join("surround51.wav");
+    write_wav(&source, &samples, channels, RATE);
+
+    let output = root.join("surround51-room.wav");
+    let result = reverb(
+        &scratch.data(),
+        &json!({
+            "source": source,
+            "output": output,
+            "room": "hall",
+            "decay_s": 0.6,
+            "mix": 0.5,
+        }),
+    );
+    assert_eq!(result["files"][0]["report"]["channels"], json!(6));
+    let delivered = read_wav(&output);
+    assert_eq!(delivered.channels, 6, "5.1 delivery must keep all 6 channels");
+    let out_frames = delivered.samples.len() / 6;
+    assert!(out_frames > frames, "5.1 delivery must carry a reverb tail");
+    for ch in 0..6usize {
+        let tail_peak = (frames..out_frames)
+            .map(|f| delivered.samples[f * 6 + ch].abs())
+            .fold(0.0f32, f32::max);
+        assert!(tail_peak > 1e-3, "channel {ch} must carry reverb tail energy");
+    }
+
+    // Explicit downmix: true still folds 6 channels down to stereo.
+    let downmixed = root.join("surround51-downmix.wav");
+    let dm_result = reverb(
+        &scratch.data(),
+        &json!({
+            "source": source,
+            "output": downmixed,
+            "downmix": true,
+            "room": "studio",
+        }),
+    );
+    assert_eq!(dm_result["files"][0]["report"]["channels"], json!(2));
+    assert_eq!(read_wav(&downmixed).channels, 2);
+}
+
+#[test]
+fn convolution_resamples_mismatched_impulse_response_rate_e2e() {
+    let scratch = Scratch::new("ir-resample");
+    let root = scratch.path();
+    // 48 kHz programme with a short burst at t = 0.
+    let prog_frames = RATE as usize / 2;
+    let mut prog = vec![0i16; prog_frames];
+    prog[0] = 28_000;
+    let source = root.join("impulse-prog.wav");
+    write_wav(&source, &prog, 1, RATE);
+
+    // 24 kHz impulse response, 0.1 s long (2,400 frames) with echo at 0.05 s (frame 1,200).
+    let ir_rate = 24_000u32;
+    let ir_frames = (0.1 * f64::from(ir_rate)) as usize;
+    let mut ir = vec![0i16; ir_frames];
+    ir[1_200] = 28_000;
+    let impulse = root.join("ir-24k.wav");
+    write_wav(&impulse, &ir, 1, ir_rate);
+
+    let output = root.join("resampled-conv.wav");
+    let result = reverb(
+        &scratch.data(),
+        &json!({
+            "source": source,
+            "output": output,
+            "engine": "convolution",
+            "impulse_response": impulse,
+            "mix": 1.0,
+            "predelay_ms": 0.0,
+            "low_cut_hz": 0.0,
+            "peak_ceiling_db": 0.0,
+        }),
+    );
+    let expected_ir_48k = 4_800u64;
+    assert_eq!(
+        result["files"][0]["report"]["output_frames"],
+        json!(prog_frames as u64 + expected_ir_48k - 1),
+        "24 kHz IR must be resampled to 48 kHz frame count"
+    );
+    let delivered = read_wav(&output);
+    assert_eq!(delivered.rate, RATE);
+    let peak_idx = delivered
+        .samples
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+        .map(|(i, _)| i)
+        .unwrap();
+    assert_eq!(
+        peak_idx, 2_400,
+        "0.05 s echo from 24 kHz IR must land at frame 2,400 at 48 kHz, got {peak_idx}"
+    );
+}
+
+#[test]
+fn long_impulse_response_over_ten_seconds_and_high_workers_succeed() {
+    let scratch = Scratch::new("long-ir-workers");
+    let root = scratch.path();
+    let prog_frames = 4_096usize;
+    let mut prog = vec![0i16; prog_frames * 2];
+    prog[0] = 24_000;
+    prog[1] = 24_000;
+    let source = root.join("click.wav");
+    write_wav(&source, &prog, 2, RATE);
+
+    // 11-second impulse response at 48 kHz (528,000 frames > previous 10 s cap).
+    let ir_frames = 11 * RATE as usize;
+    let mut ir = vec![0i16; ir_frames];
+    ir[0] = 20_000;
+    ir[10 * RATE as usize + 24_000] = 20_000; // echo at 10.5 s
+    let impulse = root.join("long-ir-11s.wav");
+    write_wav(&impulse, &ir, 1, RATE);
+
+    let output = root.join("long-conv.wav");
+    let result = reverb(
+        &scratch.data(),
+        &json!({
+            "source": source,
+            "output": output,
+            "engine": "convolution",
+            "impulse_response": impulse,
+            "mix": 1.0,
+            "predelay_ms": 0.0,
+            "low_cut_hz": 0.0,
+            "workers": 300,
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(result["processed"], json!(1));
+    assert_eq!(result["resource_mode"], json!("yolo"));
+    assert_eq!(
+        result["files"][0]["report"]["output_frames"],
+        json!(prog_frames as u64 + ir_frames as u64 - 1)
+    );
+    let delivered = read_wav(&output);
+    let echo_frame = 10 * RATE as usize + 24_000;
+    assert!(
+        delivered.samples[echo_frame * 2].abs() > 0.1,
+        "10.5 s echo must be present in delivery"
+    );
+}
+
+#[test]
+fn offline_memory_budget_refuses_under_tight_ceiling_and_yolo_override_preserves_setting() {
+    let scratch = Scratch::new("budget-override");
+    let root = scratch.path();
+    let source = programme_wav(root);
+    let refused_out = root.join("refused-budget.wav");
+    let yolo_out = root.join("yolo-budget.wav");
+
+    // Configure a tight Standard resident ceiling in settings.
+    settings_set(&scratch.data(), "memory_budget.mode=standard");
+    settings_set(&scratch.data(), "memory_budget.ceiling_bytes=65536");
+
+    // Offline render in Standard mode must refuse cleanly without writing output.
+    let err = cli_fails(
+        &scratch.data(),
+        &[
+            "--audio-reverb",
+            &json!({
+                "source": source,
+                "output": refused_out,
+                "room": "hall",
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        err.contains("memory") && err.contains("standard"),
+        "tight Standard ceiling must fail offline render truthfully: {err}"
+    );
+    assert!(!refused_out.exists(), "refused render must not write a file");
+
+    // Per-request resource_mode="yolo" lifts the ceiling and writes the delivery.
+    let ok = reverb(
+        &scratch.data(),
+        &json!({
+            "source": source,
+            "output": yolo_out,
+            "room": "hall",
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(ok["processed"], json!(1));
+    assert_eq!(ok["resource_mode"], json!("yolo"));
+    assert!(yolo_out.exists());
+
+    // The persisted memory_budget.mode setting remains untouched ("standard").
+    let mode_row = settings_get(&scratch.data(), "memory_budget.mode");
+    assert_eq!(mode_row["value"], json!("standard"));
+}

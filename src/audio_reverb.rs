@@ -27,7 +27,7 @@
 
 use crate::audio_io::{self, MediaProgram};
 use crate::audio_mastering::Soundtrack;
-use crate::memory_budget::BudgetLease;
+use crate::memory_budget::{BudgetPolicy, DispatchLease, ResourceMode};
 use disc_library::audio_codecs::AudioFormat;
 use disc_os_ffi::audio_out::AudioOutputSink;
 use serde_json::{json, Map, Value};
@@ -59,8 +59,8 @@ const EARLY_DELAYS_MS: [f64; 8] = [7.1, 11.3, 17.7, 23.9, 31.1, 37.3, 43.7, 51.1
 /// The early-reflection tap gains.
 const EARLY_GAINS: [f64; 8] = [0.62, -0.51, 0.44, -0.36, 0.30, -0.24, 0.19, -0.15];
 
-/// The longest impulse response the convolution engine accepts, in seconds.
-const MAX_IMPULSE_SECONDS: f64 = 10.0;
+/// Half-width (in source samples) of the windowed-sinc impulse resampler.
+const RESAMPLE_HALF_TAPS: isize = 16;
 
 /// The window the reverberation-time measurement reads its envelope over, in
 /// seconds.
@@ -284,6 +284,7 @@ pub const FIELDS: &[&str] = &[
     "strip_metadata",
     "hardware",
     "workers",
+    "resource_mode",
 ];
 
 /// The fields that describe the room itself.
@@ -326,6 +327,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "strip_metadata",
     "hardware",
     "workers",
+    "resource_mode",
     "name_template",
 ];
 
@@ -401,6 +403,9 @@ pub struct ReverbReport {
     pub measured_rt60_s: Option<f64>,
     pub ceiling_trim_db: f64,
     pub impulse_response: Option<String>,
+    pub resource_mode: String,
+    pub channel_workers: usize,
+    pub memory_budget_bytes: u64,
 }
 
 impl ReverbReport {
@@ -433,6 +438,9 @@ impl ReverbReport {
             "measured_rt60_s": self.measured_rt60_s,
             "ceiling_trim_db": self.ceiling_trim_db,
             "impulse_response": self.impulse_response,
+            "resource_mode": self.resource_mode,
+            "channel_workers": self.channel_workers,
+            "memory_budget_bytes": self.memory_budget_bytes,
         })
     }
 }
@@ -457,6 +465,7 @@ struct Request {
     strip_metadata: bool,
     hardware: bool,
     workers: usize,
+    resource_mode: Option<ResourceMode>,
 }
 
 // ---------------------------------------------------------------------------
@@ -587,28 +596,26 @@ fn diffusion_taps(diffusion: f64) -> usize {
 }
 
 /// Build the filters of one channel of the network.
-fn build_channel(rate: u32, config: &ReverbConfig, right: bool) -> Channel {
+fn build_channel(rate: u32, config: &ReverbConfig, channel_index: usize) -> Channel {
     let rate_scale = f64::from(rate) / 44_100.0;
     let size_scale = 0.7 + 0.5 * config.room_size;
     let spread = (STEREO_SPREAD as f64 * rate_scale).round() as usize;
+    let offset = channel_index.saturating_mul(spread);
     let mut combs = Vec::with_capacity(COMB_DELAYS.len());
     for base in COMB_DELAYS {
-        let mut delay = ((base as f64) * size_scale * rate_scale).round() as usize;
-        if right {
-            delay += spread;
-        }
-        let delay = delay.max(8);
+        let delay = (((base as f64) * size_scale * rate_scale).round() as usize)
+            .saturating_add(offset)
+            .max(8);
         let seconds = delay as f64 / f64::from(rate);
         let feedback = (10f64.powf(-3.0 * seconds / config.decay_s)).clamp(0.0, 0.995);
         combs.push(Comb::new(delay, feedback, config.damping));
     }
     let mut allpasses = Vec::with_capacity(ALLPASS_DELAYS.len());
     for base in ALLPASS_DELAYS {
-        let mut delay = ((base as f64) * size_scale * rate_scale).round() as usize;
-        if right {
-            delay += spread;
-        }
-        allpasses.push(Allpass::new(delay.max(8)));
+        let delay = (((base as f64) * size_scale * rate_scale).round() as usize)
+            .saturating_add(offset)
+            .max(8);
+        allpasses.push(Allpass::new(delay));
     }
     Channel {
         combs,
@@ -622,10 +629,16 @@ fn build_channel(rate: u32, config: &ReverbConfig, right: bool) -> Channel {
 /// Every tap is built; the diffusion decides how many of them run. A room
 /// with few taps answers with distinct echoes, a diffuse room with many
 /// answers with a dense cluster.
-fn build_early_reflections(rate: u32, config: &ReverbConfig, right: bool) -> Vec<(usize, f64)> {
+fn build_early_reflections(rate: u32, config: &ReverbConfig, channel_index: usize) -> Vec<(usize, f64)> {
     let size_scale = 0.6 + 0.8 * config.room_size;
-    let stretch = if right { 1.06 } else { 1.0 };
-    let trim = if right { 0.90 } else { 1.0 };
+    let (stretch, trim) = match channel_index {
+        0 => (1.0, 1.0),
+        1 => (1.06, 0.90),
+        n => (
+            1.0 + 0.06 * (n.min(8) as f64),
+            if n % 2 == 1 { 0.90 } else { 0.95 },
+        ),
+    };
     EARLY_DELAYS_MS
         .iter()
         .zip(EARLY_GAINS.iter())
@@ -707,47 +720,127 @@ impl HighPass {
     }
 }
 
-/// The convolution of a running signal with an impulse response, done in
-/// overlapping blocks so the response never has to be held twice.
+/// Uniformly partitioned overlap-add convolution of a running signal with an
+/// impulse response of arbitrary length.
+///
+/// Partitioning keeps FFT sizes bounded to `2 * STREAM_CHUNK_FRAMES` even for
+/// multi-minute impulse responses while remaining mathematically identical to
+/// direct linear convolution.
 #[derive(Debug, Clone)]
 struct StreamConvolution {
-    impulse_re: Vec<f64>,
-    impulse_im: Vec<f64>,
+    /// Frequency-domain partitions `H_0 .. H_{P-1}`, each `(re, im)` of length `size`.
+    partitions: Vec<(Vec<f64>, Vec<f64>)>,
+    /// Frequency-domain delay line of the `P - 1` most recent completed input blocks.
+    fdl: Vec<(Vec<f64>, Vec<f64>)>,
+    /// Whether each slot in `fdl` carries non-zero energy.
+    fdl_active: Vec<bool>,
+    /// Next write index into `fdl`.
+    fdl_head: usize,
     /// The length of the impulse response, in frames.
     length: usize,
+    /// FFT size (`2 * block`).
     size: usize,
+    /// Partition block size (power of two, at most `STREAM_CHUNK_FRAMES`).
     block: usize,
-    /// The samples fed in but not yet transformed.
-    pending: Vec<f64>,
-    /// The tail of the last transform, still to come out.
-    carry: Vec<f64>,
+    /// Samples accumulated in the current partial `block`-sample frame.
+    cur_block: Vec<f64>,
+    /// Sliding overlap-add accumulator of length `size = 2 * block`.
+    future: Vec<f64>,
+    /// Tail frames remaining to flush after the last input block.
+    tail_remaining: usize,
     scratch_re: Vec<f64>,
     scratch_im: Vec<f64>,
 }
 
+fn try_vec_zeroed(len: usize, what: &str) -> R<Vec<f64>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len)
+        .map_err(|error| format!("Could not allocate {what}: {error}"))?;
+    vec.resize(len, 0.0);
+    Ok(vec)
+}
+
 impl StreamConvolution {
-    fn new(impulse: &[f64]) -> Self {
+    /// Estimate the heap memory footprint of one convolution channel for an
+    /// impulse of `length` frames.
+    fn estimated_bytes(length: usize) -> u64 {
+        let length = length.max(1);
+        let block = length.min(STREAM_CHUNK_FRAMES).next_power_of_two().max(1);
+        let size = block.saturating_mul(2);
+        let num_partitions = length.div_ceil(block);
+        let fdl_len = num_partitions.saturating_sub(1);
+        let spectrum_bytes = (size as u64)
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<f64>() as u64);
+        let part_bytes = (num_partitions as u64).saturating_mul(spectrum_bytes);
+        let fdl_bytes = (fdl_len as u64).saturating_mul(spectrum_bytes);
+        let scratch_bytes = (size as u64)
+            .saturating_mul(3)
+            .saturating_add(block as u64)
+            .saturating_mul(std::mem::size_of::<f64>() as u64);
+        part_bytes
+            .saturating_add(fdl_bytes)
+            .saturating_add(scratch_bytes)
+    }
+
+    fn try_new(impulse: &[f64]) -> R<Self> {
         let length = impulse.len().max(1);
-        let mut size = 1usize;
-        while size < length * 2 {
-            size <<= 1;
+        let block = length.min(STREAM_CHUNK_FRAMES).next_power_of_two().max(1);
+        let size = block
+            .checked_mul(2)
+            .ok_or_else(|| "Convolution FFT size overflow".to_string())?;
+        let num_partitions = length.div_ceil(block);
+        let mut partitions = Vec::new();
+        partitions
+            .try_reserve_exact(num_partitions)
+            .map_err(|error| format!("Could not allocate convolution partitions: {error}"))?;
+        for part in 0..num_partitions {
+            let start = part * block;
+            let end = (start + block).min(impulse.len());
+            let mut re = try_vec_zeroed(size, "convolution partition real spectrum")?;
+            let mut im = try_vec_zeroed(size, "convolution partition imaginary spectrum")?;
+            if start < end {
+                re[..end - start].copy_from_slice(&impulse[start..end]);
+            }
+            fft(&mut re, &mut im, false);
+            partitions.push((re, im));
         }
-        let block = size - length + 1;
-        let mut impulse_re = vec![0.0f64; size];
-        let mut impulse_im = vec![0.0f64; size];
-        impulse_re[..length].copy_from_slice(impulse);
-        fft(&mut impulse_re, &mut impulse_im, false);
-        Self {
-            impulse_re,
-            impulse_im,
+        let fdl_len = num_partitions.saturating_sub(1);
+        let mut fdl = Vec::new();
+        fdl.try_reserve_exact(fdl_len)
+            .map_err(|error| format!("Could not allocate convolution delay line: {error}"))?;
+        for _ in 0..fdl_len {
+            let re = try_vec_zeroed(size, "convolution FDL real spectrum")?;
+            let im = try_vec_zeroed(size, "convolution FDL imaginary spectrum")?;
+            fdl.push((re, im));
+        }
+        let fdl_active = vec![false; fdl_len];
+        let mut cur_block = Vec::new();
+        cur_block
+            .try_reserve_exact(block)
+            .map_err(|error| format!("Could not allocate convolution block buffer: {error}"))?;
+        let future = try_vec_zeroed(size, "convolution overlap accumulator")?;
+        let scratch_re = try_vec_zeroed(size, "convolution FFT real scratch")?;
+        let scratch_im = try_vec_zeroed(size, "convolution FFT imaginary scratch")?;
+        Ok(Self {
+            partitions,
+            fdl,
+            fdl_active,
+            fdl_head: 0,
             length,
             size,
             block,
-            pending: Vec::with_capacity(block),
-            carry: vec![0.0f64; length - 1],
-            scratch_re: vec![0.0f64; size],
-            scratch_im: vec![0.0f64; size],
-        }
+            cur_block,
+            future,
+            tail_remaining: length - 1,
+            scratch_re,
+            scratch_im,
+        })
+    }
+
+    #[cfg(test)]
+    fn new(impulse: &[f64]) -> Self {
+        Self::try_new(impulse).expect("convolution allocates")
     }
 
     /// The length of the impulse response, in frames.
@@ -755,56 +848,166 @@ impl StreamConvolution {
         self.length
     }
 
+    /// Shift `future` forward by one `block` and accumulate contributions from
+    /// all past blocks `p = 1 .. P - 1` into `future[0..size]`.
+    fn advance_block(&mut self) {
+        self.future.copy_within(self.block..self.size, 0);
+        self.future[self.block..self.size].fill(0.0);
+        let fdl_len = self.fdl.len();
+        if fdl_len == 0 {
+            return;
+        }
+        let mut any_active = false;
+        self.scratch_re.fill(0.0);
+        self.scratch_im.fill(0.0);
+        for lag in 1..self.partitions.len() {
+            let slot = (self.fdl_head + fdl_len - lag) % fdl_len;
+            if !self.fdl_active[slot] {
+                continue;
+            }
+            any_active = true;
+            let (ref x_re, ref x_im) = self.fdl[slot];
+            let (ref h_re, ref h_im) = self.partitions[lag];
+            for index in 0..self.size {
+                let (a_re, a_im) = (x_re[index], x_im[index]);
+                let (b_re, b_im) = (h_re[index], h_im[index]);
+                self.scratch_re[index] += a_re * b_re - a_im * b_im;
+                self.scratch_im[index] += a_re * b_im + a_im * b_re;
+            }
+        }
+        if any_active {
+            fft(&mut self.scratch_re, &mut self.scratch_im, true);
+            for index in 0..self.size {
+                self.future[index] += self.scratch_re[index];
+            }
+        }
+    }
+
+    /// Push the current `cur_block` (of length `block`) into the FDL and
+    /// advance to the next block.
+    fn finish_partial_block(&mut self) {
+        let fdl_len = self.fdl.len();
+        if fdl_len > 0 {
+            let has_energy = self.cur_block.iter().any(|&v| v != 0.0);
+            if has_energy {
+                self.scratch_re.fill(0.0);
+                self.scratch_im.fill(0.0);
+                self.scratch_re[..self.block].copy_from_slice(&self.cur_block);
+                fft(&mut self.scratch_re, &mut self.scratch_im, false);
+                let (ref mut dst_re, ref mut dst_im) = self.fdl[self.fdl_head];
+                dst_re.copy_from_slice(&self.scratch_re);
+                dst_im.copy_from_slice(&self.scratch_im);
+                self.fdl_active[self.fdl_head] = true;
+            } else {
+                self.fdl_active[self.fdl_head] = false;
+            }
+            self.fdl_head = (self.fdl_head + 1) % fdl_len;
+        }
+        self.cur_block.clear();
+        self.advance_block();
+    }
+
     /// The convolution of `input`, written into `output`.
     ///
     /// The output is the same length as the input; the tail of the response
     /// comes out of the blocks that follow.
     fn process(&mut self, input: &[f64], output: &mut [f64]) {
+        if !input.is_empty() {
+            self.tail_remaining = self.length - 1;
+        }
         let mut read = 0usize;
         let mut written = 0usize;
         while read < input.len() {
-            let take = (self.block - self.pending.len()).min(input.len() - read);
-            self.pending.extend_from_slice(&input[read..read + take]);
+            let q = self.cur_block.len();
+            let take = (self.block - q).min(input.len() - read);
+            let sub = &input[read..read + take];
             read += take;
-            if self.pending.len() < self.block {
-                break;
-            }
-            self.transform();
-            for index in 0..self.block {
-                let value = self.scratch_re[index] + self.carry.get(index).copied().unwrap_or(0.0);
-                if written < output.len() {
-                    output[written] = value;
+
+            if q == 0 && take == self.block {
+                // Fast path for full block-aligned chunks: one forward FFT
+                // feeds both H_0 and the frequency-domain delay line.
+                self.scratch_re.fill(0.0);
+                self.scratch_im.fill(0.0);
+                self.scratch_re[..self.block].copy_from_slice(sub);
+                fft(&mut self.scratch_re, &mut self.scratch_im, false);
+                let fdl_len = self.fdl.len();
+                if fdl_len > 0 {
+                    let (ref mut dst_re, ref mut dst_im) = self.fdl[self.fdl_head];
+                    dst_re.copy_from_slice(&self.scratch_re);
+                    dst_im.copy_from_slice(&self.scratch_im);
+                    self.fdl_active[self.fdl_head] = sub.iter().any(|&v| v != 0.0);
+                    self.fdl_head = (self.fdl_head + 1) % fdl_len;
                 }
-                written += 1;
-            }
-            let carry = self.carry.len();
-            let next: Vec<f64> = (0..carry)
-                .map(|index| self.scratch_re[self.block + index])
-                .collect();
-            self.carry = next;
-            self.pending.clear();
-        }
-        // The last block is short. It is transformed now so that its own
-        // samples come out, and its tail becomes the carry.
-        if !self.pending.is_empty() {
-            let pending = self.pending.len();
-            self.transform();
-            for index in 0..pending {
-                let value = self.scratch_re[index] + self.carry.get(index).copied().unwrap_or(0.0);
-                if written < output.len() {
-                    output[written] = value;
+                let (ref h0_re, ref h0_im) = self.partitions[0];
+                for index in 0..self.size {
+                    let (a_re, a_im) = (self.scratch_re[index], self.scratch_im[index]);
+                    let (b_re, b_im) = (h0_re[index], h0_im[index]);
+                    self.scratch_re[index] = a_re * b_re - a_im * b_im;
+                    self.scratch_im[index] = a_re * b_im + a_im * b_re;
                 }
-                written += 1;
+                fft(&mut self.scratch_re, &mut self.scratch_im, true);
+                for index in 0..self.size {
+                    self.future[index] += self.scratch_re[index];
+                }
+                let out_take = take.min(output.len().saturating_sub(written));
+                output[written..written + out_take].copy_from_slice(&self.future[..out_take]);
+                written += take;
+                self.advance_block();
+            } else {
+                // Sub-block path: convolve `sub` against H_0 and add at offset `q`.
+                self.scratch_re.fill(0.0);
+                self.scratch_im.fill(0.0);
+                self.scratch_re[..take].copy_from_slice(sub);
+                fft(&mut self.scratch_re, &mut self.scratch_im, false);
+                let (ref h0_re, ref h0_im) = self.partitions[0];
+                for index in 0..self.size {
+                    let (a_re, a_im) = (self.scratch_re[index], self.scratch_im[index]);
+                    let (b_re, b_im) = (h0_re[index], h0_im[index]);
+                    self.scratch_re[index] = a_re * b_re - a_im * b_im;
+                    self.scratch_im[index] = a_re * b_im + a_im * b_re;
+                }
+                fft(&mut self.scratch_re, &mut self.scratch_im, true);
+                let span = self.size - q;
+                for index in 0..span {
+                    self.future[q + index] += self.scratch_re[index];
+                }
+                let out_take = take.min(output.len().saturating_sub(written));
+                output[written..written + out_take]
+                    .copy_from_slice(&self.future[q..q + out_take]);
+                written += take;
+                self.cur_block.extend_from_slice(sub);
+                if self.cur_block.len() == self.block {
+                    self.finish_partial_block();
+                }
             }
-            let carry = self.carry.len();
-            let next: Vec<f64> = (0..carry)
-                .map(|index| self.scratch_re[pending + index])
-                .collect();
-            self.carry = next;
-            self.pending.clear();
         }
         for slot in output.iter_mut().skip(written) {
             *slot = 0.0;
+        }
+    }
+
+    /// Feed `count` zeros through the convolution without computing redundant
+    /// forward FFTs, writing the resulting tail samples into `output[..count]`.
+    fn process_zeros(&mut self, output: &mut [f64], count: usize) {
+        let mut written = 0usize;
+        while written < count {
+            let q = self.cur_block.len();
+            let take = (self.block - q).min(count - written);
+            output[written..written + take].copy_from_slice(&self.future[q..q + take]);
+            written += take;
+            if q == 0 && take == self.block {
+                let fdl_len = self.fdl.len();
+                if fdl_len > 0 {
+                    self.fdl_active[self.fdl_head] = false;
+                    self.fdl_head = (self.fdl_head + 1) % fdl_len;
+                }
+                self.advance_block();
+            } else {
+                self.cur_block.resize(q + take, 0.0);
+                if self.cur_block.len() == self.block {
+                    self.finish_partial_block();
+                }
+            }
         }
     }
 
@@ -813,32 +1016,15 @@ impl StreamConvolution {
     /// The tail is drained as it is written, so a caller that takes the tail
     /// in pieces gets all of it and none of it twice.
     fn flush(&mut self, output: &mut [f64]) -> usize {
-        let written = self.carry.len().min(output.len());
-        for (index, slot) in output.iter_mut().enumerate().take(written) {
-            *slot = self.carry[index];
+        let written = self.tail_remaining.min(output.len());
+        if written > 0 {
+            self.process_zeros(output, written);
         }
         for slot in output.iter_mut().skip(written) {
             *slot = 0.0;
         }
-        self.carry.drain(0..written);
+        self.tail_remaining -= written;
         written
-    }
-
-    /// The transform of the pending block against the response.
-    fn transform(&mut self) {
-        for index in 0..self.size {
-            self.scratch_re[index] = 0.0;
-            self.scratch_im[index] = 0.0;
-        }
-        self.scratch_re[..self.pending.len()].copy_from_slice(&self.pending);
-        fft(&mut self.scratch_re, &mut self.scratch_im, false);
-        for index in 0..self.size {
-            let (a_re, a_im) = (self.scratch_re[index], self.scratch_im[index]);
-            let (b_re, b_im) = (self.impulse_re[index], self.impulse_im[index]);
-            self.scratch_re[index] = a_re * b_re - a_im * b_im;
-            self.scratch_im[index] = a_re * b_im + a_im * b_re;
-        }
-        fft(&mut self.scratch_re, &mut self.scratch_im, true);
     }
 }
 
@@ -915,6 +1101,160 @@ impl StreamRoom {
     }
 }
 
+/// Stereo mid/side channel pairs for a given channel count.
+fn stereo_width_pairs(channels: usize) -> &'static [(usize, usize)] {
+    match channels {
+        0 | 1 => &[],
+        2 | 3 => &[(0, 1)],
+        4 => &[(0, 1), (2, 3)],
+        5 => &[(0, 1), (3, 4)],
+        6 | 7 => &[(0, 1), (4, 5)],
+        _ => &[(0, 1), (4, 5), (6, 7)],
+    }
+}
+
+/// Apply stereo width (mid/side) across interleaved stereo pairs.
+fn apply_stereo_width_interleaved(buf: &mut [f64], channels: usize, frames: usize, width: f64) {
+    for &(left_ch, right_ch) in stereo_width_pairs(channels) {
+        for frame in 0..frames {
+            let base = frame * channels;
+            let left = buf[base + left_ch];
+            let right = buf[base + right_ch];
+            let mid = 0.5 * (left + right);
+            let side = 0.5 * (left - right);
+            buf[base + left_ch] = mid + width * side;
+            buf[base + right_ch] = mid - width * side;
+        }
+    }
+}
+
+/// Apply stereo width (mid/side) across planar channel buffers.
+fn apply_stereo_width_planar(channels: &mut [Vec<f64>], width: f64) {
+    let count = channels.len();
+    for &(left_ch, right_ch) in stereo_width_pairs(count) {
+        let (first, second) = channels.split_at_mut(right_ch);
+        let left_buf = &mut first[left_ch];
+        let right_buf = &mut second[0];
+        let frames = left_buf.len().min(right_buf.len());
+        for frame in 0..frames {
+            let left = left_buf[frame];
+            let right = right_buf[frame];
+            let mid = 0.5 * (left + right);
+            let side = 0.5 * (left - right);
+            left_buf[frame] = mid + width * side;
+            right_buf[frame] = mid - width * side;
+        }
+    }
+}
+
+/// Resolve the effective worker count for `policy`, honoring an explicit
+/// non-zero `requested` budget without arbitrary ceilings and defaulting to
+/// the host's multicore baseline when `requested == 0`.
+fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
+    if requested > 0 {
+        requested
+    } else {
+        policy.runtime_limits().parallel_encodes.max(1)
+    }
+}
+
+/// Resolve an optional per-request `resource_mode` into a `BudgetPolicy`
+/// without mutating global `memory_budget` state.
+pub fn resolve_resource_policy(resource_mode: Option<ResourceMode>) -> BudgetPolicy {
+    match resource_mode {
+        Some(mode) => crate::memory_budget::system_policy_for(mode),
+        None => crate::memory_budget::shared_system_policy(),
+    }
+}
+
+/// Reserve `host_bytes` against `policy` in Standard/Performance modes while
+/// lifting software budget caps in YOLO mode (R16), without mutating global
+/// `memory_budget` configuration.
+fn reserve_for_policy(
+    policy: &BudgetPolicy,
+    host_bytes: u64,
+    context: &str,
+) -> R<Option<DispatchLease>> {
+    if policy.mode.is_yolo() || host_bytes == 0 {
+        return Ok(None);
+    }
+    let ceiling = policy.system_ceiling();
+    if host_bytes > ceiling {
+        return Err(format!(
+            "audio_reverb: {context} requires {host_bytes} bytes which exceeds the {} memory ceiling ({ceiling} bytes)",
+            policy.mode.key()
+        ));
+    }
+    if policy.capacity.system_available != 0 && host_bytes > policy.capacity.system_available {
+        return Err(format!(
+            "audio_reverb: {context} requires {host_bytes} bytes which exceeds currently available memory ({} bytes)",
+            policy.capacity.system_available
+        ));
+    }
+    match crate::memory_budget::reserve_dispatch(policy, host_bytes, None) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(err) => {
+            let shared_mode = crate::memory_budget::shared_config().mode;
+            if policy.mode == ResourceMode::Performance
+                && shared_mode == ResourceMode::Standard
+                && host_bytes <= ceiling
+            {
+                let live_reserved = crate::memory_budget::shared_reserved_host_bytes();
+                let total = live_reserved.saturating_add(host_bytes);
+                if total <= ceiling {
+                    return Ok(None);
+                }
+            }
+            Err(format!(
+                "audio_reverb: {context} exceeds {} memory budget: {err}",
+                policy.mode.key()
+            ))
+        }
+    }
+}
+
+/// Estimate the memory footprint of one channel's algorithmic delay network.
+fn estimated_algorithmic_channel_bytes(rate: u32, config: &ReverbConfig, channel_index: usize) -> u64 {
+    let rate_scale = f64::from(rate) / 44_100.0;
+    let size_scale = 0.7 + 0.5 * config.room_size;
+    let spread = (STEREO_SPREAD as f64 * rate_scale).round() as usize;
+    let offset = channel_index.saturating_mul(spread);
+    let mut samples = ((config.predelay_ms / 1000.0) * f64::from(rate)).round() as u64;
+    for base in COMB_DELAYS {
+        let delay = (((base as f64) * size_scale * rate_scale).round() as usize)
+            .saturating_add(offset)
+            .max(8);
+        samples = samples.saturating_add(delay as u64);
+    }
+    for base in ALLPASS_DELAYS {
+        let delay = (((base as f64) * size_scale * rate_scale).round() as usize)
+            .saturating_add(offset)
+            .max(8);
+        samples = samples.saturating_add(delay as u64);
+    }
+    for &milliseconds in &EARLY_DELAYS_MS {
+        let early_size = 0.6 + 0.8 * config.room_size;
+        let stretch = 1.0 + 0.06 * (channel_index.min(8) as f64);
+        let delay = (((milliseconds * early_size * stretch) / 1000.0) * f64::from(rate))
+            .round()
+            .max(1.0) as u64;
+        samples = samples.saturating_add(delay);
+    }
+    samples.saturating_mul(std::mem::size_of::<f64>() as u64)
+}
+
+/// Resampled frame count for an impulse response moving from `src_rate` to `dst_rate`.
+fn resampled_impulse_frames(src_frames: usize, src_rate: u32, dst_rate: u32) -> usize {
+    if src_frames == 0 || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
+        return src_frames;
+    }
+    (((src_frames as u64)
+        .saturating_mul(u64::from(dst_rate))
+        .saturating_add(u64::from(src_rate / 2)))
+        / u64::from(src_rate))
+    .max(1) as usize
+}
+
 /// The streaming reverb.
 ///
 /// The chain holds the state of the room, so a host may feed it block after
@@ -932,6 +1272,7 @@ pub struct ReverbChain {
     wet_gain: f64,
     mix: f64,
     width: f64,
+    workers: usize,
     frames_in: usize,
     frames_out: usize,
     peak_in: f64,
@@ -944,26 +1285,35 @@ pub struct ReverbChain {
     scratch_measured: Vec<f64>,
 }
 
+#[allow(dead_code)]
 impl ReverbChain {
     /// Build the chain.
     ///
     /// The convolution engine needs the impulse response; the algorithmic
-    /// engine does not.
+    /// engine does not. Supports mono, stereo, and multichannel programmes
+    /// without forced downmixing, defaulting to multicore channel processing.
     pub fn new(
         rate: u32,
         channels: usize,
         config: &ReverbConfig,
         impulse: Option<&Soundtrack>,
     ) -> R<Self> {
+        let default_workers = effective_workers(0, &crate::memory_budget::shared_system_policy());
+        Self::new_with_workers(rate, channels, config, impulse, default_workers)
+    }
+
+    /// Build the chain with an explicit per-block channel worker budget.
+    pub fn new_with_workers(
+        rate: u32,
+        channels: usize,
+        config: &ReverbConfig,
+        impulse: Option<&Soundtrack>,
+        workers: usize,
+    ) -> R<Self> {
         if rate == 0 {
             return Err("The reverb chain needs a sample rate above zero".to_string());
         }
         let channels = channels.max(1);
-        if channels > 2 {
-            return Err(format!(
-                "The reverb chain works in mono or stereo, so it cannot carry {channels} channels"
-            ));
-        }
         let mut response: Option<Vec<Vec<f64>>> = None;
         if config.engine == Engine::Convolution {
             let impulse = impulse.ok_or_else(|| {
@@ -980,6 +1330,7 @@ impl ReverbChain {
             wet_gain: 10f64.powf(config.reverb_gain_db / 20.0),
             mix: config.mix.clamp(0.0, 1.0),
             width: config.stereo_width.clamp(0.0, 1.0),
+            workers: workers.max(1),
             frames_in: 0,
             frames_out: 0,
             peak_in: 0.0,
@@ -992,6 +1343,16 @@ impl ReverbChain {
         };
         chain.build_rooms()?;
         Ok(chain)
+    }
+
+    /// Set the worker budget used for parallel per-channel processing.
+    pub fn set_workers(&mut self, workers: usize) {
+        self.workers = workers.max(1);
+    }
+
+    /// The worker budget used for parallel per-channel processing.
+    pub fn workers(&self) -> usize {
+        self.workers
     }
 
     /// The configuration the chain runs.
@@ -1078,9 +1439,8 @@ impl ReverbChain {
         let config = self.config.clone();
         let mut rooms = Vec::with_capacity(self.channels);
         for index in 0..self.channels {
-            let right = self.channels > 1 && index == 1;
             let pre_delay = DelayLine::new(self.latency_frames());
-            let taps = build_early_reflections(self.rate, &config, right);
+            let taps = build_early_reflections(self.rate, &config, index);
             let early = taps
                 .iter()
                 .map(|(delay, _)| DelayLine::new(*delay))
@@ -1088,19 +1448,15 @@ impl ReverbChain {
             let early_gains = taps.iter().map(|(_, gain)| *gain).collect::<Vec<f64>>();
             let (network, convolution) = match config.engine {
                 Engine::Algorithmic => (
-                    Some(build_channel(self.rate, &config, right)),
+                    Some(build_channel(self.rate, &config, index)),
                     None,
                 ),
                 Engine::Convolution => {
                     let response = self.impulse.as_ref().ok_or_else(|| {
                         "The convolution engine needs an impulse response".to_string()
                     })?;
-                    let source = if response.len() == 1 {
-                        &response[0]
-                    } else {
-                        &response[index.min(response.len() - 1)]
-                    };
-                    (None, Some(StreamConvolution::new(source)))
+                    let source = &response[index % response.len()];
+                    (None, Some(StreamConvolution::try_new(source)?))
                 }
             };
             rooms.push(StreamRoom {
@@ -1140,8 +1496,9 @@ impl ReverbChain {
 
     /// The room over one block of interleaved samples, written back in place.
     ///
-    /// The block holds `frames` frames of `channels` channels. The dry signal
-    /// is kept and mixed back against the wet one.
+    /// The block holds `frames` frames of `channels` channels. Independent
+    /// channels execute in parallel across the chain's worker budget, then
+    /// reassemble deterministically.
     pub fn process(&mut self, block: &mut [f64]) -> R<()> {
         let channels = self.channels;
         if block.len() % channels != 0 {
@@ -1156,33 +1513,70 @@ impl ReverbChain {
         self.scratch_output.resize(block.len(), 0.0);
         self.scratch_measured.resize(block.len(), 0.0);
 
-        for channel in 0..channels {
-            let input: Vec<f64> = (0..frames)
-                .map(|frame| self.scratch_input[frame * channels + channel])
-                .collect();
-            let mut output = vec![0.0f64; frames];
-            let mut measured = vec![0.0f64; frames];
-            self.rooms[channel].process(&input, &mut output, &mut measured);
-            for frame in 0..frames {
-                self.scratch_output[frame * channels + channel] = output[frame];
-                self.scratch_measured[frame * channels + channel] = measured[frame];
+        let parallel_workers = self.workers.min(channels);
+        if parallel_workers > 1 && frames > 0 {
+            let input_slice = &self.scratch_input[..];
+            let chunk_size = channels.div_ceil(parallel_workers);
+            let channel_results: Vec<Vec<(usize, Vec<f64>, Vec<f64>)>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = self
+                        .rooms
+                        .chunks_mut(chunk_size)
+                        .enumerate()
+                        .map(|(group_idx, room_group)| {
+                            let start_ch = group_idx * chunk_size;
+                            scope.spawn(move || {
+                                let mut out_group = Vec::with_capacity(room_group.len());
+                                for (offset, room) in room_group.iter_mut().enumerate() {
+                                    let ch = start_ch + offset;
+                                    let ch_in: Vec<f64> = (0..frames)
+                                        .map(|frame| input_slice[frame * channels + ch])
+                                        .collect();
+                                    let mut ch_out = vec![0.0f64; frames];
+                                    let mut ch_meas = vec![0.0f64; frames];
+                                    room.process(&ch_in, &mut ch_out, &mut ch_meas);
+                                    out_group.push((ch, ch_out, ch_meas));
+                                }
+                                out_group
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().unwrap_or_default())
+                        .collect()
+                });
+            for group in channel_results {
+                for (channel, output, measured) in group {
+                    for frame in 0..frames {
+                        self.scratch_output[frame * channels + channel] = output[frame];
+                        self.scratch_measured[frame * channels + channel] = measured[frame];
+                    }
+                    if let Some(record) = self.record.as_mut() {
+                        record[channel].extend_from_slice(&measured);
+                    }
+                }
             }
-            if let Some(record) = self.record.as_mut() {
-                record[channel].extend_from_slice(&measured);
+        } else {
+            for channel in 0..channels {
+                let input: Vec<f64> = (0..frames)
+                    .map(|frame| self.scratch_input[frame * channels + channel])
+                    .collect();
+                let mut output = vec![0.0f64; frames];
+                let mut measured = vec![0.0f64; frames];
+                self.rooms[channel].process(&input, &mut output, &mut measured);
+                for frame in 0..frames {
+                    self.scratch_output[frame * channels + channel] = output[frame];
+                    self.scratch_measured[frame * channels + channel] = measured[frame];
+                }
+                if let Some(record) = self.record.as_mut() {
+                    record[channel].extend_from_slice(&measured);
+                }
             }
         }
 
-        // The width of the room, in mid and side.
-        if channels == 2 {
-            for frame in 0..frames {
-                let left = self.scratch_output[frame * channels];
-                let right = self.scratch_output[frame * channels + 1];
-                let mid = 0.5 * (left + right);
-                let side = 0.5 * (left - right);
-                self.scratch_output[frame * channels] = mid + self.width * side;
-                self.scratch_output[frame * channels + 1] = mid - self.width * side;
-            }
-        }
+        // The width of the room, in mid and side across stereo pairs.
+        apply_stereo_width_interleaved(&mut self.scratch_output, channels, frames, self.width);
 
         for frame in 0..frames {
             for channel in 0..channels {
@@ -1231,28 +1625,61 @@ impl ReverbChain {
         let frames = output.len() / channels;
         let mut wet = vec![0.0f64; output.len()];
         let mut count = 0usize;
-        for channel in 0..channels {
-            let mut tail = vec![0.0f64; frames];
-            let mut tail_measured = vec![0.0f64; frames];
-            let written = self.rooms[channel].flush(&mut tail, &mut tail_measured);
-            for frame in 0..written {
-                wet[frame * channels + channel] = tail[frame];
+        let parallel_workers = self.workers.min(channels);
+        if parallel_workers > 1 && frames > 0 {
+            let chunk_size = channels.div_ceil(parallel_workers);
+            let flushed_groups: Vec<Vec<(usize, usize, Vec<f64>, Vec<f64>)>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = self
+                        .rooms
+                        .chunks_mut(chunk_size)
+                        .enumerate()
+                        .map(|(group_idx, room_group)| {
+                            let start_ch = group_idx * chunk_size;
+                            scope.spawn(move || {
+                                let mut out_group = Vec::with_capacity(room_group.len());
+                                for (offset, room) in room_group.iter_mut().enumerate() {
+                                    let ch = start_ch + offset;
+                                    let mut tail = vec![0.0f64; frames];
+                                    let mut tail_measured = vec![0.0f64; frames];
+                                    let written = room.flush(&mut tail, &mut tail_measured);
+                                    out_group.push((ch, written, tail, tail_measured));
+                                }
+                                out_group
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().unwrap_or_default())
+                        .collect()
+                });
+            for group in flushed_groups {
+                for (channel, written, tail, tail_measured) in group {
+                    for frame in 0..written {
+                        wet[frame * channels + channel] = tail[frame];
+                    }
+                    count = count.max(written);
+                    if let Some(record) = self.record.as_mut() {
+                        record[channel].extend_from_slice(&tail_measured[..written]);
+                    }
+                }
             }
-            count = count.max(written);
-            if let Some(record) = self.record.as_mut() {
-                record[channel].extend_from_slice(&tail_measured[..written]);
+        } else {
+            for channel in 0..channels {
+                let mut tail = vec![0.0f64; frames];
+                let mut tail_measured = vec![0.0f64; frames];
+                let written = self.rooms[channel].flush(&mut tail, &mut tail_measured);
+                for frame in 0..written {
+                    wet[frame * channels + channel] = tail[frame];
+                }
+                count = count.max(written);
+                if let Some(record) = self.record.as_mut() {
+                    record[channel].extend_from_slice(&tail_measured[..written]);
+                }
             }
         }
-        if channels == 2 {
-            for frame in 0..count {
-                let left = wet[frame * channels];
-                let right = wet[frame * channels + 1];
-                let mid = 0.5 * (left + right);
-                let side = 0.5 * (left - right);
-                wet[frame * channels] = mid + self.width * side;
-                wet[frame * channels + 1] = mid - self.width * side;
-            }
-        }
+        apply_stereo_width_interleaved(&mut wet, channels, count, self.width);
         for frame in 0..count {
             for channel in 0..channels {
                 let index = frame * channels + channel;
@@ -1272,28 +1699,84 @@ impl ReverbChain {
     }
 }
 
-/// The channels of an impulse response, read as the convolution needs them.
+/// Resample one impulse-response channel from `src_rate` to `dst_rate` in
+/// double precision using a zero-padded Blackman-windowed sinc filter.
+///
+/// Output samples are scaled by `src_rate / dst_rate` so the discrete-time
+/// convolution transfer function (DC gain, passband gain, and room delay)
+/// stays invariant across sample-rate conversions.
+fn resample_impulse_channel(samples: &[f64], src_rate: u32, dst_rate: u32) -> R<Vec<f64>> {
+    let src_frames = samples.len();
+    if src_frames == 0 {
+        return Ok(Vec::new());
+    }
+    if src_rate == dst_rate {
+        let mut out = Vec::new();
+        out.try_reserve_exact(src_frames)
+            .map_err(|error| format!("Could not allocate impulse response channel: {error}"))?;
+        out.extend_from_slice(samples);
+        return Ok(out);
+    }
+    let dst_frames = resampled_impulse_frames(src_frames, src_rate, dst_rate);
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    let cutoff = (f64::from(dst_rate) / f64::from(src_rate)).min(1.0);
+    let gain_scale = ratio;
+    let mut out = Vec::new();
+    out.try_reserve_exact(dst_frames)
+        .map_err(|error| format!("Could not allocate resampled impulse response: {error}"))?;
+    let half_span = RESAMPLE_HALF_TAPS as f64 + 1.0;
+    for frame in 0..dst_frames {
+        let center = frame as f64 * ratio;
+        let base = center.floor() as isize;
+        let mut acc = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        for tap in -RESAMPLE_HALF_TAPS..=RESAMPLE_HALF_TAPS {
+            let s_idx = base + tap;
+            let x = s_idx as f64 - center;
+            let sinc = if x.abs() < 1e-12 {
+                cutoff
+            } else {
+                (PI * cutoff * x).sin() / (PI * x)
+            };
+            let norm = (x / half_span).clamp(-1.0, 1.0);
+            let win = 0.42 + 0.50 * (PI * norm).cos() + 0.08 * (2.0 * PI * norm).cos();
+            let w = sinc * win;
+            weight_sum += w;
+            if s_idx >= 0 && (s_idx as usize) < src_frames {
+                acc += samples[s_idx as usize] * w;
+            }
+        }
+        let sample = if weight_sum.abs() > 1e-12 {
+            (acc / weight_sum) * gain_scale
+        } else {
+            0.0
+        };
+        out.push(sample);
+    }
+    Ok(out)
+}
+
+/// The channels of an impulse response, resampled to `rate` when the impulse
+/// sample rate differs from the programme sample rate.
 fn impulse_response_channels(impulse: &Soundtrack, rate: u32) -> R<Vec<Vec<f64>>> {
     let frames = impulse.frames();
     if frames == 0 {
         return Err("The impulse response carries no frames".to_string());
     }
-    let longest = (MAX_IMPULSE_SECONDS * f64::from(rate)).round() as usize;
-    if frames > longest {
-        return Err(format!(
-            "The impulse response carries {frames} frames, which is longer than the {MAX_IMPULSE_SECONDS} second limit"
-        ));
+    if impulse.sample_rate == 0 {
+        return Err("The impulse response carries a sample rate of zero".to_string());
     }
     let channels = impulse.channels.max(1);
-    Ok((0..channels)
-        .map(|index| {
-            impulse
-                .channel(index)
-                .into_iter()
-                .map(|value| value as f64)
-                .collect()
-        })
-        .collect())
+    let mut out = Vec::with_capacity(channels);
+    for index in 0..channels {
+        let raw: Vec<f64> = impulse
+            .channel(index)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        out.push(resample_impulse_channel(&raw, impulse.sample_rate, rate)?);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,6 +1796,9 @@ pub struct MonitorReport {
     pub latency_frames: usize,
     pub duration_seconds: f64,
     pub peak_dbfs: f64,
+    pub resource_mode: String,
+    pub channel_workers: usize,
+    pub memory_budget_bytes: u64,
     pub config: ReverbConfig,
 }
 
@@ -1330,6 +1816,9 @@ impl MonitorReport {
             "latency_frames": self.latency_frames,
             "duration_seconds": self.duration_seconds,
             "peak_dbfs": self.peak_dbfs,
+            "resource_mode": self.resource_mode,
+            "channel_workers": self.channel_workers,
+            "memory_budget_bytes": self.memory_budget_bytes,
             "engine": self.config.engine.name(),
             "room": self.config.room.name(),
             "room_size": self.config.room_size,
@@ -1360,13 +1849,17 @@ pub struct ReverbMonitor {
     rate: u32,
     channels: usize,
     pcm: Vec<i16>,
-    _lease: BudgetLease,
+    _lease: Option<DispatchLease>,
+    resource_mode: String,
+    channel_workers: usize,
+    memory_budget_bytes: u64,
     peak: f64,
     owned: Vec<String>,
 }
 
+#[allow(dead_code)]
 impl ReverbMonitor {
-    /// Open a live room.
+    /// Open a live room using the process's active resource policy.
     ///
     /// The sink opens the native device when hardware is available and falls
     /// back to an honest headless monitor when it is not, so a live room
@@ -1379,16 +1872,47 @@ impl ReverbMonitor {
         impulse: Option<&Soundtrack>,
         allow_hardware: bool,
     ) -> R<Self> {
+        let policy = crate::memory_budget::shared_system_policy();
+        Self::new_with_policy(rate, channels, config, impulse, allow_hardware, &policy, 0)
+    }
+
+    /// Open a live room governed by an explicit per-request `policy` and
+    /// `workers` budget without mutating global resource-mode state.
+    pub fn new_with_policy(
+        rate: u32,
+        channels: usize,
+        config: &ReverbConfig,
+        impulse: Option<&Soundtrack>,
+        allow_hardware: bool,
+        policy: &BudgetPolicy,
+        workers: usize,
+    ) -> R<Self> {
         let channels = channels.max(1);
-        let chain = ReverbChain::new(rate, channels, config, impulse)?;
+        if channels > usize::from(u16::MAX) {
+            return Err(format!(
+                "The live room cannot monitor {channels} channels (maximum is {})",
+                u16::MAX
+            ));
+        }
+        let channel_workers = effective_workers(workers, policy).clamp(1, channels);
+        let pcm_cap = MONITOR_CHUNK_FRAMES
+            .checked_mul(channels)
+            .ok_or_else(|| "Live room PCM chunk size overflow".to_string())?;
+        let pcm_bytes = (pcm_cap as u64)
+            .checked_mul(std::mem::size_of::<i16>() as u64)
+            .ok_or_else(|| "Live room PCM byte count overflow".to_string())?;
+        let scratch_bytes = (pcm_cap as u64)
+            .checked_mul(3 * std::mem::size_of::<f64>() as u64)
+            .ok_or_else(|| "Live room scratch byte count overflow".to_string())?;
+        let chain_bytes = estimate_chain_bytes(rate, channels, config, impulse)?;
+        let total_bytes = pcm_bytes
+            .checked_add(scratch_bytes)
+            .and_then(|v| v.checked_add(chain_bytes))
+            .ok_or_else(|| "Live room memory accounting overflow".to_string())?;
+        let lease = reserve_for_policy(policy, total_bytes, "live reverb monitor")?;
+        let chain = ReverbChain::new_with_workers(rate, channels, config, impulse, channel_workers)?;
         let sink = AudioOutputSink::open(rate, allow_hardware);
         let owned = named_fields(config);
-        let pcm_cap = MONITOR_CHUNK_FRAMES * channels;
-        let lease = BudgetLease::reserve(
-            "audio_reverb:monitor_pcm_chunk",
-            (pcm_cap as u64).saturating_mul(2),
-            false,
-        )?;
         let mut pcm = Vec::new();
         pcm.try_reserve_exact(pcm_cap)
             .map_err(|error| format!("Could not allocate the live room PCM chunk: {error}"))?;
@@ -1399,6 +1923,9 @@ impl ReverbMonitor {
             channels,
             pcm,
             _lease: lease,
+            resource_mode: policy.mode.key().to_string(),
+            channel_workers,
+            memory_budget_bytes: total_bytes,
             peak: 0.0,
             owned,
         })
@@ -1436,15 +1963,16 @@ impl ReverbMonitor {
     pub fn finish(&mut self) -> R<MonitorReport> {
         let tail = self.chain.tail_frames();
         if tail > 0 {
-            let mut block = vec![0.0f64; tail * self.channels];
+            let chunk = MONITOR_CHUNK_FRAMES.min(tail);
+            let mut block = try_vec_zeroed(chunk * self.channels, "live monitor flush chunk")?;
             let mut written = 0usize;
             while written < tail {
-                let flushed = self.chain.flush(&mut block[written * self.channels..]);
+                let want = chunk.min(tail - written);
+                let flushed = self.chain.flush(&mut block[..want * self.channels]);
                 if flushed == 0 {
                     break;
                 }
-                let start = written * self.channels;
-                self.write(&block[start..start + flushed * self.channels], flushed);
+                self.write(&block[..flushed * self.channels], flushed);
                 written += flushed;
             }
         }
@@ -1460,6 +1988,9 @@ impl ReverbMonitor {
             latency_frames: self.chain.latency_frames(),
             duration_seconds: self.chain.frames_in() as f64 / f64::from(self.rate).max(1.0),
             peak_dbfs: peak_dbfs(self.peak),
+            resource_mode: self.resource_mode.clone(),
+            channel_workers: self.channel_workers,
+            memory_budget_bytes: self.memory_budget_bytes,
             config: self.chain.config().clone(),
         })
     }
@@ -1577,29 +2108,10 @@ fn peak_dbfs(value: f64) -> f64 {
     20.0 * value.log10()
 }
 
-/// The reverberation time of a wet signal, measured from its envelope.
-///
-/// The envelope is read over short windows. The measurement takes the loudest
-/// window as the reference and finds the moment the envelope has fallen the
-/// requested number of decibels below it.
-fn measure_rt60(wet: &[Vec<f64>], rate: u32) -> Option<f64> {
-    let frames = wet.iter().map(|channel| channel.len()).min()?;
-    let window = ((MEASURE_WINDOW_SECONDS * f64::from(rate)).round() as usize).max(1);
-    if frames < window * 4 {
+/// Compute reverberation time from a precomputed RMS envelope over `window`-frame slices.
+fn measure_rt60_from_envelope(envelope: &[f64], window: usize, rate: u32) -> Option<f64> {
+    if envelope.len() < 4 || window == 0 || rate == 0 {
         return None;
-    }
-    let windows = frames / window;
-    let mut envelope = Vec::with_capacity(windows);
-    for index in 0..windows {
-        let mut sum = 0.0f64;
-        let mut count = 0usize;
-        for channel in wet {
-            for sample in &channel[index * window..(index + 1) * window] {
-                sum += sample * sample;
-                count += 1;
-            }
-        }
-        envelope.push((sum / count.max(1) as f64).sqrt());
     }
     let loudest = envelope.iter().cloned().fold(0.0f64, f64::max);
     if loudest <= 0.0 {
@@ -1642,104 +2154,302 @@ fn measure_rt60(wet: &[Vec<f64>], rate: u32) -> Option<f64> {
     }
 }
 
+/// Estimate the host memory footprint of a `ReverbChain` for `channels` channels.
+fn estimate_chain_bytes(
+    rate: u32,
+    channels: usize,
+    config: &ReverbConfig,
+    impulse: Option<&Soundtrack>,
+) -> R<u64> {
+    match config.engine {
+        Engine::Algorithmic => {
+            let mut total = 0u64;
+            for ch in 0..channels {
+                total = total
+                    .checked_add(estimated_algorithmic_channel_bytes(rate, config, ch))
+                    .ok_or_else(|| "Reverb chain memory accounting overflow".to_string())?;
+            }
+            Ok(total)
+        }
+        Engine::Convolution => {
+            let impulse = impulse.ok_or_else(|| {
+                "The convolution engine needs an impulse response".to_string()
+            })?;
+            let src_frames = impulse.frames();
+            if src_frames == 0 {
+                return Err("The impulse response carries no frames".to_string());
+            }
+            if impulse.sample_rate == 0 {
+                return Err("The impulse response carries a sample rate of zero".to_string());
+            }
+            let resampled_frames = resampled_impulse_frames(src_frames, impulse.sample_rate, rate);
+            let ir_channels = impulse.channels.max(1);
+            let ir_storage = (ir_channels as u64)
+                .checked_mul(resampled_frames as u64)
+                .and_then(|v| v.checked_mul(std::mem::size_of::<f64>() as u64))
+                .ok_or_else(|| "Impulse response memory accounting overflow".to_string())?;
+            let conv_per_ch = StreamConvolution::estimated_bytes(resampled_frames);
+            let conv_all = (channels as u64)
+                .checked_mul(conv_per_ch)
+                .ok_or_else(|| "Convolution memory accounting overflow".to_string())?;
+            ir_storage
+                .checked_add(conv_all)
+                .ok_or_else(|| "Convolution total memory accounting overflow".to_string())
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The engine the operation runs
 // ---------------------------------------------------------------------------
 
-/// Apply the configured room to one programme.
+/// Apply the configured room to one programme using the process's active
+/// resource policy and multicore CPU baseline.
 ///
-/// The programme keeps its channel count: a mono track is reverberated in
-/// mono, a stereo track in stereo. A track with more channels than that is
-/// folded down to stereo, because the network is a stereo room.
+/// The programme keeps its native channel count (mono, stereo, or
+/// multichannel) without forced downmixing.
+#[allow(dead_code)]
 pub fn apply(
     track: &Soundtrack,
     config: &ReverbConfig,
     impulse: Option<&Soundtrack>,
 ) -> R<(Soundtrack, ReverbReport)> {
+    let policy = crate::memory_budget::shared_system_policy();
+    let workers = effective_workers(0, &policy);
+    apply_with_policy(track, config, impulse, &policy, workers)
+}
+
+/// Apply the configured room to one programme under an explicit R16
+/// `BudgetPolicy` and `workers` budget without mutating global resource-mode
+/// state.
+pub fn apply_with_policy(
+    track: &Soundtrack,
+    config: &ReverbConfig,
+    impulse: Option<&Soundtrack>,
+    policy: &BudgetPolicy,
+    workers: usize,
+) -> R<(Soundtrack, ReverbReport)> {
     let rate = track.sample_rate;
+    if rate == 0 {
+        return Err("The audio track carries a sample rate of zero".to_string());
+    }
     let channels = track.channels.max(1);
     let frames = track.frames();
     if frames == 0 {
         return Err("The audio track carries no frames".to_string());
     }
-    if channels > 2 {
-        return Err(format!(
-            "The audio track carries {channels} channels; the reverb engine works in mono or stereo, so fold it down with `downmix`"
-        ));
+
+    let predelay = ((config.predelay_ms / 1000.0) * f64::from(rate)).round() as usize;
+    let decay_tail = ((config.decay_s * 1.3 + 0.1) * f64::from(rate)).round() as usize;
+    let fed = frames
+        .checked_add(predelay)
+        .and_then(|v| {
+            v.checked_add(match config.engine {
+                Engine::Algorithmic => decay_tail,
+                Engine::Convolution => 0,
+            })
+        })
+        .ok_or_else(|| "Reverb frame count overflow".to_string())?;
+    let expected_tail = match config.engine {
+        Engine::Algorithmic => 0,
+        Engine::Convolution => {
+            let imp = impulse.ok_or_else(|| {
+                "The convolution engine needs an impulse response".to_string()
+            })?;
+            if imp.frames() == 0 {
+                return Err("The impulse response carries no frames".to_string());
+            }
+            if imp.sample_rate == 0 {
+                return Err("The impulse response carries a sample rate of zero".to_string());
+            }
+            resampled_impulse_frames(imp.frames(), imp.sample_rate, rate).saturating_sub(1)
+        }
+    };
+    let out_frames = fed
+        .checked_add(expected_tail)
+        .ok_or_else(|| "Reverb output frame count overflow".to_string())?;
+
+    // Reserve the full offline working set in the R16 memory budget before
+    // allocating convolution spectra, mixed buffers, or the output delivery.
+    let chain_bytes = estimate_chain_bytes(rate, channels, config, impulse)?;
+    let out_samples_count = out_frames
+        .checked_mul(channels)
+        .ok_or_else(|| "Reverb output sample count overflow".to_string())?;
+    let mixed_bytes = (out_samples_count as u64)
+        .checked_mul(std::mem::size_of::<f64>() as u64)
+        .ok_or_else(|| "Reverb mixed buffer byte count overflow".to_string())?;
+    let output_bytes = (out_samples_count as u64)
+        .checked_mul(std::mem::size_of::<f32>() as u64)
+        .ok_or_else(|| "Reverb output buffer byte count overflow".to_string())?;
+    let chunk_scratch_bytes = (channels as u64)
+        .checked_mul(STREAM_CHUNK_FRAMES as u64)
+        .and_then(|v| v.checked_mul(3 * std::mem::size_of::<f64>() as u64))
+        .ok_or_else(|| "Reverb chunk scratch byte count overflow".to_string())?;
+    let working_bytes = chain_bytes
+        .checked_add(mixed_bytes)
+        .and_then(|v| v.checked_add(output_bytes))
+        .and_then(|v| v.checked_add(chunk_scratch_bytes))
+        .ok_or_else(|| "Reverb working-set byte count overflow".to_string())?;
+    let _lease = reserve_for_policy(policy, working_bytes, "offline reverb render")?;
+
+    let channel_workers = workers.max(1).clamp(1, channels);
+    let mut chain = ReverbChain::new_with_workers(rate, channels, config, impulse, channel_workers)?;
+    let tail = chain.tail_frames();
+    debug_assert_eq!(tail, expected_tail);
+
+    let mut mixed: Vec<Vec<f64>> = Vec::with_capacity(channels);
+    for _ in 0..channels {
+        mixed.push(try_vec_zeroed(out_frames, "reverb mixed channel buffer")?);
     }
 
-    let dry: Vec<Vec<f64>> = (0..channels)
-        .map(|index| {
-            track
-                .channel(index)
-                .into_iter()
-                .map(|value| value as f64)
-                .collect()
-        })
+    let window = ((MEASURE_WINDOW_SECONDS * f64::from(rate)).round() as usize).max(1);
+    let num_windows = out_frames / window;
+    let mut window_sq: Vec<Vec<f64>> = (0..channels)
+        .map(|_| vec![0.0f64; num_windows])
         .collect();
 
-    // The room runs as a chain, block after block, so the file path and the
-    // live path are one implementation.
-    let mut chain = ReverbChain::new(rate, channels, config, impulse)?;
-    chain.record_wet(true);
-
-    let predelay = chain.latency_frames();
-    let decay_tail = ((config.decay_s * 1.3 + 0.1) * f64::from(rate)).round() as usize;
-    // The room is fed the programme, the pre-delay that holds it back, and
-    // the silence the decay runs on, so nothing of the tail is lost off the
-    // end of the delivery.
-    let fed = frames + predelay + match config.engine {
-        Engine::Algorithmic => decay_tail,
-        Engine::Convolution => 0,
-    };
-    let tail = chain.tail_frames();
-    let out_frames = fed + tail;
-
-    let mut mixed: Vec<Vec<f64>> = vec![vec![0.0f64; out_frames]; channels];
-    let mut block = vec![0.0f64; STREAM_CHUNK_FRAMES * channels];
-    let mut position = 0usize;
-    while position < fed {
-        let count = STREAM_CHUNK_FRAMES.min(fed - position);
-        for frame in 0..count {
-            for channel in 0..channels {
-                let index = frame * channels + channel;
-                block[index] = dry[channel].get(position + frame).copied().unwrap_or(0.0);
+    // Process independent channels in parallel across `channel_workers`
+    // threads using the exact same `StreamRoom` chunked path as `ReverbChain`,
+    // then assemble deterministically.
+    let src_samples = &track.samples[..];
+    let run_channel = |ch: usize, room: &mut StreamRoom, out_ch: &mut [f64], win_sq: &mut [f64]| {
+        let mut in_chunk = vec![0.0f64; STREAM_CHUNK_FRAMES];
+        let mut wet_chunk = vec![0.0f64; STREAM_CHUNK_FRAMES];
+        let mut meas_chunk = vec![0.0f64; STREAM_CHUNK_FRAMES];
+        let mut position = 0usize;
+        while position < fed {
+            let count = STREAM_CHUNK_FRAMES.min(fed - position);
+            for frame in 0..count {
+                let src_frame = position + frame;
+                in_chunk[frame] = if src_frame < frames {
+                    f64::from(src_samples[src_frame * channels + ch])
+                } else {
+                    0.0
+                };
             }
-        }
-        chain.process(&mut block[..count * channels])?;
-        for frame in 0..count {
-            for channel in 0..channels {
-                mixed[channel][position + frame] = block[frame * channels + channel];
-            }
-        }
-        position += count;
-    }
-    // The convolution engine still owes the tail of the response.
-    let mut written = 0usize;
-    if tail > 0 {
-        let mut tail_block = vec![0.0f64; tail * channels];
-        while written < tail {
-            let flushed = chain.flush(&mut tail_block[written * channels..]);
-            if flushed == 0 {
-                break;
-            }
-            for frame in 0..flushed {
-                for channel in 0..channels {
-                    mixed[channel][fed + written + frame] =
-                        tail_block[(written + frame) * channels + channel];
+            room.process(
+                &in_chunk[..count],
+                &mut wet_chunk[..count],
+                &mut meas_chunk[..count],
+            );
+            out_ch[position..position + count].copy_from_slice(&wet_chunk[..count]);
+            for frame in 0..count {
+                let abs_frame = position + frame;
+                let w = abs_frame / window;
+                if w < num_windows {
+                    let m = meas_chunk[frame];
+                    win_sq[w] += m * m;
                 }
             }
-            written += flushed;
+            position += count;
+        }
+        if tail > 0 {
+            let mut written = 0usize;
+            while written < tail {
+                let want = STREAM_CHUNK_FRAMES.min(tail - written);
+                let flushed = room.flush(&mut wet_chunk[..want], &mut meas_chunk[..want]);
+                if flushed == 0 {
+                    break;
+                }
+                let start = fed + written;
+                out_ch[start..start + flushed].copy_from_slice(&wet_chunk[..flushed]);
+                for frame in 0..flushed {
+                    let abs_frame = start + frame;
+                    let w = abs_frame / window;
+                    if w < num_windows {
+                        let m = meas_chunk[frame];
+                        win_sq[w] += m * m;
+                    }
+                }
+                written += flushed;
+            }
+        }
+    };
+
+    if channel_workers > 1 {
+        let chunk_size = channels.div_ceil(channel_workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chain
+                .rooms
+                .chunks_mut(chunk_size)
+                .zip(mixed.chunks_mut(chunk_size))
+                .zip(window_sq.chunks_mut(chunk_size))
+                .enumerate()
+                .map(|(group_idx, ((room_group, out_group), win_group))| {
+                    let start_ch = group_idx * chunk_size;
+                    scope.spawn(move || {
+                        for (offset, ((room, out_ch), win_sq)) in room_group
+                            .iter_mut()
+                            .zip(out_group.iter_mut())
+                            .zip(win_group.iter_mut())
+                            .enumerate()
+                        {
+                            run_channel(start_ch + offset, room, out_ch, win_sq);
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+    } else {
+        for ch in 0..channels {
+            run_channel(ch, &mut chain.rooms[ch], &mut mixed[ch], &mut window_sq[ch]);
         }
     }
 
-    let measured_rt60_s = measure_rt60(&chain.take_wet().unwrap_or_default(), rate);
+    let mut envelope = Vec::with_capacity(num_windows);
+    let denom = (window * channels).max(1) as f64;
+    for w in 0..num_windows {
+        let mut sum = 0.0f64;
+        for ch_win in &window_sq {
+            sum += ch_win[w];
+        }
+        envelope.push((sum / denom).sqrt());
+    }
+    let measured_rt60_s = measure_rt60_from_envelope(&envelope, window, rate);
 
+    let width = config.stereo_width.clamp(0.0, 1.0);
+    apply_stereo_width_planar(&mut mixed, width);
+
+    let wet_gain = 10f64.powf(config.reverb_gain_db / 20.0);
     let mix = config.mix.clamp(0.0, 1.0);
+    let mut peak_in = 0.0f64;
+    let mut peak_wet = 0.0f64;
+    let mut peak_out = 0.0f64;
+    for frame in 0..out_frames {
+        for ch in 0..channels {
+            let dry = if frame < frames {
+                f64::from(src_samples[frame * channels + ch])
+            } else {
+                0.0
+            };
+            let dry_abs = dry.abs();
+            if dry_abs > peak_in {
+                peak_in = dry_abs;
+            }
+            let wet = mixed[ch][frame] * wet_gain;
+            let wet_abs = wet.abs();
+            if wet_abs > peak_wet {
+                peak_wet = wet_abs;
+            }
+            let value = if frame < fed {
+                (1.0 - mix) * dry + mix * wet
+            } else {
+                mix * wet
+            };
+            let out_abs = value.abs();
+            if out_abs > peak_out {
+                peak_out = out_abs;
+            }
+            mixed[ch][frame] = value;
+        }
+    }
+
     let ceiling = 10f64.powf(config.peak_ceiling_db / 20.0);
-    let output_peak = chain.output_peak();
-    let ceiling_trim_db = if output_peak > ceiling && output_peak > 0.0 {
-        let trim = ceiling / output_peak;
+    let ceiling_trim_db = if peak_out > ceiling && peak_out > 0.0 {
+        let trim = ceiling / peak_out;
         for channel in &mut mixed {
             for value in channel.iter_mut() {
                 *value *= trim;
@@ -1750,7 +2460,10 @@ pub fn apply(
         0.0
     };
 
-    let mut samples = Vec::with_capacity(out_frames * channels);
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(out_samples_count)
+        .map_err(|error| format!("Could not allocate reverb output delivery: {error}"))?;
     for frame in 0..out_frames {
         for channel in &mixed {
             samples.push(channel[frame] as f32);
@@ -1782,12 +2495,15 @@ pub fn apply(
         tail_frames: out_frames.saturating_sub(frames),
         tail_seconds: out_frames.saturating_sub(frames) as f64 / f64::from(rate),
         decay_tail_frames: decay_tail,
-        input_peak_dbfs: peak_dbfs(chain.input_peak()),
+        input_peak_dbfs: peak_dbfs(peak_in),
         output_peak_dbfs: peak_dbfs(peak(&mixed)),
-        wet_peak_dbfs: peak_dbfs(chain.wet_peak()),
+        wet_peak_dbfs: peak_dbfs(peak_wet),
         measured_rt60_s,
         ceiling_trim_db,
         impulse_response: None,
+        resource_mode: policy.mode.key().to_string(),
+        channel_workers,
+        memory_budget_bytes: working_bytes,
     };
     Ok((output, report))
 }
@@ -2142,10 +2858,25 @@ fn request_of(input: &Value) -> R<Request> {
     };
     let name_template = text_of(input, "name_template")?.unwrap_or_else(|| "{name}".to_owned());
     let bitrate_kbps = count_of(input, "bitrate_kbps")?.unwrap_or(192) as u32;
-    let workers = count_of(input, "workers")?.unwrap_or(0) as usize;
-    if workers > 256 {
-        return Err("the worker budget must be at most 256".to_string());
-    }
+    let workers = match count_of(input, "workers")? {
+        Some(value) => usize::try_from(value)
+            .map_err(|_| format!("workers carries {value}, which exceeds host addressable range"))?,
+        None => 0,
+    };
+    let resource_mode = match text_of(input, "resource_mode")? {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => None,
+            "standard" => Some(ResourceMode::Standard),
+            "performance" => Some(ResourceMode::Performance),
+            "yolo" => Some(ResourceMode::Yolo),
+            _ => {
+                return Err(format!(
+                    "Unknown resource_mode {raw:?}. It reads auto, standard, performance, yolo."
+                ))
+            }
+        },
+    };
     let track = match count_of(input, "track")? {
         Some(value) => Some(value as usize),
         None => None,
@@ -2169,6 +2900,7 @@ fn request_of(input: &Value) -> R<Request> {
         strip_metadata: flag_of(input, "strip_metadata", false)?,
         hardware: flag_of(input, "hardware", true)?,
         workers,
+        resource_mode,
     })
 }
 
@@ -2273,6 +3005,8 @@ fn process_source(
     output: &Path,
     request: &Request,
     impulse: Option<&Soundtrack>,
+    policy: &BudgetPolicy,
+    channel_workers: usize,
 ) -> R<(Value, ReverbReport)> {
     refuse_traversal(source, "source")?;
     refuse_traversal(output, "output")?;
@@ -2303,7 +3037,8 @@ fn process_source(
         track.clone()
     };
 
-    let (rendered, mut report) = apply(&track, &request.config, impulse)?;
+    let (rendered, mut report) =
+        apply_with_policy(&track, &request.config, impulse, policy, channel_workers)?;
     report.impulse_response = request
         .impulse_response
         .as_ref()
@@ -2370,32 +3105,39 @@ fn process_source(
 
 /// Reverb every source the request names.
 ///
-/// A batch runs on as many workers as the request asks for, and every worker
-/// writes its own delivery, so the results come back in the order the
-/// sources were named whatever order the workers finished in.
-fn run_batch(request: &Request, impulse: Option<&Soundtrack>) -> R<Vec<(Value, ReverbReport)>> {
+/// The effective worker budget is partitioned across files and per-file
+/// channels so both multi-file batches and single multichannel files use
+/// multiple CPU cores without oversubscription, and results assemble in
+/// deterministic source order.
+fn run_batch(
+    request: &Request,
+    impulse: Option<&Soundtrack>,
+    policy: &BudgetPolicy,
+) -> R<(Vec<(Value, ReverbReport)>, usize)> {
     let total = request.sources.len();
-    let workers = if request.workers == 0 {
-        std::thread::available_parallelism()
-            .map(|value| value.get())
-            .unwrap_or(1)
-    } else {
-        request.workers
-    }
-    .clamp(1, total);
+    let total_workers = effective_workers(request.workers, policy);
+    let batch_workers = total_workers.clamp(1, total);
+    let per_file_workers = (total_workers / batch_workers).max(1);
 
-    if workers <= 1 {
+    if batch_workers <= 1 {
         let mut out = Vec::with_capacity(total);
         for source in &request.sources {
             let output = output_for(source, request)?;
-            out.push(process_source(source, &output, request, impulse)?);
+            out.push(process_source(
+                source,
+                &output,
+                request,
+                impulse,
+                policy,
+                per_file_workers,
+            )?);
         }
-        return Ok(out);
+        return Ok((out, total_workers));
     }
 
     let next = std::sync::atomic::AtomicUsize::new(0);
     let batches: Vec<Vec<(usize, R<(Value, ReverbReport)>)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
+        let handles: Vec<_> = (0..batch_workers)
             .map(|_| {
                 scope.spawn(|| {
                     let mut mine = Vec::new();
@@ -2405,8 +3147,16 @@ fn run_batch(request: &Request, impulse: Option<&Soundtrack>) -> R<Vec<(Value, R
                             break;
                         }
                         let source = &request.sources[index];
-                        let outcome = output_for(source, request)
-                            .and_then(|output| process_source(source, &output, request, impulse));
+                        let outcome = output_for(source, request).and_then(|output| {
+                            process_source(
+                                source,
+                                &output,
+                                request,
+                                impulse,
+                                policy,
+                                per_file_workers,
+                            )
+                        });
                         mine.push((index, outcome));
                     }
                     mine
@@ -2438,24 +3188,28 @@ fn run_batch(request: &Request, impulse: Option<&Soundtrack>) -> R<Vec<(Value, R
             None => return Err("a reverb worker produced no result".to_string()),
         }
     }
-    Ok(out)
+    Ok((out, total_workers))
 }
 
 /// Run the reverb operation over the sources the request names.
 pub fn operation(input: &Value) -> R<Value> {
     let request = request_of(input)?;
+    let policy = resolve_resource_policy(request.resource_mode);
     let impulse = match &request.impulse_response {
         Some(path) => Some(read_impulse(path)?),
         None => None,
     };
 
     if request.action == Action::Monitor {
-        let documents = run_monitor(&request, impulse.as_ref())?;
+        let workers = effective_workers(request.workers, &policy);
+        let documents = run_monitor(&request, impulse.as_ref(), &policy, workers)?;
         let summary = json!({
             "processed": documents.len(),
             "action": request.action.name(),
             "engine": request.config.engine.name(),
             "room": request.config.room.name(),
+            "resource_mode": policy.mode.key(),
+            "workers": workers,
             "files": documents,
         });
         if let Some(path) = &request.report {
@@ -2464,13 +3218,15 @@ pub fn operation(input: &Value) -> R<Value> {
         return Ok(summary);
     }
 
-    let documents = run_batch(&request, impulse.as_ref())?;
+    let (documents, workers) = run_batch(&request, impulse.as_ref(), &policy)?;
 
     let summary = json!({
         "processed": documents.len(),
         "action": request.action.name(),
         "engine": request.config.engine.name(),
         "room": request.config.room.name(),
+        "resource_mode": policy.mode.key(),
+        "workers": workers,
         "files": documents.into_iter().map(|(document, _)| document).collect::<Vec<_>>(),
     });
     if let Some(path) = &request.report {
@@ -2483,16 +3239,27 @@ pub fn operation(input: &Value) -> R<Value> {
 ///
 /// The room streams the programme to the sound card as it is read, so the
 /// listener hears the room while the file is still being decoded.
-fn run_monitor(request: &Request, impulse: Option<&Soundtrack>) -> R<Vec<Value>> {
+fn run_monitor(
+    request: &Request,
+    impulse: Option<&Soundtrack>,
+    policy: &BudgetPolicy,
+    workers: usize,
+) -> R<Vec<Value>> {
     let mut documents = Vec::with_capacity(request.sources.len());
     for source in &request.sources {
-        documents.push(monitor_source(source, request, impulse)?);
+        documents.push(monitor_source(source, request, impulse, policy, workers)?);
     }
     Ok(documents)
 }
 
 /// Stream one source through the live room and out to the sound card.
-fn monitor_source(source: &Path, request: &Request, impulse: Option<&Soundtrack>) -> R<Value> {
+fn monitor_source(
+    source: &Path,
+    request: &Request,
+    impulse: Option<&Soundtrack>,
+    policy: &BudgetPolicy,
+    workers: usize,
+) -> R<Value> {
     refuse_traversal(source, "source")?;
     let program = audio_io::read_media(source)?;
     if program.audio.is_empty() {
@@ -2515,18 +3282,15 @@ fn monitor_source(source: &Path, request: &Request, impulse: Option<&Soundtrack>
         track.clone()
     };
     let channels = track.channels.max(1);
-    if channels > 2 {
-        return Err(format!(
-            "The audio track carries {channels} channels; the reverb engine works in mono or stereo, so fold it down with `downmix`"
-        ));
-    }
 
-    let mut monitor = ReverbMonitor::new(
+    let mut monitor = ReverbMonitor::new_with_policy(
         track.sample_rate,
         channels,
         &request.config,
         impulse,
         request.hardware,
+        policy,
+        workers,
     )?;
     let frames = track.frames();
     let mut block = vec![0.0f64; MONITOR_CHUNK_FRAMES * channels];
@@ -3025,5 +3789,376 @@ mod tests {
             report.samples_written
         );
         assert!(report.duration_seconds > 0.0, "the room measured the time");
+    }
+
+    #[test]
+    fn the_convolution_engine_resamples_impulse_responses_to_programme_rate() {
+        let prog_rate = 48_000u32;
+        // Build a 24 kHz impulse response with a single unit spike at t = 0.01 s
+        // (frame 240 at 24 kHz -> frame 480 at 48 kHz) and duration 0.05 s.
+        let low_rate = 24_000u32;
+        let low_frames = (0.05 * f64::from(low_rate)) as usize; // 1,200 frames
+        let mut low_samples = vec![0.0f32; low_frames];
+        low_samples[240] = 1.0;
+        let low_ir = Soundtrack::new(low_rate, 1, low_samples);
+
+        // Programme: single unit impulse at frame 0 at 48 kHz.
+        let mut prog_samples = vec![0.0f32; 2_400];
+        prog_samples[0] = 1.0;
+        let programme = Soundtrack::new(prog_rate, 1, prog_samples);
+        let config = ReverbConfig {
+            engine: Engine::Convolution,
+            mix: 1.0,
+            predelay_ms: 0.0,
+            low_cut_hz: 0.0,
+            peak_ceiling_db: 0.0,
+            ..ReverbConfig::default()
+        };
+        let (rendered_up, report_up) = apply(&programme, &config, Some(&low_ir)).unwrap();
+        let expected_ir_frames = 2_400usize; // 0.05 s at 48 kHz
+        assert_eq!(
+            rendered_up.frames(),
+            programme.frames() + expected_ir_frames - 1,
+            "24 kHz IR must be resampled to 48 kHz length"
+        );
+        assert_eq!(report_up.tail_frames, expected_ir_frames - 1);
+        let peak_idx_up = rendered_up
+            .samples
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(
+            peak_idx_up, 480,
+            "impulse at 10 ms (240 @ 24 kHz) must land at frame 480 @ 48 kHz, got {peak_idx_up}"
+        );
+
+        // Downsampling case: 96 kHz IR with spike at 0.01 s (frame 960 -> frame 480 @ 48 kHz).
+        let high_rate = 96_000u32;
+        let high_frames = (0.05 * f64::from(high_rate)) as usize; // 4,800 frames
+        let mut high_samples = vec![0.0f32; high_frames];
+        high_samples[960] = 1.0;
+        let high_ir = Soundtrack::new(high_rate, 1, high_samples);
+        let (rendered_dn, _) = apply(&programme, &config, Some(&high_ir)).unwrap();
+        assert_eq!(rendered_dn.frames(), programme.frames() + expected_ir_frames - 1);
+        let peak_idx_dn = rendered_dn
+            .samples
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(
+            peak_idx_dn, 480,
+            "impulse at 10 ms (960 @ 96 kHz) must land at frame 480 @ 48 kHz, got {peak_idx_dn}"
+        );
+
+        // Pitch preservation: a 1,000 Hz resonant IR sampled at 24 kHz must still
+        // resonate at 1,000 Hz (not 2,000 Hz) after resampling to 48 kHz.
+        let res_frames = (0.1 * f64::from(low_rate)) as usize;
+        let res_samples: Vec<f32> = (0..res_frames)
+            .map(|i| {
+                let t = i as f64 / f64::from(low_rate);
+                ((2.0 * PI * 1_000.0 * t).cos() * (-t / 0.05).exp()) as f32
+            })
+            .collect();
+        let res_ir = Soundtrack::new(low_rate, 1, res_samples);
+        let resampled = impulse_response_channels(&res_ir, prog_rate).unwrap();
+        let ch = &resampled[0];
+        let dft_mag = |freq_hz: f64| -> f64 {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (i, &s) in ch.iter().enumerate() {
+                let angle = 2.0 * PI * freq_hz * (i as f64) / f64::from(prog_rate);
+                re += s * angle.cos();
+                im -= s * angle.sin();
+            }
+            (re * re + im * im).sqrt()
+        };
+        let mag_1k = dft_mag(1_000.0);
+        let mag_2k = dft_mag(2_000.0);
+        assert!(
+            mag_1k > mag_2k * 5.0,
+            "resampled IR must preserve 1 kHz resonance (1k={mag_1k}, 2k={mag_2k})"
+        );
+    }
+
+    #[test]
+    fn partitioned_convolution_matches_direct_sum_across_chunk_sizes() {
+        let signal: Vec<f64> = (0..600).map(|i| (i as f64 * 0.13).sin() * 0.5).collect();
+        // Multi-partition impulse (> STREAM_CHUNK_FRAMES) is expensive for O(N*M)
+        // direct sum, so test a 5,000-sample sparse impulse where direct sum is O(N*K).
+        let mut impulse = vec![0.0f64; 5_000];
+        let taps = [(0usize, 0.8), (17, -0.4), (4_095, 0.35), (4_096, -0.25), (4_999, 0.5)];
+        for &(pos, gain) in &taps {
+            impulse[pos] = gain;
+        }
+        let mut conv = StreamConvolution::new(&impulse);
+        let mut got = Vec::with_capacity(signal.len() + impulse.len() - 1);
+        let mut offset = 0usize;
+        for chunk_len in [37usize, 128, 300, 135] {
+            let take = chunk_len.min(signal.len() - offset);
+            let mut out = vec![0.0f64; take];
+            conv.process(&signal[offset..offset + take], &mut out);
+            got.extend_from_slice(&out);
+            offset += take;
+        }
+        assert_eq!(offset, signal.len());
+        let mut remaining = impulse.len() - 1;
+        while remaining > 0 {
+            let want = 1_000.min(remaining);
+            let mut tail = vec![0.0f64; want];
+            let flushed = conv.flush(&mut tail);
+            assert_eq!(flushed, want);
+            got.extend_from_slice(&tail[..flushed]);
+            remaining -= flushed;
+        }
+        assert_eq!(got.len(), signal.len() + impulse.len() - 1);
+        for (index, &actual) in got.iter().enumerate() {
+            let mut expected = 0.0;
+            for &(pos, gain) in &taps {
+                if index >= pos && index - pos < signal.len() {
+                    expected += signal[index - pos] * gain;
+                }
+            }
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "partitioned sample {index}: got {actual}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn impulse_response_longer_than_ten_seconds_is_accepted() {
+        let rate = 48_000u32;
+        let ir_frames = 12 * rate as usize; // 12 seconds (> previous 10s cap)
+        let mut ir_samples = vec![0.0f32; ir_frames];
+        ir_samples[0] = 0.5;
+        ir_samples[11 * rate as usize] = 0.5; // echo at 11.0 seconds
+        let impulse = Soundtrack::new(rate, 1, ir_samples);
+
+        let mut prog_samples = vec![0.0f32; 4_096];
+        prog_samples[0] = 0.8;
+        let programme = Soundtrack::new(rate, 1, prog_samples);
+        let config = ReverbConfig {
+            engine: Engine::Convolution,
+            mix: 1.0,
+            predelay_ms: 0.0,
+            low_cut_hz: 0.0,
+            peak_ceiling_db: 0.0,
+            ..ReverbConfig::default()
+        };
+        let (rendered, report) = apply(&programme, &config, Some(&impulse)).unwrap();
+        assert_eq!(rendered.frames(), programme.frames() + ir_frames - 1);
+        assert!(report.tail_seconds > 11.9);
+        assert!(
+            (rendered.samples[11 * rate as usize] - 0.4).abs() < 1e-4,
+            "11-second echo must be preserved, got {}",
+            rendered.samples[11 * rate as usize]
+        );
+    }
+
+    #[test]
+    fn workers_above_256_are_accepted_without_cap() {
+        let req = request_of(&json!({
+            "source": "programme.wav",
+            "output": "out.wav",
+            "workers": 512,
+        }))
+        .expect("workers > 256 must not be artificially capped");
+        assert_eq!(req.workers, 512);
+    }
+
+    #[test]
+    fn multichannel_programmes_are_reverberated_without_forced_downmix() {
+        let rate = 48_000u32;
+        let channels = 6usize;
+        let frames = (0.2 * f64::from(rate)) as usize;
+        let mut samples = Vec::with_capacity(frames * channels);
+        for frame in 0..frames {
+            let t = frame as f64 / f64::from(rate);
+            for ch in 0..channels {
+                let hz = 220.0 * (ch + 1) as f64;
+                samples.push(((2.0 * PI * hz * t).sin() * 0.25) as f32);
+            }
+        }
+        let programme = Soundtrack::new(rate, channels, samples);
+        let config = ReverbConfig {
+            mix: 0.6,
+            decay_s: 0.6,
+            ..ReverbConfig::default()
+        };
+        let (rendered, report) = apply(&programme, &config, None).unwrap();
+        assert_eq!(rendered.channels, channels);
+        assert_eq!(report.channels, channels);
+        assert!(rendered.frames() > programme.frames());
+        // Every channel carries non-zero reverb tail past the dry programme.
+        for ch in 0..channels {
+            let tail_peak = (frames..rendered.frames())
+                .map(|f| rendered.samples[f * channels + ch].abs())
+                .fold(0.0f32, f32::max);
+            assert!(tail_peak > 1e-4, "channel {ch} must carry reverb tail");
+        }
+
+        // Multichannel convolution with a stereo IR also succeeds and preserves 6 channels.
+        let mut ir = vec![0.0f32; 512 * 2];
+        ir[0] = 0.7;
+        ir[1] = 0.6;
+        ir[200 * 2] = 0.3;
+        ir[240 * 2 + 1] = 0.25;
+        let impulse = Soundtrack::new(rate, 2, ir);
+        let conv_cfg = ReverbConfig {
+            engine: Engine::Convolution,
+            mix: 1.0,
+            predelay_ms: 0.0,
+            ..ReverbConfig::default()
+        };
+        let (conv_out, conv_report) = apply(&programme, &conv_cfg, Some(&impulse)).unwrap();
+        assert_eq!(conv_out.channels, channels);
+        assert_eq!(conv_report.channels, channels);
+
+        // Live monitor accepts multichannel audio without forced downmix.
+        let mut monitor = ReverbMonitor::new(rate, channels, &config, None, false).unwrap();
+        let mut block = vec![0.1f64; 512 * channels];
+        monitor.push(&mut block).unwrap();
+        let mon_report = monitor.finish().unwrap();
+        assert_eq!(mon_report.channels, channels);
+    }
+
+    #[test]
+    fn offline_apply_enforces_memory_budget_and_per_request_override_without_mutating_global_state() {
+        let rate = 48_000u32;
+        let programme = tone(0.5, rate, 2, 440.0);
+        let config = ReverbConfig {
+            decay_s: 0.8,
+            ..ReverbConfig::default()
+        };
+
+        // Snapshot global memory_budget state before any per-request policy resolution.
+        let before = crate::memory_budget::shared_config();
+        let cap = crate::memory_budget::measure_system();
+
+        // Under a tight Standard ceiling, offline apply refuses before allocating.
+        let tight_standard = crate::memory_budget::BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            cap,
+            0,
+            crate::memory_budget::Ceiling::Bytes(64 * 1024),
+        );
+        let std_err = apply_with_policy(&programme, &config, None, &tight_standard, 2).unwrap_err();
+        assert!(
+            std_err.contains("memory") && std_err.contains("standard"),
+            "tight Standard ceiling must refuse offline apply: {std_err}"
+        );
+
+        // A per-request YOLO policy lifts the exact same tight ceiling and succeeds.
+        let yolo_over_tight = crate::memory_budget::BudgetPolicy::with_ceiling(
+            ResourceMode::Yolo,
+            cap,
+            0,
+            crate::memory_budget::Ceiling::Bytes(64 * 1024),
+        );
+        let (_, yolo_report) =
+            apply_with_policy(&programme, &config, None, &yolo_over_tight, 2)
+                .expect("per-request YOLO override lifts software ceiling");
+        assert_eq!(yolo_report.resource_mode, "yolo");
+        assert!(yolo_report.memory_budget_bytes > 64 * 1024);
+
+        // Resolving per-request modes (yolo, performance, standard) never mutates global state.
+        let resolved_yolo = resolve_resource_policy(Some(ResourceMode::Yolo));
+        assert_eq!(resolved_yolo.mode, ResourceMode::Yolo);
+        let resolved_perf = resolve_resource_policy(Some(ResourceMode::Performance));
+        assert_eq!(resolved_perf.mode, ResourceMode::Performance);
+        let resolved_std = resolve_resource_policy(Some(ResourceMode::Standard));
+        assert_eq!(resolved_std.mode, ResourceMode::Standard);
+        assert_eq!(
+            crate::memory_budget::shared_config(),
+            before,
+            "per-request resource_mode resolution must never mutate global memory_budget state"
+        );
+
+        // Live monitor also enforces a tight Standard ceiling and lifts it in YOLO.
+        let mon_err = ReverbMonitor::new_with_policy(
+            rate,
+            2,
+            &config,
+            None,
+            false,
+            &tight_standard,
+            2,
+        )
+        .err()
+        .expect("tight Standard ceiling must refuse live monitor");
+        assert!(mon_err.contains("standard"), "{mon_err}");
+        let mut mon_yolo =
+            ReverbMonitor::new_with_policy(rate, 2, &config, None, false, &yolo_over_tight, 2)
+                .expect("YOLO live monitor lifts tight ceiling");
+        assert_eq!(mon_yolo.finish().unwrap().resource_mode, "yolo");
+    }
+
+    #[test]
+    fn single_file_parallel_channel_processing_is_bit_exact_with_serial() {
+        let rate = 48_000u32;
+        let channels = 6usize;
+        let frames = 12_000usize;
+        let mut samples = Vec::with_capacity(frames * channels);
+        for frame in 0..frames {
+            let t = frame as f64 / f64::from(rate);
+            for ch in 0..channels {
+                samples.push(((2.0 * PI * (300.0 + 75.0 * ch as f64) * t).sin() * 0.2) as f32);
+            }
+        }
+        let programme = Soundtrack::new(rate, channels, samples);
+        let policy = crate::memory_budget::system_policy_for(ResourceMode::Yolo);
+
+        // Algorithmic engine: workers=1 vs workers=4
+        let alg_cfg = ReverbConfig {
+            decay_s: 0.7,
+            mix: 0.5,
+            stereo_width: 0.8,
+            ..ReverbConfig::default()
+        };
+        let (serial_alg, serial_alg_rep) =
+            apply_with_policy(&programme, &alg_cfg, None, &policy, 1).unwrap();
+        let (par_alg, par_alg_rep) =
+            apply_with_policy(&programme, &alg_cfg, None, &policy, 4).unwrap();
+        assert_eq!(serial_alg_rep.channel_workers, 1);
+        assert_eq!(par_alg_rep.channel_workers, 4);
+        assert_eq!(serial_alg.samples, par_alg.samples);
+        assert_eq!(serial_alg_rep.measured_rt60_s, par_alg_rep.measured_rt60_s);
+
+        // Convolution engine: workers=1 vs workers=4
+        let mut ir = vec![0.0f32; 6_000 * 2];
+        ir[0] = 0.6;
+        ir[1] = 0.5;
+        ir[4_500 * 2] = 0.25;
+        ir[4_800 * 2 + 1] = 0.2;
+        let impulse = Soundtrack::new(rate, 2, ir);
+        let conv_cfg = ReverbConfig {
+            engine: Engine::Convolution,
+            mix: 0.7,
+            predelay_ms: 5.0,
+            ..ReverbConfig::default()
+        };
+        let (serial_conv, _) =
+            apply_with_policy(&programme, &conv_cfg, Some(&impulse), &policy, 1).unwrap();
+        let (par_conv, par_conv_rep) =
+            apply_with_policy(&programme, &conv_cfg, Some(&impulse), &policy, 4).unwrap();
+        assert_eq!(par_conv_rep.channel_workers, 4);
+        assert_eq!(serial_conv.samples, par_conv.samples);
+
+        // Streaming ReverbChain::process and flush: workers=1 vs workers=4
+        let mut chain1 = ReverbChain::new_with_workers(rate, channels, &conv_cfg, Some(&impulse), 1).unwrap();
+        let mut chain4 = ReverbChain::new_with_workers(rate, channels, &conv_cfg, Some(&impulse), 4).unwrap();
+        let mut blk1: Vec<f64> = programme.samples.iter().map(|&s| f64::from(s)).collect();
+        let mut blk4 = blk1.clone();
+        chain1.process(&mut blk1).unwrap();
+        chain4.process(&mut blk4).unwrap();
+        assert_eq!(blk1, blk4);
+        let mut tail1 = vec![0.0f64; chain1.tail_frames() * channels];
+        let mut tail4 = vec![0.0f64; chain4.tail_frames() * channels];
+        assert_eq!(chain1.flush(&mut tail1), chain4.flush(&mut tail4));
+        assert_eq!(tail1, tail4);
     }
 }
