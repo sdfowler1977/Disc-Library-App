@@ -622,7 +622,7 @@ unsafe fn sad_block_neon(
             let vb = vreinterpret_u8_u32(vdup_n_u32(std::ptr::read_unaligned(pb)));
             let d = vabd_u8(va, vb);
             let s = vpaddl_u16(vpaddl_u8(d));
-            total += vget_lane_u32(s, 0) + vget_lane_u32(s, 1);
+            total += vget_lane_u32(s, 0);
         }
         return i64::from(total);
     }
@@ -911,12 +911,55 @@ pub fn measure_motion_with_cap(
         })
         .collect();
     let mut residuals: Vec<f64> = motions.iter().map(|motion| motion.residual).collect();
+    let median_residual = middle(&mut residuals);
+    let mut mean_shifts: Vec<f64> = Vec::with_capacity(motions.len());
+    let mut stationary_blocks = 0usize;
+    for by in 0..down {
+        for bx in 0..across {
+            let m = motions[by * across + bx];
+            if m.dx == 0 && m.dy == 0 {
+                stationary_blocks += 1;
+            }
+            mean_shifts.push(block_mean_shift(
+                current,
+                reference,
+                width,
+                height,
+                bx * block,
+                by * block,
+                m.dx,
+                m.dy,
+                block,
+            ));
+        }
+    }
+    let mut shifts_sorted = mean_shifts.clone();
+    let median_mean_shift = middle(&mut shifts_sorted);
     // Hard ceiling prevents fast-motion / action frames from inflating `limit`
     // to 50-60 luma levels and falsely matching unrelated background blocks.
-    let limit = (middle(&mut residuals) * 2.0 + 3.0).min(limit_cap);
+    // However, a predominantly stationary frame under zero-mean sensor noise or
+    // film grain has a tiny signed block-mean shift even when its per-pixel MAD
+    // exceeds `limit_cap`; allow those low-mean-shift blocks up to the measured
+    // noise floor while keeping any real luminance-shifting motion strictly capped.
+    let base_limit = (median_residual * 2.0 + 3.0).min(limit_cap);
+    let static_noisy = !motions.is_empty()
+        && stationary_blocks * 100 >= motions.len() * 60
+        && median_mean_shift <= 4.0
+        && median_residual > 0.0
+        && median_residual <= 22.0;
+    let limit = if static_noisy {
+        (median_residual * 1.5 + 3.0).min(24.0).max(base_limit)
+    } else {
+        base_limit
+    };
     let mut unmatched = 0usize;
-    for motion in motions.iter_mut() {
-        motion.matched = motion.residual <= limit;
+    for (motion, &shift) in motions.iter_mut().zip(mean_shifts.iter()) {
+        let block_limit = if static_noisy && shift <= 6.0 {
+            limit
+        } else {
+            base_limit
+        };
+        motion.matched = motion.residual <= block_limit;
         if !motion.matched {
             unmatched += 1;
         }
@@ -936,6 +979,60 @@ pub fn measure_motion_with_cap(
         motion: motions,
         limit,
     }
+}
+
+/// Absolute difference of the signed block mean between `current` and `reference`.
+/// Zero-mean static noise averages near zero across an 8x8 block, whereas real
+/// moving objects or luminance transitions produce a large mean shift.
+fn block_mean_shift(
+    first: &[u8],
+    second: &[u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    dx: i32,
+    dy: i32,
+    size: usize,
+) -> f64 {
+    let samples = (size * size) as f64;
+    let left_x = x as i64;
+    let top_y = y as i64;
+    let right_x = left_x + i64::from(dx);
+    let right_y = top_y + i64::from(dy);
+    let span = size as i64;
+    let mut signed_sum = 0i64;
+    if left_x >= 0
+        && top_y >= 0
+        && right_x >= 0
+        && right_y >= 0
+        && left_x + span <= width as i64
+        && top_y + span <= height as i64
+        && right_x + span <= width as i64
+        && right_y + span <= height as i64
+    {
+        let lx = left_x as usize;
+        let ty = top_y as usize;
+        let rx = right_x as usize;
+        let ry = right_y as usize;
+        for row in 0..size {
+            let lrow = &first[(ty + row) * width + lx..][..size];
+            let rrow = &second[(ry + row) * width + rx..][..size];
+            for col in 0..size {
+                signed_sum += i64::from(lrow[col]) - i64::from(rrow[col]);
+            }
+        }
+    } else {
+        for row in 0..size {
+            let at = (y + row) as i32;
+            for col in 0..size {
+                let l = sample(first, width, height, x as i32 + col as i32, at);
+                let r = sample(second, width, height, x as i32 + col as i32 + dx, at + dy);
+                signed_sum += i64::from(l) - i64::from(r);
+            }
+        }
+    }
+    signed_sum.unsigned_abs() as f64 / samples
 }
 
 /// Find how one block moved, scored twice over.
@@ -1122,11 +1219,13 @@ pub fn compensate_with_workers(
     out: &mut [u8],
 ) {
     let clamped = weight.clamp(0.0, 1.0) as f32;
-    let (sigma, hard_cut): (f32, f32) = if clamped > 0.55 {
+    let (base_sigma, base_cut): (f32, f32) = if clamped > 0.55 {
         (14.0, 26.0)
     } else {
         (5.5, 13.0)
     };
+    let sigma = (field.limit as f32 * 0.90).clamp(base_sigma, 20.0);
+    let hard_cut = (field.limit as f32 * 1.85).clamp(base_cut, 38.0);
     compensate_with_gate(
         current, reference, field, width, height, weight, workers, sigma, hard_cut, out,
     );
@@ -1150,7 +1249,7 @@ pub fn compensate_with_gate(
     let sub = MOTION_SUB_BLOCK.min(block);
     let parts = (block / sub).max(1);
     let limit = field.limit;
-    let sub_limit = (limit + 2.0).min(limit + 3.0);
+    let sub_limit = (limit + 3.0).min(28.0);
     // Smooth per-pixel Gaussian consistency gate: guarantees zero hard 4x4/8x8
     // mosaic block boundaries and zero ghost tracers on dark or bright motion.
     let inv_2sigma2 = 0.5 / (sigma * sigma);
@@ -1389,10 +1488,10 @@ fn blur_three_planes(
     let mut out_cr = vec![0u8; cw * ch];
     // Fixed non-inverted strength mapping: 0.0 => 0% blur, larger strength =>
     // gentler monotonic flat-area smoothing capped safely to preserve detail.
-    let blend_l = ((luma_strength / (1.0 + luma_strength)) * 0.45 * 65536.0).round() as i32;
-    let blend_c = ((chroma_strength / (1.0 + chroma_strength)) * 0.55 * 65536.0).round() as i32;
-    let edge_l = (12.0 + luma_strength * 3.0).round().clamp(10.0, 24.0) as i32;
-    let edge_c = (10.0 + chroma_strength * 3.0).round().clamp(8.0, 20.0) as i32;
+    let blend_l = ((luma_strength / (1.0 + luma_strength)) * 0.65 * 65536.0).round() as i32;
+    let blend_c = ((chroma_strength / (1.0 + chroma_strength)) * 0.65 * 65536.0).round() as i32;
+    let edge_l = (16.0 + luma_strength * 8.0).round().clamp(14.0, 34.0) as i32;
+    let edge_c = (12.0 + chroma_strength * 6.0).round().clamp(10.0, 26.0) as i32;
     const BAND: usize = 16;
     let l_tasks = height.div_ceil(BAND);
     let c_tasks = ch.div_ceil(BAND);
@@ -1662,12 +1761,14 @@ unsafe fn compensate_row(
     let block = field.block;
     let sub = MOTION_SUB_BLOCK.min(block);
     let parts = (block / sub).max(1);
-    let sub_limit = (field.limit + 2.0).min(20.0);
-    let (sigma, hard_cut): (f32, f32) = if weight > 0.55 {
+    let sub_limit = (field.limit + 3.0).min(28.0);
+    let (base_sigma, base_cut): (f32, f32) = if weight > 0.55 {
         (14.0, 26.0)
     } else {
         (5.5, 13.0)
     };
+    let sigma = (field.limit as f32 * 0.90).clamp(base_sigma, 20.0);
+    let hard_cut = (field.limit as f32 * 1.85).clamp(base_cut, 38.0);
     let inv_2sigma2 = 0.5 / (sigma * sigma);
     let across = field.across;
     let motions: &[Motion] = &field.motion;
@@ -1942,8 +2043,8 @@ fn spatial_blur_with_scratch(
     if strength <= 0.0 || width < 3 || height < 3 {
         return plane.to_vec();
     }
-    let blend_q = ((strength / (1.0 + strength)) * 0.45 * 65536.0).round() as i32;
-    let edge_thresh = (12.0 + strength * 3.0).round().clamp(10.0, 24.0) as i32;
+    let blend_q = ((strength / (1.0 + strength)) * 0.65 * 65536.0).round() as i32;
+    let edge_thresh = (16.0 + strength * 8.0).round().clamp(14.0, 34.0) as i32;
     let len = width * height;
     if scratch.len() < len {
         scratch.resize(len, 0);

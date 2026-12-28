@@ -40,6 +40,8 @@ pub mod tape_media;
 pub mod vhs_restore;
 pub mod vhs_tbc;
 pub mod live_chapter_markers;
+pub mod midi_control;
+pub mod midi_file;
 pub mod media_organizer;
 pub mod media_hub;
 pub mod motion_graphics;
