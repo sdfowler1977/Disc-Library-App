@@ -101,8 +101,12 @@ fn click_track(clicks: &[(f64, f64)]) -> Vec<f32> {
             }
             let phase =
                 2.0 * std::f64::consts::PI * 800.0 * offset as f64 / SAMPLE_RATE as f64;
-            let envelope =
-                0.5 * (1.0 - (2.0 * std::f64::consts::PI * offset as f64) / (burst - 1) as f64);
+            let envelope = if burst <= 1 {
+                1.0
+            } else {
+                0.5 * (1.0
+                    - (2.0 * std::f64::consts::PI * offset as f64 / (burst - 1) as f64).cos())
+            };
             samples[index] += (amplitude * phase.sin() * envelope) as f32;
         }
     }
@@ -575,16 +579,37 @@ fn the_analysis_reports_the_tempo_the_beats_and_the_downbeats() {
         );
     }
 
-    // The accented fourth beat of every bar is the downbeat, and the bars
-    // count up from one.
+    // Beat 1 opens bar 1 at t = 0.0 s (never dropped to beat 2).
+    assert!(
+        beats[0]["time_seconds"].as_f64().unwrap_or(f64::MAX) <= 0.07,
+        "beat 0 must preserve the initial click at 0.0s: {:?}",
+        beats[0]
+    );
+    assert_eq!(beats[0]["bar"], json!(1), "beat 0 opens bar 1: {:?}", beats[0]);
+    assert_eq!(
+        beats[0]["beat_in_bar"],
+        json!(1),
+        "beat 0 is beat 1 of bar 1: {:?}",
+        beats[0]
+    );
+    assert_eq!(
+        beats[0]["downbeat"],
+        json!(true),
+        "beat 0 is the initial downbeat: {:?}",
+        beats[0]
+    );
+
+    // The accented first beat of every bar is the downbeat (0, 2, 4, 6, 8, 10 s),
+    // and the bars count up from one.
     let downbeats: Vec<&Value> = beats
         .iter()
         .filter(|beat| beat["downbeat"] == json!(true))
         .collect();
     assert_eq!(answer["downbeat_count"], json!(downbeats.len() as u64));
-    assert!(
-        (4..=6).contains(&downbeats.len()),
-        "the accented beats open the bars: {downbeats:?}"
+    assert_eq!(
+        downbeats.len(),
+        6,
+        "all six accented bar heads at 0..10s open the bars: {downbeats:?}"
     );
     for (position, downbeat) in downbeats.iter().enumerate() {
         assert_eq!(
@@ -593,10 +618,10 @@ fn the_analysis_reports_the_tempo_the_beats_and_the_downbeats() {
             "the bars count up from one: {downbeat:?}"
         );
         let time = downbeat["time_seconds"].as_f64().expect("a downbeat time");
-        let nearest_bar_head = (time / 2.0).round() * 2.0;
+        let expected_bar_head = position as f64 * 2.0;
         assert!(
-            (time - nearest_bar_head).abs() <= 0.08,
-            "the downbeat at {time}s opens a bar on the accent"
+            (time - expected_bar_head).abs() <= 0.08,
+            "downbeat {position} at {time}s must match accented bar head {expected_bar_head}s"
         );
     }
 
@@ -1383,7 +1408,7 @@ fn the_request_contract_is_strict() {
     // Every numeric knob refuses values outside its range.
     for (field, value) in [
         ("sensitivity", json!(0)),
-        ("sensitivity", json!(1001)),
+        ("sensitivity", json!(-1)),
         ("window_ms", json!(0.5)),
         ("window_ms", json!(10001)),
         ("beats_per_bar", json!(0)),
@@ -1590,6 +1615,25 @@ fn the_served_surface_advertises_and_runs_the_operation() {
     assert_eq!(wrapped["isError"], json!(false), "the wrapped call succeeds: {wrapped}");
     assert_eq!(call_answer(&wrapped)["operation"], json!("beat_analysis"));
 
+    // Positive sensitivities above the old 1000 cap and below 0.01 are
+    // accepted by the served handler just as the schema advertises.
+    for sensitivity in [0.001, 1001.0, 5000.0] {
+        let answer = server.call(
+            "beat_analysis",
+            json!({
+                "input": source_text,
+                "action": "analyze",
+                "sensitivity": sensitivity,
+            }),
+        );
+        assert_eq!(
+            answer["isError"],
+            json!(false),
+            "served handler must honor sensitivity={sensitivity}: {answer}"
+        );
+        assert_eq!(call_answer(&answer)["sensitivity"], json!(sensitivity));
+    }
+
     // The wire contract refuses what the core refuses.
     for invalid in [
         json!({ "action": "analyze", "input": source_text, "output": scratch.path().join("nope") }),
@@ -1635,13 +1679,17 @@ fn the_worker_count_never_changes_the_measurement() {
     let source = steady_fixture(root);
 
     let mut measurements = Vec::new();
-    for workers in [1u64, 3, 8] {
+    let host_cpus = std::thread::available_parallelism()
+        .map(|count| count.get() as u64)
+        .unwrap_or(1);
+    let above_host_cpus = host_cpus + 4;
+    for workers in [1u64, 3, 8, above_host_cpus] {
         let request = json!({ "action": "analyze", "input": source, "workers": workers });
         let answer = scan(&root, &request);
         assert_eq!(
             answer["workers"],
             json!(workers),
-            "the report names the worker count it ran with"
+            "the report names the exact active worker count without clamping to host CPUs"
         );
         measurements.push(measurement(&answer));
     }
@@ -1653,10 +1701,32 @@ fn the_worker_count_never_changes_the_measurement() {
         measurements[1], measurements[2],
         "three workers and eight workers measure identically"
     );
+    assert_eq!(
+        measurements[2], measurements[3],
+        "explicit workers above host CPUs measure identically"
+    );
+
+    // When requested workers exceed frame_count, the report accurately names
+    // the frame-bounded active worker count that actually ran.
+    let over_frames = scan(
+        &root,
+        &json!({ "action": "analyze", "input": source, "workers": 5000 }),
+    );
+    assert_eq!(
+        over_frames["workers"],
+        over_frames["frame_count"],
+        "report workers must match actual active workers when request exceeds frame_count: {over_frames}"
+    );
+    assert_eq!(
+        measurement(&over_frames),
+        measurements[0],
+        "frame-bounded workers still measure identically"
+    );
 
     // The automatic worker count measures the same measurement.
     let automatic = analyze(&root, &source);
-    assert!(automatic["workers"].as_u64().unwrap_or(0) >= 1);
+    let expected_auto = host_cpus.min(automatic["frame_count"].as_u64().unwrap_or(1));
+    assert_eq!(automatic["workers"], json!(expected_auto));
     assert_eq!(
         measurement(&automatic),
         measurements[0],
@@ -1671,10 +1741,13 @@ fn the_runtime_settings_accept_values_across_the_whole_domain() {
     let source = steady_fixture(scratch.path());
     let source_text = source.display().to_string();
 
-    // Every knob accepts its whole documented range where it is saved.
+    // Every knob accepts its whole documented range where it is saved,
+    // including positive sensitivities above 1000 without an artificial cap.
     for pair in [
+        "beat_analysis.sensitivity=0.001",
         "beat_analysis.sensitivity=0.01",
         "beat_analysis.sensitivity=1000",
+        "beat_analysis.sensitivity=5000",
         "beat_analysis.window_ms=1",
         "beat_analysis.window_ms=10000",
         "beat_analysis.tempo_min_bpm=1",
@@ -1692,11 +1765,41 @@ fn the_runtime_settings_accept_values_across_the_whole_domain() {
         settings_set(&root, pair);
     }
 
+    // Large windows are honored without a 32,768-sample cap, and worker counts
+    // report actual active workers (bounded by frame_count, not host CPUs).
+    let one_sec = scan(
+        &root,
+        &json!({ "action": "analyze", "input": source_text, "window_ms": 1000, "workers": 4 }),
+    );
+    assert_eq!(
+        one_sec["window_samples"],
+        json!(65536),
+        "1000 ms at 44.1 kHz must round to 65536 samples without a 32768 cap: {one_sec}"
+    );
+    assert_eq!(one_sec["workers"], json!(4));
+
+    let ten_sec = scan(
+        &root,
+        &json!({ "action": "analyze", "input": source_text, "window_ms": 10000, "workers": 8 }),
+    );
+    assert_eq!(
+        ten_sec["window_samples"],
+        json!(524288),
+        "10000 ms at 44.1 kHz must round to 524288 samples without a 32768 cap: {ten_sec}"
+    );
+    assert_eq!(ten_sec["frame_count"], json!(1));
+    assert_eq!(
+        ten_sec["workers"],
+        json!(1),
+        "single-frame analysis must report 1 active worker, not the 8 requested: {ten_sec}"
+    );
+
     // Every knob accepts its extremes in a live request, and the analyzer
     // answers every one of them with a report.
     for extra in [
-        json!({ "sensitivity": 0.01 }),
+        json!({ "sensitivity": 0.001 }),
         json!({ "sensitivity": 1000 }),
+        json!({ "sensitivity": 5000 }),
         json!({ "window_ms": 1 }),
         json!({ "window_ms": 10000 }),
         json!({ "tempo_min_bpm": 1, "tempo_max_bpm": 10000 }),

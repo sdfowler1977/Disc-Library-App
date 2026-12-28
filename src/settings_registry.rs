@@ -12567,4 +12567,3 @@ pub fn normalize_recording_container(raw: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-

@@ -66,10 +66,6 @@ pub const SPLIT_FORMATS: [&str; 2] = ["pcm16", "float32"];
 /// and not the product's standing settings.
 const REQUEST_ONLY_FIELDS: [&str; 4] = ["action", "input", "output", "overwrite"];
 
-/// The smallest detection sensitivity.
-pub const MIN_SENSITIVITY: f64 = 0.01;
-/// The largest detection sensitivity.
-pub const MAX_SENSITIVITY: f64 = 1000.0;
 /// The smallest tempo the range accepts.
 pub const MIN_TEMPO_BPM: u64 = 1;
 /// The largest tempo the range accepts.
@@ -320,6 +316,25 @@ fn field_f64(
     }
 }
 
+/// Reads one strictly positive finite floating-point field without an
+/// artificial upper ceiling.
+fn field_positive_f64(fields: &Map<String, Value>, name: &str, default: f64) -> R<f64> {
+    match fields.get(name) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| format!("The beat_analysis field {name} must be a number"))?;
+            if !number.is_finite() || number <= 0.0 {
+                return Err(format!(
+                    "The beat_analysis field {name} carries {number}, which must be greater than 0"
+                ));
+            }
+            Ok(number)
+        }
+    }
+}
+
 /// Reads one boolean field.
 fn field_bool(fields: &Map<String, Value>, name: &str, default: bool) -> R<bool> {
     match fields.get(name) {
@@ -385,13 +400,7 @@ fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settin
         field_path(fields, "output", false)?
     };
     let overwrite = field_bool(fields, "overwrite", false)?;
-    let sensitivity = field_f64(
-        fields,
-        "sensitivity",
-        DEFAULT_SENSITIVITY,
-        MIN_SENSITIVITY,
-        MAX_SENSITIVITY,
-    )?;
+    let sensitivity = field_positive_f64(fields, "sensitivity", DEFAULT_SENSITIVITY)?;
     let tempo_min_bpm = field_u64(
         fields,
         "tempo_min_bpm",
@@ -579,8 +588,12 @@ fn fft(plan: &FftPlan, re: &mut [f64], im: &mut [f64]) {
 
 /// The Hann analysis window of one transform size.
 fn hann_window(size: usize) -> Vec<f64> {
+    if size <= 1 {
+        return vec![1.0; size];
+    }
+    let denom = (size - 1) as f64;
     (0..size)
-        .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64) / (size - 1) as f64))
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / denom).cos()))
         .collect()
 }
 
@@ -672,12 +685,66 @@ fn mono_mixdown(program: &MediaProgram) -> R<Soundtrack> {
     Ok(Soundtrack::new(track.sample_rate, 1, samples))
 }
 
+/// Computes the spectral flux for a contiguous frame slice `[start, end)`.
+fn spectral_flux_chunk(
+    mono: &[f32],
+    plan: &FftPlan,
+    hann: &[f64],
+    window_samples: usize,
+    hop_samples: usize,
+    start: usize,
+    end: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0f64; end.saturating_sub(start)];
+    if start >= end {
+        return out;
+    }
+    let bins = window_samples / 2 + 1;
+    let mut prev = vec![0.0f64; bins];
+    let mut mags = vec![0.0f64; bins];
+    let mut re = vec![0.0f64; window_samples];
+    let mut im = vec![0.0f64; window_samples];
+    if start > 0 {
+        let seed = (start - 1) * hop_samples;
+        for i in 0..window_samples {
+            re[i] = f64::from(mono[seed + i]) * hann[i];
+            im[i] = 0.0;
+        }
+        fft(plan, &mut re, &mut im);
+        for k in 0..bins {
+            prev[k] = (re[k] * re[k] + im[k] * im[k]).sqrt();
+        }
+    }
+    for (slot, t) in (start..end).enumerate() {
+        let base = t * hop_samples;
+        for i in 0..window_samples {
+            re[i] = f64::from(mono[base + i]) * hann[i];
+            im[i] = 0.0;
+        }
+        fft(plan, &mut re, &mut im);
+        let mut sum = 0.0f64;
+        for k in 0..bins {
+            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt();
+            let delta = mag - prev[k];
+            if delta > 0.0 {
+                sum += delta;
+            }
+            mags[k] = mag;
+        }
+        std::mem::swap(&mut prev, &mut mags);
+        out[slot] = sum;
+    }
+    out
+}
+
 /// The spectral flux onset envelope of one mono signal: the sum of the
 /// positive magnitude rises between neighbouring analysis frames.
 ///
-/// The frames are split across `workers` contiguous chunks; every chunk seeds
-/// its own previous-frame spectrum so the envelope is bit-for-bit identical
-/// whatever the worker count, and the chunks assemble back in frame order.
+/// The frames are split across `actual_workers = workers.clamp(1, frame_count)`
+/// non-empty contiguous chunks without clamping explicit worker counts to host
+/// CPUs; every chunk seeds its own previous-frame spectrum so the envelope is
+/// bit-for-bit identical whatever the worker count, and returns both the
+/// assembled flux envelope and the exact number of workers executed.
 fn spectral_flux(
     mono: &[f32],
     plan: &FftPlan,
@@ -686,73 +753,63 @@ fn spectral_flux(
     hop_samples: usize,
     frame_count: usize,
     workers: usize,
-) -> R<Vec<f64>> {
-    let mut flux = vec![0.0f64; frame_count];
+) -> R<(Vec<f64>, usize)> {
     if frame_count == 0 {
-        return Ok(flux);
+        return Ok((Vec::new(), 0));
     }
-    let workers = workers.clamp(1, frame_count);
-    let chunk = (frame_count + workers - 1) / workers;
+    let actual_workers = workers.clamp(1, frame_count);
+    if actual_workers == 1 {
+        let flux = spectral_flux_chunk(mono, plan, hann, window_samples, hop_samples, 0, frame_count);
+        return Ok((flux, 1));
+    }
+    let mut flux = vec![0.0f64; frame_count];
+    let base = frame_count / actual_workers;
+    let remainder = frame_count % actual_workers;
+    let mut executed_workers = 0usize;
     std::thread::scope(|scope| -> R<()> {
-        let mut handles = Vec::with_capacity(workers);
-        for worker in 0..workers {
-            let handle = scope.spawn(move || {
-                let start = worker * chunk;
-                let end = (start + chunk).min(frame_count);
-                let mut out = vec![0.0f64; end.saturating_sub(start)];
-                if start >= end {
-                    return out;
+        let mut handles = Vec::with_capacity(actual_workers);
+        let mut unscheduled_start = frame_count;
+        for worker in 0..actual_workers {
+            let start = worker * base + worker.min(remainder);
+            let len = base + usize::from(worker < remainder);
+            let end = start + len;
+            match std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn_scoped(scope, move || {
+                    spectral_flux_chunk(mono, plan, hann, window_samples, hop_samples, start, end)
+                }) {
+                Ok(handle) => {
+                    handles.push((start, end, handle));
                 }
-                let bins = window_samples / 2 + 1;
-                let mut prev = vec![0.0f64; bins];
-                let mut mags = vec![0.0f64; bins];
-                let mut re = vec![0.0f64; window_samples];
-                let mut im = vec![0.0f64; window_samples];
-                if start > 0 {
-                    let seed = (start - 1) * hop_samples;
-                    for i in 0..window_samples {
-                        re[i] = f64::from(mono[seed + i]) * hann[i];
-                        im[i] = 0.0;
-                    }
-                    fft(plan, &mut re, &mut im);
-                    for k in 0..bins {
-                        prev[k] = (re[k] * re[k] + im[k] * im[k]).sqrt();
-                    }
+                Err(_) => {
+                    unscheduled_start = start;
+                    break;
                 }
-                for (slot, t) in (start..end).enumerate() {
-                    let base = t * hop_samples;
-                    for i in 0..window_samples {
-                        re[i] = f64::from(mono[base + i]) * hann[i];
-                        im[i] = 0.0;
-                    }
-                    fft(plan, &mut re, &mut im);
-                    let mut sum = 0.0f64;
-                    for k in 0..bins {
-                        let mag = (re[k] * re[k] + im[k] * im[k]).sqrt();
-                        let delta = mag - prev[k];
-                        if delta > 0.0 {
-                            sum += delta;
-                        }
-                        mags[k] = mag;
-                    }
-                    std::mem::swap(&mut prev, &mut mags);
-                    out[slot] = sum;
-                }
-                out
-            });
-            handles.push(handle);
+            }
         }
-        for (worker, handle) in handles.into_iter().enumerate() {
+        executed_workers = handles.len();
+        if unscheduled_start < frame_count {
+            let tail = spectral_flux_chunk(
+                mono,
+                plan,
+                hann,
+                window_samples,
+                hop_samples,
+                unscheduled_start,
+                frame_count,
+            );
+            flux[unscheduled_start..frame_count].copy_from_slice(&tail);
+            executed_workers += 1;
+        }
+        for (start, end, handle) in handles {
             let part = handle
                 .join()
                 .map_err(|_| "A beat_analysis worker thread panicked".to_owned())?;
-            let start = worker * chunk;
-            let end = (start + part.len()).min(frame_count);
-            flux[start..end].copy_from_slice(&part[..end - start]);
+            flux[start..end].copy_from_slice(&part);
         }
         Ok(())
     })?;
-    Ok(flux)
+    Ok((flux, executed_workers))
 }
 
 /// Picks the onsets of one spectral flux envelope: every frame whose
@@ -796,7 +853,14 @@ fn detect_onsets(
         let mean = (prefix[hi + 1] - prefix[lo]) / count;
         let variance =
             ((prefix_sq[hi + 1] - prefix_sq[lo]) / count - mean * mean).max(0.0);
-        if flux[t] <= mean + variance.sqrt() * margin {
+        let threshold = if variance == 0.0 {
+            mean
+        } else if margin.is_finite() {
+            mean + variance.sqrt() * margin
+        } else {
+            f64::INFINITY
+        };
+        if !(flux[t] > threshold) {
             continue;
         }
         if last != usize::MAX && t - last < refractory {
@@ -1035,6 +1099,11 @@ fn fit_beats(
         for phase in (0..phase_steps).step_by(stride) {
             let mut score = 0.0f64;
             let mut position = start_frame as f64 + phase as f64;
+            let preceding = position - period_frames;
+            if phase > 0 && preceding >= start_frame as f64 - snap_frames {
+                let frame = (preceding.round().max(0.0) as usize).min(frame_count - 1);
+                score += flux[frame];
+            }
             while position < end_frame as f64 {
                 let frame = (position.round() as usize).min(frame_count - 1);
                 score += flux[frame];
@@ -1046,6 +1115,10 @@ fn fit_beats(
             }
         }
         let mut position = start_frame as f64 + best_phase;
+        let preceding = position - period_frames;
+        if best_phase > 0.0 && preceding >= start_frame as f64 - snap_frames {
+            position = preceding;
+        }
         while position < end_frame as f64 {
             let time = position / hop_rate;
             let lower = onsets.partition_point(|onset| onset.time_seconds < time - snap_seconds);
@@ -1061,24 +1134,27 @@ fn fit_beats(
                     snapped = Some(onset);
                 }
             }
-            let (beat_time, strength) = match snapped {
-                Some(onset) if nearest <= snap_seconds => (onset.time_seconds, onset.strength),
-                _ => {
-                    let frame = (position.round() as usize).min(frame_count - 1);
+            let emitted = match snapped {
+                Some(onset) if nearest <= snap_seconds => Some((onset.time_seconds, onset.strength)),
+                _ if time >= 0.0 => {
+                    let frame = (position.round().max(0.0) as usize).min(frame_count - 1);
                     let strength = if peak > 0.0 { flux[frame] / peak } else { 0.0 };
-                    (time, strength)
+                    Some((time, strength))
                 }
+                _ => None,
             };
-            if beat_time > last_time + 0.02 {
-                beats.push(Beat {
-                    index: beats.len(),
-                    time_seconds: beat_time,
-                    strength,
-                    bar: 0,
-                    beat_in_bar: 0,
-                    downbeat: false,
-                });
-                last_time = beat_time;
+            if let Some((beat_time, strength)) = emitted {
+                if beat_time > last_time + 0.02 {
+                    beats.push(Beat {
+                        index: beats.len(),
+                        time_seconds: beat_time,
+                        strength,
+                        bar: 0,
+                        beat_in_bar: 0,
+                        downbeat: false,
+                    });
+                    last_time = beat_time;
+                }
             }
             position += period_frames;
         }
@@ -1114,6 +1190,23 @@ fn mark_downbeats(beats: &mut [Beat], beats_per_bar: usize) -> Vec<usize> {
     downbeats
 }
 
+/// Resolves the power-of-two FFT window size in samples from the requested
+/// millisecond window and audio sample rate, without any artificial sample cap.
+fn resolve_window_samples(sample_rate: u32, window_ms: f64) -> R<usize> {
+    let raw_target = (sample_rate as f64 * window_ms / 1000.0).round();
+    if !raw_target.is_finite() || raw_target < 0.0 || raw_target > (usize::MAX / 2) as f64 {
+        return Err(format!(
+            "The beat_analysis window_ms {window_ms} at {sample_rate} Hz exceeds addressable sample capacity"
+        ));
+    }
+    let target = (raw_target as usize).max(4);
+    target.checked_next_power_of_two().ok_or_else(|| {
+        format!(
+            "The beat_analysis window_ms {window_ms} at {sample_rate} Hz exceeds power-of-two transform size"
+        )
+    })
+}
+
 /// Runs the whole detection on one source.
 fn analyze_source(settings: &Settings) -> R<Analysis> {
     let program = audio_io::read_media(&settings.input)?;
@@ -1124,8 +1217,7 @@ fn analyze_source(settings: &Settings) -> R<Analysis> {
     if frames == 0 {
         return Err("The beat_analysis input carries no audio frames".to_owned());
     }
-    let target = (sample_rate as f64 * settings.window_ms / 1000.0).round() as usize;
-    let window_samples = target.clamp(256, 32768).next_power_of_two();
+    let window_samples = resolve_window_samples(sample_rate, settings.window_ms)?;
     let hop_samples = (window_samples / 4).max(1);
     let frame_count = if frames >= window_samples {
         (frames - window_samples) / hop_samples + 1
@@ -1141,21 +1233,21 @@ fn analyze_source(settings: &Settings) -> R<Analysis> {
     let parallelism = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
-    let workers = if settings.workers == 0 {
+    let requested_workers = if settings.workers == 0 {
         parallelism
     } else {
         settings.workers.min(usize::MAX as u64) as usize
     };
     let plan = fft_plan(window_samples);
     let hann = hann_window(window_samples);
-    let flux = spectral_flux(
+    let (flux, actual_workers) = spectral_flux(
         &track.samples,
         &plan,
         &hann,
         window_samples,
         hop_samples,
         frame_count,
-        workers,
+        requested_workers,
     )?;
     let onsets = detect_onsets(
         &flux,
@@ -1202,7 +1294,7 @@ fn analyze_source(settings: &Settings) -> R<Analysis> {
         tempo_confidence,
         tempo_runs: runs,
         tempo_changes,
-        workers,
+        workers: actual_workers,
     })
 }
 
@@ -1924,5 +2016,254 @@ pub fn operation(input: &Value) -> R<Value> {
         "export" => export(&analysis, &settings),
         "split" => split(&analysis, &settings),
         other => Err(format!("Unknown beat_analysis action {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hann_window_uses_cosine_and_is_symmetric() {
+        assert!(hann_window(0).is_empty());
+        assert_eq!(hann_window(1), vec![1.0]);
+
+        for size in [4usize, 17, 256, 2048] {
+            let window = hann_window(size);
+            assert_eq!(window.len(), size);
+            assert!(
+                window[0].abs() < 1e-12,
+                "hann[{size}][0] must be 0, got {}",
+                window[0]
+            );
+            assert!(
+                window[size - 1].abs() < 1e-12,
+                "hann[{size}][end] must be 0, got {}",
+                window[size - 1]
+            );
+            for i in 0..size {
+                let expected = 0.5
+                    * (1.0
+                        - (2.0 * std::f64::consts::PI * i as f64 / (size - 1) as f64).cos());
+                assert!(
+                    (window[i] - expected).abs() < 1e-12,
+                    "hann[{size}][{i}] = {}, expected {expected}",
+                    window[i]
+                );
+                assert!(
+                    (0.0..=1.0).contains(&window[i]),
+                    "hann[{size}][{i}] outside [0, 1]: {}",
+                    window[i]
+                );
+                assert!(
+                    (window[i] - window[size - 1 - i]).abs() < 1e-12,
+                    "hann[{size}] must be symmetric at {i}"
+                );
+            }
+            if size % 2 == 1 {
+                assert!(
+                    (window[size / 2] - 1.0).abs() < 1e-12,
+                    "odd Hann window peaks at 1.0"
+                );
+            } else {
+                assert!(
+                    window[size / 2] > 0.7,
+                    "even Hann window peaks near center"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fit_beats_preserves_initial_downbeat_when_phase_is_near_period() {
+        let sample_rate = 44_100u32;
+        let hop_samples = 512usize;
+        let hop_rate = sample_rate as f64 / hop_samples as f64;
+        let frame_count = 1030usize;
+        let mut flux = vec![0.0f64; frame_count];
+        let mut onsets = Vec::new();
+
+        // Click 0 at t=0.0s (frame 0), clicks 1..23 at 0.5*k s whose STFT peaks
+        // land two frames early (~41, 84, 127, ...) so best_phase is near period_frames.
+        flux[0] = 0.05;
+        onsets.push(Onset {
+            time_seconds: 0.0,
+            strength: 0.05,
+        });
+        for k in 1..24usize {
+            let click_time = 0.5 * k as f64;
+            let frame = ((click_time * hop_rate).round() as usize).saturating_sub(2);
+            let strength = if k % 4 == 0 { 1.0 } else { 0.5 };
+            flux[frame] = strength;
+            onsets.push(Onset {
+                time_seconds: frame as f64 / hop_rate,
+                strength,
+            });
+        }
+        let runs = vec![TempoRun {
+            start: 0.0,
+            end: 12.0,
+            bpm: 120.0,
+            onset_count: onsets.len(),
+        }];
+        let mut beats = fit_beats(&runs, &onsets, &flux, sample_rate, hop_samples, frame_count);
+        let downbeats = mark_downbeats(&mut beats, 4);
+
+        assert_eq!(beats.len(), 24, "all 24 beats must be preserved: {beats:?}");
+        assert!(
+            beats[0].time_seconds.abs() < 1e-9,
+            "first beat must preserve t=0.0s onset, got {:?}",
+            beats[0]
+        );
+        assert_eq!(beats[0].bar, 1);
+        assert_eq!(beats[0].beat_in_bar, 1);
+        assert!(beats[0].downbeat, "beat 0 must be the bar-1 downbeat");
+        assert_eq!(downbeats, vec![0, 4, 8, 12, 16, 20]);
+    }
+
+    #[test]
+    fn fit_beats_skips_preceding_grid_point_before_zero_without_onset() {
+        let sample_rate = 44_100u32;
+        let hop_samples = 512usize;
+        let hop_rate = sample_rate as f64 / hop_samples as f64;
+        let frame_count = 1030usize;
+        let mut flux = vec![0.0f64; frame_count];
+        let mut onsets = Vec::new();
+
+        // Silence at t=0.0s; first click is at 0.5s (frame 41).
+        for k in 1..24usize {
+            let click_time = 0.5 * k as f64;
+            let frame = ((click_time * hop_rate).round() as usize).saturating_sub(2);
+            let strength = if (k - 1) % 4 == 0 { 1.0 } else { 0.5 };
+            flux[frame] = strength;
+            onsets.push(Onset {
+                time_seconds: frame as f64 / hop_rate,
+                strength,
+            });
+        }
+        let runs = vec![TempoRun {
+            start: 0.0,
+            end: 12.0,
+            bpm: 120.0,
+            onset_count: onsets.len(),
+        }];
+        let beats = fit_beats(&runs, &onsets, &flux, sample_rate, hop_samples, frame_count);
+
+        assert!(!beats.is_empty());
+        assert!(
+            beats.iter().all(|b| b.time_seconds >= 0.0),
+            "no negative beat timestamps: {beats:?}"
+        );
+        assert!(
+            (beats[0].time_seconds - 0.5).abs() < 0.05,
+            "first beat must start near 0.5s when t=0.0s is silent, got {:?}",
+            beats[0]
+        );
+    }
+
+    #[test]
+    fn window_samples_honors_large_windows_without_32768_cap() {
+        assert_eq!(resolve_window_samples(44_100, 46.0).unwrap(), 2048);
+        assert_eq!(resolve_window_samples(44_100, 1.0).unwrap(), 64);
+        assert_eq!(resolve_window_samples(44_100, 1000.0).unwrap(), 65_536);
+        assert_eq!(resolve_window_samples(44_100, 10_000.0).unwrap(), 524_288);
+        assert_eq!(resolve_window_samples(96_000, 10_000.0).unwrap(), 1_048_576);
+    }
+
+    #[test]
+    fn sensitivity_validation_has_no_1000_ceiling_and_rejects_non_positive() {
+        for valid in [1e-6, 0.001, 0.01, 1.0, 1000.0, 1001.0, 50_000.0, 1e9] {
+            let mut req = Map::new();
+            req.insert("action".into(), json!("analyze"));
+            req.insert("input".into(), json!("sample.wav"));
+            req.insert("sensitivity".into(), json!(valid));
+            assert!(
+                validate_request_fields(&req).is_ok(),
+                "sensitivity {valid} must be accepted"
+            );
+            assert!(
+                validate_default_field("sensitivity", json!(valid)).is_ok(),
+                "default sensitivity {valid} must be accepted"
+            );
+        }
+        for invalid in [json!(0.0), json!(-0.01), json!(-100.0), json!("high")] {
+            let mut req = Map::new();
+            req.insert("action".into(), json!("analyze"));
+            req.insert("input".into(), json!("sample.wav"));
+            req.insert("sensitivity".into(), invalid.clone());
+            assert!(
+                validate_request_fields(&req).is_err(),
+                "sensitivity {invalid} must be rejected"
+            );
+            assert!(
+                validate_default_field("sensitivity", invalid.clone()).is_err(),
+                "default sensitivity {invalid} must be rejected"
+            );
+        }
+
+        // Subnormal / extreme sensitivities do not produce NaN or panic in onset detection.
+        let flux = vec![0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 5.0, 0.0];
+        let high = detect_onsets(&flux, 50_000.0, 220, 44_100, 512);
+        assert!(!high.is_empty());
+        let tiny = detect_onsets(&flux, 1e-320, 220, 44_100, 512);
+        assert!(tiny.is_empty());
+    }
+
+    #[test]
+    fn spectral_flux_reports_actual_workers_without_clamping_to_host_cpus() {
+        let host_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let window_samples = 64usize;
+        let hop_samples = 16usize;
+        let frame_count = host_cpus + 12;
+        let sample_count = window_samples + (frame_count - 1) * hop_samples;
+        let mono: Vec<f32> = (0..sample_count)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let plan = fft_plan(window_samples);
+        let hann = hann_window(window_samples);
+
+        let (baseline, w1) =
+            spectral_flux(&mono, &plan, &hann, window_samples, hop_samples, frame_count, 1)
+                .unwrap();
+        assert_eq!(w1, 1);
+
+        let above_cpus = host_cpus + 4;
+        let (over_cpu_flux, w_above) = spectral_flux(
+            &mono,
+            &plan,
+            &hann,
+            window_samples,
+            hop_samples,
+            frame_count,
+            above_cpus,
+        )
+        .unwrap();
+        assert_eq!(
+            w_above, above_cpus,
+            "explicit worker count above host CPUs must not be clamped to host CPUs"
+        );
+        assert_eq!(over_cpu_flux, baseline);
+
+        let (over_frames_flux, w_capped_by_frames) = spectral_flux(
+            &mono,
+            &plan,
+            &hann,
+            window_samples,
+            hop_samples,
+            frame_count,
+            frame_count + 100,
+        )
+        .unwrap();
+        assert_eq!(
+            w_capped_by_frames, frame_count,
+            "reported worker count must reflect actual active workers bounded only by frame_count"
+        );
+        assert_eq!(over_frames_flux, baseline);
+
+        let (_, w_single_frame) =
+            spectral_flux(&mono, &plan, &hann, window_samples, hop_samples, 1, 8).unwrap();
+        assert_eq!(w_single_frame, 1);
     }
 }
