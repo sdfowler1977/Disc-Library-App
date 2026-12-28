@@ -4902,6 +4902,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "webp_sequence",
         "WebP image sequence export (source, output, mode, quality, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
+    ),
+    (
         "qoi_sequence",
         "QOI image sequence export (source, output, text, fps, denominator, sources, name, number_start, number_width, channels, colorspace, alpha, source_alpha, frame_start, frame_count, frame_rate)",
         r#"{"channels":"rgb","colorspace":"srgb","alpha":"keep","source_alpha":"auto","frame_rate":"source","name":"frame","number_start":1,"number_width":4,"frame_start":0,"frame_count":0,"fps":0,"denominator":1}"#,
@@ -5176,6 +5178,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "watch_folder_auto_convert",
         "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, stop, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, scan_depth, poll_ms, reconcile_interval_ms, backoff_floor_ms, backoff_ceiling_ms, backoff_growth)",
         r#"{}"#,
+    ),
+    (
         "conversion_profiles",
         "Batch conversion profiles and NLE XML (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems",
         "{}",
@@ -5725,6 +5729,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "webp_sequence.digits", "Digits the written WebP file names carry", ValueType::Int, Unit::None,
         SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
     ));
+    entries.push(descriptor(
         "qoi_sequence.channels", "QOI sequence channel layout", ValueType::Text, Unit::Choice,
         SettingValue::Text("rgb".into()),
         Rule::Choice(&["rgb", "rgba"]),
