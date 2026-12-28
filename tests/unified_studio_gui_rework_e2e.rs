@@ -355,7 +355,7 @@ fn run_cli_screen_capture(work: &Work, out_path: &Path, extra_args: &[&str]) -> 
 fn basic_default_records_standard_mp4_and_professional_default_records_crash_safe_hybrid_mp4() {
     // 1. Basic Mode default -> standard MP4 via CLI screen capture under Xvfb.
     let basic_work = Work::new("basic-mp4");
-    assert_eq!(basic_work.get_setting("capture.mode")["value"], "basic");
+    assert_eq!(basic_work.get_setting("capture.mode")["value"], "standard");
     assert_eq!(basic_work.get_setting("output.container")["value"], "mp4");
 
     let basic_target = basic_work.file("basic_default_capture.mp4");
@@ -604,11 +604,11 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
 #[test]
 fn serve_mode_switch_persists_global_product_mode_reversibly() {
     let work = Work::new("serve-mode-switch");
-    assert_eq!(work.get_setting("capture.mode")["value"], "basic");
+    assert_eq!(work.get_setting("capture.mode")["value"], "standard");
 
     let server = Server::start(&work);
     let initial = server.call("studio_status", json!({}));
-    assert_eq!(initial["workspace"]["mode"], "basic");
+    assert_eq!(initial["workspace"]["mode"], "standard");
     assert_eq!(initial["workspace"]["container"], "mp4");
 
     // 1. Switch to Professional Mode via `studio_set_mode`.
@@ -631,15 +631,15 @@ fn serve_mode_switch_persists_global_product_mode_reversibly() {
     assert_eq!(work.get_setting("capture.mode")["value"], "professional");
     assert_eq!(work.get_setting("output.container")["value"], "hybrid_mp4");
 
-    // 2. Reversible switch back to Basic Mode via `capture_studio_widgets` set_mode=basic.
+    // 2. Reversible switch back to Standard Mode via `capture_studio_widgets` set_mode=basic (legacy alias).
     server.call(
         "capture_studio_widgets",
         json!({"commands": [{"command": "set_mode", "parameter": "basic"}]}),
     );
     let basic_status = server.call("studio_status", json!({}));
-    assert_eq!(basic_status["workspace"]["mode"], "basic");
+    assert_eq!(basic_status["workspace"]["mode"], "standard");
     assert_eq!(basic_status["workspace"]["container"], "mp4");
-    assert_eq!(work.get_setting("capture.mode")["value"], "basic");
+    assert_eq!(work.get_setting("capture.mode")["value"], "standard");
     assert_eq!(work.get_setting("output.container")["value"], "mp4");
 
     // 3. Switch back to Professional Mode via `capture_studio_widgets` set_mode=professional.
@@ -653,13 +653,13 @@ fn serve_mode_switch_persists_global_product_mode_reversibly() {
     );
     assert_eq!(work.get_setting("capture.mode")["value"], "professional");
 
-    // 4. Switch back to Basic Mode via `settings_set`.
-    server.call("settings_set", json!({"key": "capture.mode", "value": "basic"}));
+    // 4. Switch back to Standard Mode via `settings_set`.
+    server.call("settings_set", json!({"key": "capture.mode", "value": "standard"}));
     assert_eq!(
         server.call("studio_status", json!({}))["workspace"]["mode"],
-        "basic"
+        "standard"
     );
-    assert_eq!(work.get_setting("capture.mode")["value"], "basic");
+    assert_eq!(work.get_setting("capture.mode")["value"], "standard");
 }
 
 fn decode_stereo_pcm_rms(path: &Path) -> (f64, f64) {
@@ -973,7 +973,7 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
             "shipped declaration {name} must not contain regressed mode labels"
         );
     }
-    assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Basic Mode\""));
+    assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Standard Mode\""));
     assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Professional Mode\""));
 
     // 2. Copy disc-library binary to an isolated temp folder with NO design/ directory beside it
@@ -1013,7 +1013,7 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
         String::from_utf8_lossy(&cli_out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
-    assert_eq!(parsed["value"], "basic");
+    assert_eq!(parsed["value"], "standard");
 
     // 2b. Relocated --serve succeeds and configures distinct Preview + Program scenes.
     let port = TcpListener::bind("127.0.0.1:0")

@@ -869,58 +869,19 @@ fn burn_video_attempt(
                 base_matrix,
                 base_full_range,
             );
-            let hw_rc_incompatible = match settings.rate_control {
-                VideoRateControl::Crf => Some(
-                    "hardware H.264 encoder does not support CRF rate control; executed on pure-Rust CPU encoder",
-                ),
-                VideoRateControl::Cqp => Some(
-                    "hardware H.264 encoder does not support CQP rate control; executed on pure-Rust CPU encoder",
-                ),
-                VideoRateControl::Vbr => Some(
-                    "hardware H.264 live encoder uses CBR; VBR rate control executed on pure-Rust CPU encoder",
-                ),
-                VideoRateControl::Auto if settings.quality.is_some() => Some(
-                    "hardware H.264 encoder does not support CRF quality targeting; executed on pure-Rust CPU encoder",
-                ),
-                VideoRateControl::Auto | VideoRateControl::Cbr => None,
-            };
-            let hw_encoder = if try_hardware {
-                if let Some(reason) = hw_rc_incompatible {
-                    if fallback_reason.is_none() {
-                        fallback_reason = Some(reason.to_string());
-                    }
-                    None
-                } else if base_full_range || width < 128 || height < 128 {
-                    if fallback_reason.is_none() {
-                        fallback_reason = Some(if base_full_range {
-                            "hardware H.264 NV12 encoder requires limited-range video; fell back to pure-Rust CPU encoder".to_string()
-                        } else {
-                            format!(
-                                "hardware H.264 encoder requires dimensions >= 128x128 (got {width}x{height}); fell back to pure-Rust CPU encoder"
-                            )
-                        });
-                    }
-                    None
-                } else {
-                    match LiveVideoEncoder::open_hardware_h264(
-                        width as usize,
-                        height as usize,
-                        rounded,
-                        bitrate,
-                        gop,
-                    ) {
-                        Ok(hw) => Some(hw),
-                        Err(reason) => {
-                            if fallback_reason.is_none() {
-                                fallback_reason = Some(reason);
-                            }
-                            None
-                        }
-                    }
-                }
-            } else {
-                None
-            };
+            let hw_encoder = select_hardware_h264_encoder(
+                try_hardware,
+                settings.rate_control,
+                settings.quality,
+                base_full_range,
+                width,
+                height,
+                rounded,
+                bitrate,
+                gop,
+                &mut fallback_reason,
+                LiveVideoEncoder::open_hardware_h264,
+            );
 
             if let Some(hw) = hw_encoder {
                 let device_id = hw.execution_device_id();
@@ -2027,6 +1988,70 @@ fn write_video_frame(
     Ok(receipt)
 }
 
+/// Selects and opens a hardware H.264 encoder when permitted by policy,
+/// rate-control compatibility, and colour range, delegating all dimension and
+/// device capability validation directly to the hardware adapter opener.
+#[allow(clippy::too_many_arguments)]
+fn select_hardware_h264_encoder<T, F>(
+    try_hardware: bool,
+    rate_control: VideoRateControl,
+    explicit_quality: Option<u8>,
+    base_full_range: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    gop: u32,
+    fallback_reason: &mut Option<String>,
+    open_hw: F,
+) -> Option<T>
+where
+    F: FnOnce(usize, usize, u32, u32, u32) -> R<T>,
+{
+    if !try_hardware {
+        return None;
+    }
+    let hw_rc_incompatible = match rate_control {
+        VideoRateControl::Crf => Some(
+            "hardware H.264 encoder does not support CRF rate control; executed on pure-Rust CPU encoder",
+        ),
+        VideoRateControl::Cqp => Some(
+            "hardware H.264 encoder does not support CQP rate control; executed on pure-Rust CPU encoder",
+        ),
+        VideoRateControl::Vbr => Some(
+            "hardware H.264 live encoder uses CBR; VBR rate control executed on pure-Rust CPU encoder",
+        ),
+        VideoRateControl::Auto if explicit_quality.is_some() => Some(
+            "hardware H.264 encoder does not support CRF quality targeting; executed on pure-Rust CPU encoder",
+        ),
+        VideoRateControl::Auto | VideoRateControl::Cbr => None,
+    };
+    if let Some(reason) = hw_rc_incompatible {
+        if fallback_reason.is_none() {
+            *fallback_reason = Some(reason.to_string());
+        }
+        return None;
+    }
+    if base_full_range {
+        if fallback_reason.is_none() {
+            *fallback_reason = Some(
+                "hardware H.264 NV12 encoder requires limited-range video; fell back to pure-Rust CPU encoder"
+                    .to_string(),
+            );
+        }
+        return None;
+    }
+    match open_hw(width as usize, height as usize, fps, bitrate_kbps, gop) {
+        Ok(hw) => Some(hw),
+        Err(reason) => {
+            if fallback_reason.is_none() {
+                *fallback_reason = Some(reason);
+            }
+            None
+        }
+    }
+}
+
 /// Resolve the truthful bitrate receipt for a hardware CBR H.264 encoder.
 /// Always reports the bitrate the hardware adapter actually applied instead of
 /// echoing an unverified requested value.
@@ -2036,7 +2061,10 @@ fn resolve_hardware_h264_receipt_bitrate_kbps(applied_bitrate_kbps: u32) -> u32 
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_hardware_h264_receipt_bitrate_kbps;
+    use super::{
+        resolve_hardware_h264_receipt_bitrate_kbps, select_hardware_h264_encoder,
+        LiveVideoEncoder, VideoRateControl,
+    };
 
     #[test]
     fn hardware_h264_receipt_reports_applied_sub_128_kbps_and_device_adjustments_truthfully() {
@@ -2062,5 +2090,172 @@ mod tests {
         let applied_kbps =
             disc_os_ffi::encode_settings::applied_bitrate_kbps_from_bps(driver_clamped_bps);
         assert_eq!(resolve_hardware_h264_receipt_bitrate_kbps(applied_kbps), 192);
+    }
+
+    #[test]
+    fn sub_128_dimensions_delegate_to_hardware_device_capability_checks() {
+        // Every sub-128 even dimension must reach the hardware adapter opener
+        // directly instead of being short-circuited by a blanket 128x128 check.
+        for (width, height) in [
+            (16u32, 16u32),
+            (64, 64),
+            (96, 64),
+            (64, 128),
+            (128, 64),
+            (126, 126),
+        ] {
+            let mut probed = None;
+            let mut fallback = None;
+            let selected = select_hardware_h264_encoder(
+                true,
+                VideoRateControl::Auto,
+                None,
+                false,
+                width,
+                height,
+                25,
+                256,
+                25,
+                &mut fallback,
+                |w, h, fps, br, gop| {
+                    probed = Some((w, h, fps, br, gop));
+                    Ok("hw-accepted")
+                },
+            );
+            assert_eq!(selected, Some("hw-accepted"));
+            assert_eq!(
+                probed,
+                Some((width as usize, height as usize, 25, 256, 25)),
+                "{width}x{height} must be passed directly to the hardware adapter"
+            );
+            assert!(
+                fallback.is_none(),
+                "{width}x{height} accepted by hardware must not record a fallback reason"
+            );
+
+            // When a device's capability check rejects a sub-128 extent, CPU
+            // fallback is used and the device's own rejection reason is recorded.
+            let mut rejected_fallback = None;
+            let rejected = select_hardware_h264_encoder::<&str, _>(
+                true,
+                VideoRateControl::Cbr,
+                None,
+                false,
+                width,
+                height,
+                25,
+                256,
+                25,
+                &mut rejected_fallback,
+                |w, h, _, _, _| {
+                    Err(format!(
+                        "device capability check rejected {w}x{h} below min_coded_extent"
+                    ))
+                },
+            );
+            assert!(rejected.is_none());
+            assert_eq!(
+                rejected_fallback.as_deref(),
+                Some(
+                    format!("device capability check rejected {width}x{height} below min_coded_extent")
+                        .as_str()
+                )
+            );
+        }
+
+        // Full-range video, incompatible rate controls, and disabled hardware
+        // still avoid probing hardware and preserve truthful fallback reasons.
+        let mut called = false;
+        let mut full_range_reason = None;
+        assert!(select_hardware_h264_encoder::<(), _>(
+            true,
+            VideoRateControl::Auto,
+            None,
+            true,
+            64,
+            64,
+            25,
+            256,
+            25,
+            &mut full_range_reason,
+            |_, _, _, _, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .is_none());
+        assert!(!called);
+        assert!(full_range_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("limited-range")));
+
+        let mut crf_reason = None;
+        assert!(select_hardware_h264_encoder::<(), _>(
+            true,
+            VideoRateControl::Crf,
+            Some(18),
+            false,
+            64,
+            64,
+            25,
+            256,
+            25,
+            &mut crf_reason,
+            |_, _, _, _, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .is_none());
+        assert!(!called);
+        assert!(crf_reason.as_deref().is_some_and(|r| r.contains("CRF")));
+
+        let mut disabled_reason = None;
+        assert!(select_hardware_h264_encoder::<(), _>(
+            false,
+            VideoRateControl::Auto,
+            None,
+            false,
+            64,
+            64,
+            25,
+            256,
+            25,
+            &mut disabled_reason,
+            |_, _, _, _, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .is_none());
+        assert!(!called);
+        assert!(disabled_reason.is_none());
+
+        // Real hardware adapter opener rejects sub-16 dimensions itself
+        // without needing a blanket 128x128 precheck in timecode_slate_media.
+        let mut sub16_reason = None;
+        let sub16 = select_hardware_h264_encoder(
+            true,
+            VideoRateControl::Auto,
+            None,
+            false,
+            12,
+            12,
+            25,
+            128,
+            25,
+            &mut sub16_reason,
+            LiveVideoEncoder::open_hardware_h264,
+        );
+        assert!(sub16.is_none());
+        let reason = sub16_reason.expect("sub-16 rejection reason from hardware adapter");
+        assert!(
+            !reason.contains("requires dimensions >= 128x128"),
+            "sub-16 rejection must come from adapter capability validation, got: {reason}"
+        );
+        assert!(
+            reason.contains("12x12") || reason.contains("dimensions") || reason.contains("compiled"),
+            "sub-16 rejection should report adapter dimension validation: {reason}"
+        );
     }
 }

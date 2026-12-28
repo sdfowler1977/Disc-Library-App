@@ -49,7 +49,7 @@ pub fn display_bounds_are_physical() -> bool {
 pub fn surface_dpi_x1000() -> Option<u32> {
     disc_os_ffi::capture_devices::desktop_dpi_x1000()
 }
-#[cfg(test)]
+#[allow(dead_code)]
 pub fn start(hidden: bool) -> H {
     ffi::co_initialize_apartment();
     ffi::set_per_monitor_dpi_aware();
@@ -134,6 +134,14 @@ pub fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
         margin,
     );
     ffi::set_window_size(win, cw.max(1) as i32, ch.max(1) as i32, 0xcf0000);
+}
+pub fn focus_window(win: H) {
+    if win == 0 {
+        return;
+    }
+    ffi::show_window(win, 9);
+    ffi::set_foreground_window(win);
+    ffi::set_focus(win);
 }
 pub fn pick(w: H, folder: bool, title: &str) -> Option<PathBuf> {
     {
