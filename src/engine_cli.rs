@@ -7831,6 +7831,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "cineon_sequence_export" => Some("cineon_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
@@ -7939,6 +7940,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 || (name == "output_projector" && fields.contains_key(field))
             {
                 continue;
+            }
+            if name == "cineon_sequence_export" {
+                let is_probe = explicit
+                    .get("action")
+                    .or_else(|| fields.get("action"))
+                    .and_then(Value::as_str)
+                    == Some("probe");
+                let has_source = explicit.contains_key("source")
+                    || named_request_keys.iter().any(|named| named == "source");
+                let has_text = explicit.contains_key("text")
+                    || named_request_keys.iter().any(|named| named == "text");
+                if is_probe && matches!(field, "text_file" | "sources") {
+                    continue;
+                }
+                if field == "text_file" && (has_source || has_text) {
+                    continue;
+                }
+                if field == "sources" && has_source {
+                    continue;
+                }
             }
             if name == "midi_control"
                 && midi_control_action == "feedback"
@@ -8094,6 +8115,23 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     .as_i64()
                     .is_some_and(|n| (16..=2304).contains(&n));
                 if !any_lossy && globally_valid {
+                    continue;
+                }
+            }
+            if name == "cineon_sequence_export" && field == "text_file" {
+                if value.as_str().map(str::trim).unwrap_or("").is_empty() {
+                    continue;
+                }
+            }
+            if name == "cineon_sequence_export" && field == "sources" {
+                if let Some(raw) = value.as_str() {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed: Value = serde_json::from_str(trimmed)
+                        .map_err(|e| format!("cineon_sequence_export.sources: {e}"))?;
+                    fields.insert(field.into(), parsed);
                     continue;
                 }
             }
@@ -8525,6 +8563,7 @@ pub(crate) fn run_operation(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
