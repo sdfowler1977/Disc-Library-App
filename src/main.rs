@@ -55,6 +55,7 @@ mod media_pipeline;
 mod scene_chapters;
 mod scene_qc;
 mod smart_crop;
+mod spherical_video;
 mod series;
 mod subtitles_chapters;
 mod series_planner;
