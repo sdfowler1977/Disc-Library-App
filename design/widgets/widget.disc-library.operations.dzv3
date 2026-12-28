@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3b8b334f11889a883208c690f3f25f11009f06b8a93108a7c484fc2c80bc3fb2",
+  "content_digest": "sha256:c2c085f6e1f6271cfa3063e59852b6d5cf48fa1c16b6e5ec767801c32ce04a28",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1829,6 +1829,54 @@
         "resource_mode:choice:standard|performance|yolo",
         "workers:uint",
         "mkv_metadata_limit_bytes:uint"
+      ]
+    },
+    "spherical_video": {
+      "label": "Spherical video",
+      "actions": [
+        "inspect",
+        "preview",
+        "still",
+        "stabilize",
+        "reframe",
+        "convert"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "source_projection:choice:auto|equirectangular|half_equirectangular|cubemap|mesh",
+        "projection:choice:equirectangular|half_equirectangular|cubemap|mesh",
+        "stereo:choice:monoscopic|side_by_side|top_bottom",
+        "stereo_half_size:bool",
+        "swapped_eyes:bool",
+        "view_yaw:float",
+        "view_pitch:float",
+        "view_roll:float",
+        "view_fov:float",
+        "start_seconds:float",
+        "duration_seconds:float",
+        "width:uint",
+        "height:uint",
+        "fps:float",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "horizon_strength:float",
+        "horizon_smoothing:float",
+        "horizon_max_roll:float",
+        "keyframe_interpolation:choice:smooth|hold|linear|bezier",
+        "bezier_x1:float",
+        "bezier_y1:float",
+        "bezier_x2:float",
+        "bezier_y2:float",
+        "view_keyframes:list:millis.float|yaw.float|pitch.float|roll.float|fov.float|easing.text|bezier_x1.float|bezier_y1.float|bezier_x2.float|bezier_y2.float",
+        "overlay_text:text",
+        "overlay_color:text",
+        "overlay_yaw:float",
+        "overlay_pitch:float",
+        "overlay_scale:float",
+        "overlay_opacity:float",
+        "overlay_image:path",
+        "write_metadata:bool"
       ]
     },
     "cd_rip": {
