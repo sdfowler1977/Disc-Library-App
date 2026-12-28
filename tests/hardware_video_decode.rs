@@ -17,7 +17,9 @@ use disc_library::hevc_av1::{
 use disc_library::media_pipeline::aac::AacEncoder;
 use disc_library::media_pipeline::analysis;
 use disc_library::media_pipeline::audio_sync::{self, ResyncOptions};
-use disc_library::media_pipeline::av1_cpu::Av1SoftwareEncoder;
+use disc_library::media_pipeline::av1_cpu::{
+    Av1FrameGeometry, Av1SoftwareDecoder, Av1SoftwareEncoder,
+};
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{
     compute_psnr_db, BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder,
@@ -623,7 +625,7 @@ fn the_capability_report_says_what_the_host_can_do_and_queries_live_os_budget() 
     let caps = video_decode::probe();
     let all = hw_decode::all_capabilities();
     if caps.available {
-        assert!(!caps.profiles.is_empty());
+        assert!(caps.profiles.iter().any(|p| p.nv12 || p.p010));
         assert!(!caps.adapter.is_empty());
         assert_ne!(caps.adapter, "graphics video device");
         assert!(!caps.adapter_luid.is_empty());
@@ -640,7 +642,7 @@ fn the_capability_report_says_what_the_host_can_do_and_queries_live_os_budget() 
         assert!(refreshed.live_os_budget && refreshed.os_budget_bytes > 0);
     } else {
         assert!(!caps.reason.is_empty());
-        assert!(caps.profiles.is_empty());
+        assert!(!caps.profiles.iter().any(|p| p.nv12 || p.p010));
     }
 }
 
@@ -2069,6 +2071,371 @@ fn av1_multicore_cpu_baseline_decodes_8bit_and_10bit_mp4_tracks_and_counts_frame
     let receipt = hw_decode::execution_telemetry().last.expect("av1 receipt");
     assert_eq!(receipt.codec, "av1");
     assert_eq!(receipt.actual_decoder, "software");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    hw_decode::set_session_accelerator(None);
+}
+
+#[test]
+fn av1_dynamic_frame_size_superres_render_size_and_inherited_ref_geometry_parity() {
+    let _guard = POLICY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hw_decode::set_session_accelerator(Some("auto"));
+
+    let dir = temp_test_dir("av1-dynamic-superres-parity");
+    let (max_w, max_h) = (256usize, 144usize);
+
+    // Build a real AV1 MP4 (av01 + av1C) with sequence maximum 256x144 and
+    // enable_superres = true covering:
+    //   0. Frame-size override smaller than sequence max (160x96) + custom render size (144x80)
+    //   1. Frame-size override (192x96) + superres denom 12 (coded 128x96 -> upscaled 192x96)
+    //      + custom render size (180x90)
+    //   2. Inter frame inheriting reference geometry from Frame 1's superres slot
+    //      (found_ref = 1, no superres -> inherits upscaled 192x96, not coded 128x96)
+    //   3. Inter frame inheriting reference geometry from Frame 1's superres slot
+    //      with new superres denom 10 (coded 154x96 -> upscaled 192x96)
+    let mut enc = Av1SoftwareEncoder::new_with_superres(max_w, max_h, 8, 0, 1, 1, true)
+        .expect("AV1 superres encoder");
+    let av1c = enc.av1c_record().to_vec();
+
+    let (y0, u0, v0) = synthetic_yuv_frame(160, 96, 0);
+    let (s0, k0) = enc
+        .encode_yuv420p_8bit_with_geometry(
+            &y0,
+            &u0,
+            &v0,
+            true,
+            Av1FrameGeometry {
+                frame_size_override: true,
+                inherit_ref_idx: None,
+                upscaled_width: 160,
+                frame_height: 96,
+                superres_denom: None,
+                render_size: Some((144, 80)),
+                refresh_frame_flags: 0xFF,
+                ref_frame_idx: [0; 7],
+            },
+        )
+        .expect("encode frame 0 (override + render size)");
+
+    // Frame 1: upscaled 192x96 with superres_denom = 12 -> coded width = 128.
+    let (y1, u1, v1) = synthetic_yuv_frame(128, 96, 1);
+    let (s1, k1) = enc
+        .encode_yuv420p_8bit_with_geometry(
+            &y1,
+            &u1,
+            &v1,
+            true,
+            Av1FrameGeometry {
+                frame_size_override: true,
+                inherit_ref_idx: None,
+                upscaled_width: 192,
+                frame_height: 96,
+                superres_denom: Some(12),
+                render_size: Some((180, 90)),
+                refresh_frame_flags: 0xFF,
+                ref_frame_idx: [0; 7],
+            },
+        )
+        .expect("encode frame 1 (superres + render size)");
+
+    // Frame 2: inter frame inheriting Frame 1's upscaled 192x96 & render 180x90 (no superres).
+    let (y2, u2, v2) = synthetic_yuv_frame(192, 96, 2);
+    let (s2, k2) = enc
+        .encode_yuv420p_8bit_with_geometry(
+            &y2,
+            &u2,
+            &v2,
+            false,
+            Av1FrameGeometry {
+                frame_size_override: true,
+                inherit_ref_idx: Some(0),
+                upscaled_width: 192,
+                frame_height: 96,
+                superres_denom: None,
+                render_size: None,
+                refresh_frame_flags: 0x02,
+                ref_frame_idx: [0; 7],
+            },
+        )
+        .expect("encode frame 2 (inherited ref geometry)");
+
+    // Frame 3: inter frame inheriting Frame 1's upscaled 192x96 + superres denom 10 (coded 154x96).
+    let coded_w3 = (192 * 8 + 5) / 10;
+    assert_eq!(coded_w3, 154);
+    let (y3, u3, v3) = synthetic_yuv_frame(coded_w3, 96, 3);
+    let (s3, k3) = enc
+        .encode_yuv420p_8bit_with_geometry(
+            &y3,
+            &u3,
+            &v3,
+            false,
+            Av1FrameGeometry {
+                frame_size_override: true,
+                inherit_ref_idx: Some(0),
+                upscaled_width: 192,
+                frame_height: 96,
+                superres_denom: Some(10),
+                render_size: None,
+                refresh_frame_flags: 0x04,
+                ref_frame_idx: [0; 7],
+            },
+        )
+        .expect("encode frame 3 (inherited ref geometry + superres)");
+
+    let mp4_path = dir.join("av1_dynamic_superres.mp4");
+    let mut writer = Mp4Writer::create(
+        &mp4_path,
+        max_w as u32,
+        max_h as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("mp4 writer");
+    writer.set_video_codec(*b"av01", *b"av1C", av1c.clone());
+    for (sample, key) in [(&s0, k0), (&s1, k1), (&s2, k2), (&s3, k3)] {
+        writer
+            .write_video_sample_at(sample, key, 0)
+            .expect("write AV1 dynamic sample");
+    }
+    writer.finish().expect("finish AV1 dynamic mp4");
+
+    let expected_dims: [(u32, u32); 4] = [(160, 96), (192, 96), (192, 96), (192, 96)];
+
+    // 1. CPU reference decode via pure-Rust Av1SoftwareDecoder + public CPU route.
+    hw_decode::set_session_accelerator(Some("cpu"));
+    let cpu_planar = video_track::decode_video_planar(&mp4_path).expect("CPU AV1 planar decode");
+    let cpu_receipt = hw_decode::execution_telemetry()
+        .last
+        .expect("CPU AV1 receipt");
+    assert_eq!(cpu_receipt.codec, "av1");
+    assert_eq!(cpu_receipt.actual_decoder, "software");
+    assert_eq!(cpu_planar.frames.len(), 4);
+    for (idx, (frame, &(ew, eh))) in cpu_planar
+        .frames
+        .iter()
+        .zip(expected_dims.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            (frame.width, frame.height),
+            (ew, eh),
+            "CPU AV1 frame {idx} must return current frame geometry {ew}x{eh}, not sequence max {max_w}x{max_h}"
+        );
+    }
+    // Frame 0 is lossless without superres -> exact pixel match against source.
+    match &cpu_planar.frames[0].planes {
+        Planes::Eight { y, u, v } => {
+            assert_eq!(y, &y0, "AV1 override frame 0 Y mismatch");
+            assert_eq!(u, &u0, "AV1 override frame 0 U mismatch");
+            assert_eq!(v, &v0, "AV1 override frame 0 V mismatch");
+        }
+        other => panic!("expected 8-bit planes, got {other:?}"),
+    }
+    // Frame 2 inherits upscaled 192x96 with lossless coding and no superres -> exact source match.
+    match &cpu_planar.frames[2].planes {
+        Planes::Eight { y, u, v } => {
+            assert_eq!(y, &y2, "AV1 inherited-ref frame 2 Y mismatch");
+            assert_eq!(u, &u2, "AV1 inherited-ref frame 2 U mismatch");
+            assert_eq!(v, &v2, "AV1 inherited-ref frame 2 V mismatch");
+        }
+        other => panic!("expected 8-bit planes, got {other:?}"),
+    }
+
+    // Also verify direct Av1SoftwareDecoder matches public CPU track identically.
+    let mut direct_cpu = Av1SoftwareDecoder::from_av1c(&av1c).expect("direct CPU AV1");
+    for (idx, sample) in [&s0, &s1, &s2, &s3].into_iter().enumerate() {
+        let f = direct_cpu
+            .decode_obu_sample_planar(sample)
+            .expect("direct CPU decode")
+            .expect("shown frame");
+        assert_eq!(f, cpu_planar.frames[idx], "direct vs track CPU frame {idx}");
+    }
+
+    // 2. Public auto-policy decode: exercises live D3D11VA AV1 hardware when the
+    //    host adapter exposes AV1 Profile 0, and verifies hardware-vs-CPU parity.
+    hw_decode::set_session_accelerator(Some("auto"));
+    let has_av1_hw =
+        hw_decode::select_adapter_for_policy(VideoCodec::Av1, BitDepth::Eight, "auto").is_some();
+    let auto_planar = video_track::decode_video_planar(&mp4_path).expect("auto AV1 planar decode");
+    let auto_receipt = hw_decode::execution_telemetry()
+        .last
+        .expect("auto AV1 receipt");
+    assert_eq!(auto_receipt.codec, "av1");
+    assert_eq!(auto_planar.frames.len(), 4);
+    if has_av1_hw {
+        assert_eq!(
+            auto_receipt.actual_decoder,
+            "hardware",
+            "AV1 dynamic geometry/superres unexpectedly fell back to software: {:?}",
+            auto_receipt.fallback_reason
+        );
+        assert!(auto_receipt.fallback_reason.is_none());
+        assert_eq!(auto_receipt.frames_decoded, 4);
+    } else {
+        let caps = video_decode::probe();
+        eprintln!(
+            "INFO: host adapter {:?} does not expose AV1 hardware profile; verified truthful software fallback and exact DXVA/readback geometry",
+            caps.adapter
+        );
+        assert_eq!(auto_receipt.actual_decoder, "software");
+    }
+
+    for (idx, ((got, cpu), &(ew, eh))) in auto_planar
+        .frames
+        .iter()
+        .zip(cpu_planar.frames.iter())
+        .zip(expected_dims.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            (got.width, got.height),
+            (ew, eh),
+            "frame {idx} dimensions mismatch (must not be sequence max {max_w}x{max_h})"
+        );
+        match (&got.planes, &cpu.planes) {
+            (
+                Planes::Eight {
+                    y: gy,
+                    u: gu,
+                    v: gv,
+                },
+                Planes::Eight {
+                    y: cy,
+                    u: cu,
+                    v: cv,
+                },
+            ) => {
+                let y_psnr = compute_psnr_db(gy, cy);
+                let u_psnr = compute_psnr_db(gu, cu);
+                let v_psnr = compute_psnr_db(gv, cv);
+                assert!(
+                    y_psnr >= 45.0 && u_psnr >= 45.0 && v_psnr >= 45.0,
+                    "AV1 frame {idx} HW-vs-CPU parity mismatch: Y={y_psnr:.2}dB U={u_psnr:.2}dB V={v_psnr:.2}dB"
+                );
+            }
+            other => panic!("unexpected plane pair: {other:?}"),
+        }
+    }
+
+    // 3. 10-bit AV1 dynamic frame-size override + superres parity (P010 readback).
+    let mut enc10 = Av1SoftwareEncoder::new_with_superres(max_w, max_h, 10, 0, 1, 1, true)
+        .expect("AV1 10-bit superres encoder");
+    let (y10_0, u10_0, v10_0) = synthetic_ten_bit_yuv_frame(160, 96, 0);
+    let (s10_0, k10_0) = enc10
+        .encode_yuv420p_u16_with_geometry(
+            &y10_0,
+            &u10_0,
+            &v10_0,
+            true,
+            Av1FrameGeometry {
+                frame_size_override: true,
+                inherit_ref_idx: None,
+                upscaled_width: 160,
+                frame_height: 96,
+                superres_denom: None,
+                render_size: Some((144, 80)),
+                refresh_frame_flags: 0xFF,
+                ref_frame_idx: [0; 7],
+            },
+        )
+        .expect("encode 10-bit override frame");
+    let (y10_1, u10_1, v10_1) = synthetic_ten_bit_yuv_frame(128, 96, 1);
+    let (s10_1, k10_1) = enc10
+        .encode_yuv420p_u16_with_geometry(
+            &y10_1,
+            &u10_1,
+            &v10_1,
+            true,
+            Av1FrameGeometry {
+                frame_size_override: true,
+                inherit_ref_idx: None,
+                upscaled_width: 192,
+                frame_height: 96,
+                superres_denom: Some(12),
+                render_size: Some((180, 90)),
+                refresh_frame_flags: 0xFF,
+                ref_frame_idx: [0; 7],
+            },
+        )
+        .expect("encode 10-bit superres frame");
+
+    let mp4_10 = dir.join("av1_10bit_dynamic_superres.mp4");
+    let mut w10 = Mp4Writer::create(
+        &mp4_10,
+        max_w as u32,
+        max_h as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("mp4 writer 10");
+    w10.set_video_codec(*b"av01", *b"av1C", enc10.av1c_record().to_vec());
+    w10.write_video_sample_at(&s10_0, k10_0, 0).expect("w10 0");
+    w10.write_video_sample_at(&s10_1, k10_1, 0).expect("w10 1");
+    w10.finish().expect("finish 10-bit dynamic mp4");
+
+    hw_decode::set_session_accelerator(Some("cpu"));
+    let cpu10 = video_track::decode_video_planar(&mp4_10).expect("CPU 10-bit dynamic AV1");
+    assert_eq!(cpu10.bit_depth, BitDepth::Ten);
+    assert_eq!(cpu10.frames.len(), 2);
+    assert_eq!((cpu10.frames[0].width, cpu10.frames[0].height), (160, 96));
+    assert_eq!((cpu10.frames[1].width, cpu10.frames[1].height), (192, 96));
+
+    hw_decode::set_session_accelerator(Some("auto"));
+    let has_av1_10_hw =
+        hw_decode::select_adapter_for_policy(VideoCodec::Av1, BitDepth::Ten, "auto").is_some();
+    let auto10 = video_track::decode_video_planar(&mp4_10).expect("auto 10-bit dynamic AV1");
+    let receipt10 = hw_decode::execution_telemetry()
+        .last
+        .expect("auto 10-bit AV1 receipt");
+    if has_av1_10_hw {
+        assert_eq!(receipt10.actual_decoder, "hardware");
+        assert!(receipt10.fallback_reason.is_none());
+    }
+    assert_eq!((auto10.frames[0].width, auto10.frames[0].height), (160, 96));
+    assert_eq!((auto10.frames[1].width, auto10.frames[1].height), (192, 96));
+    for idx in 0..2 {
+        match (&auto10.frames[idx].planes, &cpu10.frames[idx].planes) {
+            (
+                Planes::Ten {
+                    y: gy,
+                    u: gu,
+                    v: gv,
+                },
+                Planes::Ten {
+                    y: cy,
+                    u: cu,
+                    v: cv,
+                },
+            ) => {
+                assert_eq!(gy.len(), cy.len());
+                let max_diff_y = gy
+                    .iter()
+                    .zip(cy.iter())
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                let max_diff_u = gu
+                    .iter()
+                    .zip(cu.iter())
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                let max_diff_v = gv
+                    .iter()
+                    .zip(cv.iter())
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff_y <= 2 && max_diff_u <= 2 && max_diff_v <= 2,
+                    "10-bit AV1 dynamic frame {idx} max sample diff too large: Y={max_diff_y} U={max_diff_u} V={max_diff_v}"
+                );
+            }
+            other => panic!("expected 10-bit planes, got {other:?}"),
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
     hw_decode::set_session_accelerator(None);

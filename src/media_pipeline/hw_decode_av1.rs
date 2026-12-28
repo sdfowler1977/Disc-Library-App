@@ -518,8 +518,14 @@ impl Default for Av1FilmGrain {
 #[derive(Clone, Debug)]
 pub(crate) struct Av1RefSlot {
     pub surface: u8,
-    pub width: u32,
+    /// Pre-superres coded frame width (`FrameWidth`), kept distinct from
+    /// `upscaled_width` (`UpscaledWidth`) and `render_width` (`RenderWidth`).
+    #[allow(dead_code)]
+    pub coded_width: u32,
+    pub upscaled_width: u32,
     pub height: u32,
+    pub render_width: u32,
+    pub render_height: u32,
     pub order_hint: u8,
     pub loop_filter_ref_deltas: [i8; 8],
     pub loop_filter_mode_deltas: [i8; 2],
@@ -537,8 +543,11 @@ impl Av1RefSlot {
     ) -> Self {
         Self {
             surface,
-            width: fh.frame_width,
+            coded_width: fh.frame_width,
+            upscaled_width: fh.upscaled_width,
             height: fh.frame_height,
+            render_width: fh.render_width,
+            render_height: fh.render_height,
             order_hint: fh.order_hint,
             loop_filter_ref_deltas: fh.loop_filter_ref_deltas,
             loop_filter_mode_deltas: fh.loop_filter_mode_deltas,
@@ -563,6 +572,8 @@ pub(crate) struct Av1FrameHeader {
     pub frame_width: u32,
     pub frame_height: u32,
     pub upscaled_width: u32,
+    pub render_width: u32,
+    pub render_height: u32,
     pub use_superres: bool,
     pub superres_denom: u8,
     pub allow_intrabc: bool,
@@ -643,6 +654,8 @@ impl Default for Av1FrameHeader {
             frame_width: 0,
             frame_height: 0,
             upscaled_width: 0,
+            render_width: 0,
+            render_height: 0,
             use_superres: false,
             superres_denom: SUPERRES_NUM,
             allow_intrabc: false,
@@ -833,7 +846,7 @@ pub(crate) fn parse_av1_uncompressed_header(
 
     if frame_is_intra {
         parse_frame_size(&mut r, seq, frame_size_override, &mut fh)?;
-        parse_render_size(&mut r, &fh)?;
+        parse_render_size(&mut r, &mut fh)?;
         if fh.allow_screen_content_tools && fh.upscaled_width == fh.frame_width {
             allow_intrabc = r.bit()?;
         }
@@ -860,11 +873,15 @@ pub(crate) fn parse_av1_uncompressed_header(
             for &idx in &fh.ref_frame_idx {
                 if r.bit()? {
                     if let Some(ref_slot) = refs[usize::from(idx & 7)].as_ref() {
-                        fh.upscaled_width = ref_slot.width;
+                        fh.upscaled_width = ref_slot.upscaled_width;
                         fh.frame_height = ref_slot.height;
+                        fh.render_width = ref_slot.render_width;
+                        fh.render_height = ref_slot.render_height;
                     } else {
                         fh.upscaled_width = seq.max_frame_width;
                         fh.frame_height = seq.max_frame_height;
+                        fh.render_width = seq.max_frame_width;
+                        fh.render_height = seq.max_frame_height;
                     }
                     parse_superres_params(&mut r, seq, &mut fh)?;
                     found_ref = true;
@@ -873,11 +890,11 @@ pub(crate) fn parse_av1_uncompressed_header(
             }
             if !found_ref {
                 parse_frame_size(&mut r, seq, true, &mut fh)?;
+                parse_render_size(&mut r, &mut fh)?;
             }
-            parse_render_size(&mut r, &fh)?;
         } else {
             parse_frame_size(&mut r, seq, frame_size_override, &mut fh)?;
-            parse_render_size(&mut r, &fh)?;
+            parse_render_size(&mut r, &mut fh)?;
         }
         if !fh.force_integer_mv {
             allow_high_precision_mv = r.bit()?;
@@ -1245,10 +1262,13 @@ fn parse_superres_params(
     Ok(())
 }
 
-fn parse_render_size(r: &mut BitCursor<'_>, _fh: &Av1FrameHeader) -> Result<(), String> {
+fn parse_render_size(r: &mut BitCursor<'_>, fh: &mut Av1FrameHeader) -> Result<(), String> {
     if r.bit()? {
-        let _render_w = r.f(16)? + 1;
-        let _render_h = r.f(16)? + 1;
+        fh.render_width = r.f(16)? + 1;
+        fh.render_height = r.f(16)? + 1;
+    } else {
+        fh.render_width = fh.upscaled_width;
+        fh.render_height = fh.frame_height;
     }
     Ok(())
 }
@@ -1671,6 +1691,8 @@ impl HardwareAv1 {
                     if fh.show_existing_frame {
                         if let Some(slot) = self.refs[fh.frame_to_show_map_idx & 7].as_ref() {
                             if let Some(cached) = &slot.cached_frame {
+                                self.width = cached.width as usize;
+                                self.height = cached.height as usize;
                                 shown_frame = Some(cached.clone());
                             }
                         }
@@ -1707,6 +1729,8 @@ impl HardwareAv1 {
                     if fh.show_existing_frame {
                         if let Some(slot) = self.refs[fh.frame_to_show_map_idx & 7].as_ref() {
                             if let Some(cached) = &slot.cached_frame {
+                                self.width = cached.width as usize;
+                                self.height = cached.height as usize;
                                 shown_frame = Some(cached.clone());
                             }
                         }
@@ -1750,6 +1774,10 @@ impl HardwareAv1 {
             bitstream.extend(std::iter::repeat(0u8).take(padding));
         }
 
+        // Validate current frame's post-superres output geometry against the
+        // sequence maximum before touching the GPU session or readback crop.
+        let frame_crop = av1_frame_readback_crop(&seq, fh)?;
+
         // AV1 frame_type == 0 (KEY_FRAME) resets DPB references so reopening
         // for a larger compressed bitstream never discards active references.
         let is_keyframe = fh.frame_type == 0;
@@ -1772,7 +1800,7 @@ impl HardwareAv1 {
             DecoderBuffer::new(BufferKind::Bitstream, bitstream),
             DecoderBuffer::new(BufferKind::SliceControl, &tile_control),
         ];
-        let frame = decoder.decode(u32::from(place), &buffers)?;
+        let frame = decoder.decode_with_crop(u32::from(place), &buffers, frame_crop)?;
         let footprint = decoder.surface_footprint();
         if let Some(ref mut reservation) = self.budget {
             if let Err(err) =
@@ -1787,22 +1815,12 @@ impl HardwareAv1 {
         if self.surfaces > 0 {
             self.next_surface_hint = (u32::from(place) + 1) % self.surfaces;
         }
-        let slot_val = Av1RefSlot {
-            surface: place,
-            width: fh.frame_width,
-            height: fh.frame_height,
-            order_hint: fh.order_hint,
-            loop_filter_ref_deltas: fh.loop_filter_ref_deltas,
-            loop_filter_mode_deltas: fh.loop_filter_mode_deltas,
-            feature_enabled: fh.seg_feature_enabled,
-            feature_data: fh.seg_feature_data,
-            film_grain: fh.film_grain.clone(),
-            cached_frame: if !fh.show_frame || fh.showable_frame {
-                Some(frame.clone())
-            } else {
-                None
-            },
+        let cached_frame = if !fh.show_frame || fh.showable_frame {
+            Some(frame.clone())
+        } else {
+            None
         };
+        let slot_val = Av1RefSlot::from_frame_header(place, fh, cached_frame);
         for bit in 0..8 {
             if (fh.refresh_frame_flags & (1u8 << bit)) != 0 {
                 self.refs[bit] = Some(slot_val.clone());
@@ -1952,8 +1970,35 @@ impl Default for HardwareAv1 {
     }
 }
 
+/// Compute the per-frame readback crop for an AV1 picture inside the sequence
+/// maximum surface allocation.
+///
+/// Under AV1 super-resolution or `frame_size_override_flag`, the decoded output
+/// surface contains `fh.upscaled_width` x `fh.frame_height` visible samples at
+/// `(0, 0)` inside the sequence-maximum texture allocation.
+pub(crate) fn av1_frame_readback_crop(
+    seq: &Av1SeqHeader,
+    fh: &Av1FrameHeader,
+) -> Result<CropRect, String> {
+    if fh.upscaled_width == 0 || fh.frame_height == 0 {
+        return Err("AV1 frame header has zero decoded dimensions".into());
+    }
+    if fh.upscaled_width > seq.max_frame_width || fh.frame_height > seq.max_frame_height {
+        return Err(format!(
+            "AV1 frame dimensions {}x{} exceed sequence maximum {}x{}",
+            fh.upscaled_width, fh.frame_height, seq.max_frame_width, seq.max_frame_height
+        ));
+    }
+    Ok(CropRect {
+        left: 0,
+        top: 0,
+        width: fh.upscaled_width,
+        height: fh.frame_height,
+    })
+}
+
 /// Build the exact 912-byte packed `DXVA_PicParams_AV1` structure (`#pragma pack(push, 1)`).
-fn av1_picture_parameters(
+pub(crate) fn av1_picture_parameters(
     seq: &Av1SeqHeader,
     fh: &Av1FrameHeader,
     surface: u8,
@@ -1961,8 +2006,10 @@ fn av1_picture_parameters(
     status_report_feedback_number: u32,
 ) -> Vec<u8> {
     let mut w = Writer::default();
-    // 0..16: width, height, max_width, max_height
-    w.u32(fh.frame_width);
+    // 0..16: width, height, max_width, max_height.
+    // Per Microsoft's DXVA_PicParams_AV1 specification, `width` is the current
+    // frame's derived post-scaled width (`UpscaledWidth` under superres).
+    w.u32(fh.upscaled_width);
     w.u32(fh.frame_height);
     w.u32(seq.max_frame_width);
     w.u32(seq.max_frame_height);
@@ -2034,7 +2081,7 @@ fn av1_picture_parameters(
     for i in 0..7 {
         let slot_idx = fh.ref_frame_idx[i] & 7;
         let ref_slot = refs[usize::from(slot_idx)].as_ref();
-        w.u32(ref_slot.map_or(0, |s| s.width));
+        w.u32(ref_slot.map_or(0, |s| s.upscaled_width));
         w.u32(ref_slot.map_or(0, |s| s.height));
         for &m in &fh.gm_params[i] {
             w.i32(m);
@@ -2259,5 +2306,141 @@ mod tests {
         assert_eq!(&tile[8..10], &1u16.to_le_bytes());
         assert_eq!(&tile[10..12], &2u16.to_le_bytes());
         assert_eq!(tile[14], 0xFF);
+    }
+
+    #[test]
+    fn av1_dynamic_geometry_superres_render_size_and_inherited_refs_pack_exact_dxva_and_crop() {
+        use crate::media_pipeline::av1_cpu::{Av1FrameGeometry, Av1SoftwareEncoder};
+
+        // Sequence maximum: 256x144, enable_superres = true.
+        let mut enc =
+            Av1SoftwareEncoder::new_with_superres(256, 144, 8, 0, 1, 1, true).expect("av1 enc");
+        let seq_obu = split_obu(enc.sequence_header_obu()).expect("split seq");
+        let seq = parse_av1_seq_header_payload(seq_obu.payload).expect("parse seq");
+        assert_eq!((seq.max_frame_width, seq.max_frame_height), (256, 144));
+        assert!(seq.enable_superres);
+
+        // Frame 1 (keyframe): frame_size_override = 1, upscaled = 192x96,
+        // superres_denom = 12 (coded frame_width = (192*8 + 6)/12 = 128),
+        // render_size = 160x90.
+        let coded_w1 = (192 * 8 + 6) / 12;
+        assert_eq!(coded_w1, 128);
+        let y1 = vec![120u8; coded_w1 * 96];
+        let u1 = vec![100u8; (coded_w1 / 2) * 48];
+        let v1 = vec![150u8; (coded_w1 / 2) * 48];
+        let (pkt1, is_key1) = enc
+            .encode_yuv420p_8bit_with_geometry(
+                &y1,
+                &u1,
+                &v1,
+                true,
+                Av1FrameGeometry {
+                    frame_size_override: true,
+                    inherit_ref_idx: None,
+                    upscaled_width: 192,
+                    frame_height: 96,
+                    superres_denom: Some(12),
+                    render_size: Some((160, 90)),
+                    refresh_frame_flags: 0xFF,
+                    ref_frame_idx: [0; 7],
+                },
+            )
+            .expect("encode frame 1");
+        assert!(is_key1);
+
+        let mut refs: [Option<Av1RefSlot>; 8] = Default::default();
+        let mut pos = 0usize;
+        let mut fh1 = None;
+        while pos < pkt1.len() {
+            let obu = split_obu(&pkt1[pos..]).expect("split obu 1");
+            pos += obu.length;
+            if obu.header.unit_type == OBU_FRAME {
+                fh1 = Some(parse_av1_uncompressed_header(obu.payload, &seq, &refs).expect("fh1"));
+            }
+        }
+        let fh1 = fh1.expect("frame 1 header");
+        assert_eq!(fh1.frame_width, 128, "coded width under superres 12/8");
+        assert_eq!(fh1.upscaled_width, 192, "post-superres UpscaledWidth");
+        assert_eq!(fh1.frame_height, 96);
+        assert_eq!((fh1.render_width, fh1.render_height), (160, 90));
+        assert!(fh1.use_superres);
+        assert_eq!(fh1.superres_denom, 12);
+
+        // Readback crop uses current post-superres frame dimensions (192x96),
+        // not padded sequence maximum (256x144) and not pre-superres coded width (128).
+        let crop1 = av1_frame_readback_crop(&seq, &fh1).expect("crop1");
+        assert_eq!(
+            crop1,
+            CropRect {
+                left: 0,
+                top: 0,
+                width: 192,
+                height: 96,
+            }
+        );
+
+        // DXVA_PicParams_AV1 writes UpscaledWidth (192) into width and keeps max_width=256.
+        let pp1 = av1_picture_parameters(&seq, &fh1, 2, &refs, 1);
+        assert_eq!(&pp1[0..4], &192u32.to_le_bytes());
+        assert_eq!(&pp1[4..8], &96u32.to_le_bytes());
+        assert_eq!(&pp1[8..12], &256u32.to_le_bytes());
+        assert_eq!(&pp1[12..16], &144u32.to_le_bytes());
+        assert_eq!(pp1[17], 12); // superres_denom
+        let coding1 = u32::from_le_bytes([pp1[280], pp1[281], pp1[282], pp1[283]]);
+        assert_ne!(coding1 & (1 << 21), 0, "use_superres bit 21 must be set");
+
+        // Reference slot preserves coded (128), upscaled (192), and render (160x90) distinctly.
+        let slot0 = Av1RefSlot::from_frame_header(2, &fh1, None);
+        assert_eq!(slot0.coded_width, 128);
+        assert_eq!(slot0.upscaled_width, 192);
+        assert_eq!(slot0.height, 96);
+        assert_eq!((slot0.render_width, slot0.render_height), (160, 90));
+        refs[0] = Some(slot0);
+
+        // Frame 2 (inter): frame_size_override = 1, inherits from ref slot 0 (found_ref = 1),
+        // superres disabled -> must inherit upscaled_width=192 (NOT coded_width=128)
+        // and render_size=160x90 without consuming extra render_size bits.
+        let y2 = vec![140u8; 192 * 96];
+        let u2 = vec![110u8; 96 * 48];
+        let v2 = vec![145u8; 96 * 48];
+        let (pkt2, is_key2) = enc
+            .encode_yuv420p_8bit_with_geometry(
+                &y2,
+                &u2,
+                &v2,
+                false,
+                Av1FrameGeometry {
+                    frame_size_override: true,
+                    inherit_ref_idx: Some(0),
+                    upscaled_width: 192,
+                    frame_height: 96,
+                    superres_denom: None,
+                    render_size: None,
+                    refresh_frame_flags: 0x02,
+                    ref_frame_idx: [0; 7],
+                },
+            )
+            .expect("encode frame 2");
+        assert!(!is_key2);
+
+        let obu2 = split_obu(&pkt2).expect("split obu 2");
+        let fh2 = parse_av1_uncompressed_header(obu2.payload, &seq, &refs).expect("fh2");
+        assert_eq!(fh2.upscaled_width, 192);
+        assert_eq!(fh2.frame_width, 192);
+        assert_eq!(fh2.frame_height, 96);
+        assert_eq!((fh2.render_width, fh2.render_height), (160, 90));
+        assert!(!fh2.use_superres);
+        assert_eq!(fh2.superres_denom, 8);
+
+        let crop2 = av1_frame_readback_crop(&seq, &fh2).expect("crop2");
+        assert_eq!((crop2.width, crop2.height), (192, 96));
+
+        // DXVA_PicParams_AV1::frame_refs[0] carries ref_slot.upscaled_width (192) x 96.
+        let pp2 = av1_picture_parameters(&seq, &fh2, 3, &refs, 2);
+        assert_eq!(&pp2[0..4], &192u32.to_le_bytes());
+        assert_eq!(&pp2[4..8], &96u32.to_le_bytes());
+        assert_eq!(&pp2[288..292], &192u32.to_le_bytes());
+        assert_eq!(&pp2[292..296], &96u32.to_le_bytes());
+        assert_eq!(pp2[540], 2); // RefFrameMapTextureIndex[0] == surface 2
     }
 }

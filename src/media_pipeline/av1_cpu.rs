@@ -2336,6 +2336,210 @@ fn cfl_predict_chroma(
     }
 }
 
+/// Exact AOMedia AV1 v1.0.0 Section 7.16 normative 8-tap horizontal
+/// super-resolution upscaling filter table (`Upscale_Filter[64][8]`, tap sum = 128).
+const UPSCALE_FILTER: [[i16; 8]; 64] = [
+    [0, 0, 0, 128, 0, 0, 0, 0],        [0, 0, -1, 128, 2, -1, 0, 0],
+    [0, 1, -3, 127, 4, -2, 1, 0],      [0, 1, -4, 127, 6, -3, 1, 0],
+    [0, 2, -6, 126, 8, -3, 1, 0],      [0, 2, -7, 125, 11, -4, 1, 0],
+    [-1, 2, -8, 125, 13, -5, 2, 0],    [-1, 3, -9, 124, 15, -6, 2, 0],
+    [-1, 3, -10, 123, 18, -6, 2, -1],  [-1, 3, -11, 122, 20, -7, 3, -1],
+    [-1, 4, -12, 121, 22, -8, 3, -1],  [-1, 4, -13, 120, 25, -9, 3, -1],
+    [-1, 4, -14, 118, 28, -9, 3, -1],  [-1, 4, -15, 117, 30, -10, 4, -1],
+    [-1, 5, -16, 116, 32, -11, 4, -1], [-1, 5, -16, 114, 35, -12, 4, -1],
+    [-1, 5, -17, 112, 38, -12, 4, -1], [-1, 5, -18, 111, 40, -13, 5, -1],
+    [-1, 5, -18, 109, 43, -14, 5, -1], [-1, 6, -19, 107, 45, -14, 5, -1],
+    [-1, 6, -19, 105, 48, -15, 5, -1], [-1, 6, -19, 103, 51, -16, 5, -1],
+    [-1, 6, -20, 101, 53, -16, 6, -1], [-1, 6, -20, 99, 56, -17, 6, -1],
+    [-1, 6, -20, 97, 58, -17, 6, -1],  [-1, 6, -20, 95, 61, -18, 6, -1],
+    [-2, 7, -20, 93, 64, -18, 6, -2],  [-2, 7, -20, 91, 66, -19, 6, -1],
+    [-2, 7, -20, 88, 69, -19, 6, -1],  [-2, 7, -20, 86, 71, -19, 6, -1],
+    [-2, 7, -20, 84, 74, -20, 7, -2],  [-2, 7, -20, 81, 76, -20, 7, -1],
+    [-2, 7, -20, 79, 79, -20, 7, -2],  [-1, 7, -20, 76, 81, -20, 7, -2],
+    [-2, 7, -20, 74, 84, -20, 7, -2],  [-1, 6, -19, 71, 86, -20, 7, -2],
+    [-1, 6, -19, 69, 88, -20, 7, -2],  [-1, 6, -19, 66, 91, -20, 7, -2],
+    [-2, 6, -18, 64, 93, -20, 7, -2],  [-1, 6, -18, 61, 95, -20, 6, -1],
+    [-1, 6, -17, 58, 97, -20, 6, -1],  [-1, 6, -17, 56, 99, -20, 6, -1],
+    [-1, 6, -16, 53, 101, -20, 6, -1], [-1, 5, -16, 51, 103, -19, 6, -1],
+    [-1, 5, -15, 48, 105, -19, 6, -1], [-1, 5, -14, 45, 107, -19, 6, -1],
+    [-1, 5, -14, 43, 109, -18, 5, -1], [-1, 5, -13, 40, 111, -18, 5, -1],
+    [-1, 4, -12, 38, 112, -17, 5, -1], [-1, 4, -12, 35, 114, -16, 5, -1],
+    [-1, 4, -11, 32, 116, -16, 5, -1], [-1, 4, -10, 30, 117, -15, 4, -1],
+    [-1, 3, -9, 28, 118, -14, 4, -1],  [-1, 3, -9, 25, 120, -13, 4, -1],
+    [-1, 3, -8, 22, 121, -12, 4, -1],  [-1, 3, -7, 20, 122, -11, 3, -1],
+    [-1, 2, -6, 18, 123, -10, 3, -1],  [0, 2, -6, 15, 124, -9, 3, -1],
+    [0, 2, -5, 13, 125, -8, 2, -1],    [0, 1, -4, 11, 125, -7, 2, 0],
+    [0, 1, -3, 8, 126, -6, 2, 0],      [0, 1, -3, 6, 127, -4, 1, 0],
+    [0, 1, -2, 4, 127, -3, 1, 0],      [0, 0, -1, 2, 128, -1, 0, 0],
+];
+
+/// Exact AV1 Spec Section 7.16 horizontal super-resolution upscaling process.
+fn upscale_plane_superres(
+    src: &[u16],
+    src_stride: usize,
+    downscaled_w: usize,
+    upscaled_w: usize,
+    plane_h: usize,
+    bit_depth: u8,
+) -> Vec<u16> {
+    if upscaled_w <= downscaled_w || src_stride == 0 || plane_h == 0 {
+        return crop_plane_u16(src, src_stride, upscaled_w, plane_h);
+    }
+    const SUPERRES_SCALE_BITS: i64 = 14;
+    const SUPERRES_SCALE_MASK: i64 = (1 << SUPERRES_SCALE_BITS) - 1;
+    const SUPERRES_EXTRA_BITS: i64 = 8;
+    const SUPERRES_FILTER_OFFSET: i64 = 3;
+
+    let dw = downscaled_w as i64;
+    let uw = upscaled_w as i64;
+    let step_x = ((dw << SUPERRES_SCALE_BITS) + (uw / 2)) / uw;
+    let err = (uw * step_x) - (dw << SUPERRES_SCALE_BITS);
+    let mut initial_subpel_x =
+        (-((uw - dw) << (SUPERRES_SCALE_BITS - 1)) + (uw / 2)) / uw
+            + (1 << (SUPERRES_EXTRA_BITS - 1))
+            - err / 2;
+    initial_subpel_x &= SUPERRES_SCALE_MASK;
+
+    let max_x = (src_stride as i64) - 1;
+    let max_pix = ((1u32 << bit_depth) - 1) as i32;
+    let mut out = vec![0u16; upscaled_w * plane_h];
+    for y in 0..plane_h {
+        let row_off = y * src_stride;
+        let out_off = y * upscaled_w;
+        for x in 0..upscaled_w {
+            let src_x = -(1 << SUPERRES_SCALE_BITS) + initial_subpel_x + (x as i64) * step_x;
+            let src_x_px = src_x >> SUPERRES_SCALE_BITS;
+            let src_x_subpel = ((src_x & SUPERRES_SCALE_MASK) >> SUPERRES_EXTRA_BITS) as usize;
+            let taps = &UPSCALE_FILTER[src_x_subpel];
+            let mut sum = 0i32;
+            for k in 0..8 {
+                let sample_x =
+                    (src_x_px + (k as i64 - SUPERRES_FILTER_OFFSET)).clamp(0, max_x) as usize;
+                sum += i32::from(src[row_off + sample_x]) * i32::from(taps[k]);
+            }
+            out[out_off + x] = ((sum + 64) >> 7).clamp(0, max_pix) as u16;
+        }
+    }
+    out
+}
+
+#[inline]
+fn round2_signed(v: i64, n: u32) -> i64 {
+    if n == 0 {
+        return v;
+    }
+    if v >= 0 {
+        (v + (1i64 << (n - 1))) >> n
+    } else {
+        -((-v + (1i64 << (n - 1))) >> n)
+    }
+}
+
+/// Exact AV1 Spec Sections 7.11.3.2 & 7.11.3.3 scaled inter prediction for
+/// reference frames whose stored `RefUpscaledWidth x RefFrameHeight` differs
+/// from the current coded `FrameWidth x FrameHeight` (e.g. superres or
+/// dynamic frame-size override).
+#[allow(clippy::too_many_arguments)]
+fn mc_predict_plane_scaled(
+    ref_plane: &[u16],
+    ref_stride: usize,
+    ref_frame_w: usize,
+    ref_frame_h: usize,
+    cur_frame_w: usize,
+    cur_frame_h: usize,
+    x0: usize,
+    y0: usize,
+    bw: usize,
+    bh: usize,
+    mv: Mv,
+    is_chroma: bool,
+    filter_h: u8,
+    filter_v: u8,
+    bit_depth: u8,
+) -> Vec<u16> {
+    let max_pix = ((1u32 << bit_depth) - 1) as i32;
+    let ss = usize::from(is_chroma);
+    let cw = cur_frame_w.max(1) as i64;
+    let ch = cur_frame_h.max(1) as i64;
+    let x_scale = (((ref_frame_w as i64) << 14) + cw / 2) / cw;
+    let y_scale = (((ref_frame_h as i64) << 14) + ch / 2) / ch;
+
+    let half_sample = 8i64;
+    let orig_x = ((x0 as i64) << 4) + ((2 * i64::from(mv.x)) >> ss) + half_sample;
+    let orig_y = ((y0 as i64) << 4) + ((2 * i64::from(mv.y)) >> ss) + half_sample;
+    let base_x = orig_x * x_scale - (half_sample << 14);
+    let base_y = orig_y * y_scale - (half_sample << 14);
+    let off = 32i64;
+    let start_x = round2_signed(base_x, 8) + off;
+    let start_y = round2_signed(base_y, 8) + off;
+    let step_x = round2_signed(x_scale, 4);
+    let step_y = round2_signed(y_scale, 4);
+
+    let last_x = (((ref_frame_w + ss) >> ss).max(1) as i64) - 1;
+    let last_y = (((ref_frame_h + ss) >> ss).max(1) as i64) - 1;
+
+    let pick_flt = |f: u8, dim: usize| -> usize {
+        match f {
+            3 => 5,
+            1 => if dim <= 4 { 4 } else { 1 },
+            2 => if dim <= 4 { 3 } else { 2 },
+            _ => if dim <= 4 { 3 } else { 0 },
+        }
+    };
+    let h_flt = pick_flt(filter_h, bw);
+    let v_flt = pick_flt(filter_v, bh);
+
+    let intermediate_bits: i32 = if bit_depth <= 10 { 4 } else { 2 };
+    let round0 = 6 - intermediate_bits;
+    let round1 = 6 + intermediate_bits;
+    let inter_h = (((bh.saturating_sub(1) as i64) * step_y + 1023) >> 10).max(0) as usize + 8;
+    let base_sy = start_y >> 10;
+    let mut tmp = vec![0i32; bw * inter_h];
+
+    for r in 0..inter_h {
+        let sy = (base_sy + r as i64 - 3).clamp(0, last_y) as usize;
+        let row_off = sy * ref_stride;
+        for c in 0..bw {
+            let p = start_x + step_x * c as i64;
+            let px = p >> 10;
+            let phase = ((p >> 6) & 15) as usize;
+            let taps = if phase == 0 {
+                [0, 0, 0, 64, 0, 0, 0, 0]
+            } else {
+                SUBPEL_FILTERS[h_flt][phase - 1]
+            };
+            let mut acc = 0i32;
+            for t in 0..8 {
+                let sx = (px + t as i64 - 3).clamp(0, last_x) as usize;
+                acc += i32::from(ref_plane[row_off + sx]) * taps[t];
+            }
+            tmp[r * bw + c] = (acc + (1 << (round0 - 1))) >> round0;
+        }
+    }
+
+    let mut out = vec![0u16; bw * bh];
+    let frac_y0 = start_y & 1023;
+    for r in 0..bh {
+        let p = frac_y0 + step_y * r as i64;
+        let py = (p >> 10).max(0) as usize;
+        let phase = ((p >> 6) & 15) as usize;
+        let taps = if phase == 0 {
+            [0, 0, 0, 64, 0, 0, 0, 0]
+        } else {
+            SUBPEL_FILTERS[v_flt][phase - 1]
+        };
+        for c in 0..bw {
+            let mut acc = 0i32;
+            for t in 0..8 {
+                let idx = (py + t).min(inter_h - 1);
+                acc += tmp[idx * bw + c] * taps[t];
+            }
+            out[r * bw + c] = ((acc + (1 << (round1 - 1))) >> round1).clamp(0, max_pix) as u16;
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Exact AV1 Spec Section 7.11.3 Motion Compensation (8-tap Subpel + Compound)
 // ---------------------------------------------------------------------------
@@ -3824,7 +4028,7 @@ struct TileDecoder<'a> {
     y: Vec<u16>,
     u: Vec<u16>,
     v: Vec<u16>,
-    refs: &'a [Option<(Vec<u16>, Vec<u16>, Vec<u16>, usize, usize)>; 7],
+    refs: &'a [Option<(Vec<u16>, Vec<u16>, Vec<u16>, usize, usize, usize, usize)>; 7],
     sign_bias: [bool; 7],
     tile_x0: usize,
     tile_y0: usize,
@@ -3888,7 +4092,7 @@ impl<'a> TileDecoder<'a> {
             if (y & mask) != 0 || (x & mask) != 0 {
                 continue;
             }
-            let w = (self.fh.frame_width as usize + ss) >> ss;
+            let w = (self.fh.upscaled_width as usize + ss) >> ss;
             let h = (self.fh.frame_height as usize + ss) >> ss;
             let half = unit_size >> 1;
             if (y > 0 && y + half > h) || (x > 0 && x + half > w) {
@@ -5472,13 +5676,48 @@ impl<'a> TileDecoder<'a> {
     ) -> Vec<u16> {
         let fetch = |ridx: i8, mv: Mv| -> Vec<u16> {
             let slot = (ridx.max(0) as usize).min(6);
-            if let Some((ry, ru, rv, rw, rh)) = self.refs[slot].as_ref() {
+            if let Some((ry, ru, rv, rw, rh, ref_disp_w, ref_disp_h)) = self.refs[slot].as_ref() {
                 let (rp, pw, ph) = match plane {
                     0 => (ry.as_slice(), *rw, *rh),
                     1 => (ru.as_slice(), *rw / 2, *rh / 2),
                     _ => (rv.as_slice(), *rw / 2, *rh / 2),
                 };
-                mc_predict_plane(rp, pw, ph, gx, gy, bw, bh, mv, plane > 0, flt_h, flt_v, self.bit_depth)
+                let cur_w = self.fh.frame_width.max(1) as usize;
+                let cur_h = self.fh.frame_height.max(1) as usize;
+                if *ref_disp_w != cur_w || *ref_disp_h != cur_h {
+                    mc_predict_plane_scaled(
+                        rp,
+                        pw,
+                        *ref_disp_w,
+                        *ref_disp_h,
+                        cur_w,
+                        cur_h,
+                        gx,
+                        gy,
+                        bw,
+                        bh,
+                        mv,
+                        plane > 0,
+                        flt_h,
+                        flt_v,
+                        self.bit_depth,
+                    )
+                } else {
+                    mc_predict_plane(
+                        rp,
+                        pw,
+                        ph,
+                        gx,
+                        gy,
+                        bw,
+                        bh,
+                        mv,
+                        plane > 0,
+                        flt_h,
+                        flt_v,
+                        self.bit_depth,
+                    )
+                }
             } else {
                 vec![mid; bw * bh]
             }
@@ -6218,6 +6457,8 @@ impl Av1SoftwareDecoder {
                     if fh.show_existing_frame {
                         if let Some(slot) = self.refs[fh.frame_to_show_map_idx & 7].as_ref() {
                             if let Some(cached) = &slot.cached_frame {
+                                self.width = cached.width as usize;
+                                self.height = cached.height as usize;
                                 shown_frame = Some(cached.clone());
                             }
                         }
@@ -6254,6 +6495,8 @@ impl Av1SoftwareDecoder {
                     if fh.show_existing_frame {
                         if let Some(slot) = self.refs[fh.frame_to_show_map_idx & 7].as_ref() {
                             if let Some(cached) = &slot.cached_frame {
+                                self.width = cached.width as usize;
+                                self.height = cached.height as usize;
                                 shown_frame = Some(cached.clone());
                             }
                         }
@@ -6301,12 +6544,14 @@ impl Av1SoftwareDecoder {
                 ))
             }
         };
-        let disp_w = fh.frame_width.max(1) as usize;
+        let coded_frame_w = fh.frame_width.max(1) as usize;
+        let disp_w = fh.upscaled_width.max(coded_frame_w as u32) as usize;
         let disp_h = fh.frame_height.max(1) as usize;
-        let coded_w = disp_w.div_ceil(8) * 8;
+        let coded_w = coded_frame_w.div_ceil(8) * 8;
         let coded_h = disp_h.div_ceil(8) * 8;
         let coded_cw = coded_w / 2;
         let coded_ch = coded_h / 2;
+        let coded_frame_cw = coded_frame_w.div_ceil(2);
         let disp_cw = disp_w.div_ceil(2);
         let disp_ch = disp_h.div_ceil(2);
 
@@ -6337,7 +6582,7 @@ impl Av1SoftwareDecoder {
         };
 
         // Gather all 7 reference frames & order-hint sign biases for inter prediction
-        let mut ref_planes: [Option<(Vec<u16>, Vec<u16>, Vec<u16>, usize, usize)>; 7] =
+        let mut ref_planes: [Option<(Vec<u16>, Vec<u16>, Vec<u16>, usize, usize, usize, usize)>; 7] =
             Default::default();
         let mut sign_bias = [false; 7];
         if is_inter {
@@ -6365,6 +6610,8 @@ impl Av1SoftwareDecoder {
                             pad_plane_u16(&rv, rw.div_ceil(2), rh.div_ceil(2), pcw / 2, pch / 2),
                             pcw,
                             pch,
+                            rw,
+                            rh,
                         ));
                     }
                 }
@@ -6534,9 +6781,21 @@ impl Av1SoftwareDecoder {
             );
         }
 
-        let crop_y = crop_plane_u16(&full_y, coded_w, disp_w, disp_h);
-        let crop_u = crop_plane_u16(&full_u, coded_cw, disp_cw, disp_ch);
-        let crop_v = crop_plane_u16(&full_v, coded_cw, disp_cw, disp_ch);
+        // Exact AV1 Spec Section 7.16 horizontal super-resolution upscaling
+        // when `use_superres` scales coded `FrameWidth` up to `UpscaledWidth`.
+        let (crop_y, crop_u, crop_v) = if fh.use_superres && disp_w > coded_frame_w {
+            (
+                upscale_plane_superres(&full_y, coded_w, coded_frame_w, disp_w, disp_h, bit_depth),
+                upscale_plane_superres(&full_u, coded_cw, coded_frame_cw, disp_cw, disp_ch, bit_depth),
+                upscale_plane_superres(&full_v, coded_cw, coded_frame_cw, disp_cw, disp_ch, bit_depth),
+            )
+        } else {
+            (
+                crop_plane_u16(&full_y, coded_w, disp_w, disp_h),
+                crop_plane_u16(&full_u, coded_cw, disp_cw, disp_ch),
+                crop_plane_u16(&full_v, coded_cw, disp_cw, disp_ch),
+            )
+        };
 
         let planes = if bit_depth >= 10 {
             Planes::Ten {
@@ -6659,6 +6918,50 @@ fn wrap_obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Per-frame geometry options for [`Av1SoftwareEncoder::encode_yuv420p_8bit_with_geometry`]
+/// and [`Av1SoftwareEncoder::encode_yuv420p_u16_with_geometry`].
+#[derive(Clone, Copy, Debug)]
+pub struct Av1FrameGeometry {
+    /// Emit `frame_size_override_flag = 1`.
+    pub frame_size_override: bool,
+    /// On inter frames with `frame_size_override = true`, inherit frame and
+    /// render dimensions from `ref_frame_idx[slot]` (`found_ref = 1` at `slot`,
+    /// 0..7) per AV1 Spec Section 5.9.7.
+    pub inherit_ref_idx: Option<usize>,
+    /// Target post-superres output width (`UpscaledWidth`).
+    pub upscaled_width: usize,
+    /// Target frame height (`FrameHeight`).
+    pub frame_height: usize,
+    /// Optional AV1 super-resolution denominator in `9..=16` (`None` disables
+    /// super-resolution on this frame). Requires `enable_superres = true` in
+    /// the sequence header.
+    pub superres_denom: Option<u8>,
+    /// Optional explicit render dimensions `(RenderWidth, RenderHeight)` when
+    /// `render_and_frame_size_different = 1`. Ignored when `inherit_ref_idx`
+    /// is `Some(_)` because AV1 Spec 5.9.7 inherits render size from the ref.
+    pub render_size: Option<(u32, u32)>,
+    /// Bitmask of reference slots refreshed by this frame (default `0xFF`).
+    pub refresh_frame_flags: u8,
+    /// Reference slot map `ref_frame_idx[0..7]` for inter frames (default `[0; 7]`).
+    pub ref_frame_idx: [u8; 7],
+}
+
+impl Av1FrameGeometry {
+    /// Default geometry matching sequence dimensions without superres or render override.
+    pub fn sequence_default(width: usize, height: usize) -> Self {
+        Self {
+            frame_size_override: false,
+            inherit_ref_idx: None,
+            upscaled_width: width,
+            frame_height: height,
+            superres_denom: None,
+            render_size: None,
+            refresh_frame_flags: 0xFF,
+            ref_frame_idx: [0; 7],
+        }
+    }
+}
+
 /// Pure-Rust AV1 v1.0.0 4:2:0 encoder emitting standard `av1C`,
 /// `OBU_SEQUENCE_HEADER`, and `OBU_FRAME` bitstreams at 8-bit or 10-bit with
 /// configurable multi-tile grids and lossless (`base_q_idx = 0`, `WHT_WHT`) or
@@ -6670,12 +6973,15 @@ pub struct Av1SoftwareEncoder {
     base_q_idx: u8,
     tile_cols: usize,
     tile_rows: usize,
+    enable_superres: bool,
     seq_obu: Vec<u8>,
     av1c: Vec<u8>,
     frame_idx: u64,
     ref_y: Option<Vec<u16>>,
     ref_u: Option<Vec<u16>>,
     ref_v: Option<Vec<u16>>,
+    ref_coded_w: usize,
+    ref_coded_h: usize,
 }
 
 struct TileEncoder<'a> {
@@ -7224,6 +7530,21 @@ impl Av1SoftwareEncoder {
         tile_cols: usize,
         tile_rows: usize,
     ) -> R<Self> {
+        Self::new_with_superres(width, height, bit_depth, base_q_idx, tile_cols, tile_rows, false)
+    }
+
+    /// Construct a standard AV1 v1.0.0 software encoder with configurable
+    /// sequence-level `enable_superres` support (used for dynamic resolution
+    /// and horizontal super-resolution bitstreams).
+    pub fn new_with_superres(
+        width: usize,
+        height: usize,
+        bit_depth: u8,
+        base_q_idx: u8,
+        tile_cols: usize,
+        tile_rows: usize,
+        enable_superres: bool,
+    ) -> R<Self> {
         if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
             return Err("AV1 encoder requires even dimensions of at least 16x16".into());
         }
@@ -7237,7 +7558,8 @@ impl Av1SoftwareEncoder {
         let actual_tc = if tc <= sb_cols { tc } else { (tc / 2).max(1) };
         let actual_tr = if tr <= sb_rows { tr } else { (tr / 2).max(1) };
 
-        let seq_obu = Self::build_sequence_header_obu(width as u32, height as u32, bd);
+        let seq_obu =
+            Self::build_sequence_header_obu(width as u32, height as u32, bd, enable_superres);
         let av1c = build_av1c_from_sequence_header(&seq_obu)?;
         Ok(Self {
             width,
@@ -7246,12 +7568,15 @@ impl Av1SoftwareEncoder {
             base_q_idx,
             tile_cols: actual_tc,
             tile_rows: actual_tr,
+            enable_superres,
             seq_obu,
             av1c,
             frame_idx: 0,
             ref_y: None,
             ref_u: None,
             ref_v: None,
+            ref_coded_w: 0,
+            ref_coded_h: 0,
         })
     }
 
@@ -7263,7 +7588,12 @@ impl Av1SoftwareEncoder {
         &self.av1c
     }
 
-    fn build_sequence_header_obu(width: u32, height: u32, bit_depth: u8) -> Vec<u8> {
+    fn build_sequence_header_obu(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        enable_superres: bool,
+    ) -> Vec<u8> {
         let mut w = ObuBitWriter::new();
         w.f(3, 0); // seq_profile = 0 (Main: 8-bit & 10-bit 4:2:0)
         w.bit(false); // still_picture = 0
@@ -7293,7 +7623,7 @@ impl Av1SoftwareEncoder {
         w.bit(false); // enable_order_hint = 0
         w.bit(true); // seq_choose_screen_content_tools = 1
         w.bit(true); // seq_choose_integer_mv = 1
-        w.bit(false); // enable_superres = 0
+        w.bit(enable_superres); // enable_superres
         w.bit(false); // enable_cdef = 0
         w.bit(false); // enable_restoration = 0
 
@@ -7320,10 +7650,29 @@ impl Av1SoftwareEncoder {
         v: &[u8],
         force_keyframe: bool,
     ) -> R<(Vec<u8>, bool)> {
+        let geom = Av1FrameGeometry::sequence_default(self.width, self.height);
+        self.encode_yuv420p_8bit_with_geometry(y, u, v, force_keyframe, geom)
+    }
+
+    /// Encode an 8-bit YUV420p picture with explicit AV1 frame geometry
+    /// (`frame_size_override_flag`, horizontal super-resolution, explicit
+    /// render size, and/or reference-inherited frame geometry).
+    ///
+    /// When `geom.superres_denom` is `Some(denom)`, `y`, `u`, `v` are passed
+    /// at the coded (downscaled) dimensions `coded_w x geom.frame_height`
+    /// where `coded_w = (geom.upscaled_width * 8 + denom / 2) / denom`.
+    pub fn encode_yuv420p_8bit_with_geometry(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        force_keyframe: bool,
+        geom: Av1FrameGeometry,
+    ) -> R<(Vec<u8>, bool)> {
         let y16: Vec<u16> = y.iter().map(|&b| u16::from(b)).collect();
         let u16: Vec<u16> = u.iter().map(|&b| u16::from(b)).collect();
         let v16: Vec<u16> = v.iter().map(|&b| u16::from(b)).collect();
-        self.encode_yuv420p_u16(&y16, &u16, &v16, force_keyframe)
+        self.encode_yuv420p_u16_with_geometry(&y16, &u16, &v16, force_keyframe, geom)
     }
 
     /// Encode an 8-bit or 10-bit YUV420p picture (`u16` planes) into a standard
@@ -7335,25 +7684,68 @@ impl Av1SoftwareEncoder {
         v: &[u16],
         force_keyframe: bool,
     ) -> R<(Vec<u8>, bool)> {
-        let expected_y = self.width * self.height;
-        let expected_c = (self.width / 2) * (self.height / 2);
+        let geom = Av1FrameGeometry::sequence_default(self.width, self.height);
+        self.encode_yuv420p_u16_with_geometry(y, u, v, force_keyframe, geom)
+    }
+
+    /// Encode an 8-bit or 10-bit YUV420p picture (`u16` planes) with explicit
+    /// AV1 frame geometry options.
+    pub fn encode_yuv420p_u16_with_geometry(
+        &mut self,
+        y: &[u16],
+        u: &[u16],
+        v: &[u16],
+        force_keyframe: bool,
+        geom: Av1FrameGeometry,
+    ) -> R<(Vec<u8>, bool)> {
+        if geom.upscaled_width == 0
+            || geom.frame_height == 0
+            || geom.upscaled_width > self.width
+            || geom.frame_height > self.height
+        {
+            return Err("AV1 frame dimensions exceed sequence maximum or are zero".into());
+        }
+        let coded_frame_w = if let Some(denom) = geom.superres_denom {
+            if !self.enable_superres {
+                return Err("superres_denom requires enable_superres in sequence header".into());
+            }
+            if !(9..=16).contains(&denom) {
+                return Err(format!("superres_denom must be in 9..=16, got {denom}"));
+            }
+            (geom.upscaled_width * 8 + usize::from(denom / 2)) / usize::from(denom)
+        } else {
+            geom.upscaled_width
+        };
+        let frame_h = geom.frame_height;
+        let expected_y = coded_frame_w * frame_h;
+        let expected_cw = coded_frame_w.div_ceil(2);
+        let expected_ch = frame_h.div_ceil(2);
+        let expected_c = expected_cw * expected_ch;
         if y.len() < expected_y || u.len() < expected_c || v.len() < expected_c {
             return Err("AV1 encoder input planes are smaller than configured dimensions".into());
         }
         let is_key = force_keyframe || self.frame_idx == 0 || self.ref_y.is_none();
-        let coded_w = self.width.div_ceil(8) * 8;
-        let coded_h = self.height.div_ceil(8) * 8;
+        let coded_w = coded_frame_w.div_ceil(8) * 8;
+        let coded_h = frame_h.div_ceil(8) * 8;
         let coded_cw = coded_w / 2;
         let coded_ch = coded_h / 2;
 
-        let src_y = pad_plane_u16(y, self.width, self.height, coded_w, coded_h);
-        let src_u = pad_plane_u16(u, self.width / 2, self.height / 2, coded_cw, coded_ch);
-        let src_v = pad_plane_u16(v, self.width / 2, self.height / 2, coded_cw, coded_ch);
+        let src_y = pad_plane_u16(y, coded_frame_w, frame_h, coded_w, coded_h);
+        let src_u = pad_plane_u16(u, expected_cw, expected_ch, coded_cw, coded_ch);
+        let src_v = pad_plane_u16(v, expected_cw, expected_ch, coded_cw, coded_ch);
 
         let sb_cols = coded_w.div_ceil(64).max(1);
         let sb_rows = coded_h.div_ceil(64).max(1);
-        let tile_cols_log2 = tile_log2(1, self.tile_cols);
-        let tile_rows_log2 = tile_log2(1, self.tile_rows);
+        let eff_tc = self.tile_cols.min(sb_cols).max(1);
+        let eff_tr = self.tile_rows.min(sb_rows).max(1);
+        let mut tile_cols_log2 = tile_log2(1, eff_tc);
+        while (1usize << tile_cols_log2) > sb_cols && tile_cols_log2 > 0 {
+            tile_cols_log2 -= 1;
+        }
+        let mut tile_rows_log2 = tile_log2(1, eff_tr);
+        while (1usize << tile_rows_log2) > sb_rows && tile_rows_log2 > 0 {
+            tile_rows_log2 -= 1;
+        }
         let actual_tc = 1usize << tile_cols_log2;
         let actual_tr = 1usize << tile_rows_log2;
 
@@ -7381,6 +7773,7 @@ impl Av1SoftwareEncoder {
         let mut recon_y = vec![mid; coded_w * coded_h];
         let mut recon_u = vec![mid; coded_cw * coded_ch];
         let mut recon_v = vec![mid; coded_cw * coded_ch];
+        let ref_matches_grid = !is_key && self.ref_coded_w == coded_w && self.ref_coded_h == coded_h;
 
         let mut tile_bytes: Vec<Vec<u8>> = Vec::with_capacity(real_tc * real_tr);
         for tr in 0..real_tr {
@@ -7413,7 +7806,7 @@ impl Av1SoftwareEncoder {
                     }
                 }
 
-                let tile_ref = if !is_key {
+                let tile_ref = if ref_matches_grid {
                     match (&self.ref_y, &self.ref_u, &self.ref_v) {
                         (Some(ry), Some(ru), Some(rv)) => {
                             let mut rty = vec![mid; tw * th];
@@ -7482,6 +7875,8 @@ impl Av1SoftwareEncoder {
             }
         }
 
+        let w_bits = (32 - (self.width as u32 - 1).leading_zeros()).max(1) as usize;
+        let h_bits = (32 - (self.height as u32 - 1).leading_zeros()).max(1) as usize;
         let frame_header_bytes = Self::build_frame_header_bytes(
             is_key,
             self.base_q_idx,
@@ -7489,6 +7884,10 @@ impl Av1SoftwareEncoder {
             sb_rows,
             tile_cols_log2,
             tile_rows_log2,
+            self.enable_superres,
+            w_bits,
+            h_bits,
+            &geom,
         );
 
         let mut frame_payload = frame_header_bytes;
@@ -7512,13 +7911,64 @@ impl Av1SoftwareEncoder {
         }
         out.extend_from_slice(&wrap_obu(OBU_FRAME, &frame_payload));
 
-        self.ref_y = Some(recon_y);
-        self.ref_u = Some(recon_u);
-        self.ref_v = Some(recon_v);
+        // Store post-superres reconstructed frame when superres is enabled so
+        // subsequent same-grid inter frames match decoder DPB contents.
+        if geom.superres_denom.is_some() && geom.upscaled_width > coded_frame_w {
+            let up_y = upscale_plane_superres(
+                &recon_y,
+                coded_w,
+                coded_frame_w,
+                geom.upscaled_width,
+                frame_h,
+                self.bit_depth,
+            );
+            let up_u = upscale_plane_superres(
+                &recon_u,
+                coded_cw,
+                expected_cw,
+                geom.upscaled_width.div_ceil(2),
+                expected_ch,
+                self.bit_depth,
+            );
+            let up_v = upscale_plane_superres(
+                &recon_v,
+                coded_cw,
+                expected_cw,
+                geom.upscaled_width.div_ceil(2),
+                expected_ch,
+                self.bit_depth,
+            );
+            let pcw = geom.upscaled_width.div_ceil(8) * 8;
+            let pch = frame_h.div_ceil(8) * 8;
+            self.ref_y = Some(pad_plane_u16(&up_y, geom.upscaled_width, frame_h, pcw, pch));
+            self.ref_u = Some(pad_plane_u16(
+                &up_u,
+                geom.upscaled_width.div_ceil(2),
+                expected_ch,
+                pcw / 2,
+                pch / 2,
+            ));
+            self.ref_v = Some(pad_plane_u16(
+                &up_v,
+                geom.upscaled_width.div_ceil(2),
+                expected_ch,
+                pcw / 2,
+                pch / 2,
+            ));
+            self.ref_coded_w = pcw;
+            self.ref_coded_h = pch;
+        } else {
+            self.ref_y = Some(recon_y);
+            self.ref_u = Some(recon_u);
+            self.ref_v = Some(recon_v);
+            self.ref_coded_w = coded_w;
+            self.ref_coded_h = coded_h;
+        }
         self.frame_idx += 1;
         Ok((out, is_key))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_frame_header_bytes(
         is_key: bool,
         base_q_idx: u8,
@@ -7526,7 +7976,31 @@ impl Av1SoftwareEncoder {
         sb_rows: usize,
         tile_cols_log2: usize,
         tile_rows_log2: usize,
+        enable_superres: bool,
+        frame_width_bits: usize,
+        frame_height_bits: usize,
+        geom: &Av1FrameGeometry,
     ) -> Vec<u8> {
+        let write_superres = |w: &mut ObuBitWriter| {
+            if enable_superres {
+                if let Some(denom) = geom.superres_denom {
+                    w.bit(true); // use_superres = 1
+                    w.f(3, u64::from(denom.saturating_sub(9) & 7));
+                } else {
+                    w.bit(false); // use_superres = 0
+                }
+            }
+        };
+        let write_render_size = |w: &mut ObuBitWriter| {
+            if let Some((rw, rh)) = geom.render_size {
+                w.bit(true); // render_and_frame_size_different = 1
+                w.f(16, u64::from(rw.saturating_sub(1)));
+                w.f(16, u64::from(rh.saturating_sub(1)));
+            } else {
+                w.bit(false); // render_and_frame_size_different = 0
+            }
+        };
+
         let mut w = ObuBitWriter::new();
         w.bit(false); // show_existing_frame = 0
         w.f(2, u64::from(if is_key { FRAME_TYPE_KEY } else { FRAME_TYPE_INTER }));
@@ -7536,20 +8010,49 @@ impl Av1SoftwareEncoder {
         }
         w.bit(false); // disable_cdf_update = 0
         w.bit(false); // allow_screen_content_tools = 0
-        w.bit(false); // frame_size_override_flag = 0
+        w.bit(geom.frame_size_override); // frame_size_override_flag
         if !is_key {
             w.f(3, 7); // primary_ref_frame = PRIMARY_REF_NONE (7)
-            w.f(8, 0xFF); // refresh_frame_flags = 0xFF
-            for _ in 0..7 {
-                w.f(3, 0); // ref_frame_idx[i] = 0
+            w.f(8, u64::from(geom.refresh_frame_flags)); // refresh_frame_flags
+            for &idx in &geom.ref_frame_idx {
+                w.f(3, u64::from(idx & 7)); // ref_frame_idx[i]
             }
-            w.bit(false); // render_and_frame_size_different = 0
+            if geom.frame_size_override {
+                if let Some(inherit_pos) = geom.inherit_ref_idx.filter(|&p| p < 7) {
+                    for i in 0..7 {
+                        let found = i == inherit_pos;
+                        w.bit(found);
+                        if found {
+                            break;
+                        }
+                    }
+                    // AV1 Spec 5.9.7: found_ref == 1 reads superres_params() and
+                    // inherits render_size from the reference slot (no render_size() bits).
+                    write_superres(&mut w);
+                } else {
+                    for _ in 0..7 {
+                        w.bit(false); // found_ref = 0 for all 7 refs
+                    }
+                    w.f(frame_width_bits, (geom.upscaled_width - 1) as u64);
+                    w.f(frame_height_bits, (geom.frame_height - 1) as u64);
+                    write_superres(&mut w);
+                    write_render_size(&mut w);
+                }
+            } else {
+                write_superres(&mut w);
+                write_render_size(&mut w);
+            }
             w.bit(false); // allow_high_precision_mv = 0
             w.bit(false); // is_filter_switchable = 0
             w.f(2, 0); // interpolation_filter = 0
             w.bit(false); // is_motion_mode_switchable = 0
         } else {
-            w.bit(false); // render_and_frame_size_different = 0
+            if geom.frame_size_override {
+                w.f(frame_width_bits, (geom.upscaled_width - 1) as u64);
+                w.f(frame_height_bits, (geom.frame_height - 1) as u64);
+            }
+            write_superres(&mut w);
+            write_render_size(&mut w);
         }
         w.bit(true); // disable_frame_end_update_cdf = 1
 

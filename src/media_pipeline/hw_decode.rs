@@ -1742,8 +1742,9 @@ pub(crate) fn to_yuv_frame(frame: &PlanarFrame) -> Result<DecodedYuvFrame, Strin
     let luma_len = w
         .checked_mul(h)
         .ok_or("decoded hardware picture dimensions overflow")?;
-    let chroma_len = (w / 2)
-        .checked_mul(h / 2)
+    let chroma_len = w
+        .div_ceil(2)
+        .checked_mul(h.div_ceil(2))
         .ok_or("decoded hardware chroma dimensions overflow")?;
     match &frame.planes {
         Planes::Eight { y, u, v } => {

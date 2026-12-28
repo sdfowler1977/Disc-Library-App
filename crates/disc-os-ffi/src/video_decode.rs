@@ -762,6 +762,12 @@ pub struct ProfileSupport {
 }
 
 impl ProfileSupport {
+    /// Whether this recognized profile supports at least one output pixel format
+    /// that the product's decoder readback path can consume (`NV12` or `P010`).
+    pub fn has_supported_output_format(&self) -> bool {
+        self.nv12 || self.p010
+    }
+
     /// Whether the profile can carry the requested codec, bit depth, and
     /// matching 4:2:0 output pixel format on this adapter.
     pub fn carries(&self, codec: VideoCodec, bit_depth: BitDepth) -> bool {
@@ -773,6 +779,66 @@ impl ProfileSupport {
             BitDepth::Ten => self.p010,
         }
     }
+}
+
+/// Derive `(available, reason)` from the recognized decoder profiles probed on
+/// an adapter.
+///
+/// An adapter is reported `available` only when at least one recognized profile
+/// supports at least one output pixel format (`NV12` or `P010`).
+pub fn capabilities_availability(profiles: &[ProfileSupport]) -> (bool, String) {
+    if profiles.is_empty() {
+        return (
+            false,
+            "the adapter offers no video decoder profile".to_owned(),
+        );
+    }
+    if profiles
+        .iter()
+        .any(ProfileSupport::has_supported_output_format)
+    {
+        (true, String::new())
+    } else {
+        (
+            false,
+            "the adapter offers no video decoder profile with NV12 or P010 output support"
+                .to_owned(),
+        )
+    }
+}
+
+/// Validate a per-frame readback crop rectangle against an allocated 4:2:0
+/// decoder surface of size `surface_width` x `surface_height`.
+///
+/// `left` and `top` must align to even 4:2:0 chroma sample origins, and the
+/// visible rectangle (including the ceiling-rounded chroma extent for odd
+/// AV1 frame dimensions) must stay within the allocated surface.
+pub fn validate_readback_crop(
+    crop: CropRect,
+    surface_width: u32,
+    surface_height: u32,
+) -> Result<(), String> {
+    if crop.width == 0 || crop.height == 0 {
+        return Err("hardware decoder readback crop has no visible picture".into());
+    }
+    if crop.left % 2 != 0 || crop.top % 2 != 0 {
+        return Err("hardware decoder readback crop must start on an even sample".into());
+    }
+    let crop_right = crop
+        .left
+        .checked_add(crop.width)
+        .ok_or("hardware decoder readback crop overflows surface width")?;
+    let crop_bottom = crop
+        .top
+        .checked_add(crop.height)
+        .ok_or("hardware decoder readback crop overflows surface height")?;
+    if crop_right > surface_width || crop_bottom > surface_height {
+        return Err(format!(
+            "hardware decoder readback crop ({}x{} at {},{}) leaves allocated surface ({surface_width}x{surface_height})",
+            crop.width, crop.height, crop.left, crop.top
+        ));
+    }
+    Ok(())
 }
 
 /// Ask the operating system what hardware video decoding the default adapter offers.
@@ -864,11 +930,29 @@ impl Decoder {
         .map(|inner| Decoder { inner })
     }
 
-    /// Decode one access unit into the planar form the product uses.
+    /// Decode one access unit into the planar form the product uses, cropping
+    /// to the session's default `request.crop`.
     pub fn decode(
         &mut self,
         surface: u32,
         buffers: &[DecoderBuffer<'_>],
+    ) -> Result<PlanarFrame, String> {
+        let crop = self.inner.request().crop;
+        self.decode_with_crop(surface, buffers, crop)
+    }
+
+    /// Decode one access unit into the planar form the product uses, reading
+    /// back the explicit per-frame visible `crop` rectangle inside the
+    /// session's allocated surface.
+    ///
+    /// Dynamic-resolution codecs such as AV1 allocate surfaces at the sequence
+    /// maximum size while individual frames (via `frame_size_override_flag` or
+    /// super-resolution) output smaller visible dimensions.
+    pub fn decode_with_crop(
+        &mut self,
+        surface: u32,
+        buffers: &[DecoderBuffer<'_>],
+        crop: CropRect,
     ) -> Result<PlanarFrame, String> {
         if buffers.is_empty() {
             return Err("hardware decoder needs at least one buffer".into());
@@ -888,7 +972,9 @@ impl Decoder {
                 ));
             }
         }
-        self.inner.decode(surface, buffers)
+        let (surf_w, surf_h) = self.inner.surface_dimensions();
+        validate_readback_crop(crop, surf_w, surf_h)?;
+        self.inner.decode_with_crop(surface, buffers, crop)
     }
 
     /// The request the session was opened for (with `surface_count` raised to
@@ -970,15 +1056,26 @@ pub fn planar_from_nv12(
     if width == 0 || height == 0 {
         return Err("nv12 surface has no visible picture".into());
     }
-    if left % 2 != 0 || top % 2 != 0 || width % 2 != 0 || height % 2 != 0 {
+    if left % 2 != 0 || top % 2 != 0 {
         return Err("nv12 crop must align to 4:2:0 chroma samples".into());
     }
+    let chroma_w = width.div_ceil(2);
+    let chroma_h = height.div_ceil(2);
+    let chroma_row_bytes = chroma_w
+        .checked_mul(2)
+        .ok_or("nv12 crop overflows")?;
     let right = left.checked_add(width).ok_or("nv12 crop overflows")?;
+    let chroma_right = left
+        .checked_add(chroma_row_bytes)
+        .ok_or("nv12 crop overflows")?;
     let bottom = top.checked_add(height).ok_or("nv12 crop overflows")?;
-    if right > stride {
+    let chroma_bottom = (top / 2)
+        .checked_add(chroma_h)
+        .ok_or("nv12 crop overflows")?;
+    if right > stride || chroma_right > stride {
         return Err("nv12 crop exceeds surface row stride".into());
     }
-    if bottom > coded_h {
+    if bottom > coded_h || chroma_bottom > coded_h / 2 {
         return Err("nv12 crop exceeds coded surface height".into());
     }
     let chroma_base = stride
@@ -999,13 +1096,11 @@ pub fn planar_from_nv12(
         let start = (top + row) * stride + left;
         y.extend_from_slice(&surface[start..start + width]);
     }
-    let chroma_w = width / 2;
-    let chroma_h = height / 2;
     let mut u = Vec::with_capacity(chroma_w * chroma_h);
     let mut v = Vec::with_capacity(chroma_w * chroma_h);
     for row in 0..chroma_h {
         let start = chroma_base + (top / 2 + row) * stride + left;
-        let line = &surface[start..start + width];
+        let line = &surface[start..start + chroma_row_bytes];
         for pair in line.chunks_exact(2) {
             u.push(pair[0]);
             v.push(pair[1]);
@@ -1041,18 +1136,28 @@ pub fn planar_from_p010(
     if width == 0 || height == 0 {
         return Err("p010 surface has no visible picture".into());
     }
-    if left % 2 != 0 || top % 2 != 0 || width % 2 != 0 || height % 2 != 0 {
+    if left % 2 != 0 || top % 2 != 0 {
         return Err("p010 crop must align to 4:2:0 chroma samples".into());
     }
-    let right_bytes = left
-        .checked_add(width)
-        .and_then(|cols| cols.checked_mul(2))
+    let chroma_w = width.div_ceil(2);
+    let chroma_h = height.div_ceil(2);
+    let left_bytes = left.checked_mul(2).ok_or("p010 crop overflows")?;
+    let row_bytes = width.checked_mul(2).ok_or("p010 crop overflows")?;
+    let chroma_row_bytes = chroma_w.checked_mul(4).ok_or("p010 crop overflows")?;
+    let right_bytes = left_bytes
+        .checked_add(row_bytes)
+        .ok_or("p010 crop overflows")?;
+    let chroma_right_bytes = left_bytes
+        .checked_add(chroma_row_bytes)
         .ok_or("p010 crop overflows")?;
     let bottom = top.checked_add(height).ok_or("p010 crop overflows")?;
-    if right_bytes > stride {
+    let chroma_bottom = (top / 2)
+        .checked_add(chroma_h)
+        .ok_or("p010 crop overflows")?;
+    if right_bytes > stride || chroma_right_bytes > stride {
         return Err("p010 crop exceeds surface row stride".into());
     }
-    if bottom > coded_h {
+    if bottom > coded_h || chroma_bottom > coded_h / 2 {
         return Err("p010 crop exceeds coded surface height".into());
     }
     let chroma_base = stride
@@ -1068,8 +1173,6 @@ pub fn planar_from_p010(
         return Err("p010 surface is shorter than its coded rows".into());
     }
 
-    let left_bytes = left * 2;
-    let row_bytes = width * 2;
     let mut y = Vec::with_capacity(width * height);
     for row in 0..height {
         let start = (top + row) * stride + left_bytes;
@@ -1078,13 +1181,11 @@ pub fn planar_from_p010(
             y.push(u16::from_le_bytes([word[0], word[1]]) >> 6);
         }
     }
-    let chroma_w = width / 2;
-    let chroma_h = height / 2;
     let mut u = Vec::with_capacity(chroma_w * chroma_h);
     let mut v = Vec::with_capacity(chroma_w * chroma_h);
     for row in 0..chroma_h {
         let start = chroma_base + (top / 2 + row) * stride + left_bytes;
-        let line = &surface[start..start + row_bytes];
+        let line = &surface[start..start + chroma_row_bytes];
         for pair in line.chunks_exact(4) {
             u.push(u16::from_le_bytes([pair[0], pair[1]]) >> 6);
             v.push(u16::from_le_bytes([pair[2], pair[3]]) >> 6);
@@ -2170,15 +2271,17 @@ mod platform {
             }
         }
 
-        pub fn decode(
+        pub fn decode_with_crop(
             &mut self,
             surface: u32,
             buffers: &[DecoderBuffer<'_>],
+            crop: CropRect,
         ) -> Result<PlanarFrame, String> {
             let index = surface as usize;
             if index >= self.views.len() {
                 return Err("the hardware decoder has no such surface".into());
             }
+            validate_readback_crop(crop, self.surface_width, self.surface_height)?;
             self.begin_frame(index)?;
             let mut descs = Vec::with_capacity(buffers.len());
             let mut submitted = false;
@@ -2274,7 +2377,7 @@ mod platform {
             if !submitted {
                 return Err("the adapter decoded no picture".into());
             }
-            self.read_back(index)
+            self.read_back(index, crop)
         }
 
         fn begin_frame(&mut self, surface: usize) -> Result<(), String> {
@@ -2320,7 +2423,7 @@ mod platform {
             let _ = call!(self.video_context, 8, P => self.decoder.0, u32 => buffer_type);
         }
 
-        fn read_back(&mut self, surface: usize) -> Result<PlanarFrame, String> {
+        fn read_back(&mut self, surface: usize, crop: CropRect) -> Result<PlanarFrame, String> {
             // ID3D11DeviceContext::CopySubresourceRegion is vtable slot 46.
             // Copy slice `surface` (MipLevels=1 => SrcSubresource == surface)
             // from the decoder texture array into subresource 0 of the staging texture.
@@ -2381,10 +2484,10 @@ mod platform {
                 unsafe { std::slice::from_raw_parts(mapped.data.cast::<u8>(), bytes) };
             let planes = match self.request.pixel_format {
                 PixelFormat::Nv12 => {
-                    planar_from_nv12(surface_bytes, stride, surface_height, self.request.crop)?
+                    planar_from_nv12(surface_bytes, stride, surface_height, crop)?
                 }
                 PixelFormat::P010 => {
-                    planar_from_p010(surface_bytes, stride, surface_height, self.request.crop)?
+                    planar_from_p010(surface_bytes, stride, surface_height, crop)?
                 }
             };
             drop(_guard);
@@ -2394,8 +2497,8 @@ mod platform {
                 self.measured_os_residency_delta_bytes = delta;
             }
             Ok(PlanarFrame {
-                width: self.request.crop.width,
-                height: self.request.crop.height,
+                width: crop.width,
+                height: crop.height,
                 planes,
             })
         }
@@ -2615,13 +2718,10 @@ mod platform {
                 p010: p010 != 0,
             });
         }
+        let (available, reason) = capabilities_availability(&offered);
         Capabilities {
-            available: !offered.is_empty(),
-            reason: if offered.is_empty() {
-                "the adapter offers no video decoder profile".to_owned()
-            } else {
-                String::new()
-            },
+            available,
+            reason,
             adapter: device.adapter,
             adapter_luid: device.adapter_luid,
             feature_level: device.feature_level,
@@ -2700,10 +2800,11 @@ mod platform {
             }
         }
 
-        pub fn decode(
+        pub fn decode_with_crop(
             &mut self,
             _surface: u32,
             _buffers: &[DecoderBuffer<'_>],
+            _crop: CropRect,
         ) -> Result<PlanarFrame, String> {
             Err("hardware video decoding is not available on this platform".into())
         }
@@ -3152,6 +3253,153 @@ mod tests {
     }
 
     #[test]
+    fn capability_probe_marks_profiles_without_nv12_or_p010_unavailable() {
+        // 1. No recognized profiles -> unavailable with reason.
+        let (avail_empty, reason_empty) = capabilities_availability(&[]);
+        assert!(!avail_empty);
+        assert!(!reason_empty.is_empty());
+
+        // 2. Recognized profiles where both NV12 and P010 are false -> unavailable with reason.
+        let h264_profile = *profiles_for(VideoCodec::H264, BitDepth::Eight)[0];
+        let av1_profile = *profiles_for(VideoCodec::Av1, BitDepth::Eight)[0];
+        let unusable = [
+            ProfileSupport {
+                profile: h264_profile,
+                nv12: false,
+                p010: false,
+            },
+            ProfileSupport {
+                profile: av1_profile,
+                nv12: false,
+                p010: false,
+            },
+        ];
+        assert!(!unusable[0].has_supported_output_format());
+        assert!(!unusable[1].has_supported_output_format());
+        let (avail_none, reason_none) = capabilities_availability(&unusable);
+        assert!(
+            !avail_none,
+            "adapter with nv12=false and p010=false on all profiles must not report available"
+        );
+        assert!(
+            reason_none.contains("NV12") && reason_none.contains("P010"),
+            "unavailable reason should explain missing NV12/P010 support, got: {reason_none}"
+        );
+
+        // 3. At least one recognized profile with NV12 or P010 support -> available.
+        let with_nv12 = [
+            unusable[0],
+            ProfileSupport {
+                profile: av1_profile,
+                nv12: true,
+                p010: false,
+            },
+        ];
+        let (avail_nv12, reason_nv12) = capabilities_availability(&with_nv12);
+        assert!(avail_nv12);
+        assert!(reason_nv12.is_empty());
+
+        let with_p010 = [
+            unusable[0],
+            ProfileSupport {
+                profile: av1_profile,
+                nv12: false,
+                p010: true,
+            },
+        ];
+        let (avail_p010, reason_p010) = capabilities_availability(&with_p010);
+        assert!(avail_p010);
+        assert!(reason_p010.is_empty());
+    }
+
+    #[test]
+    fn dynamic_readback_crop_extracts_smaller_and_odd_av1_frames_from_sequence_max_surface() {
+        // Sequence-max allocated surface: 16x12 NV12 (stride 16) and P010 (stride 32).
+        assert!(validate_readback_crop(crop(10, 6), 16, 12).is_ok());
+        assert!(validate_readback_crop(crop(11, 7), 16, 12).is_ok());
+        assert!(validate_readback_crop(crop(17, 6), 16, 12).is_err());
+        assert!(validate_readback_crop(crop(0, 6), 16, 12).is_err());
+        assert!(validate_readback_crop(
+            CropRect {
+                left: 1,
+                top: 0,
+                width: 8,
+                height: 6,
+            },
+            16,
+            12
+        )
+        .is_err());
+
+        // NV12 surface allocated at coded_height = 12, stride = 16; read back dynamic 11x7 crop.
+        let stride_nv12 = 16usize;
+        let coded_h = 12usize;
+        let mut nv12 = vec![0u8; stride_nv12 * coded_h + stride_nv12 * coded_h / 2];
+        for r in 0..coded_h {
+            for c in 0..stride_nv12 {
+                nv12[r * stride_nv12 + c] = (20 + r * 10 + c) as u8;
+            }
+        }
+        let chroma_base = stride_nv12 * coded_h;
+        for cr in 0..coded_h / 2 {
+            for cp in 0..stride_nv12 / 2 {
+                nv12[chroma_base + cr * stride_nv12 + cp * 2] = (100 + cr * 8 + cp) as u8;
+                nv12[chroma_base + cr * stride_nv12 + cp * 2 + 1] = (180 + cr * 8 + cp) as u8;
+            }
+        }
+        let planes8 = planar_from_nv12(&nv12, stride_nv12, coded_h as u32, crop(11, 7))
+            .expect("dynamic odd NV12 crop");
+        match planes8 {
+            Planes::Eight { y, u, v } => {
+                assert_eq!(y.len(), 11 * 7);
+                assert_eq!(u.len(), 6 * 4);
+                assert_eq!(v.len(), 6 * 4);
+                assert_eq!(y[0], 20);
+                assert_eq!(y[6 * 11 + 10], (20 + 6 * 10 + 10) as u8);
+                assert_eq!(u[0], 100);
+                assert_eq!(v[0], 180);
+                assert_eq!(u[3 * 6 + 5], 100 + 3 * 8 + 5);
+                assert_eq!(v[3 * 6 + 5], 180 + 3 * 8 + 5);
+            }
+            other => panic!("unexpected planes: {other:?}"),
+        }
+
+        // P010 surface allocated at coded_height = 12, stride = 32; read back dynamic 10x6 and 11x7 crops.
+        let stride_p010 = 32usize;
+        let mut p010 = vec![0u8; stride_p010 * coded_h + stride_p010 * coded_h / 2];
+        for r in 0..coded_h {
+            for c in 0..16usize {
+                let val = (100 + r * 16 + c) as u16;
+                let off = r * stride_p010 + c * 2;
+                p010[off..off + 2].copy_from_slice(&(val << 6).to_le_bytes());
+            }
+        }
+        let p010_cb = stride_p010 * coded_h;
+        for cr in 0..coded_h / 2 {
+            for cp in 0..8usize {
+                let uval = (400 + cr * 10 + cp) as u16;
+                let vval = (700 + cr * 10 + cp) as u16;
+                let off = p010_cb + cr * stride_p010 + cp * 4;
+                p010[off..off + 2].copy_from_slice(&(uval << 6).to_le_bytes());
+                p010[off + 2..off + 4].copy_from_slice(&(vval << 6).to_le_bytes());
+            }
+        }
+        let planes10 = planar_from_p010(&p010, stride_p010, coded_h as u32, crop(11, 7))
+            .expect("dynamic odd P010 crop");
+        match planes10 {
+            Planes::Ten { y, u, v } => {
+                assert_eq!(y.len(), 11 * 7);
+                assert_eq!(u.len(), 6 * 4);
+                assert_eq!(v.len(), 6 * 4);
+                assert_eq!(y[6 * 11 + 10], 100 + 6 * 16 + 10);
+                assert_eq!(u[3 * 6 + 5], 400 + 3 * 10 + 5);
+                assert_eq!(v[3 * 6 + 5], 700 + 3 * 10 + 5);
+            }
+            other => panic!("unexpected planes: {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_short_surface_is_refused() {
         assert!(planar_from_nv12(&[0u8; 3], 8, 4, crop(4, 4)).is_err());
         assert!(planar_from_p010(&[0u8; 3], 8, 2, crop(2, 2)).is_err());
@@ -3161,7 +3409,12 @@ mod tests {
     fn the_platform_reports_what_it_can_decode() {
         let caps = probe();
         if cfg!(target_os = "windows") {
-            assert_eq!(caps.available, !caps.profiles.is_empty());
+            assert_eq!(
+                caps.available,
+                caps.profiles
+                    .iter()
+                    .any(ProfileSupport::has_supported_output_format)
+            );
             if caps.available {
                 assert!(!caps.adapter.is_empty());
                 assert_ne!(caps.adapter, "graphics video device");
