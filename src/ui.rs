@@ -40,6 +40,18 @@ type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
 /// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
 /// the Professional Mode dock within a second.
 const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Cooperative handle for an active GUI MIDI learn listener thread.
+struct MidiListenSession {
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<R<serde_json::Value>>,
+}
+
+impl Drop for MidiListenSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 struct App {
     lib:Librarian,
     win: H,
@@ -76,6 +88,8 @@ struct App {
     preview_source: Option<PathBuf>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
+    /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
+    spectral_dragging: bool,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -92,7 +106,6 @@ struct App {
     notice_tx: Sender<(String, Option<Vec<(String, String)>>)>,
     notice_rx: Receiver<(String, Option<Vec<(String, String)>>)>,
     search: String,
-    capture: Option<crate::capture::ActiveCapture>,
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
@@ -204,6 +217,35 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
+    /// MIDI control surface panel state.
+    midi_open: bool,
+    midi_scroll: usize,
+    midi_catalog_open: bool,
+    midi_catalog_scroll: usize,
+    midi_catalog_actions: Vec<(String, String)>,
+    midi_catalog_triggers: Vec<(String, String)>,
+    midi_catalog_action_idx: usize,
+    midi_catalog_trigger_idx: usize,
+    midi_profile_idx: usize,
+    midi_profiles: Vec<String>,
+    midi_active: String,
+    midi_bindings: Vec<(String, String)>,
+    midi_inputs: Vec<(String, String)>,
+    midi_outputs: Vec<(String, String)>,
+    midi_input_device: String,
+    midi_output_device: String,
+    midi_learning: Option<String>,
+    midi_listener: Option<MidiListenSession>,
+    midi_trigger_buf: String,
+    midi_target_buf: String,
+    midi_profile_buf: String,
+    midi_editing: String,
+    midi_feedback: bool,
+    midi_learn_timeout_ms: u64,
+    midi_learn_timeout_buf: String,
+    midi_note_hold_ms: u64,
+    midi_note_hold_buf: String,
+    midi_note: String,
     audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
@@ -245,7 +287,6 @@ struct App {
     /// overload monitor, and `.dclip` save adapter fed continuously by real
     /// capture packets through a byte-accounted tap drainer.
     tray_replay: std::sync::Arc<std::sync::Mutex<crate::capture_tray_replay::TrayReplayController>>,
-    tray_drainer: Option<crate::capture_tray_replay::ReplayTapDrainer>,
     tray_last_feed: crate::capture_tray_replay::FeedState,
     tray_last_save_count: u64,
     tray_last_retention_ms: u64,
@@ -253,6 +294,10 @@ struct App {
     tray_reported_error: Option<String>,
     tray_quit_requested: bool,
     tray_open_window_count: u64,
+    #[cfg(test)]
+    test_before_poll_reconcile_stop: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    test_before_guided_reconcile_stop: Option<Box<dyn FnOnce()>>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -324,7 +369,7 @@ impl App {
                 crate::replay_buffer::CaptureMode::Professional
             }
         };
-        let mut tray_replay = crate::capture_tray_replay::TrayReplayController::new(tray_mode);
+        let tray_replay = mcp.studio_tray_replay();
         let tray_dir = studio_settings
             .get_text("output.replay_directory")
             .ok()
@@ -332,23 +377,26 @@ impl App {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home().join("replay-clips"));
-        tray_replay.set_save_directory(tray_dir);
-        if let Ok(ms) = studio_settings.get_int("replay.retention_ms") {
-            if ms > 0 {
-                let _ = tray_replay.set_retention(ms as u64);
+        let (tray_last_retention_ms, tray_last_feed) = {
+            let mut tray = tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tray.set_mode(tray_mode);
+            tray.set_save_directory(tray_dir);
+            if let Ok(ms) = studio_settings.get_int("replay.retention_ms") {
+                if ms > 0 {
+                    let _ = tray.set_retention(ms as u64);
+                }
             }
-        }
-        if let Ok(budget) = studio_settings.get_int("replay.budget_bytes") {
-            if budget > 0 {
-                let bounded = crate::memory_budget::capture_ring_budget(
-                    &crate::memory_budget::shared_system_policy(),
-                    budget as u64,
-                );
-                let _ = tray_replay.set_budget_bytes(bounded);
+            if let Ok(budget) = studio_settings.get_int("replay.budget_bytes") {
+                if budget > 0 {
+                    let bounded = crate::memory_budget::capture_ring_budget(
+                        &crate::memory_budget::shared_system_policy(),
+                        budget as u64,
+                    );
+                    let _ = tray.set_budget_bytes(bounded);
+                }
             }
-        }
-        let tray_last_retention_ms = tray_replay.retention_ms();
-        let tray_last_feed = tray_replay.feed_state();
+            (tray.retention_ms(), tray.feed_state())
+        };
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -382,6 +430,7 @@ impl App {
             preview_current: None,
             preview_source: None,
             preview_dragging: None,
+            spectral_dragging: false,
             crop: None,
             paused: false,
             ms: 0,
@@ -404,7 +453,6 @@ impl App {
                 })
                 .unwrap_or_else(|_| "Choose a paired worker or a shared exchange folder.".into()),
             search: String::new(),
-            capture: None,
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
@@ -481,6 +529,34 @@ impl App {
             hk_focus_policy: "always".into(),
             hk_suppress_source: true,
             hk_note: String::new(),
+            midi_open: false,
+            midi_scroll: 0,
+            midi_catalog_open: false,
+            midi_catalog_scroll: 0,
+            midi_catalog_actions: Vec::new(),
+            midi_catalog_triggers: Vec::new(),
+            midi_catalog_action_idx: 0,
+            midi_catalog_trigger_idx: 0,
+            midi_profile_idx: 0,
+            midi_profiles: Vec::new(),
+            midi_active: String::new(),
+            midi_bindings: Vec::new(),
+            midi_inputs: Vec::new(),
+            midi_outputs: Vec::new(),
+            midi_input_device: String::new(),
+            midi_output_device: String::new(),
+            midi_learning: None,
+            midi_listener: None,
+            midi_trigger_buf: "note:36".into(),
+            midi_target_buf: String::new(),
+            midi_profile_buf: String::new(),
+            midi_editing: String::new(),
+            midi_feedback: true,
+            midi_learn_timeout_ms: disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS,
+            midi_learn_timeout_buf: disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS.to_string(),
+            midi_note_hold_ms: disc_library::midi_control::DEFAULT_NOTE_HOLD_MS,
+            midi_note_hold_buf: disc_library::midi_control::DEFAULT_NOTE_HOLD_MS.to_string(),
+            midi_note: String::new(),
             audio_mastering,
             am_source_buf: String::new(),
             am_target_buf: String::new(),
@@ -509,8 +585,7 @@ impl App {
             text_cursor: None,
             remote_window: None,
             stream_scheduler,
-            tray_replay: std::sync::Arc::new(std::sync::Mutex::new(tray_replay)),
-            tray_drainer: None,
+            tray_replay,
             tray_last_feed,
             tray_last_save_count: 0,
             tray_last_retention_ms,
@@ -518,6 +593,10 @@ impl App {
             tray_reported_error: None,
             tray_quit_requested: false,
             tray_open_window_count: 0,
+            #[cfg(test)]
+            test_before_poll_reconcile_stop: None,
+            #[cfg(test)]
+            test_before_guided_reconcile_stop: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -527,6 +606,7 @@ impl App {
         a.connect();
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
+        a.refresh_midi_state();
         a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
             a.status = error;
@@ -641,6 +721,153 @@ impl App {
             self.hk_macro_idx = 0;
         }
         self.sync_platform_hotkeys();
+    }
+    /// Reads the saved control-surface mapping and enumerates host MIDI ports
+    /// so the panel shows the ports, profiles, bindings, learning state, and
+    /// feedback switch the product holds.
+    fn refresh_midi_state(&mut self) {
+        self.midi_inputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Input)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        self.midi_outputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Output)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        let path = home().join(disc_library::midi_control::STATE_FILE);
+        let saved = disc_library::midi_control::MidiControl::load(&path).unwrap_or_default();
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            self.midi_input_device = settings
+                .get_text("midi.input_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            self.midi_output_device = settings
+                .get_text("midi.output_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let learn_timeout = settings
+                .get_int("midi.learn_timeout_ms")
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS);
+            self.midi_learn_timeout_ms = learn_timeout;
+            if self.midi_editing != "learn_timeout" {
+                self.midi_learn_timeout_buf = learn_timeout.to_string();
+            }
+            let note_hold = match settings.get_with_origin("midi.note_hold_ms") {
+                Ok((val, origin))
+                    if origin != disc_library::settings_registry::Origin::BuiltInDefault =>
+                {
+                    val.as_int()
+                        .and_then(|v| u64::try_from(v).ok())
+                        .unwrap_or(saved.feedback.note_hold_ms)
+                }
+                _ => saved.feedback.note_hold_ms,
+            };
+            self.midi_note_hold_ms = note_hold;
+            if self.midi_editing != "note_hold" {
+                self.midi_note_hold_buf = note_hold.to_string();
+            }
+        } else {
+            self.midi_note_hold_ms = saved.feedback.note_hold_ms;
+            if self.midi_editing != "note_hold" {
+                self.midi_note_hold_buf = saved.feedback.note_hold_ms.to_string();
+            }
+        }
+        self.midi_profiles = saved
+            .profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect();
+        self.midi_active = saved.active.clone();
+        self.midi_feedback = saved.feedback.enabled;
+        self.midi_learning = saved
+            .learning
+            .as_ref()
+            .map(|req| format!("{} -> {}", req.profile, req.action.name()));
+        let active = saved
+            .profiles
+            .iter()
+            .find(|profile| profile.name == saved.active)
+            .or_else(|| saved.profiles.first());
+        self.midi_bindings = active
+            .map(|profile| {
+                profile
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        (binding.trigger.text(), binding.action.name().to_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.midi_profile_idx >= self.midi_profiles.len() {
+            self.midi_profile_idx = 0;
+        }
+        let catalog = self
+            .mcp
+            .run_midi_control(&serde_json::json!({ "action": "actions" }))
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "actions": disc_library::midi_control::action_catalog(),
+                    "triggers": disc_library::midi_control::trigger_catalog(),
+                })
+            });
+        let (actions, triggers) = parse_midi_catalog(&catalog);
+        self.midi_catalog_actions = actions;
+        self.midi_catalog_triggers = triggers;
+        if self.midi_catalog_action_idx >= self.midi_catalog_actions.len() {
+            self.midi_catalog_action_idx = 0;
+        }
+        if self.midi_catalog_trigger_idx >= self.midi_catalog_triggers.len() {
+            self.midi_catalog_trigger_idx = 0;
+        }
+    }
+
+    /// Stops any active background MIDI learn listener cleanly.
+    fn stop_midi_listener(&mut self) {
+        self.midi_listener = None;
+    }
+
+    /// Polls a running GUI MIDI learn listener and applies its result.
+    fn poll_midi_listener(&mut self) -> bool {
+        let outcome = match self.midi_listener.as_ref() {
+            Some(session) => match session.rx.try_recv() {
+                Ok(result) => Some(Ok(result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => return false,
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        self.midi_listener = None;
+        self.refresh_midi_state();
+        match outcome {
+            Ok(Ok(value)) => {
+                if let Some(first) = value["learned"].as_array().and_then(|arr| arr.first()) {
+                    let trigger = first["trigger"].as_str().unwrap_or_default();
+                    let action = first["action"]["kind"].as_str().unwrap_or_default();
+                    if !trigger.is_empty() {
+                        self.midi_trigger_buf = trigger.to_owned();
+                    }
+                    self.midi_note = format!("Learned {trigger} -> {action}.");
+                    self.status = self.midi_note.clone();
+                } else {
+                    self.midi_note =
+                        "MIDI learn listen window closed with no incoming message.".into();
+                }
+            }
+            Ok(Err(error)) => {
+                self.midi_note = format!("MIDI listen failed: {error}");
+            }
+            Err(()) => {}
+        }
+        true
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -813,6 +1040,7 @@ impl App {
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
+        self.sync_ab_compare_bool_defaults();
         self.sync_tray_replay_settings();
     }
 
@@ -880,15 +1108,13 @@ impl App {
                 }
             }
         }
-        if let (Some(drainer), Some(bounded)) = (self.tray_drainer.as_ref(), bounded_budget) {
-            drainer.set_budget_bytes(bounded);
+        if let Some(bounded) = bounded_budget {
+            self.mcp.studio_tray_set_budget_bytes(bounded);
         }
     }
 
     fn drain_tray_capture_packets(&mut self) -> bool {
-        if let Some(drainer) = self.tray_drainer.as_ref() {
-            drainer.drain_now();
-        }
+        self.mcp.studio_tray_drain_now();
         let total = self
             .tray_replay
             .lock()
@@ -917,7 +1143,7 @@ impl App {
             changed = true;
             match feed_now {
                 FeedState::Running => {
-                    if self.capture.is_none() {
+                    if !self.has_active_capture() {
                         if let Err(e) = self.start_real_studio_capture() {
                             self.tray_replay
                                 .lock()
@@ -928,7 +1154,7 @@ impl App {
                     }
                 }
                 FeedState::Stopped => {
-                    if self.capture.is_some() {
+                    if self.has_active_capture() {
                         self.stop_real_capture();
                     }
                 }
@@ -1070,6 +1296,37 @@ impl App {
         self.apply_loaded_studio_settings(refreshed, stamp);
         true
     }
+    fn capture_snapshot(&self) -> Option<crate::bridge::CaptureSnapshot> {
+        self.mcp.studio_capture_snapshot()
+    }
+
+    fn active_capture(&self) -> Option<crate::bridge::CaptureSnapshot> {
+        self.mcp.studio_capture_snapshot().filter(|c| !c.finished)
+    }
+
+    fn has_active_capture(&self) -> bool {
+        self.active_capture().is_some()
+    }
+
+    fn sync_capture_widget_state(&mut self) -> bool {
+        let live = self.has_active_capture();
+        let mut changed = false;
+        if live && !self.capture_studio.recording() {
+            let _ = self.capture_studio.start_recording();
+            changed = true;
+        } else if !live && self.capture_studio.recording() {
+            let _ = self.capture_studio.stop_recording();
+            changed = true;
+        }
+        if changed {
+            crate::capture_studio_widgets::sync_tallies(
+                &self.capture_studio,
+                &mut self.stream_deck,
+            );
+        }
+        changed
+    }
+
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
         if let Some(mut session) = self.remote_window.take() {
@@ -1103,6 +1360,7 @@ impl App {
             }
         }
         change |= self.poll_guided();
+        change |= self.poll_midi_listener();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -1110,13 +1368,29 @@ impl App {
             self.studio_settings_checked = Some(Instant::now());
             change |= self.refresh_studio_settings_from_disk();
         }
+        // Reconcile a capture worker that exited mid-flight so the GUI never
+        // stays stuck showing a recording in progress after a worker stops.
+        if let Some(finished_id) = self.mcp.studio_finished_capture_id() {
+            #[cfg(test)]
+            if let Some(hook) = self.test_before_poll_reconcile_stop.take() {
+                hook();
+            }
+            if self.reconcile_finished_capture(finished_id, false) {
+                change = true;
+            }
+        }
+        // Keep Capture Studio and Macro Pad recording tallies synchronized with
+        // the shared Studio capture state (including RPC-started or RPC-stopped captures).
+        if self.sync_capture_widget_state() {
+            change = true;
+        }
         // Poll the headless tray replay controller: drain real capture packets
         // and frame timings into the save adapter, drain OS tray events, and
         // reconcile feed lifecycle / retention / owner actions.
         change |= self.poll_tray_replay();
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
-        if self.capture.is_some() {
+        if self.has_active_capture() {
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
                 self.capture_studio.set_retained(packets, bytes);
                 self.stream_deck.set_retained(packets, bytes);
@@ -2011,6 +2285,94 @@ impl App {
         true
     }
 
+    /// Synchronize a spectrogram selection into the Operations panel's typed fields.
+    pub(crate) fn sync_spectral_selection_fields(
+        &mut self,
+        sel: crate::spectral_audio_editor::SpectralSelection,
+    ) {
+        self.operation
+            .fields
+            .insert("start_ms".into(), format!("{:.1}", sel.start_ms));
+        self.operation
+            .fields
+            .insert("end_ms".into(), format!("{:.1}", sel.end_ms));
+        self.operation
+            .fields
+            .insert("low_hz".into(), format!("{:.1}", sel.low_hz));
+        match sel.high_hz {
+            Some(high) => {
+                self.operation
+                    .fields
+                    .insert("high_hz".into(), format!("{:.1}", high));
+            }
+            None => {
+                self.operation.fields.remove("high_hz");
+            }
+        }
+        match sel.channel {
+            Some(ch) => {
+                self.operation
+                    .fields
+                    .insert("channel".into(), ch.to_string());
+            }
+            None => {
+                self.operation.fields.remove("channel");
+            }
+        }
+    }
+
+    /// Forward a pointer press to the interactive spectral audio editor spectrogram.
+    pub(crate) fn spectral_pointer_press(&mut self, _c: &Canvas, x: i32, y: i32) -> bool {
+        if self.page != Page::Operations || self.operation.kind != "spectral_audio_editor" {
+            return false;
+        }
+        if let Some(view) = self.operation.spectral_view.as_mut() {
+            if view.press(x, y) {
+                self.spectral_dragging = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer drag while selecting a time–frequency region on the spectrogram.
+    pub(crate) fn spectral_pointer_drag(&mut self, _c: &Canvas, x: i32, y: i32) -> bool {
+        if !self.spectral_dragging {
+            return false;
+        }
+        if self.page == Page::Operations && self.operation.kind == "spectral_audio_editor" {
+            let sel = self
+                .operation
+                .spectral_view
+                .as_mut()
+                .and_then(|view| view.drag(x, y));
+            if let Some(sel) = sel {
+                self.sync_spectral_selection_fields(sel);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer release to commit the dragged spectrogram time–frequency selection.
+    pub(crate) fn spectral_pointer_release(&mut self) -> bool {
+        if !self.spectral_dragging {
+            return false;
+        }
+        self.spectral_dragging = false;
+        if self.page == Page::Operations && self.operation.kind == "spectral_audio_editor" {
+            let sel = self
+                .operation
+                .spectral_view
+                .as_mut()
+                .and_then(|view| view.release());
+            if let Some(sel) = sel {
+                self.sync_spectral_selection_fields(sel);
+            }
+        }
+        true
+    }
+
     /// Keyboard / button command dispatch for the active `PreviewView` transport.
     fn preview_view_command(&mut self, cmd: &str) -> bool {
         let on_ops = self.page == Page::Operations
@@ -2095,7 +2457,7 @@ impl App {
             || key == "lib:resync"
             || key.starts_with("lib:resync-")
             || (self.lib.convert_view
-                && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
+                && (matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out") || key.starts_with("lib:edit:profile-")))
             || (self.lib.stream_view
                 && matches!(
                     key,
@@ -2359,8 +2721,9 @@ impl App {
         // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
         c.fill_rect(0, 0, w, header_h, CHROME);
         c.fill_rect(0, header_h, w, 1, LINE);
-        let recording_or_streaming =
-            self.capture.is_some() || self.mcp.studio_streaming() || self.capture_studio.streaming();
+        let recording_or_streaming = self.has_active_capture()
+            || self.mcp.studio_streaming()
+            || self.capture_studio.streaming();
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -2962,6 +3325,8 @@ impl App {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
+        } else if self.midi_open {
+            self.draw_midi_panel(c, w, h)
         }
         if self.adv_open {
             self.draw_advanced(c, w, h)
@@ -4131,7 +4496,7 @@ mod ui_tests {
         }
         // Start real recording via Macro Pad key 0 (start_capture).
         relaunched.action("pad_key:0").unwrap();
-        assert!(relaunched.capture.is_some(), "live capture did not start: {}", relaunched.status);
+        assert!(relaunched.has_active_capture(), "live capture did not start: {}", relaunched.status);
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
@@ -4179,7 +4544,7 @@ mod ui_tests {
 
         // Stop real capture via Macro Pad key 1 (stop_capture).
         relaunched.action("pad_key:1").unwrap();
-        assert!(relaunched.capture.is_none());
+        assert!(!relaunched.has_active_capture());
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
@@ -4224,13 +4589,13 @@ mod ui_tests {
             tray.set_save_directory(save_dir.clone());
             assert_eq!(tray.feed_state(), FeedState::Stopped);
         }
-        assert!(app.capture.is_none());
+        assert!(!app.has_active_capture());
 
         // 1. Start real capture through the tray menu (`MENU_START_STOP`).
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
         assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Running);
         assert!(
-            app.capture.is_some(),
+            app.has_active_capture(),
             "tray MENU_START_STOP must start real capture: {}",
             app.status
         );
@@ -4347,7 +4712,7 @@ mod ui_tests {
             "unexpected status: {}",
             app.status
         );
-        assert!(app.capture.is_some(), "scoped tray error must not stop capture");
+        assert!(app.has_active_capture(), "scoped tray error must not stop capture");
 
         // 7. Restore save directory and stop real capture through tray menu
         //    (`MENU_START_STOP`); retained packets survive stop and save under
@@ -4358,7 +4723,7 @@ mod ui_tests {
             .set_save_directory(save_dir.clone());
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
         assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Stopped);
-        assert!(app.capture.is_none());
+        assert!(!app.has_active_capture());
         assert!(!app.capture_studio.recording());
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
         let second_saved = {
@@ -4419,7 +4784,7 @@ mod ui_tests {
         app.action("guided:details").unwrap();
         app.action("cs_record").unwrap();
         assert!(
-            app.capture.is_some(),
+            app.has_active_capture(),
             "live capture must start: {}",
             app.status
         );
@@ -4544,7 +4909,7 @@ mod ui_tests {
             "zero-second request must report scoped failure: {}",
             app.status
         );
-        assert!(app.capture.is_some(), "scoped refusal must not stop live capture");
+        assert!(app.has_active_capture(), "scoped refusal must not stop live capture");
         assert_eq!(
             app.stream_deck.last_clip().and_then(|r| r.duration_ms),
             Some(cs_duration_ms),
@@ -4553,7 +4918,7 @@ mod ui_tests {
 
         // Stop real capture cleanly.
         app.action("cs_record").unwrap();
-        assert!(app.capture.is_none());
+        assert!(!app.has_active_capture());
     }
 
     pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {
@@ -7207,6 +7572,1063 @@ audio_mute track=3 mute=true
     }
 
     #[test]
+    fn gui_and_rpc_share_unified_capture_state_status_stop_pause_and_duplicate_guard() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gui-rpc-unified-capture");
+        let dest_root = data.path.join("library");
+        let captures_dir = data.path.join("captures");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&captures_dir).unwrap();
+
+        let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+        studio_reg
+            .set(
+                "capture.mode",
+                crate::settings_registry::SettingValue::Text("professional".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.directory",
+                crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("mp4".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "capture.auto_start",
+                crate::settings_registry::SettingValue::Bool(false),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("App::try_new failed");
+        app.cfg.dest = dest_root.display().to_string();
+        app.edit.dest = app.cfg.dest.clone();
+        app.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        let port = app
+            .mcp
+            .bound_port()
+            .expect("App must bind live MCP server when MCP is toggled on");
+        let key_file = data.path.join("gui-rpc-capture.peer");
+        fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
+        let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
+            app.pad_selected_key = key_idx;
+            app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
+            app.action("pad_assign").unwrap();
+        };
+        app.action("capture_page").unwrap();
+        assign_via_gui(&mut app, 0, "start_capture");
+        assign_via_gui(&mut app, 1, "stop_capture");
+
+        let call_mcp = |name: &str, args: serde_json::Value| -> (bool, serde_json::Value) {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            });
+            let raw = peer
+                .http(
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    body.to_string().as_bytes(),
+                )
+                .expect("MCP HTTP round-trip failed");
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&raw).expect("valid JSON-RPC response");
+            let result = envelope
+                .get("result")
+                .unwrap_or_else(|| panic!("expected result envelope for {name}: {envelope}"));
+            let is_err = result["isError"].as_bool().unwrap_or(false);
+            let text = result["content"][0]["text"].as_str().unwrap_or("");
+            let parsed = serde_json::from_str::<serde_json::Value>(text)
+                .unwrap_or_else(|_| serde_json::json!({"text": text}));
+            (is_err, parsed)
+        };
+
+        // Baseline: neither GUI nor RPC sees a running capture.
+        let (err, baseline) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "baseline studio_status failed: {baseline}");
+        assert_eq!(baseline["capture"]["running"], serde_json::json!(false));
+        assert!(!app.has_active_capture());
+
+        // 1. Start capture from the GUI (Macro Pad key 0 -> start_real_studio_capture).
+        app.cap_title = "GUI Cross Surface".into();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+        app.action("pad_key:0").unwrap();
+        assert!(
+            app.has_active_capture(),
+            "GUI capture must be active in shared state: {}",
+            app.status
+        );
+        assert!(app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::OnAir
+        );
+
+        // RPC studio_status must immediately report the GUI-started recording.
+        let (err, gui_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "studio_status during GUI capture failed: {gui_status}");
+        assert_eq!(
+            gui_status["capture"]["running"],
+            serde_json::json!(true),
+            "studio_status must report running=true during a GUI-started recording: {gui_status}"
+        );
+        assert_eq!(gui_status["capture"]["mode"], serde_json::json!("Studio"));
+        assert_eq!(
+            gui_status["capture"]["name"],
+            serde_json::json!("GUI Cross Surface")
+        );
+        assert_eq!(
+            gui_status["tray_replay"]["feed"],
+            serde_json::json!("running"),
+            "RPC studio_status must report running tray_replay feed during GUI capture: {gui_status}"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Running,
+            "GUI tray_replay must share live feed state with Studio"
+        );
+
+        // RPC capture_start must refuse a duplicate recording while the GUI capture is active.
+        let (dup_err, dup_resp) = call_mcp(
+            "capture_start",
+            serde_json::json!({"name": "duplicate-attempt"}),
+        );
+        assert!(
+            dup_err,
+            "RPC capture_start must refuse a duplicate during an active GUI capture: {dup_resp}"
+        );
+        assert!(
+            dup_resp["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("already running"),
+            "duplicate refusal must report already running: {dup_resp}"
+        );
+
+        // Wait for real encoded frames, then verify pause/resume consistency across GUI and RPC.
+        let frame_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < frame_deadline {
+            app.poll();
+            if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            app.active_capture().is_some_and(|cap| cap.frames >= 1),
+            "GUI capture produced zero frames before pause check"
+        );
+
+        app.action("capture_pause_toggle").unwrap();
+        let (err, paused_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "studio_status while paused failed: {paused_status}");
+        assert_eq!(
+            paused_status["capture"]["paused"],
+            serde_json::json!(true),
+            "RPC studio_status must reflect GUI pause: {paused_status}"
+        );
+
+        let (err, resumed) = call_mcp("capture_resume", serde_json::json!({}));
+        assert!(!err, "RPC capture_resume of GUI capture failed: {resumed}");
+        assert_eq!(
+            app.active_capture()
+                .and_then(|cap| cap.pause)
+                .map(|p| p.state),
+            Some(crate::recording_pause::PauseState::Recording),
+            "GUI snapshot must reflect RPC resume immediately"
+        );
+        thread::sleep(Duration::from_millis(120));
+
+        // Stop the GUI-started recording via RPC capture_stop and verify real playable MP4 output.
+        let (err, rpc_stopped) = call_mcp("capture_stop", serde_json::json!({}));
+        assert!(
+            !err,
+            "RPC capture_stop must stop a GUI-started recording cleanly: {rpc_stopped}"
+        );
+        assert_eq!(rpc_stopped["stopped"], serde_json::json!(true));
+        let gui_mp4 = PathBuf::from(
+            rpc_stopped["output"]
+                .as_str()
+                .expect("capture_stop must return output path"),
+        );
+        assert!(
+            gui_mp4.is_file(),
+            "RPC-stopped GUI capture must write a real output file: {}",
+            gui_mp4.display()
+        );
+        let decoded_gui = crate::footage::read(&gui_mp4)
+            .expect("RPC-stopped GUI capture MP4 must decode as real media");
+        assert!(
+            !decoded_gui.frames.is_empty(),
+            "RPC-stopped GUI capture must contain decoded video frames"
+        );
+
+        // GUI poll must reconcile recording widget state and tallies after RPC stop.
+        app.poll();
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::Off
+        );
+        let (err, after_rpc_stop) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err);
+        assert_eq!(after_rpc_stop["capture"]["running"], serde_json::json!(false));
+        assert_eq!(
+            after_rpc_stop["tray_replay"]["feed"],
+            serde_json::json!("stopped"),
+            "tray_replay feed must stop after RPC capture_stop: {after_rpc_stop}"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Stopped
+        );
+
+        // 2. Start capture via RPC capture_start -> GUI observes, guards duplicates, and stops.
+        let (err, rpc_started) = call_mcp(
+            "capture_start",
+            serde_json::json!({"name": "rpc-cross-surface"}),
+        );
+        assert!(!err, "RPC capture_start failed: {rpc_started}");
+        assert_eq!(rpc_started["running"], serde_json::json!(true));
+
+        app.poll();
+        assert!(
+            app.has_active_capture(),
+            "GUI must immediately reflect an RPC-started recording"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Running,
+            "GUI tray_replay must reflect an RPC-started capture feed"
+        );
+        assert!(app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::OnAir
+        );
+
+        // GUI start must refuse a duplicate recording while the RPC capture is active.
+        let gui_dup = app.start_real_studio_capture();
+        assert!(
+            gui_dup.is_err(),
+            "GUI start_real_studio_capture must refuse duplicate during RPC capture"
+        );
+
+        let rpc_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < rpc_deadline {
+            app.poll();
+            if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        // Stop the RPC-started recording via GUI Macro Pad key 1 (stop_capture).
+        let jobs_before = app.jobs.len();
+        app.action("pad_key:1").unwrap();
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::Off
+        );
+        assert!(
+            app.jobs.len() > jobs_before,
+            "GUI stopping an RPC capture must record the saved capture job: {}",
+            app.status
+        );
+        let rpc_mp4 = app.jobs[0].saved.clone();
+        assert!(
+            rpc_mp4.is_file(),
+            "GUI-stopped RPC capture must leave a real MP4 on disk: {}",
+            rpc_mp4.display()
+        );
+        let decoded_rpc = crate::footage::read(&rpc_mp4)
+            .expect("GUI-stopped RPC capture MP4 must decode as real media");
+        assert!(
+            !decoded_rpc.frames.is_empty(),
+            "GUI-stopped RPC capture must contain decoded video frames"
+        );
+
+        // RPC studio_status and capture_stop must agree the capture is now stopped.
+        let (err, final_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err);
+        assert_eq!(final_status["capture"]["running"], serde_json::json!(false));
+        assert_eq!(
+            final_status["tray_replay"]["feed"],
+            serde_json::json!("stopped")
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Stopped
+        );
+        let (stop_err, _) = call_mcp("capture_stop", serde_json::json!({}));
+        assert!(
+            stop_err,
+            "RPC capture_stop must refuse after GUI already stopped the capture"
+        );
+    }
+
+    fn setup_rpc_capture_test_app(
+        label: &str,
+    ) -> (
+        crate::overrides::TestDataDir,
+        App,
+        crate::net::Client,
+        PathBuf,
+    ) {
+        let data = crate::overrides::TestDataDir::new(label);
+        let dest_root = data.path.join("library");
+        let captures_dir = data.path.join("captures");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&captures_dir).unwrap();
+
+        let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+        studio_reg
+            .set(
+                "capture.mode",
+                crate::settings_registry::SettingValue::Text("professional".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.directory",
+                crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("mp4".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "capture.auto_start",
+                crate::settings_registry::SettingValue::Bool(false),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+
+        // Back the active Studio scene with a real playable MP4 clip so every
+        // replacement RPC recording captures real frames.
+        let real_media = crate::guided::tests::playback(&data.path, true);
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 192;
+        scenes.scenes[0].height = 128;
+        scenes.scenes[0].layers.push(
+            crate::screen_capture::studio::scene::Layer::full_canvas(
+                "clip",
+                crate::screen_capture::studio::scene::SourceSpec {
+                    kind: crate::screen_capture::studio::sources::SourceKind::MediaFile,
+                    id: real_media.to_string_lossy().into_owned(),
+                },
+                192,
+                128,
+            ),
+        );
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("App::try_new failed");
+        app.cfg.dest = dest_root.display().to_string();
+        app.edit.dest = app.cfg.dest.clone();
+        app.serve_controls
+            .toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        let port = app
+            .mcp
+            .bound_port()
+            .expect("App must bind live MCP server when MCP is toggled on");
+        let key_file = data.path.join("rpc-reconcile.peer");
+        fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+        (data, app, peer, real_media)
+    }
+
+    fn call_mcp_tool(
+        peer: &crate::net::Client,
+        name: &str,
+        args: serde_json::Value,
+    ) -> (bool, serde_json::Value) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        });
+        let raw = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                body.to_string().as_bytes(),
+            )
+            .expect("MCP HTTP round-trip failed");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&raw).expect("valid JSON-RPC response");
+        let result = envelope
+            .get("result")
+            .unwrap_or_else(|| panic!("expected result envelope for {name}: {envelope}"));
+        let is_err = result["isError"].as_bool().unwrap_or(false);
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        let parsed = serde_json::from_str::<serde_json::Value>(text)
+            .unwrap_or_else(|_| serde_json::json!({"text": text}));
+        (is_err, parsed)
+    }
+
+    #[test]
+    fn gui_poll_completion_reconciliation_does_not_stop_rpc_replacement_capture() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let (data, mut app, peer, real_media) =
+            setup_rpc_capture_test_app("gui-poll-reconcile-race");
+        let peer_path = data.path.join("rpc-reconcile.peer");
+
+        // Start a direct window capture (is_engine == false so poll_guided skips it
+        // and App::poll's own completion-reconciliation branch handles it) whose
+        // worker writes a real MP4 and finishes cleanly.
+        let first_out = data.path.join("captures").join("window-finished-1.mp4");
+        let first_out_worker = first_out.clone();
+        let real_media_worker = real_media.clone();
+        let (worker_done_tx, worker_done_rx) = mpsc::sync_channel::<()>(0);
+        app.mcp
+            .studio_start_window_capture("window-finished-1", || {
+                let worker = thread::spawn(move || {
+                    fs::copy(&real_media_worker, &first_out_worker)
+                        .map_err(|e| e.to_string())?;
+                    let _ = worker_done_tx.send(());
+                    Ok(crate::capture::CaptureSummary {
+                        output: first_out_worker,
+                        frames: 12,
+                        duration_ms: 1000,
+                        backend: "Window Capture".into(),
+                    })
+                });
+                Ok(crate::capture::CaptureHandle::from_worker_for_test(
+                    first_out.clone(),
+                    12,
+                    worker,
+                ))
+            })
+            .expect("start finished window capture");
+        worker_done_rx.recv().unwrap();
+        while !app.mcp.studio_capture_finished() {
+            thread::yield_now();
+        }
+
+        // Synchronize deterministically right between App::poll's completion
+        // check and its stop call: an RPC client thread reaps the completed
+        // capture and starts a fresh replacement capture backed by real media.
+        let (enter_tx, enter_rx) = mpsc::sync_channel::<()>(0);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let rpc_peer = crate::net::Client::load(&peer_path).unwrap();
+        let rpc_thread = thread::spawn(move || {
+            enter_rx.recv().unwrap();
+            let (stop_err, reaped) = call_mcp_tool(&rpc_peer, "capture_stop", serde_json::json!({}));
+            assert!(!stop_err, "RPC capture_stop must reap finished capture: {reaped}");
+            assert_eq!(reaped["name"], serde_json::json!("window-finished-1"));
+
+            let (start_err, started) = call_mcp_tool(
+                &rpc_peer,
+                "capture_start",
+                serde_json::json!({"name": "rpc-replacement-poll"}),
+            );
+            assert!(
+                !start_err,
+                "RPC capture_start must launch replacement capture: {started}"
+            );
+            assert_eq!(started["running"], serde_json::json!(true));
+            done_tx.send(()).unwrap();
+        });
+
+        app.test_before_poll_reconcile_stop = Some(Box::new(move || {
+            enter_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }));
+
+        app.poll();
+        rpc_thread.join().unwrap();
+        assert!(
+            app.test_before_poll_reconcile_stop.is_none(),
+            "App::poll must reach its completion-reconciliation hook"
+        );
+
+        // The replacement RPC capture must still be running untouched.
+        let (status_err, status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err, "studio_status failed: {status}");
+        assert_eq!(
+            status["capture"]["running"],
+            serde_json::json!(true),
+            "App::poll completion reconciliation must not stop replacement RPC capture: {status}"
+        );
+        assert_eq!(
+            status["capture"]["name"],
+            serde_json::json!("rpc-replacement-poll")
+        );
+        assert!(
+            app.has_active_capture(),
+            "GUI must still report the replacement capture as active"
+        );
+        assert!(
+            app.capture_studio.recording(),
+            "GUI capture widget must stay in recording state for replacement capture"
+        );
+
+        // Let the replacement capture record real frames and stop cleanly via RPC.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.active_capture().is_some_and(|c| c.frames < 2) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let (stop_err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+        assert!(!stop_err, "replacement RPC capture must stop cleanly: {stopped}");
+        assert_eq!(stopped["name"], serde_json::json!("rpc-replacement-poll"));
+        let out_mp4 = PathBuf::from(stopped["output"].as_str().unwrap());
+        let decoded = crate::footage::read(&out_mp4).expect("replacement MP4 must decode");
+        assert!(
+            !decoded.frames.is_empty(),
+            "replacement capture must write real decoded frames"
+        );
+
+        // Non-raced completion: when no replacement arrives, App::poll still
+        // reconciles a finished capture cleanly.
+        let solo_out = data.path.join("captures").join("window-finished-solo.mp4");
+        let solo_out_worker = solo_out.clone();
+        let real_media_solo = real_media.clone();
+        let (solo_tx, solo_rx) = mpsc::sync_channel::<()>(0);
+        app.mcp
+            .studio_start_window_capture("window-finished-solo", || {
+                let worker = thread::spawn(move || {
+                    fs::copy(&real_media_solo, &solo_out_worker)
+                        .map_err(|e| e.to_string())?;
+                    let _ = solo_tx.send(());
+                    Ok(crate::capture::CaptureSummary {
+                        output: solo_out_worker,
+                        frames: 12,
+                        duration_ms: 1000,
+                        backend: "Window Capture".into(),
+                    })
+                });
+                Ok(crate::capture::CaptureHandle::from_worker_for_test(
+                    solo_out.clone(),
+                    12,
+                    worker,
+                ))
+            })
+            .expect("start solo finished window capture");
+        solo_rx.recv().unwrap();
+        while !app.mcp.studio_capture_finished() {
+            thread::yield_now();
+        }
+        app.poll();
+        let (status_err, solo_status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err);
+        assert_eq!(solo_status["capture"]["running"], serde_json::json!(false));
+        assert!(!app.capture_studio.recording());
+        assert!(
+            app.status.starts_with("Saved capture "),
+            "non-raced App::poll reconciliation must report saved capture: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn guided_poll_completion_reconciliation_does_not_stop_rpc_replacement_capture() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let (data, mut app, peer, _real_media) =
+            setup_rpc_capture_test_app("guided-poll-reconcile-race");
+        let peer_path = data.path.join("rpc-reconcile.peer");
+
+        // Start a real guided live capture (is_engine == true) whose media source
+        // exits immediately, leaving a finished engine capture waiting for
+        // poll_guided() reconciliation.
+        let corrupt_media = data.path.join("corrupt-guided.mp4");
+        fs::write(&corrupt_media, b"not a valid mp4 container").unwrap();
+        let reg = crate::engine_cli::runtime_settings().unwrap();
+        let plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt_media.clone()),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg.clone())
+        .unwrap();
+        assert!(plan.live());
+        app.mcp
+            .studio_start_guided_plan(&plan)
+            .expect("start guided capture");
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
+            assert!(
+                Instant::now() < finish_deadline,
+                "guided capture worker did not finish in time"
+            );
+            thread::yield_now();
+        }
+
+        // Synchronize deterministically right between poll_guided()'s finished
+        // snapshot check and its stop call: an RPC client thread starts a new
+        // capture (which atomically reaps the finished guided capture) backed
+        // by real media.
+        let (enter_tx, enter_rx) = mpsc::sync_channel::<()>(0);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let rpc_peer = crate::net::Client::load(&peer_path).unwrap();
+        let rpc_thread = thread::spawn(move || {
+            enter_rx.recv().unwrap();
+            let (start_err, started) = call_mcp_tool(
+                &rpc_peer,
+                "capture_start",
+                serde_json::json!({"name": "rpc-replacement-guided"}),
+            );
+            assert!(
+                !start_err,
+                "RPC capture_start must reap finished guided capture and start replacement: {started}"
+            );
+            assert_eq!(started["running"], serde_json::json!(true));
+            done_tx.send(()).unwrap();
+        });
+
+        app.test_before_guided_reconcile_stop = Some(Box::new(move || {
+            enter_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }));
+
+        let reconciled = app.poll_guided();
+        rpc_thread.join().unwrap();
+        assert!(
+            app.test_before_guided_reconcile_stop.is_none(),
+            "poll_guided() must reach its completion-reconciliation hook"
+        );
+
+        // The replacement RPC capture must still be running untouched.
+        let (status_err, status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err, "studio_status failed: {status}");
+        assert_eq!(
+            status["capture"]["running"],
+            serde_json::json!(true),
+            "poll_guided() completion reconciliation must not stop replacement RPC capture: {status}"
+        );
+        assert_eq!(
+            status["capture"]["name"],
+            serde_json::json!("rpc-replacement-guided")
+        );
+        assert!(
+            !reconciled,
+            "poll_guided() must not report reconciling a replacement capture it did not stop"
+        );
+        assert!(
+            app.has_active_capture(),
+            "GUI must still report the replacement capture as active"
+        );
+
+        // Let the replacement capture record real frames and stop cleanly via RPC.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.active_capture().is_some_and(|c| c.frames < 2) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let (stop_err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+        assert!(!stop_err, "replacement RPC capture must stop cleanly: {stopped}");
+        assert_eq!(stopped["name"], serde_json::json!("rpc-replacement-guided"));
+        let out_mp4 = PathBuf::from(stopped["output"].as_str().unwrap());
+        let decoded = crate::footage::read(&out_mp4).expect("replacement MP4 must decode");
+        assert!(
+            !decoded.frames.is_empty(),
+            "replacement capture must write real decoded frames"
+        );
+
+        // Non-raced guided completion: when no replacement arrives, poll_guided()
+        // still reconciles a finished guided capture cleanly.
+        let solo_plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt_media),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg)
+        .unwrap();
+        app.mcp
+            .studio_start_guided_plan(&solo_plan)
+            .expect("start solo guided capture");
+        let solo_deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
+            assert!(
+                Instant::now() < solo_deadline,
+                "solo guided capture worker did not finish in time"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            app.poll_guided(),
+            "non-raced poll_guided() must reconcile a finished guided capture"
+        );
+        let (status_err, solo_status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err);
+        assert_eq!(solo_status["capture"]["running"], serde_json::json!(false));
+        assert!(!app.capture_studio.recording());
+    }
+
+    #[test]
+    fn midi_panel_lists_ports_preserves_bindings_and_starts_learn_listener() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-panel-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for hit in [
+            "midi:input_prev",
+            "midi:input_next",
+            "midi:output_prev",
+            "midi:output_next",
+            "midi:action:midi_bind",
+            "midi:action:midi_learn",
+            "midi:action:midi_unbind",
+            "midi:action:midi_profile_save",
+            "midi:action:midi_profile_activate",
+            "midi:action:midi_feedback_toggle",
+        ] {
+            assert!(
+                app.hits.iter().any(|r| r.action == hit),
+                "MIDI panel missing hit target {hit}"
+            );
+        }
+
+        // Save profile -> bind -> save profile again: bindings must be preserved.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("create Live");
+        app.midi_trigger_buf = "note:36".into();
+        app.midi_target_buf = "toggle_recording".into();
+        app.midi_action("action:midi_bind").expect("bind note:36");
+        assert_eq!(app.midi_bindings.len(), 1);
+        app.midi_action("action:midi_profile_save").expect("resave Live");
+        assert_eq!(
+            app.midi_bindings.len(),
+            1,
+            "GUI Save profile must preserve existing bindings"
+        );
+
+        // Learn arms state and starts listening (or reports truthful no-input-port note).
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(app.midi_learning.is_some());
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:learn_cancel"),
+            "Cancel learn button must appear while learning is armed"
+        );
+        if !app.midi_inputs.is_empty() {
+            assert!(
+                app.midi_listener.is_some(),
+                "GUI Learn must spawn background MIDI listener when an input port exists"
+            );
+        } else {
+            assert!(
+                app.midi_note.contains("no MIDI input port"),
+                "Unexpected note with no input ports: {}",
+                app.midi_note
+            );
+        }
+
+        // Cancelling learn clears armed state and listener.
+        app.midi_action("learn_cancel").expect("cancel learn");
+        assert!(app.midi_learning.is_none());
+        assert!(app.midi_listener.is_none());
+
+        // Polling a completed listener updates trigger buffer and status note.
+        let (tx, rx) = mpsc::channel();
+        app.midi_listener = Some(MidiListenSession {
+            stop: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+        tx.send(Ok(serde_json::json!({
+            "fired": [],
+            "learned": [{"trigger": "note:48@1", "action": {"kind": "toggle_streaming"}}],
+            "feedback": [],
+        })))
+        .unwrap();
+        assert!(app.poll());
+        assert_eq!(app.midi_trigger_buf, "note:48@1");
+        assert!(app.midi_note.contains("note:48@1"), "{}", app.midi_note);
+    }
+
+    #[test]
+    fn midi_gui_panel_and_operations_tab_expose_and_execute_actions_catalog() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-catalog-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+        assert_eq!(
+            app.midi_catalog_actions.len(),
+            disc_library::midi_control::MidiAction::catalog().len()
+        );
+        assert_eq!(app.midi_catalog_triggers.len(), 6);
+
+        // Verify panel hit layout across both standard and compact sizes,
+        // in Bindings view and Catalog view, with zero overlaps and >= 24px hits.
+        for (width, height) in [(1200, 750), (920, 610)] {
+            let mut canvas = Canvas::new(width, height);
+            for catalog_open in [false, true] {
+                app.midi_catalog_open = catalog_open;
+                app.draw(&mut canvas);
+                for hit in [
+                    "midi:action:midi_actions",
+                    "midi:trigger_prev",
+                    "midi:trigger_next",
+                    "midi:catalog_action_prev",
+                    "midi:catalog_action_next",
+                ] {
+                    assert!(
+                        app.hits.iter().any(|r| r.action == hit),
+                        "MIDI panel ({width}x{height}, catalog={catalog_open}) missing {hit}"
+                    );
+                }
+                for (n, r) in app.hits.iter().enumerate() {
+                    assert!(r.w >= 24 && r.h >= 24, "tiny hit {}: {}x{}", r.action, r.w, r.h);
+                    for s in &app.hits[n + 1..] {
+                        assert!(
+                            r.x + r.w <= s.x
+                                || s.x + s.w <= r.x
+                                || r.y + r.h <= s.y
+                                || s.y + s.h <= r.y,
+                            "overlapping MIDI panel hits ({width}x{height}, catalog={catalog_open}): {} vs {}",
+                            r.action,
+                            s.action
+                        );
+                    }
+                }
+            }
+        }
+        app.midi_catalog_open = false;
+
+        // Verify text-input focus tracking (Wayland text-input / cursor integration).
+        app.action("midi:edit:target").expect("focus target field");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:target"));
+
+        // Stepper buttons cycle catalog triggers and target actions.
+        app.action("midi:trigger_next").expect("next trigger");
+        assert!(!app.midi_trigger_buf.is_empty());
+        app.action("midi:catalog_action_next").expect("next action");
+        assert!(!app.midi_target_buf.is_empty());
+
+        // Toggle Catalog browser via the declared midi_actions command.
+        app.action("midi:action:midi_actions").expect("open catalog");
+        assert!(app.midi_catalog_open);
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:pick_action:0"),
+            "Catalog view must expose clickable action rows"
+        );
+
+        // Pick `library_report` from the catalog and bind it in a saved profile.
+        let lib_report_idx = app
+            .midi_catalog_actions
+            .iter()
+            .position(|(kind, _)| kind == "library_report")
+            .expect("library_report in GUI catalog");
+        app.action(&format!("midi:pick_action:{lib_report_idx}"))
+            .expect("pick library_report");
+        assert!(!app.midi_catalog_open);
+        assert_eq!(app.midi_target_buf, "library_report");
+        app.midi_profile_buf = "GuiCatalog".into();
+        app.action("midi:action:midi_profile_save")
+            .expect("save profile");
+        app.midi_trigger_buf = "note:40@2".into();
+        app.action("midi:action:midi_bind").expect("bind picked action");
+        assert!(
+            app.midi_bindings
+                .iter()
+                .any(|(t, a)| t == "note:40@2" && a == "library_report"),
+            "expected picked catalog action to be bound: {:?}",
+            app.midi_bindings
+        );
+
+        // Close MIDI panel and verify Operations tab exposes and executes midi_control `actions`.
+        app.action("midi:close").expect("close midi panel");
+        assert!(!app.midi_open);
+        app.action("operations_page").expect("open operations page");
+        app.action("op:kind:midi_control").expect("select midi_control");
+        app.action("op:action:actions").expect("select actions");
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "op:action:actions"),
+            "Operations tab must render the midi_control actions button"
+        );
+        app.action("op:execute").expect("execute operations tab actions");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.running {
+            assert!(Instant::now() < deadline, "{}", app.operation.result);
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        let result = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(
+            result["actions"],
+            disc_library::midi_control::action_catalog()
+        );
+        assert_eq!(
+            result["triggers"],
+            disc_library::midi_control::trigger_catalog()
+        );
+    }
+
+    #[test]
+    fn midi_panel_exposes_and_persists_runtime_learn_timeout_and_note_hold() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-timings-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert_eq!(
+            app.midi_learn_timeout_ms,
+            disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS
+        );
+        assert_eq!(
+            app.midi_note_hold_ms,
+            disc_library::midi_control::DEFAULT_NOTE_HOLD_MS
+        );
+
+        // Verify all timing controls render cleanly with zero overlaps and >= 24px hits at standard and compact sizes.
+        for (width, height) in [(1200, 750), (920, 610)] {
+            let mut canvas = Canvas::new(width, height);
+            app.draw(&mut canvas);
+            for hit in [
+                "midi:learn_timeout_dec",
+                "midi:edit:learn_timeout",
+                "midi:learn_timeout_inc",
+                "midi:note_hold_dec",
+                "midi:edit:note_hold",
+                "midi:note_hold_inc",
+                "midi:timings_apply",
+            ] {
+                assert!(
+                    app.hits.iter().any(|r| r.action == hit),
+                    "MIDI panel ({width}x{height}) missing timing hit {hit}"
+                );
+            }
+            for (n, r) in app.hits.iter().enumerate() {
+                assert!(r.w >= 24 && r.h >= 24, "tiny hit {}: {}x{}", r.action, r.w, r.h);
+                for s in &app.hits[n + 1..] {
+                    assert!(
+                        r.x + r.w <= s.x
+                            || s.x + s.w <= r.x
+                            || r.y + r.h <= s.y
+                            || s.y + s.h <= r.y,
+                        "overlapping MIDI panel hits ({width}x{height}): {} vs {}",
+                        r.action,
+                        s.action
+                    );
+                }
+            }
+        }
+
+        // Text-input focus tracking for both timing fields.
+        app.action("midi:edit:learn_timeout").expect("focus learn_timeout");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:learn_timeout"));
+        app.action("midi:edit:note_hold").expect("focus note_hold");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:note_hold"));
+
+        // Stepper buttons persist immediately to settings and saved feedback.
+        app.midi_action("learn_timeout_dec").expect("dec learn timeout");
+        assert_eq!(app.midi_learn_timeout_ms, 25_000);
+        app.midi_action("note_hold_inc").expect("inc note hold");
+        assert_eq!(app.midi_note_hold_ms, 140);
+
+        // Direct text edits + Apply persist both timings to settings and midi-control.json.
+        app.midi_learn_timeout_buf = "4500".into();
+        app.midi_note_hold_buf = "220".into();
+        app.midi_action("timings_apply").expect("apply timings");
+        assert_eq!(app.midi_learn_timeout_ms, 4_500);
+        assert_eq!(app.midi_note_hold_ms, 220);
+        let settings = crate::engine_cli::runtime_settings().expect("runtime settings");
+        assert_eq!(settings.get_int("midi.learn_timeout_ms").unwrap(), 4_500);
+        assert_eq!(settings.get_int("midi.note_hold_ms").unwrap(), 220);
+        let saved = disc_library::midi_control::MidiControl::load(
+            &home().join(disc_library::midi_control::STATE_FILE),
+        )
+        .expect("saved mapping");
+        assert_eq!(saved.feedback.note_hold_ms, 220);
+
+        // Learn uses the configured 4500 ms timeout rather than a hardcoded 30000 ms window.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("save Live");
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(
+            app.midi_note.contains("4500 ms"),
+            "Learn status must reflect configured 4500 ms timeout, got: {}",
+            app.midi_note
+        );
+        app.midi_action("learn_cancel").expect("cancel learn");
+
+        // Zero learn timeout is refused with a truthful error.
+        app.midi_learn_timeout_buf = "0".into();
+        let err = app
+            .midi_action("timings_apply")
+            .expect_err("zero learn timeout must be rejected");
+        assert!(err.contains("greater than zero"), "{err}");
+
+        // Operations tab exposes learn_timeout_ms and note_hold_ms fields for midi_control actions.
+        app.action("midi:close").expect("close midi panel");
+        app.action("operations_page").expect("open operations page");
+        app.action("op:kind:midi_control").expect("select midi_control");
+        app.action("op:action:feedback").expect("select feedback");
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("note_hold_ms:")),
+            "Operations tab midi_control feedback must expose note_hold_ms"
+        );
+        app.action("op:action:learn_start").expect("select learn_start");
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("learn_timeout_ms:")),
+            "Operations tab midi_control learn_start must expose learn_timeout_ms"
+        );
+    }
+
+    #[test]
     fn preview_and_operations_viewport_render_alpha_checkerboard_and_clean_hit_geometry() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("preview-viewport-canvas-pixels");
@@ -7310,4 +8732,5 @@ audio_mute track=3 mute=true
     }
 }
 
+include!("conversion_controls.rs");
 include!("library_ui.rs");

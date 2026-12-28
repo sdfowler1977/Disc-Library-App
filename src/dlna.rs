@@ -2086,6 +2086,43 @@ impl StopSignal {
     }
 }
 
+/// Truthful runtime state of the SSDP discovery responder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SsdpState {
+    /// `"running"` when the UDP listener bound cleanly, `"failed"` otherwise.
+    status: &'static str,
+    /// Whether the configured UDP port actually bound.
+    bound: bool,
+    /// The actual bound UDP port when `bound`, or the configured port that failed to bind.
+    port: u16,
+    /// The OS error when binding or starting the SSDP responder failed.
+    error: Option<String>,
+}
+
+impl SsdpState {
+    fn running(port: u16) -> Self {
+        Self {
+            status: "running",
+            bound: true,
+            port,
+            error: None,
+        }
+    }
+
+    fn failed(port: u16, error: String) -> Self {
+        Self {
+            status: "failed",
+            bound: false,
+            port,
+            error: Some(error),
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        !self.bound
+    }
+}
+
 /// The state of a running media server.
 struct RunningServer {
     /// The configuration the server runs with.
@@ -2096,8 +2133,8 @@ struct RunningServer {
     base_url: String,
     /// The port the HTTP listener actually bound.
     http_port: u16,
-    /// The port the SSDP responder actually bound.
-    ssdp_port: u16,
+    /// Truthful SSDP discovery state (bound port or bind failure).
+    ssdp: SsdpState,
     /// The scanned library.
     library: Arc<Library>,
     /// Set to stop the HTTP listener and the SSDP responder.
@@ -2106,16 +2143,18 @@ struct RunningServer {
     connections: Arc<ConnectionCounter>,
     /// The HTTP listener thread.
     http_handle: Option<thread::JoinHandle<()>>,
-    /// The SSDP responder thread.
+    /// The SSDP responder thread (absent when SSDP bind failed).
     ssdp_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RunningServer {
-    /// Signal stop, wake the SSDP socket, and join both worker threads.
+    /// Signal stop, wake the SSDP socket when bound, and join worker threads.
     /// Callers must never hold the global `SERVER` mutex while calling this.
     fn shutdown_and_join(&mut self) {
         self.stop.trigger();
-        wake_ssdp(self.ssdp_port);
+        if self.ssdp.bound {
+            wake_ssdp(self.ssdp.port);
+        }
         if let Some(handle) = self.http_handle.take() {
             let _ = handle.join();
         }
@@ -2241,8 +2280,71 @@ fn local_address() -> String {
     "127.0.0.1".to_owned()
 }
 
+/// Build the truthful status JSON for a running media server, including any
+/// scoped SSDP discovery failure.
+fn server_status_json(
+    config: &DlnaConfig,
+    udn: &str,
+    base_url: &str,
+    http_port: u16,
+    ssdp: &SsdpState,
+    library: &Library,
+    connections: Option<&ConnectionCounter>,
+    include_renderer_count: bool,
+) -> Value {
+    let degraded = ssdp.is_failed();
+    let warnings: Vec<&str> = ssdp.error.as_deref().into_iter().collect();
+    let mut status = json!({
+        "status": if degraded { "degraded" } else { "running" },
+        "degraded": degraded,
+        "http_status": "running",
+        "ssdp_status": ssdp.status,
+        "ssdp_bound": ssdp.bound,
+        "ssdp_error": ssdp.error,
+        "discovery_available": ssdp.bound,
+        "warnings": warnings,
+        "server_name": config.server_name,
+        "udn": udn,
+        "base_url": base_url,
+        "http_port": http_port,
+        "ssdp_port": ssdp.port,
+        "library_root": config.library_root.display().to_string(),
+        "object_count": library.objects.len(),
+        "transcode_enabled": config.transcode_enabled,
+    });
+    if include_renderer_count {
+        status["renderer_count"] = json!(renderers().lock().map(|r| r.len()).unwrap_or(0));
+    }
+    merge_budget(&mut status, budget_report(config, connections));
+    status
+}
+
+/// Build the truthful `already_running` JSON, preserving any scoped SSDP failure.
+fn already_running_json(running: &RunningServer) -> Value {
+    let degraded = running.ssdp.is_failed();
+    let warnings: Vec<&str> = running.ssdp.error.as_deref().into_iter().collect();
+    json!({
+        "status": "already_running",
+        "degraded": degraded,
+        "http_status": "running",
+        "ssdp_status": running.ssdp.status,
+        "ssdp_bound": running.ssdp.bound,
+        "ssdp_error": running.ssdp.error,
+        "discovery_available": running.ssdp.bound,
+        "warnings": warnings,
+        "server_name": running.config.server_name,
+        "udn": running.udn,
+        "base_url": running.base_url,
+        "http_port": running.http_port,
+        "ssdp_port": running.ssdp.port,
+    })
+}
+
 /// Start the media server: bind the HTTP listener and the SSDP responder,
-/// scan the library, and advertise the device.
+/// scan the library, and advertise the device. If the SSDP UDP port is
+/// occupied or cannot bind, the failure stays scoped to discovery: HTTP
+/// media serving still starts, and the returned status reports `degraded`
+/// with the exact SSDP bind error.
 pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
     let stale = {
         let mut guard = server().lock().map_err(|e| e.to_string())?;
@@ -2250,13 +2352,7 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
             if running.stop.is_stopped() {
                 guard.take()
             } else {
-                return Ok(json!({
-                    "status": "already_running",
-                    "udn": running.udn,
-                    "base_url": running.base_url,
-                    "http_port": running.http_port,
-                    "ssdp_port": running.ssdp_port,
-                }));
+                return Ok(already_running_json(running));
             }
         } else {
             None
@@ -2285,13 +2381,64 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
 
     let stop = Arc::new(StopSignal::new());
     let connections = Arc::new(ConnectionCounter::default());
+
+    // Bind the SSDP UDP socket synchronously so any bind failure is surfaced
+    // truthfully in start results, status, CLI, RPC, and GUI while staying
+    // scoped to discovery (HTTP media serving still starts).
+    let (ssdp, ssdp_handle) = match UdpSocket::bind(("0.0.0.0", ssdp_port)) {
+        Ok(socket) => {
+            let bound_ssdp_port = socket
+                .local_addr()
+                .map(|addr| addr.port())
+                .unwrap_or(ssdp_port);
+            let _ = socket.set_multicast_loop_v4(true);
+            let _ = socket.join_multicast_v4(
+                &std::net::Ipv4Addr::new(239, 255, 255, 250),
+                &std::net::Ipv4Addr::UNSPECIFIED,
+            );
+            let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+            let ssdp_config = config.clone();
+            let ssdp_base_url = base_url.clone();
+            let ssdp_udn = udn.clone();
+            let stop_ssdp_thread = Arc::clone(&stop);
+            match thread::Builder::new()
+                .name("dlna-ssdp".into())
+                .spawn(move || {
+                    ssdp_responder_loop(
+                        socket,
+                        &ssdp_config,
+                        &ssdp_base_url,
+                        &ssdp_udn,
+                        &stop_ssdp_thread,
+                    );
+                }) {
+                Ok(handle) => (SsdpState::running(bound_ssdp_port), Some(handle)),
+                Err(error) => (
+                    SsdpState::failed(
+                        bound_ssdp_port,
+                        format!("Cannot start SSDP responder on UDP port {bound_ssdp_port}: {error}"),
+                    ),
+                    None,
+                ),
+            }
+        }
+        Err(error) => (
+            SsdpState::failed(
+                ssdp_port,
+                format!("Cannot bind SSDP UDP port {ssdp_port}: {error}"),
+            ),
+            None,
+        ),
+    };
+
     let connections_thread = Arc::clone(&connections);
     let library_thread = Arc::clone(&library);
     let config_thread = config.clone();
     let base_url_thread = base_url.clone();
     let udn_thread = udn.clone();
+    let ssdp_http_thread = ssdp.clone();
     let stop_http_thread = Arc::clone(&stop);
-    let http_handle = thread::Builder::new()
+    let http_handle = match thread::Builder::new()
         .name("dlna-http".into())
         .spawn(move || {
             http_listener_loop(
@@ -2300,56 +2447,50 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
                 &library_thread,
                 &base_url_thread,
                 &udn_thread,
+                bound_port,
+                &ssdp_http_thread,
                 stop_http_thread,
                 connections_thread,
             );
-        })
-        .map_err(|e| e.to_string())?;
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            stop.trigger();
+            if ssdp.bound {
+                wake_ssdp(ssdp.port);
+            }
+            if let Some(handle) = ssdp_handle {
+                let _ = handle.join();
+            }
+            return Err(error.to_string());
+        }
+    };
 
-    let ssdp_config = config.clone();
-    let ssdp_base_url = base_url.clone();
-    let ssdp_udn = udn.clone();
-    let stop_ssdp_thread = Arc::clone(&stop);
-    let ssdp_handle = thread::Builder::new()
-        .name("dlna-ssdp".into())
-        .spawn(move || {
-            ssdp_responder_loop(&ssdp_config, &ssdp_base_url, &ssdp_udn, &stop_ssdp_thread);
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut status = json!({
-        "status": "running",
-        "server_name": config.server_name,
-        "udn": udn,
-        "base_url": base_url,
-        "http_port": bound_port,
-        "ssdp_port": ssdp_port,
-        "library_root": config.library_root.display().to_string(),
-        "object_count": library.objects.len(),
-        "transcode_enabled": config.transcode_enabled,
-    });
-    merge_budget(&mut status, budget_report(&config, Some(&connections)));
+    let status = server_status_json(
+        &config,
+        &udn,
+        &base_url,
+        bound_port,
+        &ssdp,
+        &library,
+        Some(&connections),
+        false,
+    );
     let mut new_server = RunningServer {
         config,
         udn,
         base_url,
         http_port: bound_port,
-        ssdp_port,
+        ssdp,
         library,
         stop,
         connections,
         http_handle: Some(http_handle),
-        ssdp_handle: Some(ssdp_handle),
+        ssdp_handle,
     };
     let mut guard = server().lock().map_err(|e| e.to_string())?;
     if let Some(existing) = guard.as_ref().filter(|r| !r.stop.is_stopped()) {
-        let already = json!({
-            "status": "already_running",
-            "udn": existing.udn,
-            "base_url": existing.base_url,
-            "http_port": existing.http_port,
-            "ssdp_port": existing.ssdp_port,
-        });
+        let already = already_running_json(existing);
         drop(guard);
         new_server.shutdown_and_join();
         return Ok(already);
@@ -2404,32 +2545,23 @@ pub fn stop_server() -> R<Value> {
 }
 
 /// The status of the running server, or a probe of the configured port that
-/// reports a server running in another process.
+/// reports a server running in another process (including any scoped SSDP
+/// discovery failure).
 pub fn server_status() -> Value {
     let stale = {
         let mut guard = server().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = guard.as_ref() {
             if !running.stop.is_stopped() {
-                let mut status = json!({
-                    "status": "running",
-                    "server_name": running.config.server_name,
-                    "udn": running.udn,
-                    "base_url": running.base_url,
-                    "http_port": running.http_port,
-                    "ssdp_port": running.ssdp_port,
-                    "library_root": running.config.library_root.display().to_string(),
-                    "object_count": running.library.objects.len(),
-                    "transcode_enabled": running.config.transcode_enabled,
-                    "renderer_count": renderers()
-                        .lock()
-                        .map(|r| r.len())
-                        .unwrap_or(0),
-                });
-                merge_budget(
-                    &mut status,
-                    budget_report(&running.config, Some(&running.connections)),
+                return server_status_json(
+                    &running.config,
+                    &running.udn,
+                    &running.base_url,
+                    running.http_port,
+                    &running.ssdp,
+                    &running.library,
+                    Some(&running.connections),
+                    true,
                 );
-                return status;
             }
             guard.take()
         } else {
@@ -2440,14 +2572,39 @@ pub fn server_status() -> Value {
         stale.shutdown_and_join();
     }
     // No server in this process: probe the configured port so the status
-    // does not claim a stopped server when another process runs one.
+    // reports a server running in another process along with its true SSDP
+    // readiness state.
     let port = DlnaConfig::load()
         .map(|config| config.http_port)
         .unwrap_or(DEFAULT_HTTP_PORT);
+    if let Ok(response) = http_get_full(
+        &format!("http://127.0.0.1:{port}/status"),
+        Duration::from_secs(1),
+    ) {
+        if response.starts_with("HTTP/1.1 200") {
+            if let Some((_, body)) = response.split_once("\r\n\r\n") {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(body) {
+                    if parsed.is_object() {
+                        let degraded = parsed["degraded"].as_bool().unwrap_or(false)
+                            || parsed["ssdp_status"].as_str() == Some("failed")
+                            || parsed["status"].as_str() == Some("degraded");
+                        parsed["status"] = json!(if degraded {
+                            "degraded_elsewhere"
+                        } else {
+                            "running_elsewhere"
+                        });
+                        return parsed;
+                    }
+                }
+            }
+        }
+    }
     match http_get_full(&format!("http://127.0.0.1:{port}/description.xml"), Duration::from_secs(1))
     {
         Ok(response) if response.starts_with("HTTP/1.1 200") => json!({
             "status": "running_elsewhere",
+            "http_status": "running",
+            "ssdp_status": "unknown",
             "base_url": format!("http://127.0.0.1:{port}"),
             "http_port": port,
         }),
@@ -2466,12 +2623,15 @@ fn merge_budget(status: &mut Value, budget: Value) {
 /// on its own worker. Admission follows the active R16 resource budget:
 /// Standard and Performance bound the concurrent workers and their memory
 /// by measurement, and YOLO lifts both caps.
+#[allow(clippy::too_many_arguments)]
 fn http_listener_loop(
     listener: TcpListener,
     config: &DlnaConfig,
     library: &Library,
     base_url: &str,
     udn: &str,
+    http_port: u16,
+    ssdp: &SsdpState,
     stop: Arc<StopSignal>,
     connections: Arc<ConnectionCounter>,
 ) {
@@ -2498,7 +2658,9 @@ fn http_listener_loop(
                 let library = library.clone();
                 let base_url = base_url.to_owned();
                 let udn = udn.to_owned();
+                let ssdp = ssdp.clone();
                 let stop = Arc::clone(&stop);
+                let connections_for_worker = Arc::clone(&connections);
                 let spawned = thread::Builder::new()
                     .name("dlna-http-connection".into())
                     .stack_size(CONNECTION_STACK_BYTES)
@@ -2512,6 +2674,9 @@ fn http_listener_loop(
                             &state,
                             &base_url,
                             &udn,
+                            http_port,
+                            &ssdp,
+                            Some(&connections_for_worker),
                             &stop,
                         );
                     });
@@ -2618,6 +2783,7 @@ fn read_request_body<R: Read>(
 }
 
 /// Serve one HTTP connection on a stream.
+#[allow(clippy::too_many_arguments)]
 fn serve_connection_stream(
     stream: TcpStream,
     config: &DlnaConfig,
@@ -2625,6 +2791,9 @@ fn serve_connection_stream(
     state: &ContentDirectoryState,
     base_url: &str,
     udn: &str,
+    http_port: u16,
+    ssdp: &SsdpState,
+    connections: Option<&ConnectionCounter>,
     stop: &Arc<StopSignal>,
 ) {
     let mut stream = stream;
@@ -2868,10 +3037,36 @@ fn serve_connection_stream(
         }
         return;
     }
+    if path == "/status" && (method == "GET" || method == "HEAD") {
+        let document = server_status_json(
+            config,
+            udn,
+            base_url,
+            http_port,
+            ssdp,
+            library,
+            connections,
+            true,
+        )
+        .to_string();
+        let body = document.as_bytes();
+        let headers = format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if method == "HEAD" {
+            let _ = write_response(&mut stream, "200 OK", &headers, b"");
+        } else {
+            let _ = write_response(&mut stream, "200 OK", &headers, body);
+        }
+        return;
+    }
     if path == "/stop" && (method == "GET" || method == "HEAD") {
         // A stop request from another process or control point.
         stop.trigger();
-        wake_ssdp(config.ssdp_port);
+        if ssdp.bound {
+            wake_ssdp(ssdp.port);
+        }
         let _ = write_response(
             &mut stream,
             "200 OK",
@@ -3183,19 +3378,14 @@ fn serve_content(
 }
 
 /// The SSDP responder loop: answer M-SEARCH requests and broadcast alive
-/// notifications.
-fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &StopSignal) {
-    let socket = match UdpSocket::bind(("0.0.0.0", config.ssdp_port)) {
-        Ok(socket) => socket,
-        Err(_) => return,
-    };
-    let _ = socket.set_multicast_loop_v4(true);
-    let _ = socket.join_multicast_v4(
-        &std::net::Ipv4Addr::new(239, 255, 255, 250),
-        &std::net::Ipv4Addr::UNSPECIFIED,
-    );
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-
+/// notifications on the already-bound UDP socket.
+fn ssdp_responder_loop(
+    socket: UdpSocket,
+    config: &DlnaConfig,
+    base_url: &str,
+    udn: &str,
+    stop: &StopSignal,
+) {
     // Send the first alive notifications immediately.
     for notify in ssdp_notifications(base_url, udn) {
         let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
@@ -4687,6 +4877,7 @@ mod tests {
         let h1 = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let stop = Arc::new(StopSignal::new());
+            let ssdp = SsdpState::running(DEFAULT_SSDP_PORT);
             serve_connection_stream(
                 stream,
                 &cfg1,
@@ -4694,6 +4885,9 @@ mod tests {
                 &ContentDirectoryState::default(),
                 "http://127.0.0.1",
                 "uuid:00000000-0000-4000-8000-000000000001",
+                port,
+                &ssdp,
+                None,
                 &stop,
             );
         });
@@ -4723,6 +4917,7 @@ mod tests {
         let h2 = thread::spawn(move || {
             let (stream, _) = listener2.accept().unwrap();
             let stop = Arc::new(StopSignal::new());
+            let ssdp = SsdpState::running(DEFAULT_SSDP_PORT);
             serve_connection_stream(
                 stream,
                 &config,
@@ -4730,6 +4925,9 @@ mod tests {
                 &ContentDirectoryState::default(),
                 "http://127.0.0.1",
                 "uuid:00000000-0000-4000-8000-000000000001",
+                port2,
+                &ssdp,
+                None,
                 &stop,
             );
         });
@@ -4901,5 +5099,128 @@ mod tests {
         let stopped = stop_server().expect("same-process stop succeeds");
         assert_eq!(stopped["status"].as_str(), Some("stopped"));
         waiter.join().expect("wait_for_stop exits cleanly");
+    }
+
+    #[test]
+    fn ssdp_bind_failure_reports_degraded_without_disabling_http_serving() {
+        let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = stop_server();
+            }
+        }
+        let _stop_guard = StopGuard;
+
+        let scratch = UnitScratch::new("ssdp-bind-conflict");
+        let clip_bytes = b"ftypisom-real-unit-payload";
+        std::fs::write(scratch.path().join("clip.mp4"), clip_bytes).unwrap();
+
+        // Hold an occupied UDP port on 0.0.0.0 so the SSDP bind must fail.
+        let occupied = UdpSocket::bind("0.0.0.0:0").expect("occupy UDP port");
+        occupied
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("set read timeout");
+        let occupied_port = occupied.local_addr().unwrap().port();
+
+        let config = DlnaConfig {
+            http_port: 0,
+            ssdp_port: occupied_port,
+            advertise_interval: Duration::from_secs(3600),
+            library_root: scratch.path().to_path_buf(),
+            ..DlnaConfig::default()
+        };
+
+        let started = start_server(Some(config.clone())).expect("HTTP server still starts");
+        assert_eq!(started["status"].as_str(), Some("degraded"), "{started}");
+        assert_eq!(started["degraded"].as_bool(), Some(true), "{started}");
+        assert_eq!(started["http_status"].as_str(), Some("running"), "{started}");
+        assert_eq!(started["ssdp_status"].as_str(), Some("failed"), "{started}");
+        assert_eq!(started["ssdp_bound"].as_bool(), Some(false), "{started}");
+        assert_eq!(started["discovery_available"].as_bool(), Some(false), "{started}");
+        assert_eq!(started["ssdp_port"].as_u64(), Some(occupied_port as u64), "{started}");
+        let err_msg = started["ssdp_error"].as_str().expect("ssdp_error message");
+        assert!(
+            err_msg.contains(&occupied_port.to_string()),
+            "ssdp_error must name port {occupied_port}: {err_msg}"
+        );
+        assert!(
+            started["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|v| v.as_str() == Some(err_msg))),
+            "warnings must include ssdp_error: {started}"
+        );
+
+        // Same-process status reports the same truthful SSDP failure.
+        let status = server_status();
+        assert_eq!(status["status"].as_str(), Some("degraded"), "{status}");
+        assert_eq!(status["degraded"].as_bool(), Some(true), "{status}");
+        assert_eq!(status["ssdp_status"].as_str(), Some("failed"), "{status}");
+        assert_eq!(status["ssdp_bound"].as_bool(), Some(false), "{status}");
+        assert_eq!(status["ssdp_error"].as_str(), Some(err_msg), "{status}");
+
+        // A second start preserves the degraded SSDP state on already_running.
+        let again = start_server(Some(config)).expect("already_running");
+        assert_eq!(again["status"].as_str(), Some("already_running"), "{again}");
+        assert_eq!(again["degraded"].as_bool(), Some(true), "{again}");
+        assert_eq!(again["ssdp_status"].as_str(), Some("failed"), "{again}");
+        assert_eq!(again["ssdp_error"].as_str(), Some(err_msg), "{again}");
+
+        // HTTP /status, /description.xml, and /content/1 all keep working.
+        let http_port = started["http_port"].as_u64().unwrap() as u16;
+        let http_status = http_get_full(
+            &format!("http://127.0.0.1:{http_port}/status"),
+            Duration::from_secs(2),
+        )
+        .expect("GET /status succeeds");
+        assert!(http_status.starts_with("HTTP/1.1 200 OK"), "{http_status}");
+        let (_, body) = http_status.split_once("\r\n\r\n").expect("HTTP body");
+        let parsed: Value = serde_json::from_str(body).expect("status JSON");
+        assert_eq!(parsed["status"].as_str(), Some("degraded"), "{parsed}");
+        assert_eq!(parsed["ssdp_status"].as_str(), Some("failed"), "{parsed}");
+        assert_eq!(parsed["ssdp_error"].as_str(), Some(err_msg), "{parsed}");
+
+        let desc = http_get_full(
+            &format!("http://127.0.0.1:{http_port}/description.xml"),
+            Duration::from_secs(2),
+        )
+        .expect("GET /description.xml succeeds");
+        assert!(desc.starts_with("HTTP/1.1 200 OK"), "{desc}");
+
+        let content = http_get_full(
+            &format!("http://127.0.0.1:{http_port}/content/1"),
+            Duration::from_secs(2),
+        )
+        .expect("GET /content/1 succeeds");
+        assert!(content.starts_with("HTTP/1.1 200 OK"), "{content}");
+        assert!(content.ends_with("ftypisom-real-unit-payload"), "{content}");
+
+        // Stop shuts down cleanly without sending unsolicited packets to the occupied port.
+        let stopped = stop_server().expect("stop");
+        assert_eq!(stopped["status"].as_str(), Some("stopped"), "{stopped}");
+        let mut probe = [0u8; 64];
+        assert!(
+            occupied.recv_from(&mut probe).is_err(),
+            "stop must not send wake packets to an unbound occupied UDP port"
+        );
+        drop(occupied);
+
+        // Once the port is free, starting reports healthy running SSDP state.
+        let healthy = start_server(Some(DlnaConfig {
+            http_port: 0,
+            ssdp_port: occupied_port,
+            advertise_interval: Duration::from_secs(3600),
+            library_root: scratch.path().to_path_buf(),
+            ..DlnaConfig::default()
+        }))
+        .expect("healthy start");
+        assert_eq!(healthy["status"].as_str(), Some("running"), "{healthy}");
+        assert_eq!(healthy["degraded"].as_bool(), Some(false), "{healthy}");
+        assert_eq!(healthy["ssdp_status"].as_str(), Some("running"), "{healthy}");
+        assert_eq!(healthy["ssdp_bound"].as_bool(), Some(true), "{healthy}");
+        assert_eq!(healthy["discovery_available"].as_bool(), Some(true), "{healthy}");
+        assert!(healthy["ssdp_error"].is_null(), "{healthy}");
+        assert_eq!(healthy["warnings"].as_array().map(Vec::len), Some(0), "{healthy}");
+        stop_server().expect("stop healthy");
     }
 }

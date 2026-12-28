@@ -726,53 +726,24 @@ fn basic_mode_holds_the_capture_controls() {
     assert_eq!(studio.mode(), ProductMode::Professional);
     studio.set_mode(ProductMode::Standard);
     assert_eq!(studio.mode(), ProductMode::Standard);
-    // Every control the engine holds is refused in Basic mode.
-    assert!(matches!(
-        studio.set_frame_rate(60),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_bitrate_kbps(12_000),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_codec(VideoCodec::Av1),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_constant_frame_rate(true),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_multi_track_audio(true),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_transition(SceneTransition::Fade),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_source(1),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_source_named("Camera"),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_next_source(),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_previous_source(),
-        Err(BindingError::Engine { .. })
-    ));
-    // The live operations and the mode itself stay open in Basic mode.
+    // Standard Mode provides automated defaults while keeping 100% of studio
+    // capture controls accessible and tunable.
+    studio.set_frame_rate(60).expect("rate tunable in Standard Mode");
+    studio.set_bitrate_kbps(12_000).expect("bitrate tunable in Standard Mode");
+    studio.set_codec(VideoCodec::Av1).expect("codec tunable in Standard Mode");
+    studio.set_constant_frame_rate(true).expect("CFR tunable in Standard Mode");
+    studio.set_multi_track_audio(true).expect("multi-track audio tunable in Standard Mode");
+    studio.set_transition(SceneTransition::Fade).expect("transition tunable in Standard Mode");
+    studio.select_source(1).expect("source index tunable in Standard Mode");
+    studio.select_source_named("Camera").expect("source name tunable in Standard Mode");
+    studio.select_next_source().expect("next source tunable in Standard Mode");
+    studio.select_previous_source().expect("previous source tunable in Standard Mode");
+    // Live operations stay open in Standard Mode.
     studio.start_recording().expect("the capture starts");
     studio.stop_recording().expect("the capture stops");
     studio.start_streaming().expect("the stream starts");
     studio.stop_streaming().expect("the stream stops");
-    // Professional mode carries the controls again.
+    // Professional Mode carries the controls as well and preserves tuned state.
     studio.set_mode(ProductMode::Professional);
     studio.set_frame_rate(60).expect("the rate is accepted");
     studio
@@ -1358,7 +1329,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(CAPTURE_STUDIO_WIDGET, "widget.disc-library.capture-studio");
     assert_eq!(
         STREAM_DECK_PAD_WIDGET,
-        "widget.disc-library.stream-deck-pad"
+        "widget.disc-library.macro-pad"
     );
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
@@ -1366,7 +1337,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     );
     assert_eq!(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
+        "design/widgets/widget.disc-library.macro-pad.dzv3"
     );
     assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
     // The declared text fields bind the declared fields.
@@ -1493,6 +1464,7 @@ fn verify_mp4_playback(path: &std::path::Path) {
         video.height,
         path.display()
     );
+    assert_eq!(video.codec, "avc1");
     assert!(
         !video.sizes.is_empty() && !video.avcc_record.is_empty(),
         "video track carries no encoded samples or avcC config in {}",
@@ -1510,12 +1482,15 @@ fn verify_mp4_playback(path: &std::path::Path) {
 
     let mut decoder = disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(
         &video.avcc_record,
-    ).expect("initialize clip decoder");
+    )
+    .expect("initialize clip decoder");
     for index in 0..video.sizes.len() {
         let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, video, index)
             .expect("read saved clip sample");
-        decoder.decode_avcc_sample_checked(&sample)
+        decoder
+            .decode_avcc_sample_checked(&sample)
             .unwrap_or_else(|e| panic!("clip sample {index} failed to decode: {e}"));
+        assert_eq!((decoder.width(), decoder.height()), (video.width as usize, video.height as usize));
     }
 }
 
@@ -1648,7 +1623,7 @@ fn operations_and_pad_declarations_are_clean_and_uncapped() {
     let pad: Value = serde_json::from_str(STREAM_DECK_PAD_SOURCE).expect("pad parses");
     let clip_node = nodes_of(&pad["object_tree"])
         .into_iter()
-        .find(|n| n["id"] == "widget.disc-library.stream-deck-pad.content.clip-window")
+        .find(|n| n["id"] == "widget.disc-library.macro-pad.content.clip-window")
         .expect("clip-window node");
     assert!(
         clip_node["properties"].get("minimum").is_none(),
@@ -1769,7 +1744,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
 }
 
 #[test]
-fn serve_binds_all_outcomes_surfaces_errors_and_saves_verified_clip() {
+fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     let dir = scratch_dir("serve-e2e");
     enable_mcp_settings(&dir);
     let playbooks_dir = dir.join("capture-playbooks");
@@ -1880,19 +1855,24 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait until real Studio capture encodes H.264 frames into ReplayBuffer, then save clip
-    // via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
-    let mut saved_clip = Value::Null;
-    for _ in 0..25 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        saved_clip = call1(
-            "capture_studio_widgets",
-            json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
-        );
-        if saved_clip["isError"] == false {
+    // Wait until real Studio capture encodes real H.264 frames into ReplayBuffer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let live_status = call1("studio_status", json!({}))["structuredContent"].clone();
+        if live_status["replay"]["packet_count"].as_u64().unwrap_or(0) >= 2 {
             break;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "studio capture did not push packets into ReplayBuffer in time: {live_status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
+    let saved_clip = call1(
+        "capture_studio_widgets",
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
+    );
     assert_eq!(
         saved_clip["isError"], false,
         "press_key clip save failed: {saved_clip}"
@@ -2101,7 +2081,7 @@ fn assert_widget_entrypoints(
 }
 
 #[test]
-fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
+fn relocated_binary_uses_embedded_widgets_when_disk_copy_is_corrupt() {
     let root = scratch_dir("relocated-bin");
     let data = root.join("data");
     let reloc = root.join("install");
@@ -2121,7 +2101,7 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
     )
     .unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        widgets_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -2175,6 +2155,7 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
 
     let document = widgets_dir.join("widget.disc-library.capture-studio.dzv3");
     std::fs::write(&document, "{corrupt-widget-json").unwrap();
+    std::fs::write(widgets_dir.join("widget.disc-library.capture-monitor-picker.dzv3"), "{corrupt-picker-json").unwrap();
     assert!(validate_declaration(
         &std::fs::read_to_string(document).unwrap(),
         CAPTURE_STUDIO_WIDGET,
@@ -2348,7 +2329,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     );
     check_runtime(bin, &empty_cwd, "empty-cwd");
 
-    // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
+    // 2. Incomplete CWD design/widgets (only capture-studio present, macro-pad missing).
     let incomplete_pad = root.join("incomplete-pad");
     let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
@@ -2367,12 +2348,12 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     );
     check_runtime(bin, &incomplete_pad, "incomplete-pad");
 
-    // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
+    // 3. Incomplete CWD design/widgets (only macro-pad present, capture-studio missing).
     let incomplete_studio = root.join("incomplete-studio");
     let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
     std::fs::write(
-        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        incomplete_studio_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();

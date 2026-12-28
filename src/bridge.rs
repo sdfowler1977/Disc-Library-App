@@ -198,11 +198,45 @@ struct EncodeProfile {
 
 /// A capture the studio is running.
 struct RunningCapture {
-    handle: capture_engine::CaptureHandle,
+    id: u64,
+    handle: crate::capture::ActiveCapture,
     name: String,
+    mode: String,
     /// Last valid active audio source count for this running session so an
     /// unreadable scene file mid-capture never undercounts final deliverables.
     audio_source_count: usize,
+}
+
+/// Snapshot of the active capture stored in the shared studio state.
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureSnapshot {
+    pub id: u64,
+    pub frames: u64,
+    pub elapsed: Duration,
+    pub finished: bool,
+    pub is_engine: bool,
+    pub pause: Option<crate::recording_pause::PauseStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureStopFilter {
+    /// Explicit user or RPC stop: stop whichever capture is currently stored.
+    Any,
+    /// Completion reconciliation: atomically take the capture under the
+    /// studio state lock only when it has finished, matches `expected_id`
+    /// when supplied, and is an engine capture when `engine_only` is true.
+    Finished {
+        expected_id: Option<u64>,
+        engine_only: bool,
+    },
+}
+
+enum CaptureStopOutcome {
+    NoCapture,
+    Stopped {
+        receipt: V,
+        summary: capture_engine::CaptureSummary,
+    },
 }
 
 /// The live state of the capture studio: scenes, the running capture, the
@@ -235,6 +269,7 @@ struct StudioState {
     hotkey_profile_path: Option<PathBuf>,
     events: std::collections::VecDeque<StudioEvent>,
     next_seq: u64,
+    next_capture_id: u64,
 }
 
 fn now_ms() -> u64 {
@@ -379,7 +414,7 @@ impl StudioState {
     /// Keep channel numbers and labels fixed until the active file closes.
     /// Refreshes of unrelated settings must not reset a live fader.
     fn sync_application_inputs(&mut self, limits: &crate::settings_registry::SettingsRegistry) -> R<()> {
-        if self.capture.is_some() || self.stream.is_some() {
+        if self.capture_running() || self.stream_running() {
             return Ok(());
         }
         let inputs = disc_library::studio_audio_mixer::application_inputs(
@@ -440,6 +475,15 @@ impl StudioState {
             crate::screen_capture::studio::recorder::audio_sources(set).len()
         })
     }
+
+    fn capture_running(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| !c.handle.finished())
+    }
+
+    fn stream_running(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| !s.handle.finished())
+    }
+
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
             Some(mode) => crate::memory_budget::system_policy_for(mode),
@@ -623,12 +667,18 @@ impl StudioState {
             hotkey_profile_path,
             events: std::collections::VecDeque::new(),
             next_seq: 1,
+            next_capture_id: 0,
         };
         state.sync_application_inputs(&state.limits.clone())?;
         if !state.application_inputs.is_empty() {
             state.track_count = state.track_count.max(1 + state.mixer_sources().len() as u64);
         }
         Ok(state)
+    }
+
+    fn alloc_capture_id(&mut self) -> u64 {
+        self.next_capture_id = self.next_capture_id.saturating_add(1);
+        self.next_capture_id
     }
 }
 
@@ -649,6 +699,18 @@ impl Default for Studio {
             macro_depth: std::sync::atomic::AtomicUsize::new(0),
             deferred_events: Mutex::new(Vec::new()),
         }
+    }
+}
+
+/// The studio behind the request surface drives the control surface the
+/// same way it drives a keystroke.
+impl disc_library::midi_control::StudioActions for Studio {
+    fn run(
+        &self,
+        operation: &crate::hotkey_macros::Operation,
+        context: &V,
+    ) -> Result<V, String> {
+        self.run_surface_action(operation, context)
     }
 }
 
@@ -2642,14 +2704,14 @@ impl Studio {
         let st = self.lock();
         let (cap_running, cap_name, cap_frames, cap_elapsed_ms) = match &st.capture {
             Some(running) => (
-                true,
+                !running.handle.finished(),
                 running.name.clone(),
                 running.handle.frames(),
                 running.handle.elapsed().as_millis() as u64,
             ),
             None => (false, String::new(), 0, 0),
         };
-        let stream_running = st.stream.is_some();
+        let stream_running = st.stream_running();
         let track1 = st.audio.get(&1);
         let audio_muted = track1.is_some_and(|t| t.muted);
         let audio_gain_db = track1.map_or(0.0, |t| t.gain_db);
@@ -2877,7 +2939,7 @@ impl Studio {
                     json!({
                         "running": !finished,
                         "name": running.name,
-                        "mode": "Studio",
+                        "mode": running.mode,
                         "elapsed_ms": running.handle.elapsed().as_millis() as u64,
                         "frames": frames,
                         "state": if finished { "finished" }
@@ -2962,7 +3024,15 @@ impl Studio {
         }));
         Ok(json!({
             "capture": capture,
-            "stream": st.stream.as_ref().map(|running| json!({"running":true,"name":running.name,"frames":running.handle.frames()})).unwrap_or_else(||json!({"running":false})),
+            "stream": st.stream.as_ref().map(|running| {
+                let finished = running.handle.finished();
+                json!({
+                    "running": !finished,
+                    "name": running.name,
+                    "frames": running.handle.frames(),
+                    "state": if finished { "finished" } else { "running" },
+                })
+            }).unwrap_or_else(|| json!({"running": false})),
             "scene": {
                 "active": scenes.active,
                 "name": scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
@@ -3032,33 +3102,197 @@ impl Studio {
         if !plan.live() {
             return plan.archive();
         }
-        let mut st = self.lock();
-        // Reap a failed launch atomically. Dropping the state lock here
-        // could otherwise let a concurrent retry stop a different session.
+        self.start_guided_plan(&plan)
+    }
+
+    fn reap_finished_capture(&self, st: &mut StudioState) {
         if let Some(previous) = st.capture.take_if(|c| c.handle.finished()) {
             let detail = match previous.handle.stop() {
                 Ok(saved) => format!("Saved {}", saved.output.display()),
                 Err(error) => format!("Recording interrupted: {error}"),
             };
-            self.log(&mut st, "capture_stopped", &detail);
+            if let Some(drainer) = st.tray_drainer.take() {
+                drainer.stop();
+            }
+            st.tray_replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stop_feed();
+            self.log(st, "capture_stopped", &detail);
         }
-        if st.capture.is_some() {
-            return Err("A capture is already running".into());
-        }
-        let handle = plan.start()?;
-        let audio_source_count = st.source_count();
-        st.capture = Some(RunningCapture {
-            handle,
-            name: "Recording".into(),
-            audio_source_count,
-        });
-        self.log(&mut st, "capture_started", "Guided recording requested");
-        Ok(json!({"running":true,"state":"starting","output_directory":plan.directory}))
+    }
+
+    fn start_guided_plan(&self, plan: &crate::guided::Plan) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            // Reap a failed launch atomically. Dropping the state lock here
+            // could otherwise let a concurrent retry stop a different session.
+            self.reap_finished_capture(&mut st);
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            let handle = plan.start()?;
+            let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
+            st.capture = Some(RunningCapture {
+                id,
+                handle: crate::capture::ActiveCapture::Engine(handle),
+                name: "Recording".into(),
+                mode: "Studio".into(),
+                audio_source_count,
+            });
+            let event = self.log(&mut st, "capture_started", "Guided recording requested");
+            (
+                json!({"running":true,"state":"starting","output_directory":plan.directory}),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn start_engine_capture_custom(
+        &self,
+        engine_mode: EngineMode,
+        mode_label: &str,
+        settings: &EngineSettings,
+        out_dir: &Path,
+        base_name: &str,
+    ) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            self.reap_finished_capture(&mut st);
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            fs::create_dir_all(out_dir).s()?;
+            let scene_name = st
+                .scenes
+                .as_ref()
+                .ok()
+                .and_then(|s| s.active_scene())
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            st.settings.studio.fps = settings.studio.fps;
+            st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.transition_error = None;
+                ctrl.solo_tracks = st
+                    .audio
+                    .iter()
+                    .filter_map(|(&tid, s)| s.solo.then_some(tid))
+                    .collect();
+            }
+            let replay_enabled = st
+                .limits
+                .get_bool("output.replay_buffer_enabled")
+                .unwrap_or(true);
+            let replay_handle = replay_enabled.then(|| st.replay.clone());
+            let tap_budget = {
+                let mut tray = st.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+                tray.start_feed();
+                tray.status().window.budget_bytes
+            };
+            let (drainer, tap) = crate::capture_tray_replay::ReplayTapDrainer::start(
+                st.tray_replay.clone(),
+                tap_budget,
+            )?;
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.replay_taps.push(tap);
+            }
+            let handle = match capture_engine::start_capture_with_replay(
+                engine_mode,
+                settings,
+                out_dir,
+                base_name,
+                replay_handle,
+                Some(st.control.clone()),
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    drainer.stop();
+                    st.tray_replay
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .stop_feed();
+                    return Err(err);
+                }
+            };
+            st.tray_drainer = Some(drainer);
+            let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
+            st.capture = Some(RunningCapture {
+                id,
+                handle: crate::capture::ActiveCapture::Engine(handle),
+                name: base_name.to_owned(),
+                mode: mode_label.to_owned(),
+                audio_source_count,
+            });
+            let event = self.log(
+                &mut st,
+                "capture_started",
+                &format!("name={base_name} mode={mode_label} scene={scene_name}"),
+            );
+            (
+                json!({
+                    "running": true,
+                    "name": base_name,
+                    "mode": mode_label,
+                    "scene": scene_name,
+                    "output_directory": out_dir.display().to_string(),
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn start_window_capture_custom(
+        &self,
+        base_name: &str,
+        start: impl FnOnce() -> R<crate::capture::CaptureHandle>,
+    ) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            self.reap_finished_capture(&mut st);
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            let handle = start()?;
+            let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
+            st.capture = Some(RunningCapture {
+                id,
+                handle: crate::capture::ActiveCapture::Window(handle),
+                name: base_name.to_owned(),
+                mode: "Window".into(),
+                audio_source_count,
+            });
+            let event = self.log(
+                &mut st,
+                "capture_started",
+                &format!("name={base_name} mode=Window"),
+            );
+            (
+                json!({
+                    "running": true,
+                    "name": base_name,
+                    "mode": "Window",
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
+            self.reap_finished_capture(&mut st);
             if st.capture.is_some() {
                 return Err("A capture is already running".into());
             }
@@ -3158,9 +3392,12 @@ impl Studio {
             };
             st.tray_drainer = Some(drainer);
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.capture = Some(RunningCapture {
-                handle,
+                id,
+                handle: crate::capture::ActiveCapture::Engine(handle),
                 name: name.clone(),
+                mode: "Studio".into(),
                 audio_source_count,
             });
             let event = self.log(
@@ -3183,17 +3420,25 @@ impl Studio {
         Ok(result)
     }
 
-    fn capture_pause_control(&self, action: crate::recording_pause::PauseAction) -> R<V> {
+    fn capture_pause_action(
+        &self,
+        action: crate::recording_pause::PauseAction,
+    ) -> R<(crate::recording_pause::PauseStatus, V, u64)> {
         self.refresh_settings()?;
-        let (controller, enabled, name) = {
+        let (controller, enabled, name, frames) = {
             let st = self.lock();
-            let running = st.capture.as_ref().ok_or("No recording is active")?;
+            let running = st
+                .capture
+                .as_ref()
+                .filter(|c| !c.handle.finished())
+                .ok_or("No recording is active")?;
             (
                 running.handle.pause_controller(),
                 st.limits
                     .get_bool("recording.pause_enabled")
                     .unwrap_or(true),
                 running.name.clone(),
+                running.handle.frames(),
             )
         };
         let status = crate::recording_pause::perform_action(&controller, action, enabled)?;
@@ -3214,7 +3459,11 @@ impl Studio {
             self.log(&mut st, kind, &detail)
         };
         self.evaluate_event_playbooks(&event);
-        Ok(receipt)
+        Ok((status, receipt, frames))
+    }
+
+    fn capture_pause_control(&self, action: crate::recording_pause::PauseAction) -> R<V> {
+        self.capture_pause_action(action).map(|(_, receipt, _)| receipt)
     }
 
     fn capture_pause(&self) -> R<V> {
@@ -3257,11 +3506,38 @@ impl Studio {
         (receipt, detail)
     }
 
-    fn capture_stop(&self) -> R<V> {
+    fn stop_active_capture(&self) -> R<CaptureStopOutcome> {
+        self.stop_active_capture_if(CaptureStopFilter::Any)
+    }
+
+    fn stop_finished_capture(
+        &self,
+        expected_id: Option<u64>,
+        engine_only: bool,
+    ) -> R<CaptureStopOutcome> {
+        self.stop_active_capture_if(CaptureStopFilter::Finished {
+            expected_id,
+            engine_only,
+        })
+    }
+
+    fn stop_active_capture_if(&self, filter: CaptureStopFilter) -> R<CaptureStopOutcome> {
         self.sync_capture_switches();
         let outcome = {
             let mut st = self.lock();
-            let running = st.capture.take().ok_or("No capture is running")?;
+            let Some(running) = st.capture.take_if(|running| match filter {
+                CaptureStopFilter::Any => true,
+                CaptureStopFilter::Finished {
+                    expected_id,
+                    engine_only,
+                } => {
+                    running.handle.finished()
+                        && (!engine_only || running.handle.is_engine())
+                        && expected_id.is_none_or(|id| running.id == id)
+                }
+            }) else {
+                return Ok(CaptureStopOutcome::NoCapture);
+            };
             let stopped_res = running.handle.stop();
             if let Some(drainer) = st.tray_drainer.take() {
                 drainer.stop();
@@ -3325,7 +3601,7 @@ impl Studio {
                     if !post.split_tracks.is_empty() {
                         receipt["split_tracks"] = json!(post.split_tracks);
                     }
-                    Ok((receipt, event))
+                    Ok((receipt, summary, event))
                 }
                 Err(e) => {
                     let event = self.log(
@@ -3338,14 +3614,21 @@ impl Studio {
             }
         };
         match outcome {
-            Ok((value, event)) => {
+            Ok((receipt, summary, event)) => {
                 self.evaluate_event_playbooks(&event);
-                Ok(value)
+                Ok(CaptureStopOutcome::Stopped { receipt, summary })
             }
             Err((err, event)) => {
                 self.evaluate_event_playbooks(&event);
                 Err(err)
             }
+        }
+    }
+
+    fn capture_stop(&self) -> R<V> {
+        match self.stop_active_capture()? {
+            CaptureStopOutcome::NoCapture => Err("No capture is running".into()),
+            CaptureStopOutcome::Stopped { receipt, .. } => Ok(receipt),
         }
     }
 
@@ -3378,6 +3661,13 @@ impl Studio {
     fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
         let (mut result, event, auto_record) = {
             let mut st = self.lock();
+            if let Some(previous) = st.stream.take_if(|s| s.handle.finished()) {
+                let detail = match previous.handle.stop() {
+                    Ok(saved) => format!("Saved {}", saved.output.display()),
+                    Err(error) => format!("Stream interrupted: {error}"),
+                };
+                self.log(&mut st, "stream_stopped", &detail);
+            }
             if st.stream.is_some() {
                 return Err("A stream is already running".into());
             }
@@ -3415,16 +3705,19 @@ impl Studio {
                 Some(st.control.clone()),
             )?;
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.stream = Some(RunningCapture {
-                handle,
+                id,
+                handle: crate::capture::ActiveCapture::Engine(handle),
                 name: name.clone(),
+                mode: "Studio".into(),
                 audio_source_count,
             });
             let auto_record = st
                 .limits
                 .get_bool("studio.auto_record_when_streaming")
                 .unwrap_or(false)
-                && st.capture.is_none();
+                && !st.capture_running();
             let event = self.log(&mut st, "stream_started", &format!("name={name}"));
             (json!({"running": true, "name": name, "auto_record": auto_record}), event, auto_record)
         };
@@ -3446,7 +3739,7 @@ impl Studio {
                 .limits
                 .get_bool("studio.keep_recording_when_stream_stops")
                 .unwrap_or(true);
-            let stop_rec = !keep_rec && st.capture.is_some();
+            let stop_rec = !keep_rec && st.capture_running();
             let (mut receipt, detail) = Self::stop_receipt(&running.name, &summary);
             receipt["running"] = json!(false);
             let event = self.log(&mut st, "stream_stopped", &detail);
@@ -3462,7 +3755,7 @@ impl Studio {
     }
 
     fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
-        let running = self.lock().stream.is_some();
+        let running = self.lock().stream_running();
         if running {
             self.stream_stop()
         } else {
@@ -3665,7 +3958,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, media, image, text, browser, srt, network_stream, whep_stream, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -3706,6 +3999,16 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::Rist, Some(endpoint)) => {
+                    if !matches!(
+                        crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?,
+                        crate::screen_capture::studio::stream::Endpoint::Rist { .. }
+                    ) {
+                        return Err("RIST source needs a rist:// endpoint".into());
+                    }
+                    endpoint.to_string()
+                }
+                (SourceKind::Rist, None) => return Err("RIST source needs an endpoint".into()),
                 (_, Some(id)) => sanitize_name(id)?,
                 (_, None) => kind.name().to_string(),
             };
@@ -4657,8 +4960,8 @@ impl Studio {
                 track_count: st.track_count,
                 events_len: st.events.len(),
                 next_seq: st.next_seq,
-                was_capturing: st.capture.is_some(),
-                was_streaming: st.stream.is_some(),
+                was_capturing: st.capture_running(),
+                was_streaming: st.stream_running(),
                 ctrl_tracks: ctrl.tracks.clone(),
             }
         };
@@ -4691,11 +4994,22 @@ impl Studio {
                     .unwrap_or_else(|p| p.into_inner())
                     .truncate(deferred_start);
                 if !snapshot.was_capturing {
-                    let started = self.lock().capture.take();
+                    let (started, drainer, tray) = {
+                        let mut st = self.lock();
+                        (
+                            st.capture.take(),
+                            st.tray_drainer.take(),
+                            st.tray_replay.clone(),
+                        )
+                    };
                     if let Some(running) = started {
                         if let Ok(summary) = running.handle.stop() {
                             let _ = fs::remove_file(summary.output);
                         }
+                        if let Some(drainer) = drainer {
+                            drainer.stop();
+                        }
+                        tray.lock().unwrap_or_else(|p| p.into_inner()).stop_feed();
                     }
                 }
                 if !snapshot.was_streaming {
@@ -4765,7 +5079,7 @@ impl Studio {
                 )
             }
             Operation::ToggleRecording => {
-                if self.lock().capture.is_some() {
+                if self.lock().capture_running() {
                     self.capture_stop()
                 } else {
                     self.capture_start(context["name"].as_str(), context["scene"].as_str())
@@ -4779,6 +5093,26 @@ impl Studio {
                 )
             }
             Operation::SplitRecording => self.split_recording(),
+        }
+    }
+
+    /// Runs the studio action a control surface fired.
+    ///
+    /// The mapping carries the same operation vocabulary a keystroke
+    /// carries, so a pad reaches the same scene switch, mute, recording and
+    /// streaming controls a keystroke reaches.
+    fn run_surface_action(
+        &self,
+        operation: &crate::hotkey_macros::Operation,
+        context: &V,
+    ) -> R<V> {
+        use crate::hotkey_macros::{ExpandedAction, Operation as MacroOperation};
+        match ExpandedAction::try_from(operation.clone()) {
+            Ok(expanded) => self.execute_expanded_action(expanded, context),
+            Err(error) => match operation {
+                MacroOperation::RunMacro { name } => self.run_macro(name, None, context),
+                _ => Err(error),
+            },
         }
     }
 
@@ -5306,8 +5640,8 @@ impl Studio {
         let st = self.lock();
         let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
         crate::capture_studio_widgets::LiveRuntimeState {
-            recording: st.capture.is_some(),
-            streaming: st.stream.is_some(),
+            recording: st.capture_running(),
+            streaming: st.stream_running(),
             retained_packets: window.packet_count as u64,
             retained_bytes: window.resident_bytes,
         }
@@ -5505,7 +5839,7 @@ impl Studio {
             } else {
                 None
             }
-        } else if kind == "srt" {
+        } else if kind == "srt" || kind == "rist" {
             Some(name.to_owned())
         } else {
             Some(safe_source_token(name, kind))
@@ -5936,7 +6270,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         use crate::streaming_outputs::{DispatchPhase, HotkeyAction};
         match action {
             HotkeyAction::ToggleRecord => {
-                let active = self.lock().capture.is_some();
+                let active = self.lock().capture_running();
                 if active {
                     let res = self.capture_stop()?;
                     Ok(Some(("Live studio recording stopped".into(), res)))
@@ -5959,7 +6293,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                                 .ok()
                                 .filter(|s| !s.trim().is_empty())
                         });
-                    (st.stream.is_some(), ep.is_some())
+                    (st.stream_running(), ep.is_some())
                 };
                 if streaming {
                     let res = self.stream_stop()?;
@@ -6079,10 +6413,143 @@ struct Desktop {
     studio: Studio,
 }
 impl State {
-    pub(crate) fn capture_bindings(&self) -> R<(Arc<Mutex<ReplayBuffer>>, Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>)> {
+    pub(crate) fn studio_capture_snapshot(&self) -> Option<CaptureSnapshot> {
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let running = guard.as_ref()?.capture.as_ref()?;
+        Some(CaptureSnapshot {
+            id: running.id,
+            frames: running.handle.frames(),
+            elapsed: running.handle.elapsed(),
+            finished: running.handle.finished(),
+            is_engine: running.handle.is_engine(),
+            pause: running.handle.pause_status().ok(),
+        })
+    }
+    pub(crate) fn studio_finished_capture_id(&self) -> Option<u64> {
+        self.shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|st| st.capture.as_ref())
+            .filter(|c| c.handle.finished())
+            .map(|c| c.id)
+    }
+    pub(crate) fn studio_capture_finished(&self) -> bool {
+        self.studio_finished_capture_id().is_some()
+    }
+    pub(crate) fn studio_start_engine_capture(
+        &self,
+        engine_mode: EngineMode,
+        mode_label: &str,
+        settings: &EngineSettings,
+        out_dir: &Path,
+        base_name: &str,
+    ) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        let state = self.shared.studio.lock();
-        Ok((state.replay.clone(), state.control.clone()))
+        self.shared.studio.start_engine_capture_custom(
+            engine_mode,
+            mode_label,
+            settings,
+            out_dir,
+            base_name,
+        )
+    }
+    pub(crate) fn studio_start_window_capture(
+        &self,
+        base_name: &str,
+        start: impl FnOnce() -> R<crate::capture::CaptureHandle>,
+    ) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared
+            .studio
+            .start_window_capture_custom(base_name, start)
+    }
+    pub(crate) fn studio_start_guided_plan(&self, plan: &crate::guided::Plan) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.start_guided_plan(plan)
+    }
+    pub(crate) fn studio_capture_stop(&self) -> R<Option<capture_engine::CaptureSummary>> {
+        let _ = self.shared.studio.refresh_settings();
+        match self.shared.studio.stop_active_capture()? {
+            CaptureStopOutcome::NoCapture => Ok(None),
+            CaptureStopOutcome::Stopped { summary, .. } => Ok(Some(summary)),
+        }
+    }
+    pub(crate) fn studio_capture_stop_finished(
+        &self,
+        expected_id: Option<u64>,
+        engine_only: bool,
+    ) -> R<Option<capture_engine::CaptureSummary>> {
+        let matches = {
+            let guard = self
+                .shared
+                .studio
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .and_then(|st| st.capture.as_ref())
+                .is_some_and(|c| {
+                    c.handle.finished()
+                        && (!engine_only || c.handle.is_engine())
+                        && expected_id.is_none_or(|id| c.id == id)
+                })
+        };
+        if !matches {
+            return Ok(None);
+        }
+        let _ = self.shared.studio.refresh_settings();
+        match self
+            .shared
+            .studio
+            .stop_finished_capture(expected_id, engine_only)?
+        {
+            CaptureStopOutcome::NoCapture => Ok(None),
+            CaptureStopOutcome::Stopped { summary, .. } => Ok(Some(summary)),
+        }
+    }
+    pub(crate) fn studio_capture_pause_toggle(
+        &self,
+    ) -> R<(crate::recording_pause::PauseStatus, u64)> {
+        self.shared
+            .studio
+            .capture_pause_action(crate::recording_pause::PauseAction::Toggle)
+            .map(|(status, _, frames)| (status, frames))
+    }
+    pub(crate) fn studio_tray_replay(
+        &self,
+    ) -> Arc<Mutex<crate::capture_tray_replay::TrayReplayController>> {
+        self.shared.studio.lock().tray_replay.clone()
+    }
+    pub(crate) fn studio_tray_drain_now(&self) {
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(drainer) = guard.as_ref().and_then(|st| st.tray_drainer.as_ref()) {
+            drainer.drain_now();
+        }
+    }
+    pub(crate) fn studio_tray_set_budget_bytes(&self, bytes: u64) {
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(drainer) = guard.as_ref().and_then(|st| st.tray_drainer.as_ref()) {
+            drainer.set_budget_bytes(bytes);
+        }
     }
     pub(crate) fn replay_stats(&self) -> R<(u64, u64)> {
         self.shared.studio.refresh_settings()?;
@@ -6118,7 +6585,7 @@ impl State {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|st| st.stream.is_some())
+            .is_some_and(StudioState::stream_running)
     }
     pub(crate) fn studio_playbook_run(&self, name: &str) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -6354,6 +6821,67 @@ impl State {
     pub(crate) fn load_studio_hotkey_profile(&self, args: &V) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.load_hotkey_profile(args)
+    }
+    /// Runs one control-surface operation against the live studio, so a pad
+    /// the user binds in the window drives the same studio the rest of the
+    /// window drives.
+    pub(crate) fn run_midi_control(&self, args: &V) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        let request = crate::engine_cli::operation_input(
+            "midi_control",
+            &serde_json::to_string(args).unwrap_or_else(|_| "{}".to_owned()),
+            true,
+        )?;
+        let result = crate::engine_cli::midi_control_operation_with_studio(
+            &request,
+            Some(&self.shared.studio),
+        )?;
+        self.shared.studio.refresh_settings()?;
+        Ok(result)
+    }
+
+    /// Starts a background MIDI listener against the live studio so GUI Learn
+    /// captures the next incoming message without blocking the window loop.
+    pub(crate) fn start_midi_learn_listen(
+        &self,
+        input_device: Option<String>,
+        duration_ms: u64,
+    ) -> R<(Arc<AtomicBool>, mpsc::Receiver<R<V>>)> {
+        if duration_ms == 0 {
+            return Err("MIDI learn timeout must be greater than zero milliseconds.".into());
+        }
+        self.shared.studio.refresh_settings()?;
+        let mut args = json!({
+            "action": "listen",
+            "duration_ms": duration_ms,
+        });
+        if let Some(device) = input_device.filter(|d| !d.trim().is_empty()) {
+            args["input_device"] = json!(device);
+        }
+        let request = crate::engine_cli::operation_input(
+            "midi_control",
+            &args.to_string(),
+            true,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let shared = Arc::clone(&self.shared);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("midi-learn-listen".into())
+            .spawn(move || {
+                let result = crate::midi_control_operation::listen_with_stop(
+                    &request,
+                    Duration::from_millis(duration_ms),
+                    Some(&shared.studio),
+                    Some(&stop_worker),
+                    true,
+                );
+                let _ = shared.studio.refresh_settings();
+                let _ = tx.send(result);
+            })
+            .map_err(|error| format!("Cannot start MIDI learn listener: {error}"))?;
+        Ok((stop, rx))
     }
     pub(crate) fn run_studio_macro(&self, name: &str, profile: Option<&Path>) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -6864,7 +7392,7 @@ impl Desktop {
  tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
  tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|media|image|text|browser|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|media|image|text|browser|srt|rist|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -6975,7 +7503,10 @@ impl Desktop {
 
 pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
-            if name == "network_delivery" {
+            if name == "autopilot" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::autopilot::input_properties();
+            } else if name == "network_delivery" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -7151,7 +7682,121 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         dst.insert(k.clone(), v.clone());
                     }
                 }
+                let extra = crate::radio_subscriptions::mcp_input_properties();
+                for (key, schema) in extra.as_object().unwrap() {
+                    if key == "action" {
+                        let actions = props[key]["enum"].as_array_mut().unwrap();
+                        for action in schema["enum"].as_array().unwrap() {
+                            if !actions.contains(action) {
+                                actions.push(action.clone());
+                            }
+                        }
+                    } else if props.get(key).is_none() {
+                        props[key] = schema.clone();
+                    }
+                }
                 entry["inputSchema"]["properties"] = props;
+            } else if name == "crash_safe_recover" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "path": {"type": "string", "minLength": 1}
+                });
+            } else if name == "recording_recovery_prompt" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::recording_recovery_prompt::ACTIONS},
+                    "path": {"type": "string", "minLength": 1}
+                });
+            } else if name == "radio_recorder" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                if let Some(m) = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "status", "stations_list", "station_add", "station_remove",
+                        "record_station", "record", "record_multi",
+                        "wishlist_list", "wishlist_add", "wishlist_remove",
+                        "schedule_list", "schedule_add", "schedule_remove",
+                        "schedule_due", "schedule_run_due",
+                        "scheduler_status", "scheduler_start", "scheduler_stop",
+                        "history"
+                    ]},
+                    "id": {"type": ["string", "integer"]},
+                    "station_id": {"type": "string"},
+                    "station_ids": {"type": "array", "items": {"type": "string"}},
+                    "name": {"type": "string"},
+                    "url": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "country": {"type": "string"},
+                    "language": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "codec": {"type": "string"},
+                    "notes": {"type": "string"},
+                    "query": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "title": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::AUDIO_OUTPUT_FORMATS},
+                    "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    "duration_secs": {"type": "integer", "minimum": 1}
+                }).as_object() {
+                    props.extend(m.clone());
+                }
+                if let Some(m) = json!({
+                    "max_bytes": {"type": "integer", "minimum": 1024},
+                    "max_tracks": {"type": "integer", "minimum": 1},
+                    "split_on_metadata": {"type": "boolean"},
+                    "split_on_silence": {"type": "boolean"},
+                    "split_songs": {"type": "boolean"},
+                    "wishlist_only": {"type": "boolean"},
+                    "write_tags": {"type": "boolean"},
+                    "max_parallel_stations": {"type": "integer", "minimum": 1},
+                    "max_concurrent": {"type": "integer", "minimum": 1},
+                    "poll_interval_ms": {"type": "integer", "minimum": 1},
+                    "store_path": {"type": "string"},
+                    "stream_url": {"type": "string"},
+                    "station_name": {"type": "string"},
+                    "start_utc": {"type": "string"},
+                    "now_utc": {"type": "string"},
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "recurrence": {"type": "string", "enum": crate::radio_podcast::SCHEDULE_RECURRENCES},
+                    "repeat": {"type": "string", "enum": ["once", "daily", "weekly"]},
+                    "days_of_week": {"type": "array", "items": {"type": "string"}},
+                    "stations": {"type": "array", "items": {"type": "object"}},
+                    "enabled": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                    "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
+                }).as_object() {
+                    props.extend(m.clone());
+                }
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
+            } else if name == "podcast_manager" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::radio_podcast::PODCAST_ACTIONS},
+                    "id": {"type": "string"},
+                    "subscription_id": {"type": "string"},
+                    "feed_url": {"type": "string"},
+                    "url": {"type": "string"},
+                    "guid": {"type": "string"},
+                    "episode_index": {"type": "integer", "minimum": 0},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::AUDIO_OUTPUT_FORMATS},
+                    "write_tags": {"type": "boolean"},
+                    "poll_interval_minutes": {"type": "integer", "minimum": 5, "maximum": 43200},
+                    "auto_download": {"type": "boolean"},
+                    "auto_download_limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "max_episodes_retained": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "schedule_enabled": {"type": "boolean"},
+                    "now_utc": {"type": "string"},
+                    "downloaded_only": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
+                });
             } else if name == "per_app_audio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -7175,6 +7820,22 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "bit_depth": {"type": "integer", "enum": [16, 24, 32]},
                     "mute_speakers": {"type": "boolean"},
                     "duration_ms": {"type": "integer", "minimum": 1}
+                });
+            } else if name == "game_capture" {
+                let max_edge = disc_library::projector_limits::MAX_PICTURE_EDGE;
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["list_targets", "status", "capture"]},
+                    "target": {"type": "string", "minLength": 1},
+                    "method": {"type": "string", "enum": ["auto", "graphics", "hook", "window"]},
+                    "cursor": {"type": "boolean"},
+                    "fallback": {"type": "boolean"},
+                    "follow": {"type": "boolean"},
+                    "poll_ms": {"type": "integer", "minimum": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "width": {"type": "integer", "minimum": 1, "maximum": max_edge},
+                    "height": {"type": "integer", "minimum": 1, "maximum": max_edge}
                 });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the
@@ -7550,6 +8211,47 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "relink_search_folder": {"type": "string", "minLength": 1},
                     "replacements": {"type": "object"}
                 });
+            } else if name == "scene_cut" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["analyze", "export", "cut"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "overwrite": {"type": "boolean"},
+                    "cut_mode": {"type": "string", "enum": ["segments", "chaptered"]},
+                    "bitrate_kbps": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_BITRATE_KBPS,
+                        "maximum": crate::scene_cut::MAX_BITRATE_KBPS
+                    },
+                    "stream_copy": {"type": "boolean"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "max_frames": {"type": "integer", "minimum": 0},
+                    "histogram_bins": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_HISTOGRAM_BINS,
+                        "maximum": crate::scene_cut::MAX_HISTOGRAM_BINS
+                    },
+                    "block_size": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_BLOCK_EDGE
+                    },
+                    "block_delta": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "block_change_percent": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "adaptive_window": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_ADAPTIVE_WINDOW
+                    },
+                    "cut_margin_percent": {"type": "integer", "minimum": 0},
+                    "cut_gap_frames": {"type": "integer", "minimum": 0},
+                    "black_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_min_frames": {"type": "integer", "minimum": 0},
+                    "freeze_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "freeze_min_frames": {"type": "integer", "minimum": 0}
+                });
+                entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
             } else if matches!(
                 name,
                 "vhs_calibration" | "vhs_restore"
@@ -7566,6 +8268,53 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "ab_compare" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "second": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "reference": {"type":"string","enum":["first","second"]},
+                    "alignment": {"type":"string","enum":["frame","time"]},
+                    "mode": {"type": "string", "enum": ["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]},
+                    "split_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "difference_gain": {"type": "number", "exclusiveMinimum": 0.0},
+                    "metrics": {"type": "boolean"},
+                    "video_codec": {"type": "string", "enum": ["auto", "h264", "h264_intra", "hevc", "prores", "prores_hq", "prores_lt", "prores_proxy"]},
+                    "rate_control": {"type": "string", "enum": ["vbr", "cbr", "crf", "cqp", "lossless", "abr"]},
+                    "multipass": {"type": "string", "enum": ["single", "quarter_res", "full_res"]},
+                    "video_bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "max_bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "qp_crf": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "cfr": {"type": "boolean"},
+                    "output_fps": {
+                        "description": "Rational output video frame rate (e.g. \"30000/1001\", \"60\", \"29.97\", [30000, 1001], or \"auto\"/empty to keep video source cadence and 25 fps for stills)",
+                        "oneOf": [
+                            {
+                                "type": "string",
+                                "pattern": "^(\\s*|\\s*([aA][uU][tT][oO]|[sS][oO][uU][rR][cC][eE])\\s*|\\s*[1-9][0-9]*\\s*/\\s*[1-9][0-9]*\\s*|\\s*([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)\\s*)$"
+                            },
+                            {
+                                "type": "number",
+                                "exclusiveMinimum": 0.0
+                            },
+                            {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "items": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                }
+                            }
+                        ]
+                    },
+                    "keyframe_interval": {"type": "integer", "minimum": 0},
+                    "preset": {"type": "string", "enum": ["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"]},
+                    "profile": {"type": "string", "enum": ["baseline", "main", "high"]}
+                });
+                entry["inputSchema"]["required"] = json!(["source", "second", "output"]);
             } else if name == "color_scopes" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let curve_points_schema = json!({
@@ -7632,16 +8381,11 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "lut_edge".into(),
                     json!({
                         "type": "integer",
-                        "minimum": 2,
-                        "maximum": crate::color_scopes::MAX_LUT_EDGE
+                        "minimum": 2
                     }),
                 );
                 props.insert("lut_intensity".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
-                let mut workers = json!({"type":"integer","minimum":0});
-                if !crate::memory_budget::shared_config().mode.is_yolo() {
-                    workers["maximum"] = json!(crate::color_scopes::MAX_WORKERS);
-                }
-                props.insert("workers".into(), workers);
+                props.insert("workers".into(), json!({"type":"integer","minimum":0}));
                 props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
                 props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
                 for wheel_key in [
@@ -7660,6 +8404,115 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("pivot".into(), json!({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}));
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "loudness_normalizer" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output", "output_directory", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "profile".into(),
+                    json!({"type": "string", "enum": crate::loudness_normalizer::PROFILES}),
+                );
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                for flag_key in ["downmix", "overwrite", "strip_metadata", "limit", "shape_range", "yolo"]
+                {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("target_lufs".into(), json!({"type": "number"}));
+                props.insert("ceiling_db".into(), json!({"type": "number"}));
+                props.insert("target_range_lu".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("tolerance_lu".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("max_passes".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("oversample".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("peak_kernel_half".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("peak_kernel_window".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("momentary_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("short_term_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("hop_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("absolute_gate_lu".into(), json!({"type": "number"}));
+                props.insert("relative_gate_lu".into(), json!({"type": "number", "minimum": 0}));
+                props.insert(
+                    "range_relative_gate_lu".into(),
+                    json!({"type": "number", "minimum": 0}),
+                );
+                for percentile_key in ["range_low_percentile", "range_high_percentile"] {
+                    props.insert(
+                        percentile_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 100}),
+                    );
+                }
+                for timing_key in ["attack_ms", "release_ms", "lookahead_ms"] {
+                    props.insert(timing_key.into(), json!({"type": "number", "minimum": 0}));
+                }
+                props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "clip_color_match" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": crate::clip_color_match::ACTIONS}),
+                );
+                for path_key in ["reference", "output", "output_dir", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "targets".into(),
+                    json!({"type": "array", "items": {"oneOf": [
+                        {"type": "string", "minLength": 1},
+                        {"type": "object", "required": ["path"], "additionalProperties": false,
+                         "properties": {"path": {"type": "string", "minLength": 1}}}
+                    ]}}),
+                );
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_seconds".into(), json!({"type": "number", "minimum": 0}));
+                props.insert(
+                    "match_strength".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "attributes".into(),
+                    json!({
+                        "type": ["array", "string"],
+                        "items": {"type": "string", "enum": crate::clip_color_match::ATTRIBUTES}
+                    }),
+                );
+                props.insert(
+                    "consistency".into(),
+                    json!({"type": "string", "enum": crate::clip_color_match::CONSISTENCY_MODES}),
+                );
+                props.insert("consistency_window".into(), json!({"type": "integer", "minimum": 1}));
+                for field in ["distribution_bins", "lut_edge"] {
+                    props.insert(field.into(), json!({"type":"integer","minimum":2}));
+                }
+                for field in ["analysis_frames", "iterations"] {
+                    props.insert(field.into(), json!({"type":"integer","minimum":1}));
+                }
+                for field in ["damping", "contrast_damping"] {
+                    props.insert(field.into(), json!({"type":"number","exclusiveMinimum":0,"maximum":1}));
+                }
+                props.insert("workers".into(), json!({"type":"integer","minimum":0}));
+                props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
+                props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "radio_hub" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -7859,6 +8712,37 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
+            } else if name == "spectral_audio_editor" {
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "analyze", "select", "attenuate", "remove", "heal",
+                            "undo", "redo", "preview", "export", "status", "reset",
+                        ],
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "track": {"type": "integer", "minimum": 0},
+                    "start_ms": {"type": "number"},
+                    "end_ms": {"type": "number"},
+                    "low_hz": {"type": "number", "minimum": 0},
+                    "high_hz": {"type": "number", "exclusiveMinimum": 0},
+                    "channel": {"type": "integer", "minimum": 0},
+                    "gain_db": {"type": "number"},
+                    "fft_size": {"type": "integer", "minimum": 64},
+                    "hop_size": {"type": "integer", "minimum": 1},
+                    "fade_ms": {"type": "number", "minimum": 0},
+                    "history_limit": {"type": "integer", "minimum": 1},
+                    "spectrogram_columns": {"type": "integer", "minimum": 0},
+                    "spectrogram_rows": {"type": "integer", "minimum": 0},
+                    "hardware": {"type": "boolean"},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "input": {"type": ["object", "string"]},
+                });
+                entry["inputSchema"]["required"] = json!(["source"]);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
             } else if name == "cd_rip" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -7935,6 +8819,13 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 // does not declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "render_delay" {
+                // The render delay tool is strict on the wire the same way:
+                // the shipped DZV3 widget injects its typed field properties
+                // into this schema and the engine refuses fields and actions
+                // it does not declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else if name == "streaming_outputs" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -7978,8 +8869,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     ),
                     (
                         "frames",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FANOUT_FRAMES}),
+                        json!({"type": "integer", "minimum": 1}),
                     ),
+                    ("max_frames", json!({"type": "integer", "minimum": 0})),
+                    ("yolo", json!({"type": "boolean"})),
+                    ("source", json!({"type": "string", "minLength": 1})),
+                    ("test_pattern", json!({"type": "boolean"})),
                     ("rung", json!({"type": "integer", "minimum": 0})),
                     ("rtt_ms", json!({"type": "integer", "minimum": 0})),
                     (
@@ -8023,7 +8918,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 );
                 props.insert(
                     "protocol".into(),
-                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip"]}),
+                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip", "rist"]}),
                 );
                 props.insert(
                     "direction".into(),
@@ -8040,6 +8935,48 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert(
                     "focus".into(),
                     json!({"type": "string", "enum": ["always", "focused", "unfocused"]}),
+                );
+                props.insert(
+                    "backup_url".into(),
+                    json!({"type": "string", "minLength": 1}),
+                );
+                props.insert(
+                    "backup_stream_key".into(),
+                    json!({"type": "string", "writeOnly": true, "minLength": 0}),
+                );
+                props.insert(
+                    "failback".into(),
+                    json!({"type": "string", "enum": crate::simulcast_failover::FAILBACK_POLICIES}),
+                );
+                props.insert(
+                    "promote_after_failures".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1
+                    }),
+                );
+                props.insert(
+                    "hold_ms".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 0
+                    }),
+                );
+                props.insert(
+                    "command".into(),
+                    json!({"type": "string", "enum": crate::simulcast_failover::FAILOVER_COMMANDS}),
+                );
+                props.insert(
+                    "source".into(),
+                    json!({"type": "string", "minLength": 1}),
+                );
+                props.insert(
+                    "test_pattern".into(),
+                    json!({"type": "boolean"}),
+                );
+                props.insert(
+                    "media_source".into(),
+                    json!({"type": "string", "enum": ["live_studio", "media_file", "test_pattern"]}),
                 );
                 props.insert(
                     "targets".into(),
@@ -8066,10 +9003,78 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "transport_rist" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                for (k, v) in [
+                    ("input", json!({"type": ["object", "string"]})),
+                    ("action", json!({"type": "string", "enum": crate::transport_rist::ACTIONS})),
+                    ("role", json!({"type": "string", "enum": ["caller", "listener", "rendezvous"]})),
+                    ("url", json!({"type": "string"})),
+                    ("source", json!({"type": "string"})),
+                    ("output", json!({"type": "string"})),
+                    ("peer", json!({"type": "string"})),
+                    ("bind", json!({"type": "string"})),
+                    ("profile", json!({"type": "string", "enum": ["simple", "main"]})),
+                    ("encryption", json!({"type": "string", "enum": ["none", "aes128", "aes256"]})),
+                    ("passphrase", json!({"type": "string", "writeOnly": true})),
+                    ("pbkdf2_iterations", json!({"type": "integer", "minimum": 1})),
+                    ("key_rotation_packets", json!({"type": "integer", "minimum": 0})),
+                    ("tunnel_mode", json!({"type": "string", "enum": ["reduced_overhead", "ipv4_udp"]})),
+                    ("tunnel_src_ip", json!({"type": "string"})),
+                    ("tunnel_dst_ip", json!({"type": "string"})),
+                    ("nack_mode", json!({"type": "string", "enum": ["range", "bitmask", "both"]})),
+                    ("buffer_ms", json!({"type": "integer", "minimum": 0})),
+                    ("latency_ms", json!({"type": "integer", "minimum": 0})),
+                    ("mtu", json!({"type": "integer", "minimum": 16})),
+                    ("reorder_window_packets", json!({"type": "integer", "minimum": 0})),
+                    ("nack_interval_ms", json!({"type": "integer", "minimum": 1})),
+                    ("max_retransmits", json!({"type": "integer", "minimum": 0})),
+                    ("rtcp_interval_ms", json!({"type": "integer", "minimum": 1, "maximum": 100})),
+                    ("keepalive_ms", json!({"type": "integer", "minimum": 1000, "maximum": 10000})),
+                    ("keepalive_startup_burst", json!({"type": "integer", "minimum": 3, "maximum": 10})),
+                    ("keepalive_startup_interval_ms", json!({"type": "integer", "minimum": 0})),
+                    ("peer_idle_timeout_ms", json!({"type": "integer", "minimum": 0})),
+                    ("reassembly_max_bytes", json!({"type": "integer", "minimum": 0})),
+                    ("reassembly_timeout_ms", json!({"type": "integer", "minimum": 0})),
+                    ("drain_ms", json!({"type": "integer", "minimum": 0})),
+                    ("timeout_ms", json!({"type": "integer", "minimum": 1})),
+                    ("virt_src_port", json!({"type": "integer", "minimum": 1, "maximum": 65534})),
+                    ("virt_dst_port", json!({"type": "integer", "minimum": 1, "maximum": 65534})),
+                    ("bandwidth_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("cname", json!({"type": "string"})),
+                    ("payload_type", json!({"type": "integer", "minimum": 0, "maximum": 127})),
+                    ("count", json!({"type": "integer", "minimum": 1})),
+                    (
+                        "packets",
+                        json!({
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "kind": {"type": "integer", "minimum": 0, "maximum": 255},
+                                    "pts_ms": {"type": "integer", "minimum": 0},
+                                    "payload_base64": {"type": "string"}
+                                },
+                                "required": ["kind", "pts_ms", "payload_base64"]
+                            }
+                        }),
+                    ),
+                ] {
+                    props.insert(k.into(), v);
+                }
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "disc_mastering" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] =
                     crate::disc_mastering::mcp_input_properties();
+            } else if name == crate::iso_archive::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
+            } else if name == "conversion_profiles" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::conversion_profiles::properties();
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -8088,6 +9093,37 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "journal": {"type": "string"},
                     "finalize": {"type": "boolean"}
                 });
+            } else if name == "live_voice_chain" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["not"] = json!({
+                    "type":"object", "required":["track","downmix"], "properties":{"downmix":{"const":true}}
+                });
+                let mut props = json!({
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
+                for &field in disc_library::live_voice_chain::FIELD_NAMES {
+                    props[field] = match field {
+                        "voice_preset" => json!({"type":"string","enum":disc_library::settings_registry::VOICE_PRESET_CHOICES}),
+                        "voice_suppression_quality" => json!({"type":"string","enum":disc_library::settings_registry::VOICE_QUALITY_CHOICES}),
+                        "voice_suppression_enabled" | "voice_suppression_speech_presence"
+                        | "voice_de_esser_enabled" | "voice_loudness_enabled" => json!({"type":"boolean"}),
+                        "voice_suppression_strength" | "voice_suppression_adaptation" | "voice_de_esser_mix" =>
+                            json!({"type":"number","minimum":0.0,"maximum":1.0}),
+                        "voice_target_lufs" | "voice_ceiling_dbtp" | "voice_de_esser_threshold_db" =>
+                            json!({"type":"number","minimum":-70.0,"maximum":0.0}),
+                        "voice_de_esser_split_hz" | "voice_de_esser_attack_ms" | "voice_de_esser_release_ms"
+                        | "voice_limiter_attack_ms" | "voice_limiter_release_ms" | "voice_ride_ms" =>
+                            json!({"type":"number","exclusiveMinimum":0.0}),
+                        _ => json!({"type":"number","minimum":0.0}),
+                    };
+                }
+                entry["inputSchema"]["properties"] = props;
             } else if name == "audio_loudness" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);
@@ -8192,6 +9228,99 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "bind": {"type": "string", "minLength": 1},
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
+                });
+            } else if name == crate::chroma_key::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert("enabled".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "space".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::KEY_SPACES}),
+                );
+                props.insert(
+                    "key_color".into(),
+                    json!({"type": "string", "minLength": 1, "maxLength": 7}),
+                );
+                props.insert(
+                    "key_colors".into(),
+                    json!({
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1, "maxLength": 7}
+                    }),
+                );
+                for share_key in [
+                    "similarity",
+                    "smoothness",
+                    "clip_black",
+                    "clip_white",
+                    "shadow",
+                    "highlight",
+                    "spill",
+                    "spill_strength",
+                ] {
+                    props.insert(
+                        share_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 1}),
+                    );
+                }
+                for pixel_key in ["choke", "feather"] {
+                    props.insert(pixel_key.into(), json!({"type": "number", "minimum": 0}));
+                }
+                props.insert("invert".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "spill_mode".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::SPILL_MODES}),
+                );
+                props.insert(
+                    "preview".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::MATTE_PREVIEWS}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 1}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "library_export" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::library_export::ACTIONS},
+                    "root": {"type": "string", "minLength": 1},
+                    "source": {"type": "string", "minLength": 1},
+                    "art": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "target": {"type": "string", "enum": crate::library_export::TARGETS},
+                    "kinds": {"type": ["array", "string"], "items": {"type": "string", "enum": crate::library_export::KINDS}},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "collision": {"type": "string", "enum": crate::library_export::COLLISIONS},
+                    "dry_run": {"type": "boolean"},
+                    "embed": {"type": "boolean"},
+                    "xml_indent": {"type": "boolean"},
+                    "title": {"type": "string"},
+                    "year": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "plot": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "studio": {"type": "string"},
+                    "director": {"type": "string"},
+                    "actors": {"type": "string"},
+                    "rating": {"type": "number"},
+                    "showtitle": {"type": "string"},
+                    "season": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "episode": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "movie_folder_template": {"type": "string"},
+                    "show_folder_template": {"type": "string"},
+                    "season_folder_template": {"type": "string"},
+                    "movie_nfo_template": {"type": "string"},
+                    "show_nfo_template": {"type": "string"},
+                    "episode_nfo_template": {"type": "string"},
+                    "poster_name": {"type": "string"},
+                    "fanart_name": {"type": "string"},
+                    "banner_name": {"type": "string"}
                 });
             } else if name == "broadcast_capture" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -8473,6 +9602,21 @@ impl App for Desktop {
     fn operation_error(&self, name: &str, request: &V, error: String) -> String {
         crate::engine_cli::operation_error(name, request, error)
     }
+    fn dispatch_cancellable(
+        &self,
+        k: &str,
+        x: &V,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<V> {
+        if k == "watch_folder_auto_convert" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        self.dispatch(k, x)
+    }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             // The network layer has removed the envelope. Resolve and validate
@@ -8577,6 +9721,15 @@ impl App for Desktop {
             if k == "streaming_outputs" {
                 self.studio.refresh_settings()?;
                 let result = crate::engine_cli::streaming_outputs_operation_with_studio(
+                    &merged,
+                    Some(&self.studio),
+                )?;
+                self.studio.refresh_settings()?;
+                return Ok(result);
+            }
+            if k == "midi_control" {
+                self.studio.refresh_settings()?;
+                let result = crate::engine_cli::midi_control_operation_with_studio(
                     &merged,
                     Some(&self.studio),
                 )?;
@@ -9225,11 +10378,30 @@ impl App for Desktop {
             "recover_recording" => {
                 let path = Path::new(field(x, "path")?);
                 let recover = x["recover"].as_bool().unwrap_or(true);
-                let summary =
-                    crate::container_recording::inspect_or_recover_hybrid_mp4(path, recover)?;
+                if recover && crate::recording_recovery_prompt::is_active_recording(path) {
+                    return Err(format!("{}: recording is still active", path.display()));
+                }
+                let before =
+                    crate::container_recording::inspect_or_recover_hybrid_mp4(path, false)?;
+                let had_fragments = before.fragments > 0;
+                let had_samples = before.tracks.iter().any(|t| t.samples > 0);
+                let (summary, did_recover, verified, journal_cleared) =
+                    if recover && had_fragments && had_samples {
+                        let summary =
+                            crate::container_recording::inspect_or_recover_hybrid_mp4(path, true)?;
+                        let (verified, journal_cleared) =
+                            crate::recording_recovery_prompt::verify_and_reconcile_iso_recovery(
+                                path,
+                            )?;
+                        (summary, verified, verified, journal_cleared)
+                    } else {
+                        (before, false, false, false)
+                    };
                 Ok(json!({
                     "path": path.display().to_string(),
-                    "recovered": recover,
+                    "recovered": did_recover,
+                    "verified": verified,
+                    "journal_cleared": journal_cleared,
                     "fragments": summary.fragments,
                     "dropped_bytes": summary.dropped_bytes,
                     "tracks": summary.tracks.iter().map(|t| json!({
@@ -9598,6 +10770,7 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
     let _radio_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
@@ -9611,6 +10784,10 @@ pub fn headless(port: Option<u64>) -> R<()> {
         None
     };
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "headless_server",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
     let mut queue = crate::queue::history();
     {
         use std::io::Write as _;
@@ -9997,6 +11174,48 @@ fn finalize_recording_deliverables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_iso_archive_tool_carries_a_closed_schema() {
+        let desktop = Desktop::default();
+        let tools = desktop.build_tools(false, None);
+        let entry = tools
+            .iter()
+            .find(|entry| entry["name"] == crate::iso_archive::OPERATION)
+            .expect("the archive is offered as a tool");
+        assert_eq!(
+            entry["inputSchema"]["additionalProperties"],
+            json!(false),
+            "the archive schema admits no field it does not name"
+        );
+        let properties = entry["inputSchema"]["properties"]
+            .as_object()
+            .expect("the archive schema carries properties");
+        assert!(
+            properties.contains_key("input"),
+            "the wrapped operation contract exposes the input envelope"
+        );
+        assert_eq!(
+            properties.len(),
+            crate::iso_archive::REQUEST_FIELDS.len() + 1,
+            "the schema names every field the archive accepts plus the input envelope"
+        );
+        let direct = entry["inputSchema"]["oneOf"][1]["properties"]["input"]["anyOf"][0]
+            ["properties"]
+            .as_object()
+            .expect("the direct archive schema carries properties");
+        assert_eq!(
+            direct.len(),
+            crate::iso_archive::REQUEST_FIELDS.len(),
+            "the direct schema names every field the archive accepts and nothing else"
+        );
+        for field in crate::iso_archive::REQUEST_FIELDS {
+            assert!(
+                properties.contains_key(*field) && direct.contains_key(*field),
+                "the archive schema carries the field {field}"
+            );
+        }
+    }
 
     #[test]
     fn nle_all_discrete_audio_layout_is_uncapped_without_channel_collisions() {
@@ -12431,5 +13650,185 @@ audio_mute track=1 mute=false
                 "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
             );
         }
+    }
+
+    #[test]
+    fn capture_start_and_studio_status_stay_consistent_across_placeholder_real_and_failed_media() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-start-status-consistency");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        studio
+            .encode_profile_select("hevc", Some("software"))
+            .unwrap();
+
+        // 1. Repro path from Stream Deck RPC harness: unbound `"media"` slot
+        // alongside a live `"color"` layer on the active scene must start
+        // cleanly, keep `studio_status.capture.running == true`, block a second
+        // `capture_start`, and produce a real playable MP4 on stop.
+        studio
+            .source_switch("media", None, None, Some("Untitled"))
+            .unwrap();
+        studio
+            .source_switch("color", Some("c1"), Some("backdrop"), Some("Untitled"))
+            .unwrap();
+
+        let started = studio.capture_start(Some("placeholder-cap"), None).unwrap();
+        assert_eq!(started["running"], json!(true));
+        assert_eq!(started["name"], "placeholder-cap");
+        assert!(
+            studio
+                .capture_start(None, None)
+                .unwrap_err()
+                .contains("already")
+        );
+        let status = studio.status(0).unwrap();
+        assert_eq!(status["capture"]["running"], json!(true), "{status}");
+        assert_eq!(status["capture"]["name"], "placeholder-cap");
+        assert!(studio.live_runtime_state().recording);
+
+        let stopped = studio.capture_stop().unwrap();
+        assert_eq!(stopped["stopped"], json!(true), "{stopped}");
+        assert_eq!(stopped["name"], "placeholder-cap");
+        let output = PathBuf::from(stopped["output"].as_str().unwrap());
+        assert!(output.is_file(), "capture output must exist: {}", output.display());
+        let probed = crate::mp4_mux::probe_mp4(&output).unwrap();
+        assert!(probed.has_moov && probed.has_mdat);
+        assert!(
+            probed.tracks.iter().any(|t| t.handler == *b"vide"),
+            "capture output must carry a video track"
+        );
+        let status_after = studio.status(0).unwrap();
+        assert_eq!(status_after["capture"]["running"], json!(false));
+        assert!(!studio.live_runtime_state().recording);
+
+        // 2. Scoped failure on a corrupted bound media file: `capture_start`
+        // must fail honestly instead of reporting `running == true` with a dead
+        // worker, `studio_status` must stay `running == false`, no spurious
+        // `capture_started` event may be logged, and an inactive broken scene
+        // must not prevent capturing a valid active scene.
+        let corrupt_media = data.path.join("corrupt.mp4");
+        fs::write(&corrupt_media, b"not a valid mp4 container").unwrap();
+        studio.scene_new("BrokenMedia", Some(160), Some(90)).unwrap();
+        studio
+            .source_switch(
+                "media",
+                Some(&corrupt_media.to_string_lossy()),
+                Some("broken-clip"),
+                Some("BrokenMedia"),
+            )
+            .unwrap();
+
+        let before_events = studio.lock().events.len();
+        let failed = studio.capture_start(Some("broken-cap"), Some("BrokenMedia"));
+        assert!(
+            failed.is_err(),
+            "corrupted active media source must refuse capture_start honestly: {failed:?}"
+        );
+        let failed_status = studio.status(0).unwrap();
+        assert_eq!(
+            failed_status["capture"]["running"],
+            json!(false),
+            "studio_status must agree with failed capture_start: {failed_status}"
+        );
+        assert!(!studio.live_runtime_state().recording);
+        assert!(
+            studio
+                .capture_stop()
+                .unwrap_err()
+                .contains("No capture")
+        );
+        assert!(
+            !studio
+                .lock()
+                .events
+                .iter()
+                .skip(before_events)
+                .any(|e| e.kind == "capture_started"),
+            "a failed capture_start must not log capture_started"
+        );
+
+        // 3. Recovery & inactive-scene isolation: with `BrokenMedia` still
+        // present as an inactive scene, starting capture on a valid real-media
+        // scene succeeds immediately without needing a server reset.
+        let real_media = crate::guided::tests::playback(&data.path, true);
+        studio.scene_new("ValidMedia", Some(160), Some(96)).unwrap();
+        studio
+            .source_switch(
+                "media",
+                Some(&real_media.to_string_lossy()),
+                Some("recorded-clip"),
+                Some("ValidMedia"),
+            )
+            .unwrap();
+        let recovered = studio
+            .capture_start(Some("recovered-cap"), Some("ValidMedia"))
+            .unwrap();
+        assert_eq!(recovered["running"], json!(true));
+        let live_status = studio.status(0).unwrap();
+        assert_eq!(live_status["capture"]["running"], json!(true), "{live_status}");
+        assert_eq!(live_status["capture"]["name"], "recovered-cap");
+        let rec_stop = studio.capture_stop().unwrap();
+        assert_eq!(rec_stop["stopped"], json!(true), "{rec_stop}");
+        assert_eq!(studio.status(0).unwrap()["capture"]["running"], json!(false));
+    }
+
+    #[test]
+    fn stop_finished_capture_respects_capture_generation_and_engine_filter() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("stop-finished-capture-generation");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        let corrupt = data.path.join("corrupt.mp4");
+        fs::write(&corrupt, b"invalid mp4").unwrap();
+        let reg = crate::engine_cli::runtime_settings().unwrap();
+        let guided_plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg)
+        .unwrap();
+
+        // Start a first guided capture and wait for its worker to finish.
+        studio.start_guided_plan(&guided_plan).unwrap();
+        let first_id = studio.lock().capture.as_ref().unwrap().id;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !studio
+            .lock()
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.handle.finished())
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Reap the first capture and start a second guided capture that also finishes.
+        studio.start_guided_plan(&guided_plan).unwrap();
+        let second_id = studio.lock().capture.as_ref().unwrap().id;
+        assert!(second_id > first_id, "capture ids must increase monotonically");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !studio
+            .lock()
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.handle.finished())
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Even when the newer capture is also finished, a stop targeting the stale
+        // first_id must leave the second capture untouched.
+        assert!(matches!(
+            studio.stop_finished_capture(Some(first_id), true).unwrap(),
+            CaptureStopOutcome::NoCapture
+        ));
+        assert_eq!(studio.lock().capture.as_ref().map(|c| c.id), Some(second_id));
+
+        // Targeting the matching second_id reaps it cleanly (returning the worker's error).
+        assert!(studio.stop_finished_capture(Some(second_id), true).is_err());
+        assert!(studio.lock().capture.is_none());
     }
 }

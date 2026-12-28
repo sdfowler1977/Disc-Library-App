@@ -1701,3 +1701,289 @@ fn standard_connection_budget_is_enforced_on_the_running_server_and_yolo_lifts_i
     drop(held);
     yolo.stop(&data);
 }
+
+#[test]
+fn ssdp_bind_failure_is_reported_in_cli_start_and_cross_process_status_while_http_keeps_serving() {
+    let scratch = Scratch::new("ssdp-bind-conflict-cli");
+    let data = scratch.data();
+    let library = scratch.library();
+    let (_clip, _tone, clip_bytes) = populate_library(&library);
+
+    // Hold the configured SSDP UDP port so the server's SSDP bind must fail.
+    let occupied = UdpSocket::bind("0.0.0.0:0").expect("occupy UDP port");
+    occupied
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .expect("read timeout");
+    let ssdp_port = occupied.local_addr().expect("local addr").port();
+    let http_port = free_port();
+
+    settings_set(&data, &format!("dlna.library_root={}", library.display()));
+    settings_set(&data, &format!("dlna.http_port={http_port}"));
+    settings_set(&data, &format!("dlna.ssdp_port={ssdp_port}"));
+    settings_set(&data, "dlna.advertise_interval_seconds=3600");
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let mut child = ChildGuard(
+        command(&data, &["--dlna", r#"{"action":"start"}"#])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server child starts"),
+    );
+
+    // The CLI emits the start result immediately without waiting for stop,
+    // reporting degraded status and the exact SSDP bind error.
+    let mut stdout_reader = BufReader::new(child.0.stdout.take().expect("stdout"));
+    let mut first_line = String::new();
+    stdout_reader
+        .read_line(&mut first_line)
+        .expect("read immediate start JSON line");
+    let started: Value = serde_json::from_str(first_line.trim())
+        .unwrap_or_else(|e| panic!("start stdout is JSON: {e}: {first_line:?}"));
+    assert_eq!(started["status"].as_str(), Some("degraded"), "{started}");
+    assert_eq!(started["degraded"].as_bool(), Some(true), "{started}");
+    assert_eq!(started["http_status"].as_str(), Some("running"), "{started}");
+    assert_eq!(started["ssdp_status"].as_str(), Some("failed"), "{started}");
+    assert_eq!(started["ssdp_bound"].as_bool(), Some(false), "{started}");
+    assert_eq!(started["discovery_available"].as_bool(), Some(false), "{started}");
+    assert_eq!(started["http_port"].as_u64(), Some(http_port as u64), "{started}");
+    assert_eq!(started["ssdp_port"].as_u64(), Some(ssdp_port as u64), "{started}");
+    let ssdp_error = started["ssdp_error"]
+        .as_str()
+        .expect("start result carries ssdp_error");
+    assert!(
+        ssdp_error.contains(&ssdp_port.to_string()),
+        "ssdp_error must name port {ssdp_port}: {ssdp_error}"
+    );
+    assert!(
+        started["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|v| v.as_str() == Some(ssdp_error))),
+        "{started}"
+    );
+
+    // A separate CLI process sees the exact degraded state and SSDP error.
+    let status = cli_ok(&data, &["--dlna", r#"{"action":"status"}"#]);
+    assert_eq!(status["status"].as_str(), Some("degraded_elsewhere"), "{status}");
+    assert_eq!(status["degraded"].as_bool(), Some(true), "{status}");
+    assert_eq!(status["http_status"].as_str(), Some("running"), "{status}");
+    assert_eq!(status["ssdp_status"].as_str(), Some("failed"), "{status}");
+    assert_eq!(status["ssdp_bound"].as_bool(), Some(false), "{status}");
+    assert_eq!(status["discovery_available"].as_bool(), Some(false), "{status}");
+    assert_eq!(status["ssdp_port"].as_u64(), Some(ssdp_port as u64), "{status}");
+    assert_eq!(status["ssdp_error"].as_str(), Some(ssdp_error), "{status}");
+
+    // Failure stays scoped to discovery: HTTP description, SOAP browse, real
+    // media delivery with byte ranges, CLI browse, and unrelated workflows keep working.
+    let desc = http(http_port, "GET", "/description.xml", &[], &[]);
+    assert_eq!(desc.status, 200);
+    let browse_soap = soap(
+        http_port,
+        "/ctl/ContentDirectory",
+        CONTENT_DIRECTORY,
+        "Browse",
+        "<ObjectID>0</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag>\
+         <StartingIndex>0</StartingIndex><RequestedCount>0</RequestedCount>",
+    );
+    assert_eq!(browse_soap.status, 200);
+    assert!(browse_soap.text().contains("clip"), "{}", browse_soap.text());
+
+    let ranged = http(http_port, "GET", "/content/1", &[("Range", "bytes=0-15")], &[]);
+    assert_eq!(ranged.status, 206);
+    assert_eq!(ranged.body, clip_bytes[..16]);
+
+    let full = http(http_port, "GET", "/content/1", &[], &[]);
+    assert_eq!(full.status, 200);
+    assert_eq!(full.body, clip_bytes);
+
+    let cli_browse = cli_ok(&data, &["--dlna", r#"{"action":"browse","object_id":"0"}"#]);
+    assert_eq!(cli_browse["count"].as_u64(), Some(3), "{cli_browse}");
+
+    let settings = cli_ok(&data, &["--settings-describe"]);
+    assert!(settings.is_object() || settings.is_array(), "{settings}");
+
+    // Stop cleanly and confirm stderr surfaced the SSDP failure and the
+    // occupied UDP socket received no unsolicited wake packet.
+    let stopped = cli_ok(&data, &["--dlna", r#"{"action":"stop"}"#]);
+    assert_eq!(stopped["status"].as_str(), Some("stopped"), "{stopped}");
+
+    let mut remaining_stdout = String::new();
+    let _ = stdout_reader.read_to_string(&mut remaining_stdout);
+    assert!(
+        remaining_stdout.trim().is_empty(),
+        "start CLI must not print duplicate JSON on exit: {remaining_stdout:?}"
+    );
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.0.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_text);
+    }
+    let exit_status = child.0.wait().expect("server child exits");
+    assert!(exit_status.success(), "server exited cleanly: {stderr_text}");
+    assert!(
+        stderr_text.contains(&ssdp_port.to_string()),
+        "CLI stderr must report the SSDP bind failure: {stderr_text:?}"
+    );
+
+    let mut probe = [0u8; 64];
+    assert!(
+        occupied.recv_from(&mut probe).is_err(),
+        "stop must not send packets to the unrelated socket holding the SSDP port"
+    );
+}
+
+#[test]
+fn rpc_and_mcp_surface_ssdp_bind_failure_while_preserving_http_and_other_tools() {
+    let scratch = Scratch::new("ssdp-bind-conflict-rpc");
+    let data = scratch.data();
+    let library = scratch.library();
+    let (_clip, _tone, clip_bytes) = populate_library(&library);
+
+    let occupied = UdpSocket::bind("0.0.0.0:0").expect("occupy UDP port");
+    let ssdp_port = occupied.local_addr().expect("local addr").port();
+    let http_port = free_port();
+
+    settings_set(&data, &format!("dlna.library_root={}", library.display()));
+    settings_set(&data, &format!("dlna.http_port={http_port}"));
+    settings_set(&data, &format!("dlna.ssdp_port={ssdp_port}"));
+    settings_set(&data, "dlna.advertise_interval_seconds=3600");
+    settings_set(&data, "daemon.mcp=true");
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut serve = ChildGuard(
+        command(&data, &["--serve", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("mcp server starts"),
+    );
+    let mut stdout_reader = BufReader::new(serve.0.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    stdout_reader.read_line(&mut line).expect("mcp url line");
+    let _stdout_drain = thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = stdout_reader.read_to_end(&mut sink);
+    });
+    let mcp_port = line
+        .trim()
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .expect("valid loopback mcp port");
+    let key = fs::read_to_string(data.join("server.key"))
+        .expect("server key")
+        .trim()
+        .to_owned();
+
+    let post_rpc = |body: Value| -> Value {
+        let reply = http(
+            mcp_port,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &format!("Bearer {key}")),
+                ("Content-Type", "application/json"),
+            ],
+            body.to_string().as_bytes(),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        serde_json::from_slice(&reply.body).expect("rpc json")
+    };
+
+    // MCP tools/call start reports degraded + exact SSDP error in both text and structuredContent.
+    let start_env = post_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "dlna", "arguments": {"action": "start"}}
+    }));
+    let start_res = &start_env["result"];
+    assert_eq!(start_res["isError"].as_bool(), Some(false), "{start_env}");
+    let started_text: Value = serde_json::from_str(
+        start_res["content"][0]["text"]
+            .as_str()
+            .expect("content text"),
+    )
+    .expect("parsed start JSON");
+    let started_struct = &start_res["structuredContent"];
+    assert_eq!(&started_text, started_struct);
+    assert_eq!(started_struct["status"].as_str(), Some("degraded"), "{started_struct}");
+    assert_eq!(started_struct["degraded"].as_bool(), Some(true), "{started_struct}");
+    assert_eq!(started_struct["http_status"].as_str(), Some("running"), "{started_struct}");
+    assert_eq!(started_struct["ssdp_status"].as_str(), Some("failed"), "{started_struct}");
+    assert_eq!(started_struct["ssdp_bound"].as_bool(), Some(false), "{started_struct}");
+    assert_eq!(started_struct["discovery_available"].as_bool(), Some(false), "{started_struct}");
+    let ssdp_error = started_struct["ssdp_error"]
+        .as_str()
+        .expect("RPC start carries ssdp_error");
+    assert!(ssdp_error.contains(&ssdp_port.to_string()), "{ssdp_error}");
+
+    // MCP tools/call status and direct JSON-RPC method `dlna` both report the SSDP failure.
+    let status_mcp = post_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "dlna", "arguments": {"action": "status"}}
+    }));
+    let mcp_sc = &status_mcp["result"]["structuredContent"];
+    assert_eq!(mcp_sc["status"].as_str(), Some("degraded"), "{status_mcp}");
+    assert_eq!(mcp_sc["ssdp_status"].as_str(), Some("failed"), "{status_mcp}");
+    assert_eq!(mcp_sc["ssdp_error"].as_str(), Some(ssdp_error), "{status_mcp}");
+
+    let status_direct = post_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "dlna",
+        "params": {"action": "status"}
+    }));
+    let direct_res = &status_direct["result"];
+    assert_eq!(direct_res["status"].as_str(), Some("degraded"), "{status_direct}");
+    assert_eq!(direct_res["ssdp_status"].as_str(), Some("failed"), "{status_direct}");
+    assert_eq!(direct_res["ssdp_error"].as_str(), Some(ssdp_error), "{status_direct}");
+
+    // Media serving, DLNA browse, and unrelated RPC tools remain fully operational.
+    let served = http(http_port, "GET", "/content/1", &[], &[]);
+    assert_eq!(served.status, 200);
+    assert_eq!(served.body, clip_bytes);
+
+    let browse_rpc = post_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "dlna",
+        "params": {"action": "browse", "object_id": "0"}
+    }));
+    assert_eq!(browse_rpc["result"]["count"].as_u64(), Some(3), "{browse_rpc}");
+
+    let unrelated = post_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "settings_get", "arguments": {"key": "dlna.ssdp_port"}}
+    }));
+    assert_eq!(unrelated["result"]["isError"].as_bool(), Some(false), "{unrelated}");
+
+    // Stop cleanly through RPC.
+    let stopped = post_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "dlna",
+        "params": {"action": "stop"}
+    }));
+    assert_eq!(stopped["result"]["status"].as_str(), Some("stopped"), "{stopped}");
+    drop(occupied);
+}
