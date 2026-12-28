@@ -2616,6 +2616,181 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "sdi_input" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The SDI input action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "probe" | "status" => &["action", "device"],
+                "configure" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
+                ],
+                "capture_frame" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "start_timecode",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "backdrop_color",
+                    "output",
+                    "audio_output",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
+                ],
+                "record" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "start_timecode",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "loop_fixture",
+                    "backdrop_color",
+                    "output",
+                    "audio_output",
+                    "frames",
+                    "bitrate_kbps",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
+                ],
+                "create_fixture" => &[
+                    "action",
+                    "output",
+                    "key_output",
+                    "width",
+                    "height",
+                    "fps_num",
+                    "fps_den",
+                    "frames",
+                    "pixel_format",
+                    "include_key",
+                    "embedded_audio_channels",
+                    "start_timecode",
+                    "key_pts_offset_ms",
+                    "key_pts_drift_ms_per_frame",
+                ],
+                "register_scene" => &[
+                    "action",
+                    "scene",
+                    "layer",
+                    "source_id",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
+                ],
+                _ => {
+                    return Err(format!(
+                        "The SDI input operation has no {action} action: probe, status, configure, capture_frame, record, create_fixture or register_scene."
+                    ))
+                }
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "sdi_input", allowed)?;
+            if let Some(v) = fields.get("input_format").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiInputFormat::parse(v)?;
+            }
+            if let Some(v) = fields.get("key_fill_mode").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiKeyFillMode::parse(v)?;
+            }
+            if let Some(v) = fields.get("key_fill_sync_policy").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiKeyFillSyncPolicy::parse(v)?;
+            }
+            if let Some(v) = fields.get("audio_channels").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiAudioChannelSelection::parse(v)?;
+            }
+            if let Some(v) = fields.get("timecode_source").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiTimecodeSource::parse(v)?;
+            }
+            if let Some(v) = fields.get("timecode_drop_frame").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiDropFrameMode::parse(v)?;
+            }
+            if let Some(v) = fields.get("pixel_format").and_then(Value::as_str) {
+                crate::screen_capture::studio::sdi::SdiPixelFormat::parse(v)?;
+            }
+            if let Some(v) = fields.get("start_timecode").and_then(Value::as_str) {
+                if !v.trim().is_empty() {
+                    crate::screen_capture::studio::sdi::Timecode::parse(v)?;
+                }
+            }
+            if let Some(v) = fields.get("backdrop_color").and_then(Value::as_str) {
+                if !v.trim().is_empty() {
+                    crate::screen_capture::studio::sdi::parse_backdrop_bgra(Some(v))?;
+                }
+            }
+            for dim_key in ["width", "height"] {
+                if let Some(v) = fields.get(dim_key) {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("SDI {dim_key} must be an even integer >= 2"))?;
+                    if n < 2 || n % 2 != 0 {
+                        return Err(format!("SDI {dim_key} must be an even integer >= 2, got {n}"));
+                    }
+                }
+            }
+            for pos_key in ["fps_num", "fps_den", "frames", "bitrate_kbps"] {
+                if let Some(v) = fields.get(pos_key) {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("SDI {pos_key} must be a positive integer"))?;
+                    if n == 0 {
+                        return Err(format!("SDI {pos_key} must be at least 1"));
+                    }
+                }
+            }
+            if let Some(v) = fields.get("embedded_audio_channels") {
+                let n = v
+                    .as_u64()
+                    .ok_or("SDI embedded_audio_channels must be an integer between 1 and 16")?;
+                if !(1..=16).contains(&n) {
+                    return Err(format!(
+                        "SDI embedded_audio_channels must be between 1 and 16, got {n}"
+                    ));
+                }
+            }
+        }
         "audio_loudness" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -6611,6 +6786,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_cut"
             | "disc_mastering"
             | "whep_studio"
+            | "sdi_input"
             | "iso_archive"
             | "midi_control"
             | "premiere_ingest"
@@ -7752,6 +7928,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "scene_collections"
             | "scene_cut"
             | "whep_studio"
+            | "sdi_input"
             | "radio_podcast"
             | "chroma_key"
             | "broadcast_capture"
@@ -9138,6 +9315,7 @@ fn run_operation_inner(
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "sdi_input" => crate::screen_capture::studio::sdi::operation(&x),
         "radio_podcast" => crate::radio_subscriptions::dispatch(&x),
         "broadcast_capture" => {
             sync_memory_budget_settings()?;

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:9008703da73e290088ecfab7b2117939d6fa586832c030d35b0a078ef0659c91",
+  "content_digest": "sha256:36a8fd3e0df06e933c4c63764070570c889aa3dd43190aad90966a66a1380cc3",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1750,6 +1750,11 @@
         "token:secret",
         "yolo:bool"
       ]
+    },
+    "sdi_input": {
+      "label": "SDI input & key/fill",
+      "actions": ["probe", "status", "configure", "capture_frame", "record", "create_fixture", "register_scene"],
+      "fields": ["device:text", "key_device:text", "input_format:text", "key_fill_mode:choice:off|internal_key|external_key_fill|external_key_inverted|premultiplied_key_fill", "audio_channels:text", "timecode_source:choice:auto|rp188_vitc|rp188_ltc|ltc|free_run|record_run|off", "timecode_drop_frame:choice:auto|drop_frame|non_drop_frame", "start_timecode:text", "fixture_path:path", "key_fixture_path:path", "loop_fixture:bool", "backdrop_color:text", "output:path", "key_output:path", "audio_output:path", "width:uint", "height:uint", "fps_num:uint", "fps_den:uint", "frames:uint", "bitrate_kbps:uint", "pixel_format:choice:bgra8|uyvy8|v210|r210|y210|y212|bgra16", "include_key:bool", "embedded_audio_channels:uint", "scene:text", "layer:text", "source_id:text", "workers:uint", "yolo:bool", "key_fill_max_skew_ms:uint", "key_fill_sync_policy:choice:align|strict|nearest", "key_pts_offset_ms:int", "key_pts_drift_ms_per_frame:int"]
     },
     "broadcast_capture": {
       "label": "Broadcast radio and podcast capture",

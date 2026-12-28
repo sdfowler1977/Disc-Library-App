@@ -41,6 +41,7 @@ pub mod vcam_com;
 pub mod vcam_win;
 #[cfg(target_os = "linux")]
 pub mod camera_output;
+pub mod v4l2_sdi;
 pub mod wayland_pipewire;
 #[cfg(windows)]
 pub mod media_mf;

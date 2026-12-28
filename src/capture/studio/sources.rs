@@ -890,6 +890,24 @@ impl SourceRegistry {
         Ok(())
     }
 
+    /// Register a broadcast SDI scene source (live OS SDI hardware or recorded
+    /// SDI fixture) using the shared [`super::sdi::SdiFrameSource`] interface.
+    pub fn register_sdi(
+        &mut self,
+        id: &str,
+        config: &super::sdi::SdiSourceConfig,
+    ) -> R<Arc<std::sync::Mutex<super::sdi::SdiLiveTelemetry>>> {
+        let source = super::sdi::SdiFrameSource::open(config)?;
+        let telemetry = source.telemetry();
+        self.register(id, Box::new(source));
+        Ok(telemetry)
+    }
+
+    /// Register an already-constructed [`super::sdi::SdiFrameSource`].
+    pub fn register_sdi_source(&mut self, id: &str, source: super::sdi::SdiFrameSource) {
+        self.register(id, Box::new(source));
+    }
+
     /// Register an Image / Image Slideshow scene source (PNG/BMP/PPM/TGA).
     pub fn register_image(&mut self, id: &str, spec: &str) -> R<()> {
         let source = super::scene_sources::ImageFrameSource::open_spec(spec)?;
