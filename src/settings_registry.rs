@@ -4056,6 +4056,14 @@ impl SettingsRegistry {
                 })?;
             }
         }
+        if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
+            crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -4402,6 +4410,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("audials_autotag.") {
+                if let Err(reason) =
+                    crate::audials_autotag::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -4479,6 +4497,17 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
                             if let Err(reason) = crate::premiere_ingest::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("audials_autotag.") {
+                            if let Err(reason) = crate::audials_autotag::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -5360,6 +5389,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
+    ),
+    (
+        "audials_autotag",
+        "Media wishlist matching, auto-chapter track splitting, and cover-art and metadata enrichment for captured streams and audio conversions (status, analyze, split, wishlist, enrich, embed_cover; source, output_dir, output, metadata, cover, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, min_track_seconds, name_template, write_tags, embed_cover, album, artist, genre, match_genre, wishlist_dir)",
+        r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":150,"output_format":"source","name_template":"{index:02} - {artist} - {title}","write_tags":true,"embed_cover":true,"match_genre":true,"min_track_seconds":0.0}"#,
     ),
     (
         "podcast_hub",
@@ -7383,6 +7417,108 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    // The wishlist, auto-chapter splitter and cover-art pipeline.
+    entries.push(descriptor(
+        "audials_autotag.silence_threshold_db",
+        "Autotag split silence threshold in decibels",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-54.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.min_silence_seconds",
+        "Autotag split silence that has to last for a cut",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(0.3),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.detect_fades",
+        "Autotag splits on fade floors",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.padding_ms",
+        "Autotag cut padding in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(150),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.output_format",
+        "Autotag output container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.name_template",
+        "Autotag file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index:02} - {artist} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.write_tags",
+        "Autotag tracks carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.embed_cover",
+        "Autotag tracks carry the cover picture",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.match_genre",
+        "Autotag wishlist matches the genre rule as well",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.min_track_seconds",
+        "Autotag shortest track that is written",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(0.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    // First-class Internet Radio, Podcast, and Audiobook hub defaults.
     entries.push(descriptor(
         "radio.output_format",
         "Radio recording output audio format",
