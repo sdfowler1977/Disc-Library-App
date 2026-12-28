@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4c2cb5af3ca9452ee6e5d21efd84fbeeb37978d79633ebbe6fec1ae2de870b12",
+  "content_digest": "sha256:e78ab31b0c774696f1db137a30609e8fcb52de5f532a791f15a52b951750dad1",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -354,6 +354,24 @@
         "background:text"
       ]
     },
+    "png_sequence": {
+      "label": "PNG image sequence export",
+      "fields": [
+        "source:path",
+        "output:path",
+        "colour_type:choice:rgb|rgba",
+        "bit_depth:choice:8|16",
+        "compression_level:uint",
+        "row_filter:choice:auto|none|sub|up|avg|paeth",
+        "interlace:choice:none|adam7",
+        "workers:uint",
+        "read_cache_frames:uint",
+        "name_pattern:text",
+        "first_frame:uint",
+        "last_frame:uint",
+        "frame_rate:text"
+      ]
+    },
     "tiff_sequence_export": {
       "label": "TIFF sequence export",
       "fields": [
@@ -423,6 +441,24 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "pcx_sequence": {
+      "label": "PCX image sequence",
+      "fields": [
+        "action:choice:export|import",
+        "source:path",
+        "output:path",
+        "pixel_format:choice:palette8|rgb24|rgba32",
+        "compression:choice:rle|none",
+        "alpha:choice:keep|discard",
+        "frame_start:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool"
       ]
     },
     "qoi_sequence": {
@@ -1012,6 +1048,45 @@
         "stems_dir:path",
         "stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
         "bitrate_kbps:uint"
+      ]
+    },
+    "speech_boost": {
+      "label": "Speech boost track",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "track:uint",
+        "bitrate_kbps:uint",
+        "enabled:bool",
+        "name:text",
+        "language:text",
+        "boost_db:float",
+        "band_center_hz:float",
+        "band_width_hz:float",
+        "reduction_db:float",
+        "band_low_hz:float",
+        "band_high_hz:float",
+        "gate_floor_db:float",
+        "gate_ceiling_db:float",
+        "analysis_ms:float",
+        "modulation_window_ms:float",
+        "modulation_floor:float",
+        "modulation_ceiling:float",
+        "attack_ms:float",
+        "release_ms:float",
+        "rumble_cutoff_hz:float",
+        "hum_frequency_hz:float",
+        "hum_harmonics:uint",
+        "hum_resonance:float",
+        "presence_frequency_hz:float",
+        "presence_gain_db:float",
+        "trim_db:float",
+        "limit:bool",
+        "ceiling_db:float",
+        "limiter_attack_ms:float",
+        "limiter_release_ms:float",
+        "limiter_lookahead_ms:float"
       ]
     },
     "loudness_normalizer": {
@@ -2505,6 +2580,30 @@
         "resource_mode:choice:standard|performance|yolo",
         "workers:uint",
         "mkv_metadata_limit_bytes:uint"
+      ]
+    },
+    "tga_sequence_export": {
+      "label": "Targa image-sequence export",
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "reels:object",
+        "output:path",
+        "number_padding:uint",
+        "start_number:int",
+        "frame_start:uint",
+        "frame_end:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "bit_depth:choice:24|32",
+        "alpha:choice:keep|opaque|straight|premultiplied|discard",
+        "source_alpha:choice:auto|straight|premultiplied",
+        "rle:bool",
+        "origin:choice:bottom_left|top_left",
+        "order:choice:left_right|right_left",
+        "background:text",
+        "workers:uint",
+        "yolo:bool"
       ]
     },
     "spherical_video": {
