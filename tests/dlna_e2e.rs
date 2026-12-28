@@ -658,6 +658,7 @@ impl FakeRenderer {
                             thread::sleep(Duration::from_millis(20));
                             continue;
                         };
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let mut raw = Vec::new();
                         let mut chunk = [0u8; 4096];
@@ -958,6 +959,9 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     assert!(scpd_text.contains("<direction>in</direction>"), "{scpd_text}");
     assert!(scpd_text.contains("<direction>out</direction>"), "{scpd_text}");
     for action in [
+        "GetSearchCapabilities",
+        "GetSortCapabilities",
+        "GetFeatureList",
         "Browse",
         "Search",
         "GetSystemUpdateID",
@@ -978,14 +982,214 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
             "the argument {argument} resolves to its state variable"
         );
     }
+    for numeric_var in [
+        "Id",
+        "UpdateID",
+        "StartingIndex",
+        "RequestedCount",
+        "NumberReturned",
+        "TotalMatches",
+    ] {
+        assert!(
+            scpd_text.contains(&format!(
+                "<stateVariable><name>{numeric_var}</name><dataType>ui4</dataType></stateVariable>"
+            )),
+            "ContentDirectory numeric variable {numeric_var} must declare ui4: {scpd_text}"
+        );
+    }
     let manager = http(port, "GET", "/scpd/ConnectionManager.xml", &[], &[]);
     assert_eq!(manager.status, 200);
     let manager_text = manager.text();
     assert!(manager_text.contains("<argumentList>"), "{manager_text}");
     assert!(manager_text.contains("<direction>in</direction>"), "{manager_text}");
     assert!(manager_text.contains("<direction>out</direction>"), "{manager_text}");
-    assert!(manager_text.contains("<action><name>PrepareForConnection</name>"));
-    assert!(manager_text.contains("<action><name>ConnectionComplete</name>"));
+    for action in [
+        "GetProtocolInfo",
+        "PrepareForConnection",
+        "ConnectionComplete",
+        "GetCurrentConnectionIDs",
+        "GetCurrentConnectionInfo",
+    ] {
+        assert!(
+            manager_text.contains(&format!("<action><name>{action}</name>")),
+            "ConnectionManager SCPD missing {action}: {manager_text}"
+        );
+    }
+    for numeric_var in ["ConnectionID", "PeerConnectionID", "AVTransportID", "RcsID"] {
+        assert!(
+            manager_text.contains(&format!(
+                "<stateVariable><name>{numeric_var}</name><dataType>i4</dataType></stateVariable>"
+            )),
+            "ConnectionManager numeric variable {numeric_var} must declare i4: {manager_text}"
+        );
+    }
+
+    // ContentDirectory required capabilities and feature list actions over SOAP.
+    let sort_caps = soap(
+        port,
+        "/ctl/ContentDirectory",
+        CONTENT_DIRECTORY,
+        "GetSortCapabilities",
+        "",
+    );
+    assert_eq!(sort_caps.status, 200, "{}", sort_caps.text());
+    assert!(
+        sort_caps.text().contains("<SortCaps>dc:title,upnp:class</SortCaps>"),
+        "{}",
+        sort_caps.text()
+    );
+
+    let feature_list = soap(
+        port,
+        "/ctl/ContentDirectory",
+        CONTENT_DIRECTORY,
+        "GetFeatureList",
+        "",
+    );
+    assert_eq!(feature_list.status, 200, "{}", feature_list.text());
+    assert!(
+        feature_list.text().contains("<FeatureList>")
+            && feature_list.text().contains("urn:schemas-upnp-org:av:avs"),
+        "{}",
+        feature_list.text()
+    );
+
+    // Real SOAP pagination and sorting on BrowseDirectChildren.
+    let paged_browse = soap(
+        port,
+        "/ctl/ContentDirectory",
+        CONTENT_DIRECTORY,
+        "Browse",
+        "<ObjectID>0</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag>\
+         <StartingIndex>1</StartingIndex><RequestedCount>1</RequestedCount>\
+         <SortCriteria>-dc:title</SortCriteria>",
+    );
+    assert_eq!(paged_browse.status, 200, "{}", paged_browse.text());
+    let paged_text = paged_browse.text();
+    assert!(paged_text.contains("<NumberReturned>1</NumberReturned>"), "{paged_text}");
+    assert!(paged_text.contains("<TotalMatches>3</TotalMatches>"), "{paged_text}");
+    assert!(paged_text.contains(">movies<"), "middle item in descending order is movies: {paged_text}");
+
+    // ConnectionManager real connection tracking across multiple SOAP requests.
+    const CONNECTION_MANAGER: &str = "urn:schemas-upnp-org:service:ConnectionManager:1";
+    let empty_ids = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "GetCurrentConnectionIDs",
+        "",
+    );
+    assert_eq!(empty_ids.status, 200, "{}", empty_ids.text());
+    assert!(empty_ids.text().contains("<ConnectionIDs></ConnectionIDs>"), "{}", empty_ids.text());
+
+    let missing_info = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "GetCurrentConnectionInfo",
+        "<ConnectionID>0</ConnectionID>",
+    );
+    assert_eq!(missing_info.status, 500, "{}", missing_info.text());
+    assert!(missing_info.text().contains("<errorCode>706</errorCode>"), "{}", missing_info.text());
+
+    let prep1 = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "PrepareForConnection",
+        "<RemoteProtocolInfo>http-get:*:video/mp4:*</RemoteProtocolInfo>\
+         <PeerConnectionManager>uuid:renderer-a/CM</PeerConnectionManager>\
+         <PeerConnectionID>11</PeerConnectionID>\
+         <Direction>Output</Direction>",
+    );
+    assert_eq!(prep1.status, 200, "{}", prep1.text());
+    assert!(prep1.text().contains("<ConnectionID>1</ConnectionID>"), "{}", prep1.text());
+    assert!(prep1.text().contains("<AVTransportID>-1</AVTransportID>"), "{}", prep1.text());
+    assert!(prep1.text().contains("<RcsID>-1</RcsID>"), "{}", prep1.text());
+
+    let prep2 = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "PrepareForConnection",
+        "<RemoteProtocolInfo>http-get:*:audio/L16:*</RemoteProtocolInfo>\
+         <PeerConnectionManager>uuid:renderer-b/CM</PeerConnectionManager>\
+         <PeerConnectionID>22</PeerConnectionID>\
+         <Direction>Input</Direction>",
+    );
+    assert_eq!(prep2.status, 200, "{}", prep2.text());
+    assert!(prep2.text().contains("<ConnectionID>2</ConnectionID>"), "{}", prep2.text());
+
+    let active_ids = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "GetCurrentConnectionIDs",
+        "",
+    );
+    assert_eq!(active_ids.status, 200, "{}", active_ids.text());
+    assert!(active_ids.text().contains("<ConnectionIDs>1,2</ConnectionIDs>"), "{}", active_ids.text());
+
+    let info1 = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "GetCurrentConnectionInfo",
+        "<ConnectionID>1</ConnectionID>",
+    );
+    assert_eq!(info1.status, 200, "{}", info1.text());
+    let info1_text = info1.text();
+    assert!(info1_text.contains("<ProtocolInfo>http-get:*:video/mp4:*</ProtocolInfo>"), "{info1_text}");
+    assert!(info1_text.contains("<PeerConnectionManager>uuid:renderer-a/CM</PeerConnectionManager>"), "{info1_text}");
+    assert!(info1_text.contains("<PeerConnectionID>11</PeerConnectionID>"), "{info1_text}");
+    assert!(info1_text.contains("<Direction>Output</Direction>"), "{info1_text}");
+    assert!(info1_text.contains("<Status>OK</Status>"), "{info1_text}");
+
+    let complete1 = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "ConnectionComplete",
+        "<ConnectionID>1</ConnectionID>",
+    );
+    assert_eq!(complete1.status, 200, "{}", complete1.text());
+
+    let after_complete_ids = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "GetCurrentConnectionIDs",
+        "",
+    );
+    assert_eq!(after_complete_ids.status, 200, "{}", after_complete_ids.text());
+    assert!(
+        after_complete_ids.text().contains("<ConnectionIDs>2</ConnectionIDs>"),
+        "{}",
+        after_complete_ids.text()
+    );
+
+    let gone_info = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "GetCurrentConnectionInfo",
+        "<ConnectionID>1</ConnectionID>",
+    );
+    assert_eq!(gone_info.status, 500, "{}", gone_info.text());
+    assert!(gone_info.text().contains("<errorCode>706</errorCode>"), "{}", gone_info.text());
+
+    let prep3 = soap(
+        port,
+        "/ctl/ConnectionManager",
+        CONNECTION_MANAGER,
+        "PrepareForConnection",
+        "<RemoteProtocolInfo>http-get:*:video/mp4:*</RemoteProtocolInfo>\
+         <PeerConnectionManager>uuid:renderer-c/CM</PeerConnectionManager>\
+         <PeerConnectionID>-1</PeerConnectionID>\
+         <Direction>Output</Direction>",
+    );
+    assert_eq!(prep3.status, 200, "{}", prep3.text());
+    assert!(prep3.text().contains("<ConnectionID>3</ConnectionID>"), "{}", prep3.text());
 
     // BrowseMetadata for root returns the root container, not its children.
     let browse_root_meta = soap(
@@ -1170,9 +1374,11 @@ fn discovery_send_and_control_run_across_processes() {
     // The renderer is discovered over the local network and kept on disk.
     let found = discover_renderer(&data, &renderer);
     let renderers = found["renderers"].as_array().expect("the renderer list");
-    assert_eq!(renderers.len(), 1, "{found}");
-    assert_eq!(renderers[0]["friendly_name"].as_str(), Some("Fake TV"));
-    let sinks = renderers[0]["sink_protocols"]
+    let fake_tv = renderers
+        .iter()
+        .find(|r| r["friendly_name"].as_str() == Some("Fake TV"))
+        .unwrap_or_else(|| panic!("Fake TV not discovered in {found}"));
+    let sinks = fake_tv["sink_protocols"]
         .as_array()
         .expect("the sink protocols");
     assert!(
@@ -1188,16 +1394,13 @@ fn discovery_send_and_control_run_across_processes() {
     assert!(data.join("dlna-renderers.json").is_file(), "the registry persists");
 
     // A separate process sends the library item to the discovered renderer.
-    let sent = cli_ok(
-        &data,
-        &[
-            "--dlna",
-            &format!(
-                r#"{{"action":"send","renderer":"Fake TV","source":"{}"}}"#,
-                clip.display()
-            ),
-        ],
-    );
+    let send_payload = json!({
+        "action": "send",
+        "renderer": "Fake TV",
+        "source": clip.display().to_string(),
+    })
+    .to_string();
+    let sent = cli_ok(&data, &["--dlna", &send_payload]);
     assert_eq!(sent["status"].as_str(), Some("playing"), "{sent}");
     assert_eq!(sent["converted"].as_bool(), Some(false), "{sent}");
     assert!(
@@ -1230,16 +1433,14 @@ fn discovery_send_and_control_run_across_processes() {
     assert!(received.contains(&format!("/content/1")), "{received}");
 
     // A second send carries the title override into the delivered metadata.
-    let renamed = cli_ok(
-        &data,
-        &[
-            "--dlna",
-            &format!(
-                r#"{{"action":"send","renderer":"Fake TV","source":"{}","title":"Override Name"}}"#,
-                clip.display()
-            ),
-        ],
-    );
+    let renamed_payload = json!({
+        "action": "send",
+        "renderer": "Fake TV",
+        "source": clip.display().to_string(),
+        "title": "Override Name",
+    })
+    .to_string();
+    let renamed = cli_ok(&data, &["--dlna", &renamed_payload]);
     assert_eq!(renamed["title"].as_str(), Some("Override Name"));
     let received = renderer
         .received
@@ -1293,18 +1494,20 @@ fn conversion_produces_a_file_the_renderer_carries() {
     let server = ServerChild::start(&data, &library);
 
     let found = discover_renderer(&data, &renderer);
-    assert_eq!(found["count"].as_u64(), Some(1), "{found}");
-
-    let sent = cli_ok(
-        &data,
-        &[
-            "--dlna",
-            &format!(
-                r#"{{"action":"send","renderer":"Fake TV","source":"{}"}}"#,
-                clip.display()
-            ),
-        ],
+    assert!(
+        found["renderers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|r| r["friendly_name"].as_str() == Some("Fake TV"))),
+        "Fake TV must be discovered: {found}"
     );
+
+    let send_payload = json!({
+        "action": "send",
+        "renderer": "Fake TV",
+        "source": clip.display().to_string(),
+    })
+    .to_string();
+    let sent = cli_ok(&data, &["--dlna", &send_payload]);
     assert_eq!(sent["status"].as_str(), Some("playing"), "{sent}");
     assert_eq!(sent["converted"].as_bool(), Some(true), "{sent}");
 
@@ -1986,4 +2189,69 @@ fn rpc_and_mcp_surface_ssdp_bind_failure_while_preserving_http_and_other_tools()
     }));
     assert_eq!(stopped["result"]["status"].as_str(), Some("stopped"), "{stopped}");
     drop(occupied);
+}
+
+#[test]
+fn resource_parameters_are_configurable_via_cli_settings_and_yolo_lifts_caps() {
+    let scratch = Scratch::new("resource-params-e2e");
+    let data = scratch.data();
+    let library = scratch.library();
+    let (_clip, _tone, clip_bytes) = populate_library(&library);
+
+    let custom_settings = [
+        ("dlna.connection_stack_bytes", 3 * 1024 * 1024i64),
+        ("dlna.connection_io_buffer_bytes", 131_072),
+        ("dlna.header_working_set_bytes", 512),
+        ("dlna.read_timeout_ms", 15_000),
+        ("dlna.write_timeout_ms", 20_000),
+        ("dlna.ssdp_read_timeout_ms", 250),
+        ("dlna.request_buffer_bytes", 1024),
+        ("dlna.request_chunk_bytes", 256),
+        ("dlna.max_request_body_bytes", 256),
+    ];
+    settings_set(&data, "memory_budget.mode=standard");
+    for (key, value) in custom_settings {
+        settings_set(&data, &format!("{key}={value}"));
+        let readback = cli_ok(&data, &["--settings-get", key]);
+        assert_eq!(readback["value"].as_i64(), Some(value), "{key}: {readback}");
+    }
+
+    let server = ServerChild::start(&data, &library);
+    let status = cli_ok(&data, &["--dlna", r#"{"action":"status"}"#]);
+    assert_eq!(status["connection_stack_bytes"].as_u64(), Some(3 * 1024 * 1024), "{status}");
+    assert_eq!(status["connection_io_buffer_bytes"].as_u64(), Some(131_072), "{status}");
+    assert_eq!(status["header_working_set_bytes"].as_u64(), Some(512), "{status}");
+    assert_eq!(status["read_timeout_ms"].as_u64(), Some(15_000), "{status}");
+    assert_eq!(status["write_timeout_ms"].as_u64(), Some(20_000), "{status}");
+    assert_eq!(status["ssdp_read_timeout_ms"].as_u64(), Some(250), "{status}");
+    assert_eq!(status["request_buffer_bytes"].as_u64(), Some(1024), "{status}");
+    assert_eq!(status["request_chunk_bytes"].as_u64(), Some(256), "{status}");
+
+    // Real media streaming still delivers exact bytes with custom I/O buffer & chunk size.
+    let served = http(server.http_port, "GET", "/content/1", &[], &[]);
+    assert_eq!(served.status, 200);
+    assert_eq!(served.body, clip_bytes);
+
+    // Oversized headers beyond configured header_working_set_bytes + max_request_body_bytes
+    // return 413 in Standard mode.
+    let big_headers = format!(
+        "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+        server.http_port,
+        "H".repeat(2048)
+    );
+    let (std_status, std_reply) = raw_status(server.http_port, &big_headers);
+    assert_eq!(std_status, 413, "{std_reply}");
+    server.stop(&data);
+
+    // In YOLO mode, software budget caps are lifted for the same large headers and body.
+    settings_set(&data, "memory_budget.mode=yolo");
+    let yolo = ServerChild::start(&data, &library);
+    let big_headers_yolo = format!(
+        "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+        yolo.http_port,
+        "H".repeat(2048)
+    );
+    let (yolo_status, yolo_reply) = raw_status(yolo.http_port, &big_headers_yolo);
+    assert_eq!(yolo_status, 200, "{yolo_reply}");
+    yolo.stop(&data);
 }

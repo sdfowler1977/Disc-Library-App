@@ -31,12 +31,20 @@ const SSDP_MULTICAST: &str = "239.255.255.250:1900";
 // server can never disagree about what an unset knob means.
 pub use crate::settings_registry::{
     DLNA_DEFAULT_ADVERTISE_SECONDS as DEFAULT_ADVERTISE_SECONDS,
+    DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES as DEFAULT_CONNECTION_IO_BUFFER_BYTES,
+    DLNA_DEFAULT_CONNECTION_STACK_BYTES as DEFAULT_CONNECTION_STACK_BYTES,
+    DLNA_DEFAULT_HEADER_WORKING_SET_BYTES as DEFAULT_HEADER_WORKING_SET_BYTES,
     DLNA_DEFAULT_HTTP_PORT as DEFAULT_HTTP_PORT,
     DLNA_DEFAULT_MAX_CONNECTIONS as DEFAULT_MAX_CONNECTIONS,
     DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES as DEFAULT_MAX_REQUEST_BODY_BYTES,
+    DLNA_DEFAULT_READ_TIMEOUT_MS as DEFAULT_READ_TIMEOUT_MS,
+    DLNA_DEFAULT_REQUEST_BUFFER_BYTES as DEFAULT_REQUEST_BUFFER_BYTES,
+    DLNA_DEFAULT_REQUEST_CHUNK_BYTES as DEFAULT_REQUEST_CHUNK_BYTES,
     DLNA_DEFAULT_SERVER_NAME as DEFAULT_SERVER_NAME,
     DLNA_DEFAULT_SSDP_PORT as DEFAULT_SSDP_PORT,
+    DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS as DEFAULT_SSDP_READ_TIMEOUT_MS,
     DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS as DEFAULT_TRANSCODE_BITRATE_KBPS,
+    DLNA_DEFAULT_WRITE_TIMEOUT_MS as DEFAULT_WRITE_TIMEOUT_MS,
 };
 
 const MEDIA_SERVER_TYPE: &str = "urn:schemas-upnp-org:device:MediaServer:1";
@@ -74,6 +82,23 @@ pub struct DlnaConfig {
     /// modes, held within the mode's measured thread and memory budget. Zero
     /// follows the measured budget; only YOLO mode lifts this software cap.
     pub max_connections: u64,
+    /// Stack size in bytes reserved for each HTTP connection worker thread.
+    pub connection_stack_bytes: usize,
+    /// Per-connection I/O buffer size in bytes for streaming media payloads.
+    pub connection_io_buffer_bytes: usize,
+    /// Request-header working set in bytes reserved per connection before
+    /// further header growth is charged to the R16 memory ledger.
+    pub header_working_set_bytes: usize,
+    /// HTTP connection read timeout (`None` disables the timeout).
+    pub read_timeout: Option<Duration>,
+    /// HTTP connection write timeout (`None` disables the timeout).
+    pub write_timeout: Option<Duration>,
+    /// SSDP discovery socket read timeout.
+    pub ssdp_read_timeout: Duration,
+    /// Initial HTTP request buffer capacity in bytes.
+    pub request_buffer_bytes: usize,
+    /// Chunk size in bytes for reading HTTP requests.
+    pub request_chunk_bytes: usize,
 }
 
 impl Default for DlnaConfig {
@@ -89,6 +114,16 @@ impl Default for DlnaConfig {
             transcode_bitrate_kbps: DEFAULT_TRANSCODE_BITRATE_KBPS,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            connection_stack_bytes: DEFAULT_CONNECTION_STACK_BYTES,
+            connection_io_buffer_bytes: DEFAULT_CONNECTION_IO_BUFFER_BYTES,
+            header_working_set_bytes: DEFAULT_HEADER_WORKING_SET_BYTES,
+            read_timeout: (DEFAULT_READ_TIMEOUT_MS > 0)
+                .then(|| Duration::from_millis(DEFAULT_READ_TIMEOUT_MS)),
+            write_timeout: (DEFAULT_WRITE_TIMEOUT_MS > 0)
+                .then(|| Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS)),
+            ssdp_read_timeout: Duration::from_millis(DEFAULT_SSDP_READ_TIMEOUT_MS),
+            request_buffer_bytes: DEFAULT_REQUEST_BUFFER_BYTES,
+            request_chunk_bytes: DEFAULT_REQUEST_CHUNK_BYTES,
         }
     }
 }
@@ -148,26 +183,84 @@ impl DlnaConfig {
                 config.max_connections = limit as u64;
             }
         }
+        if let Ok(bytes) = settings.get_int("dlna.connection_stack_bytes") {
+            if let Ok(bytes) = usize::try_from(bytes) {
+                if bytes > 0 {
+                    config.connection_stack_bytes = bytes;
+                }
+            }
+        }
+        if let Ok(bytes) = settings.get_int("dlna.connection_io_buffer_bytes") {
+            if let Ok(bytes) = usize::try_from(bytes) {
+                if bytes > 0 {
+                    config.connection_io_buffer_bytes = bytes;
+                }
+            }
+        }
+        if let Ok(bytes) = settings.get_int("dlna.header_working_set_bytes") {
+            if let Ok(bytes) = usize::try_from(bytes) {
+                if bytes > 0 {
+                    config.header_working_set_bytes = bytes;
+                }
+            }
+        }
+        if let Ok(ms) = settings.get_int("dlna.read_timeout_ms") {
+            if ms == 0 {
+                config.read_timeout = None;
+            } else if ms > 0 {
+                config.read_timeout = Some(Duration::from_millis(ms as u64));
+            }
+        }
+        if let Ok(ms) = settings.get_int("dlna.write_timeout_ms") {
+            if ms == 0 {
+                config.write_timeout = None;
+            } else if ms > 0 {
+                config.write_timeout = Some(Duration::from_millis(ms as u64));
+            }
+        }
+        if let Ok(ms) = settings.get_int("dlna.ssdp_read_timeout_ms") {
+            if ms > 0 {
+                config.ssdp_read_timeout = Duration::from_millis(ms as u64);
+            }
+        }
+        if let Ok(bytes) = settings.get_int("dlna.request_buffer_bytes") {
+            if let Ok(bytes) = usize::try_from(bytes) {
+                if bytes > 0 {
+                    config.request_buffer_bytes = bytes;
+                }
+            }
+        }
+        if let Ok(bytes) = settings.get_int("dlna.request_chunk_bytes") {
+            if let Ok(bytes) = usize::try_from(bytes) {
+                if bytes > 0 {
+                    config.request_chunk_bytes = bytes;
+                }
+            }
+        }
         Ok(config)
     }
 }
 
-/// The stack each HTTP connection worker runs on. It is applied to the worker
-/// thread explicitly so the per-connection working set charged against the
-/// R16 ledger is the stack the thread actually reserves.
-pub const CONNECTION_STACK_BYTES: usize = 2 << 20;
-/// The buffer a connection reads request bodies and delivers media through.
-const CONNECTION_IO_BUFFER_BYTES: usize = 64 * 1024;
-/// The request-header bytes a connection holds before further header growth
-/// is charged to the R16 ledger on its own.
-const CONNECTION_HEADER_BYTES: usize = 64 * 1024;
+/// The working set one HTTP connection worker holds under `config`: its stack,
+/// header working set, media I/O buffers, initial request buffer, and request
+/// chunk buffer. Request bodies and header growth beyond this are charged
+/// separately to the R16 ledger as they arrive.
+pub fn connection_working_set_bytes(config: &DlnaConfig) -> u64 {
+    (config.connection_stack_bytes as u64)
+        .saturating_add(config.header_working_set_bytes as u64)
+        .saturating_add((config.connection_io_buffer_bytes as u64).saturating_mul(2))
+        .saturating_add(config.request_buffer_bytes as u64)
+        .saturating_add(config.request_chunk_bytes as u64)
+        .max(1)
+}
 
-/// The working set one HTTP connection worker holds: its stack, the header
-/// buffer, the body read buffer and the media delivery buffer. Request
-/// bodies and header growth beyond this are charged separately as they
-/// arrive.
-pub fn connection_working_set_bytes() -> u64 {
-    (CONNECTION_STACK_BYTES + CONNECTION_HEADER_BYTES + 2 * CONNECTION_IO_BUFFER_BYTES) as u64
+/// Allocate a zeroed byte buffer of `size` bytes fallibly so a large runtime
+/// configuration never aborts the process.
+fn try_alloc_zeroed(size: usize) -> Result<Vec<u8>, ()> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| ())?;
+    buf.resize(size, 0);
+    Ok(buf)
 }
 
 /// Resolve the effective HTTP request body limit under an R16 budget policy.
@@ -209,12 +302,14 @@ pub fn effective_max_request_body_bytes(
 pub fn measured_connection_budget(
     policy: &crate::memory_budget::BudgetPolicy,
     cores: usize,
+    working_set_bytes: u64,
 ) -> Option<usize> {
     use crate::memory_budget::ResourceMode;
     let cores = cores.max(1);
+    let working_set = working_set_bytes.max(1);
     let ceiling = policy.system_ceiling();
     let by_memory = (ceiling != crate::memory_budget::UNBOUNDED_CEILING).then(|| {
-        usize::try_from(ceiling / connection_working_set_bytes())
+        usize::try_from(ceiling / working_set)
             .unwrap_or(usize::MAX)
             .max(1)
     });
@@ -233,13 +328,15 @@ pub fn effective_max_connections(
     policy: &crate::memory_budget::BudgetPolicy,
     cores: usize,
 ) -> Option<usize> {
-    let measured = measured_connection_budget(policy, cores)?;
+    let measured =
+        measured_connection_budget(policy, cores, connection_working_set_bytes(config))?;
     let configured = usize::try_from(config.max_connections).unwrap_or(usize::MAX);
     Some(if configured == 0 { measured } else { configured.min(measured) })
 }
 
-/// The resource budget a running server reports: the active mode and the
-/// effective body and connection limits (`null` when YOLO lifts them).
+/// The resource budget a running server reports: the active mode, effective
+/// body and connection limits (`null` when YOLO lifts them), and every
+/// runtime-configured connection resource parameter.
 fn budget_report(config: &DlnaConfig, connections: Option<&ConnectionCounter>) -> Value {
     let policy = crate::memory_budget::shared_system_policy();
     let mut report = json!({
@@ -250,7 +347,15 @@ fn budget_report(config: &DlnaConfig, connections: Option<&ConnectionCounter>) -
             &policy,
             crate::memory_budget::host_cpu_cores(),
         ),
-        "connection_working_set_bytes": connection_working_set_bytes(),
+        "connection_working_set_bytes": connection_working_set_bytes(config),
+        "connection_stack_bytes": config.connection_stack_bytes,
+        "connection_io_buffer_bytes": config.connection_io_buffer_bytes,
+        "header_working_set_bytes": config.header_working_set_bytes,
+        "read_timeout_ms": config.read_timeout.map(|d| d.as_millis() as u64).unwrap_or(0),
+        "write_timeout_ms": config.write_timeout.map(|d| d.as_millis() as u64).unwrap_or(0),
+        "ssdp_read_timeout_ms": config.ssdp_read_timeout.as_millis() as u64,
+        "request_buffer_bytes": config.request_buffer_bytes,
+        "request_chunk_bytes": config.request_chunk_bytes,
     });
     if let Some(counter) = connections {
         report["active_connections"] = json!(counter.active());
@@ -311,7 +416,7 @@ fn admit_connection(
             ));
         }
     }
-    let lease = crate::memory_budget::reserve_host_memory(connection_working_set_bytes(), 0)?;
+    let lease = crate::memory_budget::reserve_host_memory(connection_working_set_bytes(config), 0)?;
     counter.active.fetch_add(1, Ordering::AcqRel);
     Ok(ConnectionSlot {
         counter: Arc::clone(counter),
@@ -322,18 +427,19 @@ fn admit_connection(
 /// Answer a connection the active budget cannot admit with a scoped 503 and
 /// a retry hint, without starting a worker. Only this connection is refused;
 /// the server keeps serving the connections it admitted.
-fn refuse_connection(mut stream: TcpStream, reason: &str) {
+fn refuse_connection(mut stream: TcpStream, reason: &str, config: &DlnaConfig) {
     let _ = stream.set_nonblocking(true);
     // Drain request bytes that already arrived so the close does not reset
     // the connection before the client reads the refusal.
-    let mut sink = [0u8; 4096];
-    while let Ok(read) = stream.read(&mut sink) {
-        if read == 0 {
-            break;
+    if let Ok(mut sink) = try_alloc_zeroed(config.request_chunk_bytes.max(1)) {
+        while let Ok(read) = stream.read(&mut sink) {
+            if read == 0 {
+                break;
+            }
         }
     }
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(config.write_timeout);
     let body = reason.as_bytes();
     let headers = format!(
         "Retry-After: 1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -851,40 +957,57 @@ fn device_description(config: &DlnaConfig, base_url: &str, udn: &str) -> String 
 /// The ContentDirectory service description document.
 fn content_directory_scpd() -> String {
     scpd_document(&[
-        ("GetSearchCapabilities", &[], &["SearchCaps"]),
+        ("GetSearchCapabilities", &[], &[("SearchCaps", "string")]),
+        ("GetSortCapabilities", &[], &[("SortCaps", "string")]),
         (
             "GetSortExtensionCapabilities",
             &[],
-            &["SortExtensionCapabilities"],
+            &[("SortExtensionCapabilities", "string")],
         ),
-        ("GetSystemUpdateID", &[], &["Id"]),
+        ("GetFeatureList", &[], &[("FeatureList", "string")]),
+        ("GetSystemUpdateID", &[], &[("Id", "ui4")]),
         (
             "GetContainerUpdateIDs",
-            &["ContainerID"],
-            &["UpdateID", "ContainerUpdateIDs", "LastChange"],
+            &[("ContainerID", "string")],
+            &[
+                ("UpdateID", "ui4"),
+                ("ContainerUpdateIDs", "string"),
+                ("LastChange", "string"),
+            ],
         ),
         (
             "Browse",
             &[
-                "ObjectID",
-                "BrowseFlag",
-                "Filter",
-                "StartingIndex",
-                "RequestedCount",
-                "SortCriteria",
+                ("ObjectID", "string"),
+                ("BrowseFlag", "string"),
+                ("Filter", "string"),
+                ("StartingIndex", "ui4"),
+                ("RequestedCount", "ui4"),
+                ("SortCriteria", "string"),
             ],
-            &["Result", "NumberReturned", "TotalMatches", "UpdateID"],
+            &[
+                ("Result", "string"),
+                ("NumberReturned", "ui4"),
+                ("TotalMatches", "ui4"),
+                ("UpdateID", "ui4"),
+            ],
         ),
         (
             "Search",
             &[
-                "ContainerID",
-                "Filter",
-                "StartingIndex",
-                "RequestedCount",
-                "SortCriteria",
+                ("ContainerID", "string"),
+                ("SearchCriteria", "string"),
+                ("Filter", "string"),
+                ("StartingIndex", "ui4"),
+                ("RequestedCount", "ui4"),
+                ("SortCriteria", "string"),
             ],
-            &["Result", "NumberReturned", "TotalMatches", "UpdateID"],
+            &[
+                ("Result", "string"),
+                ("NumberReturned", "ui4"),
+                ("TotalMatches", "ui4"),
+                ("UpdateID", "ui4"),
+            ],
         ),
     ])
 }
@@ -892,46 +1015,77 @@ fn content_directory_scpd() -> String {
 /// The ConnectionManager service description document.
 fn connection_manager_scpd() -> String {
     scpd_document(&[
-        ("GetProtocolInfo", &[], &["Source", "Sink"]),
+        (
+            "GetProtocolInfo",
+            &[],
+            &[("Source", "string"), ("Sink", "string")],
+        ),
         (
             "PrepareForConnection",
             &[
-                "RemoteProtocolInfo",
-                "PeerConnectionManager",
-                "PeerConnectionID",
-                "Direction",
+                ("RemoteProtocolInfo", "string"),
+                ("PeerConnectionManager", "string"),
+                ("PeerConnectionID", "i4"),
+                ("Direction", "string"),
             ],
-            &["ConnectionID"],
+            &[
+                ("ConnectionID", "i4"),
+                ("AVTransportID", "i4"),
+                ("RcsID", "i4"),
+            ],
         ),
-        ("ConnectionComplete", &["ConnectionID"], &[]),
+        ("ConnectionComplete", &[("ConnectionID", "i4")], &[]),
+        (
+            "GetCurrentConnectionIDs",
+            &[],
+            &[("ConnectionIDs", "string")],
+        ),
+        (
+            "GetCurrentConnectionInfo",
+            &[("ConnectionID", "i4")],
+            &[
+                ("RcsID", "i4"),
+                ("AVTransportID", "i4"),
+                ("ProtocolInfo", "string"),
+                ("PeerConnectionManager", "string"),
+                ("PeerConnectionID", "i4"),
+                ("Direction", "string"),
+                ("Status", "string"),
+            ],
+        ),
     ])
 }
 
-/// Build an SCPD document from action names and their input and output
+/// Build an SCPD document from action names and their typed input and output
 /// argument lists. Every argument emits its required `<direction>` (`in` or
 /// `out`) inside `<argumentList>`, with all input arguments preceding output
 /// arguments as required by UPnP Device Architecture 1.1, and references a
-/// declared state variable of the same name.
-fn scpd_document(entries: &[(&str, &[&str], &[&str])]) -> String {
+/// declared state variable with its UPnP `<dataType>` (such as `ui4`, `i4`,
+/// or `string`).
+fn scpd_document(entries: &[(&str, &[(&str, &str)], &[(&str, &str)])]) -> String {
     let mut state_variables = String::new();
-    let mut seen_state = BTreeSet::new();
+    let mut seen_state: BTreeMap<&str, &str> = BTreeMap::new();
     let mut actions = String::new();
     for (name, in_args, out_args) in entries {
         let mut args = String::new();
-        for argument in *in_args {
-            if seen_state.insert(*argument) {
+        for (argument, data_type) in *in_args {
+            if let Some(existing) = seen_state.insert(*argument, *data_type) {
+                debug_assert_eq!(existing, *data_type);
+            } else {
                 state_variables.push_str(&format!(
-                    "<stateVariable><name>{argument}</name><dataType>string</dataType></stateVariable>",
+                    "<stateVariable><name>{argument}</name><dataType>{data_type}</dataType></stateVariable>",
                 ));
             }
             args.push_str(&format!(
                 "<argument><name>{argument}</name><direction>in</direction><relatedStateVariable>{argument}</relatedStateVariable></argument>",
             ));
         }
-        for argument in *out_args {
-            if seen_state.insert(*argument) {
+        for (argument, data_type) in *out_args {
+            if let Some(existing) = seen_state.insert(*argument, *data_type) {
+                debug_assert_eq!(existing, *data_type);
+            } else {
                 state_variables.push_str(&format!(
-                    "<stateVariable><name>{argument}</name><dataType>string</dataType></stateVariable>",
+                    "<stateVariable><name>{argument}</name><dataType>{data_type}</dataType></stateVariable>",
                 ));
             }
             args.push_str(&format!(
@@ -1081,6 +1235,103 @@ impl Default for ContentDirectoryState {
     }
 }
 
+/// UPnP AV ContentDirectory FeatureList XML payload returned by `GetFeatureList`.
+const CONTENT_DIRECTORY_FEATURE_LIST_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<Features xmlns=\"urn:schemas-upnp-org:av:avs\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+xsi:schemaLocation=\"urn:schemas-upnp-org:av:avs http://www.upnp.org/schemas/av/avs.xsd\"></Features>";
+
+/// Parse a `ui4` / unsigned integer SOAP argument from either a JSON integer
+/// or an XML-decoded string.
+fn arg_u64(arguments: &Map<String, Value>, name: &str) -> Result<Option<u64>, String> {
+    let Some(value) = arguments.get(name) else {
+        return Ok(None);
+    };
+    if let Some(n) = value.as_u64() {
+        return Ok(Some(n));
+    }
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        return trimmed
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| soap_fault_code(402, &format!("Invalid {name}")));
+    }
+    Err(soap_fault_code(402, &format!("Invalid {name}")))
+}
+
+/// Parse an `i4` / signed 32-bit integer SOAP argument from either a JSON
+/// integer or an XML-decoded string.
+fn arg_i32(arguments: &Map<String, Value>, name: &str) -> Result<Option<i32>, String> {
+    let Some(value) = arguments.get(name) else {
+        return Ok(None);
+    };
+    if let Some(n) = value.as_i64() {
+        return i32::try_from(n)
+            .map(Some)
+            .map_err(|_| soap_fault_code(402, &format!("Invalid {name}")));
+    }
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        return trimmed
+            .parse::<i32>()
+            .map(Some)
+            .map_err(|_| soap_fault_code(402, &format!("Invalid {name}")));
+    }
+    Err(soap_fault_code(402, &format!("Invalid {name}")))
+}
+
+/// Sort object IDs in place according to a UPnP `SortCriteria` string such as
+/// `+dc:title`, `-dc:title`, `+upnp:class`, or `-upnp:class`.
+fn sort_ids(ids: &mut [String], library: &Library, sort_criteria: &str) {
+    let criteria: Vec<(bool, &str)> = sort_criteria
+        .split(',')
+        .filter_map(|raw| {
+            let token = raw.trim();
+            if token.is_empty() {
+                return None;
+            }
+            if let Some(prop) = token.strip_prefix('+') {
+                Some((true, prop.trim()))
+            } else if let Some(prop) = token.strip_prefix('-') {
+                Some((false, prop.trim()))
+            } else {
+                Some((true, token))
+            }
+        })
+        .collect();
+    if criteria.is_empty() {
+        return;
+    }
+    ids.sort_by(|a, b| {
+        let obj_a = library.objects.get(a);
+        let obj_b = library.objects.get(b);
+        for (ascending, prop) in &criteria {
+            let ord = match (*prop, obj_a, obj_b) {
+                ("dc:title" | "title", Some(oa), Some(ob)) => oa
+                    .title
+                    .to_ascii_lowercase()
+                    .cmp(&ob.title.to_ascii_lowercase()),
+                ("upnp:class" | "class", Some(oa), Some(ob)) => {
+                    object_class(oa).cmp(object_class(ob))
+                }
+                _ => std::cmp::Ordering::Equal,
+            };
+            let ord = if *ascending { ord } else { ord.reverse() };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.cmp(b)
+    });
+}
+
 /// Run one ContentDirectory action against the library and state.
 pub fn content_directory_action(
     action: &str,
@@ -1093,12 +1344,25 @@ pub fn content_directory_action(
         "GetSearchCapabilities" => Ok(soap_response(
             "GetSearchCapabilities",
             CONTENT_DIRECTORY_TYPE,
-            "<SearchCaps>dc:title upnp:class</SearchCaps>",
+            "<SearchCaps>dc:title,upnp:class</SearchCaps>",
+        )),
+        "GetSortCapabilities" => Ok(soap_response(
+            "GetSortCapabilities",
+            CONTENT_DIRECTORY_TYPE,
+            "<SortCaps>dc:title,upnp:class</SortCaps>",
         )),
         "GetSortExtensionCapabilities" => Ok(soap_response(
             "GetSortExtensionCapabilities",
             CONTENT_DIRECTORY_TYPE,
-            "<SortExtensionCapabilities>dc:title upnp:class</SortExtensionCapabilities>",
+            "<SortExtensionCapabilities>dc:title,upnp:class</SortExtensionCapabilities>",
+        )),
+        "GetFeatureList" => Ok(soap_response(
+            "GetFeatureList",
+            CONTENT_DIRECTORY_TYPE,
+            &format!(
+                "<FeatureList>{}</FeatureList>",
+                xml_escape(CONTENT_DIRECTORY_FEATURE_LIST_XML)
+            ),
         )),
         "GetSystemUpdateID" => Ok(soap_response(
             "GetSystemUpdateID",
@@ -1146,15 +1410,22 @@ pub fn content_directory_action(
             if browse_flag != "BrowseMetadata" && browse_flag != "BrowseDirectChildren" {
                 return Err(soap_fault_code(402, "Invalid BrowseFlag"));
             }
-            let starting_index = arguments
-                .get("StartingIndex")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let requested_count = arguments
-                .get("RequestedCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            browse(object_id, browse_flag, starting_index, requested_count, library, state, base_url)
+            let starting_index = arg_u64(arguments, "StartingIndex")?.unwrap_or(0);
+            let requested_count = arg_u64(arguments, "RequestedCount")?.unwrap_or(0);
+            let sort_criteria = arguments
+                .get("SortCriteria")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            browse(
+                object_id,
+                browse_flag,
+                starting_index,
+                requested_count,
+                sort_criteria,
+                library,
+                state,
+                base_url,
+            )
         }
         "Search" => {
             let container = arguments
@@ -1162,19 +1433,33 @@ pub fn content_directory_action(
                 .and_then(|v| v.as_str())
                 .filter(|id| !id.is_empty())
                 .unwrap_or(&library.root);
-            let filter = arguments
-                .get("Filter")
+            let search_criteria = arguments
+                .get("SearchCriteria")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let filter = search_criteria.unwrap_or_else(|| {
+                arguments
+                    .get("Filter")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            });
+            let starting_index = arg_u64(arguments, "StartingIndex")?.unwrap_or(0);
+            let requested_count = arg_u64(arguments, "RequestedCount")?.unwrap_or(0);
+            let sort_criteria = arguments
+                .get("SortCriteria")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let starting_index = arguments
-                .get("StartingIndex")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let requested_count = arguments
-                .get("RequestedCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            search(container, filter, starting_index, requested_count, library, state, base_url)
+            search(
+                container,
+                filter,
+                starting_index,
+                requested_count,
+                sort_criteria,
+                library,
+                state,
+                base_url,
+            )
         }
         other => Err(format!("Unknown ContentDirectory action: {other}")),
     }
@@ -1200,11 +1485,13 @@ fn library_subtree(library: &Library, root: &str, include_self: bool) -> Vec<Str
 }
 
 /// The Browse action: return the metadata of one object or its children.
+#[allow(clippy::too_many_arguments)]
 fn browse(
     object_id: &str,
     browse_flag: &str,
     starting_index: u64,
     requested_count: u64,
+    sort_criteria: &str,
     library: &Library,
     state: &ContentDirectoryState,
     base_url: &str,
@@ -1213,7 +1500,8 @@ fn browse(
         if !library.objects.contains_key(object_id) {
             return Err(soap_fault_code(701, "No such object"));
         }
-        let child_ids = library.children.get(object_id).cloned().unwrap_or_default();
+        let mut child_ids = library.children.get(object_id).cloned().unwrap_or_default();
+        sort_ids(&mut child_ids, library, sort_criteria);
         let total = child_ids.len() as u64;
         let slice = slice_ids(&child_ids, starting_index, requested_count);
         let objects: Vec<&LibraryObject> = slice
@@ -1252,11 +1540,13 @@ fn browse(
 }
 
 /// The Search action: match every item against a simple filter.
+#[allow(clippy::too_many_arguments)]
 fn search(
     container: &str,
     filter: &str,
     starting_index: u64,
     requested_count: u64,
+    sort_criteria: &str,
     library: &Library,
     state: &ContentDirectoryState,
     base_url: &str,
@@ -1266,7 +1556,7 @@ fn search(
     } else {
         library_subtree(library, container, false)
     };
-    let matched: Vec<String> = scope
+    let mut matched: Vec<String> = scope
         .into_iter()
         .filter(|id| {
             let object = match library.objects.get(id) {
@@ -1276,6 +1566,7 @@ fn search(
             matches_filter(object, filter)
         })
         .collect();
+    sort_ids(&mut matched, library, sort_criteria);
     let total = matched.len() as u64;
     let slice = slice_ids(&matched, starting_index, requested_count);
     let objects: Vec<&LibraryObject> = slice
@@ -1379,10 +1670,105 @@ fn protocol_info_sink() -> String {
     protocol_info_source()
 }
 
-/// Run one ConnectionManager action.
+/// One active UPnP ConnectionManager connection prepared via `PrepareForConnection`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedConnection {
+    /// The unique positive connection identifier assigned by the server.
+    pub connection_id: i32,
+    /// The RenderingControl service instance ID (-1 for a MediaServer).
+    pub rcs_id: i32,
+    /// The AVTransport service instance ID (-1 for a MediaServer).
+    pub av_transport_id: i32,
+    /// The remote protocol info negotiated for this connection.
+    pub protocol_info: String,
+    /// The peer connection manager UDN/service ID.
+    pub peer_connection_manager: String,
+    /// The peer's connection ID (-1 when unknown).
+    pub peer_connection_id: i32,
+    /// Direction of transfer (`Input` or `Output`).
+    pub direction: String,
+    /// Connection status (`OK`, etc.).
+    pub status: String,
+}
+
+/// Live ConnectionManager state tracking active connections prepared via
+/// `PrepareForConnection` and completed via `ConnectionComplete`.
+#[derive(Clone, Debug)]
+pub struct ConnectionManagerState {
+    next_connection_id: i32,
+    connections: BTreeMap<i32, ManagedConnection>,
+}
+
+impl Default for ConnectionManagerState {
+    fn default() -> Self {
+        Self {
+            next_connection_id: 1,
+            connections: BTreeMap::new(),
+        }
+    }
+}
+
+impl ConnectionManagerState {
+    /// Allocate and record a new active connection.
+    pub fn prepare(
+        &mut self,
+        remote_protocol_info: &str,
+        peer_connection_manager: &str,
+        peer_connection_id: i32,
+        direction: &str,
+    ) -> R<ManagedConnection> {
+        let normalized_dir = match direction.trim() {
+            "" | "Output" => "Output",
+            "Input" => "Input",
+            _ => return Err(soap_fault_code(402, "Invalid Direction")),
+        };
+        let id = self.next_connection_id;
+        self.next_connection_id = self
+            .next_connection_id
+            .checked_add(1)
+            .ok_or_else(|| soap_fault_code(705, "Connection ID space exhausted"))?;
+        let entry = ManagedConnection {
+            connection_id: id,
+            rcs_id: -1,
+            av_transport_id: -1,
+            protocol_info: remote_protocol_info.to_owned(),
+            peer_connection_manager: peer_connection_manager.to_owned(),
+            peer_connection_id,
+            direction: normalized_dir.to_owned(),
+            status: "OK".to_owned(),
+        };
+        self.connections.insert(id, entry.clone());
+        Ok(entry)
+    }
+
+    /// Complete and remove an active connection by ID.
+    pub fn complete(&mut self, connection_id: i32) -> R<()> {
+        if self.connections.remove(&connection_id).is_some() {
+            Ok(())
+        } else {
+            Err(soap_fault_code(706, "Invalid connection reference"))
+        }
+    }
+
+    /// Return the sorted active connection IDs.
+    pub fn connection_ids(&self) -> Vec<i32> {
+        self.connections.keys().copied().collect()
+    }
+
+    /// Look up the live state of an active connection by ID.
+    pub fn connection_info(&self, connection_id: i32) -> R<ManagedConnection> {
+        self.connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| soap_fault_code(706, "Invalid connection reference"))
+    }
+}
+
+/// Run one ConnectionManager action against live connection state.
 pub fn connection_manager_action(
     action: &str,
-    _arguments: &Map<String, Value>,
+    arguments: &Map<String, Value>,
+    state: &Mutex<ConnectionManagerState>,
 ) -> R<String> {
     match action {
         "GetProtocolInfo" => Ok(soap_response(
@@ -1394,16 +1780,86 @@ pub fn connection_manager_action(
                 protocol_info_sink()
             ),
         )),
-        "PrepareForConnection" => Ok(soap_response(
-            "PrepareForConnection",
-            CONNECTION_MANAGER_TYPE,
-            "<ConnectionID>0</ConnectionID>",
-        )),
-        "ConnectionComplete" => Ok(soap_response(
-            "ConnectionComplete",
-            CONNECTION_MANAGER_TYPE,
-            "",
-        )),
+        "PrepareForConnection" => {
+            let remote_protocol_info = arguments
+                .get("RemoteProtocolInfo")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let peer_connection_manager = arguments
+                .get("PeerConnectionManager")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let peer_connection_id = arg_i32(arguments, "PeerConnectionID")?.unwrap_or(-1);
+            let direction = arguments
+                .get("Direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Output");
+            let mut guard = state.lock().map_err(|e| e.to_string())?;
+            let conn = guard.prepare(
+                remote_protocol_info,
+                peer_connection_manager,
+                peer_connection_id,
+                direction,
+            )?;
+            Ok(soap_response(
+                "PrepareForConnection",
+                CONNECTION_MANAGER_TYPE,
+                &format!(
+                    "<ConnectionID>{}</ConnectionID><AVTransportID>{}</AVTransportID><RcsID>{}</RcsID>",
+                    conn.connection_id, conn.av_transport_id, conn.rcs_id
+                ),
+            ))
+        }
+        "ConnectionComplete" => {
+            let connection_id = arg_i32(arguments, "ConnectionID")?
+                .ok_or_else(|| soap_fault_code(402, "Missing ConnectionID"))?;
+            let mut guard = state.lock().map_err(|e| e.to_string())?;
+            guard.complete(connection_id)?;
+            Ok(soap_response(
+                "ConnectionComplete",
+                CONNECTION_MANAGER_TYPE,
+                "",
+            ))
+        }
+        "GetCurrentConnectionIDs" => {
+            let guard = state.lock().map_err(|e| e.to_string())?;
+            let ids: Vec<String> = guard
+                .connection_ids()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect();
+            Ok(soap_response(
+                "GetCurrentConnectionIDs",
+                CONNECTION_MANAGER_TYPE,
+                &format!("<ConnectionIDs>{}</ConnectionIDs>", ids.join(",")),
+            ))
+        }
+        "GetCurrentConnectionInfo" => {
+            let connection_id = arg_i32(arguments, "ConnectionID")?
+                .ok_or_else(|| soap_fault_code(402, "Missing ConnectionID"))?;
+            let guard = state.lock().map_err(|e| e.to_string())?;
+            let info = guard.connection_info(connection_id)?;
+            Ok(soap_response(
+                "GetCurrentConnectionInfo",
+                CONNECTION_MANAGER_TYPE,
+                &format!(
+                    "<RcsID>{}</RcsID>\
+                     <AVTransportID>{}</AVTransportID>\
+                     <ProtocolInfo>{}</ProtocolInfo>\
+                     <PeerConnectionManager>{}</PeerConnectionManager>\
+                     <PeerConnectionID>{}</PeerConnectionID>\
+                     <Direction>{}</Direction>\
+                     <Status>{}</Status>",
+                    info.rcs_id,
+                    info.av_transport_id,
+                    xml_escape(&info.protocol_info),
+                    xml_escape(&info.peer_connection_manager),
+                    info.peer_connection_id,
+                    xml_escape(&info.direction),
+                    xml_escape(&info.status),
+                ),
+            ))
+        }
         other => Err(format!("Unknown ConnectionManager action: {other}")),
     }
 }
@@ -1746,14 +2202,15 @@ fn check_soap_response(action: &str, raw_response: &str) -> R<Value> {
 /// POST a SOAP envelope to a control URL and return the response body.
 ///
 /// `soap_action` is the `serviceType#actionName` value the UPnP control
-/// protocol requires in the `SOAPACTION` header. A dead renderer must not
-/// hang the caller, so the stream carries a bounded read and write timeout.
+/// protocol requires in the `SOAPACTION` header. Read and write timeouts come
+/// from the runtime DLNA configuration.
 fn http_post(url: &str, soap_action: &str, envelope: &str) -> R<String> {
+    let config = DlnaConfig::load().unwrap_or_default();
     let (host, port, path) = parse_url(url)?;
     let stream = TcpStream::connect((host.as_str(), port))
         .map_err(|e| format!("Cannot reach {url}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(config.read_timeout);
+    let _ = stream.set_write_timeout(config.write_timeout);
     let mut writer = std::io::BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
     write!(
         writer,
@@ -1841,28 +2298,45 @@ fn parse_soap_response(response: &str, _action: &str) -> Value {
 /// Discover the UPnP renderers on the local network. Every search target
 /// goes out first; the responses are then collected until the deadline, so
 /// one slow device cannot hide the others. A device already in the registry
-/// is replaced by its fresh description.
+/// is replaced by its fresh description. SSDP send failures are surfaced
+/// truthfully rather than silently ignored.
 pub fn discover_renderers(timeout: Duration) -> R<Vec<RendererInfo>> {
+    discover_renderers_to(timeout, SSDP_MULTICAST)
+}
+
+/// Discover UPnP renderers by sending M-SEARCH datagrams to `multicast_target`.
+fn discover_renderers_to(timeout: Duration, multicast_target: &str) -> R<Vec<RendererInfo>> {
+    let config = DlnaConfig::load().unwrap_or_default();
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("SSDP bind failed: {e}"))?;
+    let poll_timeout = config.ssdp_read_timeout.min(timeout).max(Duration::from_millis(1));
     socket
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .map_err(|e| e.to_string())?;
+        .set_read_timeout(Some(poll_timeout))
+        .map_err(|e| format!("SSDP read timeout setup failed: {e}"))?;
     let targets = [
         MEDIA_RENDERER_TYPE,
         AV_TRANSPORT_TYPE,
         "upnp:rootdevice",
         "ssdp:all",
     ];
+    let mut send_errors = Vec::new();
     for target in targets {
         let message = format!(
             "M-SEARCH * HTTP/1.1\r\nHOST: {SSDP_MULTICAST}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\r\n",
         );
-        let _ = socket.send_to(message.as_bytes(), SSDP_MULTICAST);
+        if let Err(error) = socket.send_to(message.as_bytes(), multicast_target) {
+            send_errors.push(format!("{target} -> {multicast_target}: {error}"));
+        }
+    }
+    if !send_errors.is_empty() {
+        return Err(format!(
+            "SSDP M-SEARCH send failed: {}",
+            send_errors.join("; ")
+        ));
     }
     let deadline = Instant::now() + timeout;
-    let mut found: BTreeMap<String, RendererInfo> = BTreeMap::new();
     let mut seen_locations: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut buffer = [0u8; 4096];
+    let mut buffer = try_alloc_zeroed(config.request_chunk_bytes.max(4096))
+        .map_err(|_| "Cannot allocate SSDP discovery receive buffer".to_owned())?;
     while Instant::now() < deadline {
         match socket.recv_from(&mut buffer) {
             Ok((size, _from)) => {
@@ -1875,18 +2349,48 @@ pub fn discover_renderers(timeout: Duration) -> R<Vec<RendererInfo>> {
                     continue;
                 };
                 // One fetch per device description, however many targets it
-                // answered.
-                if !seen_locations.insert(location.clone()) {
-                    continue;
-                }
-                if let Ok(description) = http_get(&location) {
-                    if let Some(renderer) = parse_renderer_description(&description, &location) {
-                        found.insert(renderer.udn.clone(), renderer);
-                    }
-                }
+                // answered. Collect all locations before fetching so a slow
+                // device cannot starve other M-SEARCH responses.
+                seen_locations.insert(location);
             }
             Err(_) => continue,
         }
+    }
+    // Fetch discovered device descriptions concurrently across threads with a
+    // per-probe timeout bounded by the discovery budget and runtime timeout
+    // settings, so one unreachable peer on the LAN never blocks others.
+    let probe_read = match config.read_timeout {
+        Some(configured) => Some(configured.min(timeout)),
+        None => Some(timeout),
+    };
+    let probe_write = match config.write_timeout {
+        Some(configured) => Some(configured.min(timeout)),
+        None => Some(timeout),
+    };
+    let mut found: BTreeMap<String, RendererInfo> = BTreeMap::new();
+    let locations: Vec<String> = seen_locations.into_iter().collect();
+    let fetched: Vec<Option<RendererInfo>> = thread::scope(|scope| {
+        let handles: Vec<_> = locations
+            .iter()
+            .map(|location| {
+                scope.spawn(move || {
+                    let response =
+                        http_get_full_with_timeouts(location, probe_read, probe_write).ok()?;
+                    let description = match response.find("\r\n\r\n") {
+                        Some(body_start) => &response[body_start + 4..],
+                        None => response.as_str(),
+                    };
+                    parse_renderer_description(description, location)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    for renderer in fetched.into_iter().flatten() {
+        found.insert(renderer.udn.clone(), renderer);
     }
     let mut discovered: Vec<RendererInfo> = found.into_values().collect();
     discovered.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name));
@@ -1919,24 +2423,32 @@ fn find_header(text: &str, name: &str) -> Option<String> {
     None
 }
 
-/// GET a URL and return the response body, with a bounded read timeout.
-fn http_get(url: &str) -> R<String> {
-    http_get_full(url, Duration::from_secs(10)).map(|response| {
-        // Drop the header section.
-        match response.find("\r\n\r\n") {
-            Some(body_start) => response[body_start + 4..].to_owned(),
-            None => response,
-        }
-    })
-}
-
 /// GET a URL and return the complete response, header section included.
 fn http_get_full(url: &str, timeout: Duration) -> R<String> {
+    http_get_full_with_timeouts(url, Some(timeout), Some(timeout))
+}
+
+fn http_get_full_with_timeouts(
+    url: &str,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+) -> R<String> {
+    use std::net::ToSocketAddrs;
     let (host, port, path) = parse_url(url)?;
-    let stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|e| format!("Cannot reach {url}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let stream = if let Some(connect_timeout) = read_timeout.or(write_timeout) {
+        let addr = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("Cannot resolve {url}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("Cannot resolve {url}: no addresses"))?;
+        TcpStream::connect_timeout(&addr, connect_timeout)
+            .map_err(|e| format!("Cannot reach {url}: {e}"))?
+    } else {
+        TcpStream::connect((host.as_str(), port))
+            .map_err(|e| format!("Cannot reach {url}: {e}"))?
+    };
+    let _ = stream.set_read_timeout(read_timeout);
+    let _ = stream.set_write_timeout(write_timeout);
     let mut writer = std::io::BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
     write!(
         writer,
@@ -2086,17 +2598,48 @@ impl StopSignal {
     }
 }
 
+/// Configuration for SSDP multicast group setup, read timeout, and alive target.
+#[derive(Clone, Debug)]
+struct SsdpEndpoint {
+    multicast_addr: std::net::Ipv4Addr,
+    multicast_interface: std::net::Ipv4Addr,
+    notify_target: String,
+    read_timeout: Duration,
+}
+
+impl SsdpEndpoint {
+    fn from_config(config: &DlnaConfig) -> Self {
+        Self {
+            multicast_addr: std::net::Ipv4Addr::new(239, 255, 255, 250),
+            multicast_interface: std::net::Ipv4Addr::UNSPECIFIED,
+            notify_target: SSDP_MULTICAST.to_owned(),
+            read_timeout: config.ssdp_read_timeout,
+        }
+    }
+}
+
 /// Truthful runtime state of the SSDP discovery responder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SsdpState {
-    /// `"running"` when the UDP listener bound cleanly, `"failed"` otherwise.
+    /// `"running"` when bound, multicast reception is active, read timeout is
+    /// configured, and no sends have failed; `"degraded"` when multicast
+    /// reception is active but one or more SSDP sends failed; `"failed"` when
+    /// bind, multicast setup, read timeout, or thread spawn failed.
     status: &'static str,
-    /// Whether the configured UDP port actually bound.
+    /// Whether the UDP socket is actively bound and owned by the responder.
     bound: bool,
-    /// The actual bound UDP port when `bound`, or the configured port that failed to bind.
+    /// Whether `join_multicast_v4` succeeded on the bound socket.
+    multicast_joined: bool,
+    /// Whether multicast discovery reception is genuinely available.
+    discovery_available: bool,
+    /// The actual bound UDP port when active, or the configured port on failure.
     port: u16,
-    /// The OS error when binding or starting the SSDP responder failed.
+    /// The OS error when binding, multicast setup, timeout setup, or sending failed.
     error: Option<String>,
+    /// Number of SSDP datagram send failures observed.
+    send_failures: u64,
+    /// The most recent SSDP datagram send error, if any.
+    last_send_error: Option<String>,
 }
 
 impl SsdpState {
@@ -2104,8 +2647,12 @@ impl SsdpState {
         Self {
             status: "running",
             bound: true,
+            multicast_joined: true,
+            discovery_available: true,
             port,
             error: None,
+            send_failures: 0,
+            last_send_error: None,
         }
     }
 
@@ -2113,13 +2660,115 @@ impl SsdpState {
         Self {
             status: "failed",
             bound: false,
+            multicast_joined: false,
+            discovery_available: false,
             port,
             error: Some(error),
+            send_failures: 0,
+            last_send_error: None,
         }
     }
 
-    fn is_failed(&self) -> bool {
-        !self.bound
+    fn record_send_failure(&mut self, error: String) {
+        self.send_failures = self.send_failures.saturating_add(1);
+        self.last_send_error = Some(error.clone());
+        self.error = Some(error);
+        if self.status == "running" {
+            self.status = "degraded";
+        }
+    }
+
+    fn is_degraded(&self) -> bool {
+        !self.discovery_available || self.send_failures > 0 || self.error.is_some()
+    }
+}
+
+/// Snapshot the shared SSDP state without panicking on lock poisoning.
+fn snapshot_ssdp(ssdp: &Mutex<SsdpState>) -> SsdpState {
+    ssdp.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Bind and configure the SSDP UDP socket synchronously. Neither
+/// `set_multicast_loop_v4`, `join_multicast_v4`, nor `set_read_timeout` errors
+/// are discarded; discovery is never marked available unless multicast
+/// reception and read timeout configuration actually succeeded.
+fn setup_ssdp_socket(
+    ssdp_port: u16,
+    endpoint: &SsdpEndpoint,
+) -> Result<(UdpSocket, u16), SsdpState> {
+    let socket = UdpSocket::bind(("0.0.0.0", ssdp_port)).map_err(|error| {
+        SsdpState::failed(
+            ssdp_port,
+            format!("Cannot bind SSDP UDP port {ssdp_port}: {error}"),
+        )
+    })?;
+    let bound_ssdp_port = socket
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(ssdp_port);
+    if let Err(error) = socket.set_multicast_loop_v4(true) {
+        return Err(SsdpState::failed(
+            bound_ssdp_port,
+            format!("Cannot enable SSDP multicast loopback on UDP port {bound_ssdp_port}: {error}"),
+        ));
+    }
+    if let Err(error) =
+        socket.join_multicast_v4(&endpoint.multicast_addr, &endpoint.multicast_interface)
+    {
+        return Err(SsdpState::failed(
+            bound_ssdp_port,
+            format!(
+                "Cannot join SSDP multicast group {} on UDP port {bound_ssdp_port}: {error}",
+                endpoint.multicast_addr
+            ),
+        ));
+    }
+    if let Err(error) = socket.set_read_timeout(Some(endpoint.read_timeout)) {
+        return Err(SsdpState::failed(
+            bound_ssdp_port,
+            format!("Cannot set SSDP read timeout on UDP port {bound_ssdp_port}: {error}"),
+        ));
+    }
+    Ok((socket, bound_ssdp_port))
+}
+
+/// Send one SSDP datagram and record any OS send failure in `ssdp_state`.
+fn send_ssdp_datagram(
+    socket: &UdpSocket,
+    payload: &[u8],
+    target: &str,
+    context: &str,
+    ssdp_state: &Mutex<SsdpState>,
+) -> bool {
+    match socket.send_to(payload, target) {
+        Ok(_) => true,
+        Err(error) => {
+            let mut guard = ssdp_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record_send_failure(format!("{context} to {target} failed: {error}"));
+            false
+        }
+    }
+}
+
+/// Broadcast all UPnP alive notifications to `notify_target`, recording any
+/// send failures in `ssdp_state` rather than discarding them.
+fn send_ssdp_notifications(
+    socket: &UdpSocket,
+    notify_target: &str,
+    base_url: &str,
+    udn: &str,
+    ssdp_state: &Mutex<SsdpState>,
+) {
+    for notify in ssdp_notifications(base_url, udn) {
+        send_ssdp_datagram(
+            socket,
+            notify.as_bytes(),
+            notify_target,
+            "SSDP alive send",
+            ssdp_state,
+        );
     }
 }
 
@@ -2133,17 +2782,19 @@ struct RunningServer {
     base_url: String,
     /// The port the HTTP listener actually bound.
     http_port: u16,
-    /// Truthful SSDP discovery state (bound port or bind failure).
-    ssdp: SsdpState,
+    /// Live truthful SSDP discovery state (bind, multicast, timeout, and send status).
+    ssdp: Arc<Mutex<SsdpState>>,
     /// The scanned library.
     library: Arc<Library>,
+    /// Shared ConnectionManager state across HTTP connection workers.
+    connection_manager: Arc<Mutex<ConnectionManagerState>>,
     /// Set to stop the HTTP listener and the SSDP responder.
     stop: Arc<StopSignal>,
     /// Live connection accounting under the active resource budget.
     connections: Arc<ConnectionCounter>,
     /// The HTTP listener thread.
     http_handle: Option<thread::JoinHandle<()>>,
-    /// The SSDP responder thread (absent when SSDP bind failed).
+    /// The SSDP responder thread (absent when SSDP setup failed).
     ssdp_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -2152,8 +2803,9 @@ impl RunningServer {
     /// Callers must never hold the global `SERVER` mutex while calling this.
     fn shutdown_and_join(&mut self) {
         self.stop.trigger();
-        if self.ssdp.bound {
-            wake_ssdp(self.ssdp.port);
+        let ssdp = snapshot_ssdp(&self.ssdp);
+        if ssdp.bound {
+            wake_ssdp(ssdp.port);
         }
         if let Some(handle) = self.http_handle.take() {
             let _ = handle.join();
@@ -2281,7 +2933,7 @@ fn local_address() -> String {
 }
 
 /// Build the truthful status JSON for a running media server, including any
-/// scoped SSDP discovery failure.
+/// scoped SSDP discovery setup or send failure.
 fn server_status_json(
     config: &DlnaConfig,
     udn: &str,
@@ -2292,7 +2944,7 @@ fn server_status_json(
     connections: Option<&ConnectionCounter>,
     include_renderer_count: bool,
 ) -> Value {
-    let degraded = ssdp.is_failed();
+    let degraded = ssdp.is_degraded();
     let warnings: Vec<&str> = ssdp.error.as_deref().into_iter().collect();
     let mut status = json!({
         "status": if degraded { "degraded" } else { "running" },
@@ -2300,8 +2952,11 @@ fn server_status_json(
         "http_status": "running",
         "ssdp_status": ssdp.status,
         "ssdp_bound": ssdp.bound,
+        "ssdp_multicast_joined": ssdp.multicast_joined,
         "ssdp_error": ssdp.error,
-        "discovery_available": ssdp.bound,
+        "ssdp_send_failures": ssdp.send_failures,
+        "ssdp_last_send_error": ssdp.last_send_error,
+        "discovery_available": ssdp.discovery_available,
         "warnings": warnings,
         "server_name": config.server_name,
         "udn": udn,
@@ -2321,31 +2976,42 @@ fn server_status_json(
 
 /// Build the truthful `already_running` JSON, preserving any scoped SSDP failure.
 fn already_running_json(running: &RunningServer) -> Value {
-    let degraded = running.ssdp.is_failed();
-    let warnings: Vec<&str> = running.ssdp.error.as_deref().into_iter().collect();
+    let ssdp = snapshot_ssdp(&running.ssdp);
+    let degraded = ssdp.is_degraded();
+    let warnings: Vec<&str> = ssdp.error.as_deref().into_iter().collect();
     json!({
         "status": "already_running",
         "degraded": degraded,
         "http_status": "running",
-        "ssdp_status": running.ssdp.status,
-        "ssdp_bound": running.ssdp.bound,
-        "ssdp_error": running.ssdp.error,
-        "discovery_available": running.ssdp.bound,
+        "ssdp_status": ssdp.status,
+        "ssdp_bound": ssdp.bound,
+        "ssdp_multicast_joined": ssdp.multicast_joined,
+        "ssdp_error": ssdp.error,
+        "ssdp_send_failures": ssdp.send_failures,
+        "ssdp_last_send_error": ssdp.last_send_error,
+        "discovery_available": ssdp.discovery_available,
         "warnings": warnings,
         "server_name": running.config.server_name,
         "udn": running.udn,
         "base_url": running.base_url,
         "http_port": running.http_port,
-        "ssdp_port": running.ssdp.port,
+        "ssdp_port": ssdp.port,
     })
 }
 
 /// Start the media server: bind the HTTP listener and the SSDP responder,
-/// scan the library, and advertise the device. If the SSDP UDP port is
-/// occupied or cannot bind, the failure stays scoped to discovery: HTTP
-/// media serving still starts, and the returned status reports `degraded`
-/// with the exact SSDP bind error.
+/// scan the library, and advertise the device. If SSDP binding, multicast
+/// setup, read-timeout setup, or alive announcement fails, the failure stays
+/// scoped to discovery: HTTP media serving still starts, and the returned
+/// status reports `degraded` with the exact SSDP error.
 pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
+    start_server_with_ssdp(override_config, None)
+}
+
+fn start_server_with_ssdp(
+    override_config: Option<DlnaConfig>,
+    override_endpoint: Option<SsdpEndpoint>,
+) -> R<Value> {
     let stale = {
         let mut guard = server().lock().map_err(|e| e.to_string())?;
         if let Some(running) = guard.as_ref() {
@@ -2366,6 +3032,7 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         Some(config) => config,
         None => DlnaConfig::load()?,
     };
+    let endpoint = override_endpoint.unwrap_or_else(|| SsdpEndpoint::from_config(&config));
     let library = Arc::new(scan_library(&config.library_root)?);
     let udn = device_udn();
     let address = local_address();
@@ -2381,25 +3048,28 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
 
     let stop = Arc::new(StopSignal::new());
     let connections = Arc::new(ConnectionCounter::default());
+    let connection_manager = Arc::new(Mutex::new(ConnectionManagerState::default()));
 
-    // Bind the SSDP UDP socket synchronously so any bind failure is surfaced
-    // truthfully in start results, status, CLI, RPC, and GUI while staying
-    // scoped to discovery (HTTP media serving still starts).
-    let (ssdp, ssdp_handle) = match UdpSocket::bind(("0.0.0.0", ssdp_port)) {
-        Ok(socket) => {
-            let bound_ssdp_port = socket
-                .local_addr()
-                .map(|addr| addr.port())
-                .unwrap_or(ssdp_port);
-            let _ = socket.set_multicast_loop_v4(true);
-            let _ = socket.join_multicast_v4(
-                &std::net::Ipv4Addr::new(239, 255, 255, 250),
-                &std::net::Ipv4Addr::UNSPECIFIED,
+    // Bind and configure the SSDP UDP socket synchronously (bind + multicast
+    // loop + multicast group join + read timeout + initial alive notifications)
+    // so any setup or send failure is surfaced truthfully in start results,
+    // status, CLI, RPC, and GUI while staying scoped to discovery (HTTP media
+    // serving still starts).
+    let (ssdp, ssdp_handle) = match setup_ssdp_socket(ssdp_port, &endpoint) {
+        Ok((socket, bound_ssdp_port)) => {
+            let ssdp_state = Arc::new(Mutex::new(SsdpState::running(bound_ssdp_port)));
+            send_ssdp_notifications(
+                &socket,
+                &endpoint.notify_target,
+                &base_url,
+                &udn,
+                &ssdp_state,
             );
-            let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
             let ssdp_config = config.clone();
             let ssdp_base_url = base_url.clone();
             let ssdp_udn = udn.clone();
+            let ssdp_target = endpoint.notify_target.clone();
+            let ssdp_state_thread = Arc::clone(&ssdp_state);
             let stop_ssdp_thread = Arc::clone(&stop);
             match thread::Builder::new()
                 .name("dlna-ssdp".into())
@@ -2409,34 +3079,33 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
                         &ssdp_config,
                         &ssdp_base_url,
                         &ssdp_udn,
+                        &ssdp_target,
+                        &ssdp_state_thread,
                         &stop_ssdp_thread,
                     );
                 }) {
-                Ok(handle) => (SsdpState::running(bound_ssdp_port), Some(handle)),
+                Ok(handle) => (ssdp_state, Some(handle)),
                 Err(error) => (
-                    SsdpState::failed(
+                    Arc::new(Mutex::new(SsdpState::failed(
                         bound_ssdp_port,
-                        format!("Cannot start SSDP responder on UDP port {bound_ssdp_port}: {error}"),
-                    ),
+                        format!(
+                            "Cannot start SSDP responder on UDP port {bound_ssdp_port}: {error}"
+                        ),
+                    ))),
                     None,
                 ),
             }
         }
-        Err(error) => (
-            SsdpState::failed(
-                ssdp_port,
-                format!("Cannot bind SSDP UDP port {ssdp_port}: {error}"),
-            ),
-            None,
-        ),
+        Err(failed_state) => (Arc::new(Mutex::new(failed_state)), None),
     };
 
     let connections_thread = Arc::clone(&connections);
+    let connection_manager_thread = Arc::clone(&connection_manager);
     let library_thread = Arc::clone(&library);
     let config_thread = config.clone();
     let base_url_thread = base_url.clone();
     let udn_thread = udn.clone();
-    let ssdp_http_thread = ssdp.clone();
+    let ssdp_http_thread = Arc::clone(&ssdp);
     let stop_http_thread = Arc::clone(&stop);
     let http_handle = match thread::Builder::new()
         .name("dlna-http".into())
@@ -2448,7 +3117,8 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
                 &base_url_thread,
                 &udn_thread,
                 bound_port,
-                &ssdp_http_thread,
+                ssdp_http_thread,
+                connection_manager_thread,
                 stop_http_thread,
                 connections_thread,
             );
@@ -2456,8 +3126,9 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         Ok(handle) => handle,
         Err(error) => {
             stop.trigger();
-            if ssdp.bound {
-                wake_ssdp(ssdp.port);
+            let snap = snapshot_ssdp(&ssdp);
+            if snap.bound {
+                wake_ssdp(snap.port);
             }
             if let Some(handle) = ssdp_handle {
                 let _ = handle.join();
@@ -2466,16 +3137,21 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         }
     };
 
-    let status = server_status_json(
+    let ssdp_snapshot = snapshot_ssdp(&ssdp);
+    let mut status = server_status_json(
         &config,
         &udn,
         &base_url,
         bound_port,
-        &ssdp,
+        &ssdp_snapshot,
         &library,
         Some(&connections),
         false,
     );
+    status["managed_connection_ids"] = json!(connection_manager
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connection_ids());
     let mut new_server = RunningServer {
         config,
         udn,
@@ -2483,6 +3159,7 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         http_port: bound_port,
         ssdp,
         library,
+        connection_manager,
         stop,
         connections,
         http_handle: Some(http_handle),
@@ -2552,16 +3229,23 @@ pub fn server_status() -> Value {
         let mut guard = server().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = guard.as_ref() {
             if !running.stop.is_stopped() {
-                return server_status_json(
+                let ssdp = snapshot_ssdp(&running.ssdp);
+                let mut status = server_status_json(
                     &running.config,
                     &running.udn,
                     &running.base_url,
                     running.http_port,
-                    &running.ssdp,
+                    &ssdp,
                     &running.library,
                     Some(&running.connections),
                     true,
                 );
+                status["managed_connection_ids"] = json!(running
+                    .connection_manager
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .connection_ids());
+                return status;
             }
             guard.take()
         } else {
@@ -2586,7 +3270,10 @@ pub fn server_status() -> Value {
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(body) {
                     if parsed.is_object() {
                         let degraded = parsed["degraded"].as_bool().unwrap_or(false)
-                            || parsed["ssdp_status"].as_str() == Some("failed")
+                            || matches!(
+                                parsed["ssdp_status"].as_str(),
+                                Some("failed" | "degraded")
+                            )
                             || parsed["status"].as_str() == Some("degraded");
                         parsed["status"] = json!(if degraded {
                             "degraded_elsewhere"
@@ -2631,7 +3318,8 @@ fn http_listener_loop(
     base_url: &str,
     udn: &str,
     http_port: u16,
-    ssdp: &SsdpState,
+    ssdp: Arc<Mutex<SsdpState>>,
+    connection_manager: Arc<Mutex<ConnectionManagerState>>,
     stop: Arc<StopSignal>,
     connections: Arc<ConnectionCounter>,
 ) {
@@ -2649,29 +3337,31 @@ fn http_listener_loop(
                     Ok(slot) => slot,
                     Err(reason) => {
                         connections.refused.fetch_add(1, Ordering::AcqRel);
-                        refuse_connection(stream, &reason);
+                        refuse_connection(stream, &reason, config);
                         continue;
                     }
                 };
                 let refusal_stream = stream.try_clone().ok();
-                let config = config.clone();
+                let config_worker = config.clone();
                 let library = library.clone();
                 let base_url = base_url.to_owned();
                 let udn = udn.to_owned();
-                let ssdp = ssdp.clone();
+                let ssdp = Arc::clone(&ssdp);
+                let connection_manager = Arc::clone(&connection_manager);
                 let stop = Arc::clone(&stop);
                 let connections_for_worker = Arc::clone(&connections);
                 let spawned = thread::Builder::new()
                     .name("dlna-http-connection".into())
-                    .stack_size(CONNECTION_STACK_BYTES)
+                    .stack_size(config_worker.connection_stack_bytes.max(1))
                     .spawn(move || {
                         let _slot = slot;
                         let state = ContentDirectoryState::default();
                         serve_connection_stream(
                             stream,
-                            &config,
+                            &config_worker,
                             &library,
                             &state,
+                            &connection_manager,
                             &base_url,
                             &udn,
                             http_port,
@@ -2688,6 +3378,7 @@ fn http_listener_loop(
                         refuse_connection(
                             stream,
                             &format!("Media server could not start a connection worker: {error}"),
+                            config,
                         );
                     }
                 }
@@ -2732,6 +3423,7 @@ fn read_request_body<R: Read>(
     buffered: &[u8],
     content_length: u64,
     max_bytes: Option<u64>,
+    chunk_bytes: usize,
     mut lease: Option<&mut crate::memory_budget::HostMemoryLease>,
 ) -> Result<Vec<u8>, BodyReadError> {
     if let Some(limit) = max_bytes {
@@ -2759,7 +3451,8 @@ fn read_request_body<R: Read>(
         body.extend_from_slice(&buffered[..initial_take]);
     }
     let mut remaining = content_length - initial_take as u64;
-    let mut chunk = [0u8; CONNECTION_IO_BUFFER_BYTES];
+    let mut chunk =
+        try_alloc_zeroed(chunk_bytes.max(1)).map_err(|_| BodyReadError::AllocationFailed)?;
     while remaining > 0 {
         let want = (remaining.min(chunk.len() as u64)) as usize;
         match stream.read(&mut chunk[..want]) {
@@ -2782,6 +3475,45 @@ fn read_request_body<R: Read>(
     Ok(body)
 }
 
+/// Parse an HTTP request from `buffer` without a hard-coded header-count cap,
+/// growing the header storage dynamically if a request carries more than 64
+/// headers.
+fn parse_http_request<'a>(
+    buffer: &'a [u8],
+    header_slots: &mut Vec<httparse::Header<'a>>,
+) -> Result<(usize, String, String, Vec<(String, String)>), ()> {
+    if header_slots.is_empty() {
+        header_slots.resize(64, httparse::EMPTY_HEADER);
+    }
+    loop {
+        let mut request = httparse::Request::new(header_slots.as_mut_slice());
+        match request.parse(buffer) {
+            Ok(httparse::Status::Complete(offset)) => {
+                let method = request.method.unwrap_or("").to_ascii_uppercase();
+                let path = request.path.unwrap_or("").to_owned();
+                let headers = request
+                    .headers
+                    .iter()
+                    .filter(|h| !h.name.is_empty())
+                    .map(|h| {
+                        (
+                            h.name.to_owned(),
+                            std::str::from_utf8(h.value).unwrap_or("").trim().to_owned(),
+                        )
+                    })
+                    .collect();
+                return Ok((offset, method, path, headers));
+            }
+            Err(httparse::Error::TooManyHeaders) => {
+                let grow = header_slots.len();
+                header_slots.try_reserve(grow).map_err(|_| ())?;
+                header_slots.resize(header_slots.len() + grow, httparse::EMPTY_HEADER);
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
 /// Serve one HTTP connection on a stream.
 #[allow(clippy::too_many_arguments)]
 fn serve_connection_stream(
@@ -2789,32 +3521,51 @@ fn serve_connection_stream(
     config: &DlnaConfig,
     library: &Library,
     state: &ContentDirectoryState,
+    connection_manager: &Mutex<ConnectionManagerState>,
     base_url: &str,
     udn: &str,
     http_port: u16,
-    ssdp: &SsdpState,
+    ssdp: &Mutex<SsdpState>,
     connections: Option<&ConnectionCounter>,
     stop: &Arc<StopSignal>,
 ) {
     let mut stream = stream;
     // A listener in non-blocking accept mode can hand out non-blocking
-    // sockets on some platforms; the worker reads with timeouts instead.
+    // sockets on some platforms; the worker reads with configured timeouts.
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(config.read_timeout);
+    let _ = stream.set_write_timeout(config.write_timeout);
     let policy = crate::memory_budget::shared_system_policy();
     let max_body = effective_max_request_body_bytes(config, &policy);
-    let mut buffer = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 4096];
+    let mut buffer = Vec::new();
+    if buffer.try_reserve(config.request_buffer_bytes).is_err() {
+        let _ = write_response(
+            &mut stream,
+            "503 Service Unavailable",
+            "Content-Length: 0\r\nConnection: close\r\n",
+            b"",
+        );
+        return;
+    }
+    let Ok(mut chunk) = try_alloc_zeroed(config.request_chunk_bytes.max(1)) else {
+        let _ = write_response(
+            &mut stream,
+            "503 Service Unavailable",
+            "Content-Length: 0\r\nConnection: close\r\n",
+            b"",
+        );
+        return;
+    };
     let mut header_too_large = false;
-    // Header bytes beyond the connection's reserved working set are charged
-    // to the shared R16 ledger as they arrive.
+    // Header bytes beyond the connection's configured header working set are
+    // charged to the shared R16 ledger as they arrive.
     let mut header_lease = crate::memory_budget::HostMemoryLease::empty();
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => return,
             Ok(read) => {
-                let beyond_working_set = (buffer.len() + read).saturating_sub(CONNECTION_HEADER_BYTES)
+                let beyond_working_set = (buffer.len() + read)
+                    .saturating_sub(config.header_working_set_bytes)
                     as u64;
                 let charged = header_lease.bytes();
                 if beyond_working_set > charged
@@ -2823,6 +3574,7 @@ fn serve_connection_stream(
                     refuse_connection(
                         stream,
                         "Media server memory budget exhausted while reading request headers",
+                        config,
                     );
                     return;
                 }
@@ -2840,7 +3592,7 @@ fn serve_connection_stream(
                     break;
                 }
                 if let Some(limit) = max_body {
-                    let header_budget = limit.max(CONNECTION_HEADER_BYTES as u64);
+                    let header_budget = limit.max(config.header_working_set_bytes as u64);
                     if buffer.len() as u64 > header_budget {
                         header_too_large = true;
                         break;
@@ -2851,19 +3603,26 @@ fn serve_connection_stream(
         }
     }
     if header_too_large {
+        let _ = stream.set_nonblocking(true);
+        while let Ok(read) = stream.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+        }
+        let _ = stream.set_nonblocking(false);
         let _ = write_response(
             &mut stream,
             "413 Payload Too Large",
             "Content-Length: 0\r\nConnection: close\r\n",
             b"",
         );
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut request = httparse::Request::new(&mut headers);
-    let status = match request.parse(&buffer) {
-        Ok(httparse::Status::Complete(offset)) => offset,
-        _ => {
+    let mut header_slots = Vec::new();
+    let (status, method, path, parsed_headers) = match parse_http_request(&buffer, &mut header_slots) {
+        Ok(parsed) => parsed,
+        Err(()) => {
             let _ = write_response(
                 &mut stream,
                 "400 Bad Request",
@@ -2873,17 +3632,12 @@ fn serve_connection_stream(
             return;
         }
     };
-    let method = request.method.unwrap_or("").to_ascii_uppercase();
-    let path = request.path.unwrap_or("").to_owned();
     let header = |name: &str| -> String {
-        request
-            .headers
+        parsed_headers
             .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
-            .and_then(|v| std::str::from_utf8(v.value).ok())
-            .unwrap_or("")
-            .trim()
-            .to_owned()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
     };
     let content_length_header = header("content-length");
     let content_length: u64 = if content_length_header.is_empty() {
@@ -2904,12 +3658,20 @@ fn serve_connection_stream(
     };
     if let Some(limit) = max_body {
         if content_length > limit {
+            let _ = stream.set_nonblocking(true);
+            while let Ok(read) = stream.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+            }
+            let _ = stream.set_nonblocking(false);
             let _ = write_response(
                 &mut stream,
                 "413 Payload Too Large",
                 "Content-Length: 0\r\nConnection: close\r\n",
                 b"",
             );
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             return;
         }
     }
@@ -2965,6 +3727,7 @@ fn serve_connection_stream(
             buffered_body,
             content_length,
             max_body,
+            config.request_chunk_bytes.max(1),
             Some(&mut body_lease),
         ) {
             Ok(body) => body,
@@ -2972,6 +3735,7 @@ fn serve_connection_stream(
                 refuse_connection(
                     stream,
                     "Media server memory budget exhausted while reading the request body",
+                    config,
                 );
                 return;
             }
@@ -3010,7 +3774,7 @@ fn serve_connection_stream(
         let outcome = if path == "/ctl/ContentDirectory" {
             content_directory_action(&action, &arguments, library, state, base_url)
         } else {
-            connection_manager_action(&action, &arguments)
+            connection_manager_action(&action, &arguments, connection_manager)
         };
         match outcome {
             Ok(response) => {
@@ -3038,12 +3802,13 @@ fn serve_connection_stream(
         return;
     }
     if path == "/status" && (method == "GET" || method == "HEAD") {
+        let ssdp_snapshot = snapshot_ssdp(ssdp);
         let document = server_status_json(
             config,
             udn,
             base_url,
             http_port,
-            ssdp,
+            &ssdp_snapshot,
             library,
             connections,
             true,
@@ -3064,8 +3829,9 @@ fn serve_connection_stream(
     if path == "/stop" && (method == "GET" || method == "HEAD") {
         // A stop request from another process or control point.
         stop.trigger();
-        if ssdp.bound {
-            wake_ssdp(ssdp.port);
+        let ssdp_snapshot = snapshot_ssdp(ssdp);
+        if ssdp_snapshot.bound {
+            wake_ssdp(ssdp_snapshot.port);
         }
         let _ = write_response(
             &mut stream,
@@ -3329,10 +4095,18 @@ fn serve_content(
                 let _ = write_response(stream, "206 Partial Content", &headers, b"");
                 return;
             }
+            let Ok(mut buffer) = try_alloc_zeroed(config.connection_io_buffer_bytes.max(1)) else {
+                let _ = write_response(
+                    stream,
+                    "503 Service Unavailable",
+                    "Content-Length: 0\r\nConnection: close\r\n",
+                    b"",
+                );
+                return;
+            };
             let _ = write!(stream, "HTTP/1.1 206 Partial Content\r\n{headers}\r\n");
             let _ = file.seek(SeekFrom::Start(start));
             let mut remaining = length;
-            let mut buffer = vec![0u8; CONNECTION_IO_BUFFER_BYTES];
             while remaining > 0 {
                 let want = remaining.min(buffer.len() as u64) as usize;
                 match file.read(&mut buffer[..want]) {
@@ -3359,8 +4133,16 @@ fn serve_content(
                 let _ = write_response(stream, "200 OK", &headers, b"");
                 return;
             }
+            let Ok(mut buffer) = try_alloc_zeroed(config.connection_io_buffer_bytes.max(1)) else {
+                let _ = write_response(
+                    stream,
+                    "503 Service Unavailable",
+                    "Content-Length: 0\r\nConnection: close\r\n",
+                    b"",
+                );
+                return;
+            };
             let _ = write!(stream, "HTTP/1.1 200 OK\r\n{headers}\r\n");
-            let mut buffer = vec![0u8; CONNECTION_IO_BUFFER_BYTES];
             loop {
                 match file.read(&mut buffer) {
                     Ok(0) => break,
@@ -3377,22 +4159,26 @@ fn serve_content(
     }
 }
 
-/// The SSDP responder loop: answer M-SEARCH requests and broadcast alive
-/// notifications on the already-bound UDP socket.
+/// The SSDP responder loop: answer M-SEARCH requests and broadcast periodic
+/// alive notifications on the already-bound UDP socket, surfacing any send
+/// failure truthfully via `ssdp_state`.
 fn ssdp_responder_loop(
     socket: UdpSocket,
     config: &DlnaConfig,
     base_url: &str,
     udn: &str,
+    notify_target: &str,
+    ssdp_state: &Mutex<SsdpState>,
     stop: &StopSignal,
 ) {
-    // Send the first alive notifications immediately.
-    for notify in ssdp_notifications(base_url, udn) {
-        let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
-        let _ = socket.send_to(notify.as_bytes(), "255.255.255.255:1900");
-    }
-
-    let mut buffer = [0u8; 4096];
+    let mut buffer = match try_alloc_zeroed(config.request_chunk_bytes.max(4096)) {
+        Ok(buf) => buf,
+        Err(_) => {
+            let mut guard = ssdp_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record_send_failure("Cannot allocate SSDP receive buffer".to_owned());
+            return;
+        }
+    };
     let mut next_advertise = Instant::now() + config.advertise_interval;
     loop {
         if stop.is_stopped() {
@@ -3404,8 +4190,15 @@ fn ssdp_responder_loop(
                 let upper = text.to_ascii_uppercase();
                 if upper.starts_with("M-SEARCH") {
                     let st = find_header(&text, "ST").unwrap_or_default();
+                    let target = from.to_string();
                     for response in ssdp_msearch_responses(&st, base_url, udn) {
-                        let _ = socket.send_to(response.as_bytes(), from);
+                        send_ssdp_datagram(
+                            &socket,
+                            response.as_bytes(),
+                            &target,
+                            "SSDP M-SEARCH reply send",
+                            ssdp_state,
+                        );
                     }
                 }
             }
@@ -3414,9 +4207,7 @@ fn ssdp_responder_loop(
             }
         }
         if Instant::now() >= next_advertise {
-            for notify in ssdp_notifications(base_url, udn) {
-                let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
-            }
+            send_ssdp_notifications(&socket, notify_target, base_url, udn, ssdp_state);
             next_advertise = Instant::now() + config.advertise_interval;
         }
     }
@@ -4636,21 +5427,25 @@ mod tests {
         use crate::memory_budget::{
             BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode, DEFAULT_RESERVE_BYTES,
         };
-        let per = connection_working_set_bytes();
-        assert!(per >= CONNECTION_STACK_BYTES as u64);
+        let default_config = DlnaConfig::default();
+        let per = connection_working_set_bytes(&default_config);
+        assert!(per >= DEFAULT_CONNECTION_STACK_BYTES as u64);
         let standard = measured_policy(ResourceMode::Standard);
         let performance = measured_policy(ResourceMode::Performance);
         let yolo = measured_policy(ResourceMode::Yolo);
 
         // Standard: one worker per measured core while memory allows it.
-        assert_eq!(measured_connection_budget(&standard, 8), Some(8));
-        assert_eq!(measured_connection_budget(&standard, 1), Some(1));
+        assert_eq!(measured_connection_budget(&standard, 8, per), Some(8));
+        assert_eq!(measured_connection_budget(&standard, 1, per), Some(1));
         // Performance: the measured usable memory ceiling over the working set.
         let perf_expected = (((32u64 << 30) - DEFAULT_RESERVE_BYTES) / per) as usize;
-        assert_eq!(measured_connection_budget(&performance, 8), Some(perf_expected));
+        assert_eq!(
+            measured_connection_budget(&performance, 8, per),
+            Some(perf_expected)
+        );
         assert!(perf_expected > 8);
         // YOLO: uncapped.
-        assert_eq!(measured_connection_budget(&yolo, 8), None);
+        assert_eq!(measured_connection_budget(&yolo, 8, per), None);
 
         // A memory ceiling that fits three working sets bounds Standard to three.
         let tight = BudgetPolicy::with_ceiling(
@@ -4659,10 +5454,10 @@ mod tests {
             DEFAULT_RESERVE_BYTES,
             Ceiling::Bytes(3 * per + per / 2),
         );
-        assert_eq!(measured_connection_budget(&tight, 8), Some(3));
+        assert_eq!(measured_connection_budget(&tight, 8, per), Some(3));
         // A host that cannot report memory keeps one worker per core.
         let unmeasured = BudgetPolicy::new(ResourceMode::Performance, MemoryCapacity::unmeasured());
-        assert_eq!(measured_connection_budget(&unmeasured, 6), Some(6));
+        assert_eq!(measured_connection_budget(&unmeasured, 6, per), Some(6));
 
         // The setting is runtime-configurable within the measured budget,
         // zero follows the measured budget, and YOLO lifts it entirely.
@@ -4682,7 +5477,7 @@ mod tests {
     #[test]
     fn request_body_reservation_is_charged_to_the_shared_ledger_and_released() {
         let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let payload = vec![b'x'; 3 * CONNECTION_IO_BUFFER_BYTES + 17];
+        let payload = vec![b'x'; 3 * DEFAULT_CONNECTION_IO_BUFFER_BYTES + 17];
         let mut lease = crate::memory_budget::HostMemoryLease::empty();
         let mut cursor = &payload[5..];
         let body = read_request_body(
@@ -4690,6 +5485,7 @@ mod tests {
             &payload[..5],
             payload.len() as u64,
             None,
+            DEFAULT_REQUEST_CHUNK_BYTES,
             Some(&mut lease),
         )
         .expect("body fits the budget");
@@ -4829,20 +5625,41 @@ mod tests {
     fn read_request_body_enforces_limit_without_preallocation_and_allows_yolo() {
         let mut empty: &[u8] = b"";
         // Huge Content-Length rejected before any allocation when bounded:
-        let err = read_request_body(&mut empty, b"", u64::MAX, Some(1024), None);
+        let err = read_request_body(
+            &mut empty,
+            b"",
+            u64::MAX,
+            Some(1024),
+            DEFAULT_REQUEST_CHUNK_BYTES,
+            None,
+        );
         assert!(matches!(err, Err(BodyReadError::PayloadTooLarge)));
 
         // Huge spoofed Content-Length with immediate EOF in uncapped YOLO mode
         // fails with Incomplete without attempting a giant pre-allocation:
         let mut empty_yolo: &[u8] = b"";
-        let err_yolo =
-            read_request_body(&mut empty_yolo, b"", 100 * 1024 * 1024 * 1024, None, None);
+        let err_yolo = read_request_body(
+            &mut empty_yolo,
+            b"",
+            100 * 1024 * 1024 * 1024,
+            None,
+            DEFAULT_REQUEST_CHUNK_BYTES,
+            None,
+        );
         assert!(matches!(err_yolo, Err(BodyReadError::Incomplete)));
 
         // Uncapped YOLO accepts a body larger than a small configured cap:
         let payload = vec![b'x'; 2048];
         let mut cursor = payload.as_slice();
-        let ok = read_request_body(&mut cursor, b"", payload.len() as u64, None, None).unwrap();
+        let ok = read_request_body(
+            &mut cursor,
+            b"",
+            payload.len() as u64,
+            None,
+            128,
+            None,
+        )
+        .unwrap();
         assert_eq!(ok.len(), 2048);
     }
 
@@ -4877,12 +5694,14 @@ mod tests {
         let h1 = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let stop = Arc::new(StopSignal::new());
-            let ssdp = SsdpState::running(DEFAULT_SSDP_PORT);
+            let ssdp = Mutex::new(SsdpState::running(DEFAULT_SSDP_PORT));
+            let cm = Mutex::new(ConnectionManagerState::default());
             serve_connection_stream(
                 stream,
                 &cfg1,
                 &lib1,
                 &ContentDirectoryState::default(),
+                &cm,
                 "http://127.0.0.1",
                 "uuid:00000000-0000-4000-8000-000000000001",
                 port,
@@ -4917,12 +5736,14 @@ mod tests {
         let h2 = thread::spawn(move || {
             let (stream, _) = listener2.accept().unwrap();
             let stop = Arc::new(StopSignal::new());
-            let ssdp = SsdpState::running(DEFAULT_SSDP_PORT);
+            let ssdp = Mutex::new(SsdpState::running(DEFAULT_SSDP_PORT));
+            let cm = Mutex::new(ConnectionManagerState::default());
             serve_connection_stream(
                 stream,
                 &config,
                 &library,
                 &ContentDirectoryState::default(),
+                &cm,
                 "http://127.0.0.1",
                 "uuid:00000000-0000-4000-8000-000000000001",
                 port2,
@@ -5054,6 +5875,14 @@ mod tests {
         for (key, default) in [
             ("dlna.max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES as i64),
             ("dlna.max_connections", DEFAULT_MAX_CONNECTIONS as i64),
+            ("dlna.connection_stack_bytes", DEFAULT_CONNECTION_STACK_BYTES as i64),
+            ("dlna.connection_io_buffer_bytes", DEFAULT_CONNECTION_IO_BUFFER_BYTES as i64),
+            ("dlna.header_working_set_bytes", DEFAULT_HEADER_WORKING_SET_BYTES as i64),
+            ("dlna.read_timeout_ms", DEFAULT_READ_TIMEOUT_MS as i64),
+            ("dlna.write_timeout_ms", DEFAULT_WRITE_TIMEOUT_MS as i64),
+            ("dlna.ssdp_read_timeout_ms", DEFAULT_SSDP_READ_TIMEOUT_MS as i64),
+            ("dlna.request_buffer_bytes", DEFAULT_REQUEST_BUFFER_BYTES as i64),
+            ("dlna.request_chunk_bytes", DEFAULT_REQUEST_CHUNK_BYTES as i64),
         ] {
             let descriptor = settings
                 .iter()
@@ -5063,8 +5892,16 @@ mod tests {
                 descriptor.default,
                 crate::settings_registry::SettingValue::Int(default)
             );
-            assert!(descriptor.label.contains("measured"), "{}", descriptor.label);
-            assert!(descriptor.label.contains("YOLO"), "{}", descriptor.label);
+            // None of the resource settings may impose an arbitrary hard upper cap.
+            assert!(
+                matches!(
+                    descriptor.rule,
+                    crate::settings_registry::Rule::Positive
+                        | crate::settings_registry::Rule::NonNegative
+                ),
+                "{key} must not have a hard upper cap: {:?}",
+                descriptor.rule
+            );
             // The UI Settings tab lists the broadcast/output category.
             assert_eq!(crate::settings_registry::setting_category(key), "broadcast_output");
         }
@@ -5222,5 +6059,503 @@ mod tests {
         assert!(healthy["ssdp_error"].is_null(), "{healthy}");
         assert_eq!(healthy["warnings"].as_array().map(Vec::len), Some(0), "{healthy}");
         stop_server().expect("stop healthy");
+    }
+
+    #[test]
+    fn scpd_documents_declare_numeric_types_and_required_upnp_actions() {
+        let cd = content_directory_scpd();
+        for action in [
+            "GetSearchCapabilities",
+            "GetSortCapabilities",
+            "GetSortExtensionCapabilities",
+            "GetFeatureList",
+            "GetSystemUpdateID",
+            "GetContainerUpdateIDs",
+            "Browse",
+            "Search",
+        ] {
+            assert!(
+                cd.contains(&format!("<action><name>{action}</name>")),
+                "ContentDirectory SCPD missing {action}: {cd}"
+            );
+        }
+        for numeric_var in [
+            "Id",
+            "UpdateID",
+            "StartingIndex",
+            "RequestedCount",
+            "NumberReturned",
+            "TotalMatches",
+        ] {
+            assert!(
+                cd.contains(&format!(
+                    "<stateVariable><name>{numeric_var}</name><dataType>ui4</dataType></stateVariable>"
+                )),
+                "ContentDirectory state variable {numeric_var} must be ui4: {cd}"
+            );
+            assert!(
+                !cd.contains(&format!(
+                    "<stateVariable><name>{numeric_var}</name><dataType>string</dataType></stateVariable>"
+                )),
+                "ContentDirectory state variable {numeric_var} must not be string"
+            );
+        }
+
+        let cm = connection_manager_scpd();
+        for action in [
+            "GetProtocolInfo",
+            "PrepareForConnection",
+            "ConnectionComplete",
+            "GetCurrentConnectionIDs",
+            "GetCurrentConnectionInfo",
+        ] {
+            assert!(
+                cm.contains(&format!("<action><name>{action}</name>")),
+                "ConnectionManager SCPD missing {action}: {cm}"
+            );
+        }
+        for numeric_var in [
+            "ConnectionID",
+            "PeerConnectionID",
+            "AVTransportID",
+            "RcsID",
+        ] {
+            assert!(
+                cm.contains(&format!(
+                    "<stateVariable><name>{numeric_var}</name><dataType>i4</dataType></stateVariable>"
+                )),
+                "ConnectionManager state variable {numeric_var} must be i4: {cm}"
+            );
+            assert!(
+                !cm.contains(&format!(
+                    "<stateVariable><name>{numeric_var}</name><dataType>string</dataType></stateVariable>"
+                )),
+                "ConnectionManager state variable {numeric_var} must not be string"
+            );
+        }
+    }
+
+    #[test]
+    fn content_directory_supports_sort_capabilities_feature_list_sorting_and_soap_pagination() {
+        let scratch = UnitScratch::new("cd-ops");
+        std::fs::write(scratch.path().join("alpha.mp4"), b"a").unwrap();
+        std::fs::write(scratch.path().join("beta.mp4"), b"b").unwrap();
+        std::fs::write(scratch.path().join("gamma.mp4"), b"g").unwrap();
+        let library = scan_library(scratch.path()).unwrap();
+        let state = ContentDirectoryState::default();
+        let empty = Map::new();
+
+        let sort_caps = content_directory_action(
+            "GetSortCapabilities",
+            &empty,
+            &library,
+            &state,
+            "http://127.0.0.1:8200",
+        )
+        .expect("GetSortCapabilities");
+        assert!(sort_caps.contains("<SortCaps>dc:title,upnp:class</SortCaps>"), "{sort_caps}");
+
+        let feature_list = content_directory_action(
+            "GetFeatureList",
+            &empty,
+            &library,
+            &state,
+            "http://127.0.0.1:8200",
+        )
+        .expect("GetFeatureList");
+        let features_xml = soap_find(&feature_list, "FeatureList").expect("FeatureList element");
+        assert!(
+            features_xml.contains("<Features") && features_xml.contains("urn:schemas-upnp-org:av:avs"),
+            "FeatureList must contain valid UPnP AV Features XML: {features_xml}"
+        );
+
+        // String-typed StartingIndex/RequestedCount (as produced by SOAP XML parsing)
+        // plus descending SortCriteria must paginate and sort truthfully.
+        let mut browse_args = Map::new();
+        browse_args.insert("ObjectID".into(), Value::String("0".into()));
+        browse_args.insert(
+            "BrowseFlag".into(),
+            Value::String("BrowseDirectChildren".into()),
+        );
+        browse_args.insert("StartingIndex".into(), Value::String("1".into()));
+        browse_args.insert("RequestedCount".into(), Value::String("1".into()));
+        browse_args.insert("SortCriteria".into(), Value::String("-dc:title".into()));
+        let page = content_directory_action(
+            "Browse",
+            &browse_args,
+            &library,
+            &state,
+            "http://127.0.0.1:8200",
+        )
+        .expect("sorted paged browse");
+        assert!(page.contains("<NumberReturned>1</NumberReturned>"), "{page}");
+        assert!(page.contains("<TotalMatches>3</TotalMatches>"), "{page}");
+        assert!(page.contains(">beta<"), "second item in descending order is beta: {page}");
+        assert!(!page.contains(">alpha<") && !page.contains(">gamma<"), "{page}");
+    }
+
+    #[test]
+    fn connection_manager_tracks_real_connection_ids_info_and_completion() {
+        let cm = Mutex::new(ConnectionManagerState::default());
+        let empty = Map::new();
+
+        // Initially no prepared connections exist.
+        let initial_ids =
+            connection_manager_action("GetCurrentConnectionIDs", &empty, &cm).expect("initial IDs");
+        assert_eq!(
+            soap_find(&initial_ids, "ConnectionIDs").as_deref(),
+            Some(""),
+            "{initial_ids}"
+        );
+
+        // Querying a nonexistent connection ID returns UPnP error 706.
+        let mut bad_args = Map::new();
+        bad_args.insert("ConnectionID".into(), Value::String("0".into()));
+        let err = connection_manager_action("GetCurrentConnectionInfo", &bad_args, &cm)
+            .expect_err("unknown connection 0 must fail");
+        assert!(err.contains("706"), "{err}");
+
+        // Prepare two distinct connections; IDs must be tracked (not hard-coded 0).
+        let mut prep1 = Map::new();
+        prep1.insert(
+            "RemoteProtocolInfo".into(),
+            Value::String("http-get:*:video/mp4:*".into()),
+        );
+        prep1.insert(
+            "PeerConnectionManager".into(),
+            Value::String("uuid:peer-1/urn:upnp-org:serviceId:ConnectionManager".into()),
+        );
+        prep1.insert("PeerConnectionID".into(), Value::String("42".into()));
+        prep1.insert("Direction".into(), Value::String("Output".into()));
+        let r1 = connection_manager_action("PrepareForConnection", &prep1, &cm).expect("prep1");
+        let id1: i32 = soap_find(&r1, "ConnectionID").unwrap().parse().unwrap();
+        assert_eq!(id1, 1);
+        assert_eq!(soap_find(&r1, "AVTransportID").as_deref(), Some("-1"));
+        assert_eq!(soap_find(&r1, "RcsID").as_deref(), Some("-1"));
+
+        let mut prep2 = Map::new();
+        prep2.insert(
+            "RemoteProtocolInfo".into(),
+            Value::String("http-get:*:audio/mpeg:*".into()),
+        );
+        prep2.insert(
+            "PeerConnectionManager".into(),
+            Value::String("uuid:peer-2/urn:upnp-org:serviceId:ConnectionManager".into()),
+        );
+        prep2.insert("PeerConnectionID".into(), Value::String("7".into()));
+        prep2.insert("Direction".into(), Value::String("Input".into()));
+        let r2 = connection_manager_action("PrepareForConnection", &prep2, &cm).expect("prep2");
+        let id2: i32 = soap_find(&r2, "ConnectionID").unwrap().parse().unwrap();
+        assert_eq!(id2, 2);
+        assert_ne!(id1, id2);
+
+        // Enumeration reflects both active connections.
+        let both_ids =
+            connection_manager_action("GetCurrentConnectionIDs", &empty, &cm).expect("both IDs");
+        assert_eq!(
+            soap_find(&both_ids, "ConnectionIDs").as_deref(),
+            Some("1,2"),
+            "{both_ids}"
+        );
+
+        // ConnectionInfo reflects the real state of each prepared connection.
+        let mut info1_args = Map::new();
+        info1_args.insert("ConnectionID".into(), Value::String("1".into()));
+        let info1 =
+            connection_manager_action("GetCurrentConnectionInfo", &info1_args, &cm).expect("info1");
+        assert_eq!(
+            soap_find(&info1, "ProtocolInfo").as_deref(),
+            Some("http-get:*:video/mp4:*")
+        );
+        assert_eq!(
+            soap_find(&info1, "PeerConnectionManager").as_deref(),
+            Some("uuid:peer-1/urn:upnp-org:serviceId:ConnectionManager")
+        );
+        assert_eq!(soap_find(&info1, "PeerConnectionID").as_deref(), Some("42"));
+        assert_eq!(soap_find(&info1, "Direction").as_deref(), Some("Output"));
+        assert_eq!(soap_find(&info1, "Status").as_deref(), Some("OK"));
+        assert_eq!(soap_find(&info1, "RcsID").as_deref(), Some("-1"));
+        assert_eq!(soap_find(&info1, "AVTransportID").as_deref(), Some("-1"));
+
+        // Completing connection 1 removes it from enumeration and invalidates lookups.
+        connection_manager_action("ConnectionComplete", &info1_args, &cm).expect("complete 1");
+        let remaining_ids =
+            connection_manager_action("GetCurrentConnectionIDs", &empty, &cm).expect("after complete");
+        assert_eq!(
+            soap_find(&remaining_ids, "ConnectionIDs").as_deref(),
+            Some("2"),
+            "{remaining_ids}"
+        );
+        assert!(
+            connection_manager_action("GetCurrentConnectionInfo", &info1_args, &cm)
+                .unwrap_err()
+                .contains("706")
+        );
+        assert!(
+            connection_manager_action("ConnectionComplete", &info1_args, &cm)
+                .unwrap_err()
+                .contains("706")
+        );
+
+        // Next PrepareForConnection assigns a fresh monotonic ID (3).
+        let r3 = connection_manager_action("PrepareForConnection", &prep1, &cm).expect("prep3");
+        assert_eq!(soap_find(&r3, "ConnectionID").as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn ssdp_multicast_join_and_read_timeout_failures_report_unavailable_while_http_keeps_serving() {
+        let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = stop_server();
+            }
+        }
+        let _stop_guard = StopGuard;
+
+        let scratch = UnitScratch::new("ssdp-setup-failure");
+        let clip_bytes = b"real-media-bytes-during-multicast-failure";
+        std::fs::write(scratch.path().join("clip.mp4"), clip_bytes).unwrap();
+
+        // 1) Bind succeeds, but join_multicast_v4 fails (127.0.0.1 is not a multicast address).
+        let free_udp = UdpSocket::bind("0.0.0.0:0").expect("reserve free UDP port");
+        let ssdp_port = free_udp.local_addr().unwrap().port();
+        drop(free_udp);
+        let config = DlnaConfig {
+            http_port: 0,
+            ssdp_port,
+            advertise_interval: Duration::from_secs(3600),
+            library_root: scratch.path().to_path_buf(),
+            ..DlnaConfig::default()
+        };
+        let bad_multicast = SsdpEndpoint {
+            multicast_addr: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            multicast_interface: std::net::Ipv4Addr::UNSPECIFIED,
+            notify_target: SSDP_MULTICAST.to_owned(),
+            read_timeout: Duration::from_millis(250),
+        };
+        let started = start_server_with_ssdp(Some(config.clone()), Some(bad_multicast))
+            .expect("HTTP starts even when multicast join fails");
+        assert_eq!(started["status"].as_str(), Some("degraded"), "{started}");
+        assert_eq!(started["degraded"].as_bool(), Some(true), "{started}");
+        assert_eq!(started["http_status"].as_str(), Some("running"), "{started}");
+        assert_eq!(started["ssdp_status"].as_str(), Some("failed"), "{started}");
+        assert_eq!(started["ssdp_multicast_joined"].as_bool(), Some(false), "{started}");
+        assert_eq!(started["discovery_available"].as_bool(), Some(false), "{started}");
+        let err = started["ssdp_error"].as_str().expect("multicast join error");
+        assert!(err.contains("multicast"), "{err}");
+
+        // HTTP serving keeps working cleanly.
+        let http_port = started["http_port"].as_u64().unwrap() as u16;
+        let content = http_get_full(
+            &format!("http://127.0.0.1:{http_port}/content/1"),
+            Duration::from_secs(2),
+        )
+        .expect("HTTP content still served");
+        assert!(content.starts_with("HTTP/1.1 200 OK"), "{content}");
+        assert!(content.ends_with("real-media-bytes-during-multicast-failure"), "{content}");
+        stop_server().expect("stop after multicast failure");
+
+        // 2) Bind and multicast join succeed, but set_read_timeout(0) fails.
+        let bad_timeout = SsdpEndpoint {
+            multicast_addr: std::net::Ipv4Addr::new(239, 255, 255, 250),
+            multicast_interface: std::net::Ipv4Addr::UNSPECIFIED,
+            notify_target: SSDP_MULTICAST.to_owned(),
+            read_timeout: Duration::ZERO,
+        };
+        let started_timeout = start_server_with_ssdp(Some(config), Some(bad_timeout))
+            .expect("HTTP starts even when read timeout setup fails");
+        assert_eq!(started_timeout["status"].as_str(), Some("degraded"), "{started_timeout}");
+        assert_eq!(started_timeout["ssdp_status"].as_str(), Some("failed"), "{started_timeout}");
+        assert_eq!(
+            started_timeout["discovery_available"].as_bool(),
+            Some(false),
+            "{started_timeout}"
+        );
+        let timeout_err = started_timeout["ssdp_error"]
+            .as_str()
+            .expect("read timeout error");
+        assert!(timeout_err.contains("timeout"), "{timeout_err}");
+        let http_port2 = started_timeout["http_port"].as_u64().unwrap() as u16;
+        let desc = http_get_full(
+            &format!("http://127.0.0.1:{http_port2}/description.xml"),
+            Duration::from_secs(2),
+        )
+        .expect("HTTP description still served");
+        assert!(desc.starts_with("HTTP/1.1 200 OK"), "{desc}");
+        stop_server().expect("stop after timeout failure");
+    }
+
+    #[test]
+    fn ssdp_send_failure_is_surfaced_on_server_and_discovery_while_http_keeps_serving() {
+        let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = stop_server();
+            }
+        }
+        let _stop_guard = StopGuard;
+
+        let scratch = UnitScratch::new("ssdp-send-failure");
+        std::fs::write(scratch.path().join("clip.mp4"), b"send-failure-payload").unwrap();
+
+        let free_udp = UdpSocket::bind("0.0.0.0:0").expect("reserve free UDP port");
+        let ssdp_port = free_udp.local_addr().unwrap().port();
+        drop(free_udp);
+
+        let config = DlnaConfig {
+            http_port: 0,
+            ssdp_port,
+            advertise_interval: Duration::from_secs(3600),
+            library_root: scratch.path().to_path_buf(),
+            ..DlnaConfig::default()
+        };
+        // Sending from an IPv4 socket to an IPv6 address guarantees an OS send_to error.
+        let unsendable = SsdpEndpoint {
+            multicast_addr: std::net::Ipv4Addr::new(239, 255, 255, 250),
+            multicast_interface: std::net::Ipv4Addr::UNSPECIFIED,
+            notify_target: "[::1]:1900".to_owned(),
+            read_timeout: Duration::from_millis(250),
+        };
+        let started = start_server_with_ssdp(Some(config), Some(unsendable))
+            .expect("HTTP starts even when SSDP alive send fails");
+        assert_eq!(started["status"].as_str(), Some("degraded"), "{started}");
+        assert_eq!(started["degraded"].as_bool(), Some(true), "{started}");
+        assert_eq!(started["http_status"].as_str(), Some("running"), "{started}");
+        assert_eq!(started["ssdp_status"].as_str(), Some("degraded"), "{started}");
+        assert_eq!(started["ssdp_multicast_joined"].as_bool(), Some(true), "{started}");
+        assert!(
+            started["ssdp_send_failures"].as_u64().unwrap_or(0) >= 5,
+            "every failed alive send must be counted: {started}"
+        );
+        let send_err = started["ssdp_last_send_error"]
+            .as_str()
+            .expect("ssdp_last_send_error");
+        assert!(send_err.contains("SSDP alive send"), "{send_err}");
+        assert_eq!(started["ssdp_error"].as_str(), Some(send_err), "{started}");
+
+        // Live status and HTTP /status surface the same send failure while /content/1 works.
+        let status = server_status();
+        assert_eq!(status["status"].as_str(), Some("degraded"), "{status}");
+        assert_eq!(status["ssdp_status"].as_str(), Some("degraded"), "{status}");
+        assert_eq!(status["ssdp_last_send_error"].as_str(), Some(send_err), "{status}");
+
+        let http_port = started["http_port"].as_u64().unwrap() as u16;
+        let content = http_get_full(
+            &format!("http://127.0.0.1:{http_port}/content/1"),
+            Duration::from_secs(2),
+        )
+        .expect("HTTP content still served");
+        assert!(content.starts_with("HTTP/1.1 200 OK"), "{content}");
+        assert!(content.ends_with("send-failure-payload"), "{content}");
+        stop_server().expect("stop");
+
+        // Renderer discovery also surfaces send failures rather than returning Ok([]).
+        let discover_err = discover_renderers_to(Duration::from_millis(100), "[::1]:1900")
+            .expect_err("discover_renderers must surface SSDP send failures");
+        assert!(discover_err.contains("SSDP M-SEARCH send failed"), "{discover_err}");
+    }
+
+    #[test]
+    fn runtime_configurable_resource_parameters_take_effect_without_hard_caps() {
+        let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_budget = crate::memory_budget::shared_config();
+        struct RestoreBudget(crate::memory_budget::BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = stop_server();
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = RestoreBudget(saved_budget);
+
+        let scratch = UnitScratch::new("resource-params");
+        let payload = vec![0xABu8; 4096];
+        std::fs::write(scratch.path().join("clip.mp4"), &payload).unwrap();
+
+        let custom = DlnaConfig {
+            http_port: 0,
+            ssdp_port: 0,
+            advertise_interval: Duration::from_secs(3600),
+            library_root: scratch.path().to_path_buf(),
+            connection_stack_bytes: 3 << 20,
+            connection_io_buffer_bytes: 128 * 1024,
+            header_working_set_bytes: 16 * 1024,
+            read_timeout: Some(Duration::from_millis(12_345)),
+            write_timeout: Some(Duration::from_millis(23_456)),
+            ssdp_read_timeout: Duration::from_millis(200),
+            request_buffer_bytes: 16 * 1024,
+            request_chunk_bytes: 1024,
+            ..DlnaConfig::default()
+        };
+        let expected_ws = (3u64 << 20) + (16 * 1024) + 2 * (128 * 1024) + (16 * 1024) + 1024;
+        assert_eq!(connection_working_set_bytes(&custom), expected_ws);
+
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Standard,
+        ));
+        let started = start_server(Some(custom.clone())).expect("start with custom resources");
+        assert_eq!(started["connection_stack_bytes"].as_u64(), Some(3 << 20));
+        assert_eq!(started["connection_io_buffer_bytes"].as_u64(), Some(128 * 1024));
+        assert_eq!(started["header_working_set_bytes"].as_u64(), Some(16 * 1024));
+        assert_eq!(started["read_timeout_ms"].as_u64(), Some(12_345));
+        assert_eq!(started["write_timeout_ms"].as_u64(), Some(23_456));
+        assert_eq!(started["ssdp_read_timeout_ms"].as_u64(), Some(200));
+        assert_eq!(started["request_buffer_bytes"].as_u64(), Some(16 * 1024));
+        assert_eq!(started["request_chunk_bytes"].as_u64(), Some(1024));
+        assert_eq!(started["connection_working_set_bytes"].as_u64(), Some(expected_ws));
+
+        // Requests with more than 64 headers succeed (no fixed 64-header ceiling).
+        let http_port = started["http_port"].as_u64().unwrap() as u16;
+        let mut req = format!("GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\n");
+        for i in 0..80 {
+            req.push_str(&format!("X-Extra-{i}: value-{i}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        let mut client = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+        client.write_all(req.as_bytes()).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        stop_server().expect("stop");
+
+        // Tight header working set + tight body cap enforces 413 in Standard,
+        // and YOLO lifts the cap for the same large headers.
+        let tight_header_config = DlnaConfig {
+            http_port: 0,
+            ssdp_port: 0,
+            advertise_interval: Duration::from_secs(3600),
+            library_root: scratch.path().to_path_buf(),
+            max_request_body_bytes: 128,
+            header_working_set_bytes: 256,
+            request_buffer_bytes: 128,
+            request_chunk_bytes: 64,
+            ..DlnaConfig::default()
+        };
+        let big_hdr_req = format!(
+            "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+            "A".repeat(1024)
+        );
+        let started_std = start_server(Some(tight_header_config.clone())).expect("std start");
+        let std_port = started_std["http_port"].as_u64().unwrap() as u16;
+        let mut c1 = TcpStream::connect(("127.0.0.1", std_port)).unwrap();
+        c1.write_all(big_hdr_req.as_bytes()).unwrap();
+        let mut r1 = String::new();
+        c1.read_to_string(&mut r1).unwrap();
+        assert!(r1.starts_with("HTTP/1.1 413 Payload Too Large"), "{r1}");
+        stop_server().expect("stop std");
+
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Yolo,
+        ));
+        let started_yolo = start_server(Some(tight_header_config)).expect("yolo start");
+        let yolo_port = started_yolo["http_port"].as_u64().unwrap() as u16;
+        let mut c2 = TcpStream::connect(("127.0.0.1", yolo_port)).unwrap();
+        c2.write_all(big_hdr_req.as_bytes()).unwrap();
+        let mut r2 = String::new();
+        c2.read_to_string(&mut r2).unwrap();
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+        stop_server().expect("stop yolo");
     }
 }

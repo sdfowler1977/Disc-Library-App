@@ -8467,17 +8467,17 @@ fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(status) = resp["status"].as_str() {
         let degraded = resp["degraded"].as_bool().unwrap_or(false)
-            || resp["ssdp_status"].as_str() == Some("failed")
+            || matches!(resp["ssdp_status"].as_str(), Some("failed" | "degraded"))
             || matches!(status, "degraded" | "degraded_elsewhere");
         let headline = match status {
             "running" => "Media server: running",
             "running_elsewhere" => "Media server: running (another process)",
-            "degraded" => "Media server: degraded (HTTP running · SSDP discovery failed)",
+            "degraded" => "Media server: degraded (HTTP running · SSDP discovery degraded)",
             "degraded_elsewhere" => {
-                "Media server: degraded in another process (HTTP running · SSDP discovery failed)"
+                "Media server: degraded in another process (HTTP running · SSDP discovery degraded)"
             }
             "already_running" if degraded => {
-                "Media server: already running (degraded · SSDP discovery failed)"
+                "Media server: already running (degraded · SSDP discovery degraded)"
             }
             "already_running" => "Media server: already running",
             "stopped" => "Media server: stopped",
@@ -8516,6 +8516,19 @@ fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
                         "Scope: HTTP media serving and library browsing remain active".to_owned(),
                     );
                 }
+                "degraded" => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: degraded{port_note}"));
+                    if let Some(failures) = resp["ssdp_send_failures"].as_u64().filter(|&n| n > 0) {
+                        push_wrapped(&mut lines, format!("SSDP send failures: {failures}"));
+                    }
+                    if let Some(error) = resp["ssdp_error"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("SSDP error: {error}"));
+                    }
+                    push_wrapped(
+                        &mut lines,
+                        "Scope: HTTP media serving and library browsing remain active".to_owned(),
+                    );
+                }
                 "running" => {
                     push_wrapped(&mut lines, format!("SSDP discovery: active{port_note}"));
                 }
@@ -8544,6 +8557,22 @@ fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
                 &mut lines,
                 format!("Budget: {mode}  ·  Connections: {active}/{max_conn}"),
             );
+            if let (Some(stack), Some(io_buf), Some(hdr), Some(req_buf), Some(req_chunk)) = (
+                resp["connection_stack_bytes"].as_u64(),
+                resp["connection_io_buffer_bytes"].as_u64(),
+                resp["header_working_set_bytes"].as_u64(),
+                resp["request_buffer_bytes"].as_u64(),
+                resp["request_chunk_bytes"].as_u64(),
+            ) {
+                let r_ms = resp["read_timeout_ms"].as_u64().unwrap_or(0);
+                let w_ms = resp["write_timeout_ms"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Buffers: stack {stack} B · io {io_buf} B · header {hdr} B · req {req_buf}/{req_chunk} B · timeout {r_ms}/{w_ms} ms"
+                    ),
+                );
+            }
         }
         if status == "playing" {
             if let Some(renderer) = resp["renderer"].as_str() {
@@ -17306,6 +17335,115 @@ mod operation_tests {
             "stopped"
         );
         drop(occupied);
+    }
+    #[test]
+    fn dlna_resource_settings_are_configurable_in_ui_and_reflected_by_running_server() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dlna-resource-ui");
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = crate::dlna::stop_server();
+            }
+        }
+        let _stop_guard = StopGuard;
+
+        let library = data.path.join("library");
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("sample.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+
+        let free_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = free_http.local_addr().unwrap().port();
+        drop(free_http);
+        let free_udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let ssdp_port = free_udp.local_addr().unwrap().port();
+        drop(free_udp);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Confirm every DLNA resource parameter is listed in the Broadcast & Output UI settings tab.
+        let broadcast_keys: Vec<&'static str> = app
+            .settings_category_keys(1)
+            .into_iter()
+            .map(|view| view.key)
+            .collect();
+        for key in [
+            "dlna.connection_stack_bytes",
+            "dlna.connection_io_buffer_bytes",
+            "dlna.header_working_set_bytes",
+            "dlna.read_timeout_ms",
+            "dlna.write_timeout_ms",
+            "dlna.ssdp_read_timeout_ms",
+            "dlna.request_buffer_bytes",
+            "dlna.request_chunk_bytes",
+        ] {
+            assert!(
+                broadcast_keys.contains(&key),
+                "UI Settings tab missing {key}"
+            );
+        }
+
+        // Configure the resource parameters through the UI settings path.
+        app.apply_studio_json_setting("dlna.http_port", &http_port.to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.ssdp_port", &ssdp_port.to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.library_root", &library.display().to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.advertise_interval_seconds", "3600")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.connection_stack_bytes", "3145728")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.connection_io_buffer_bytes", "131072")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.header_working_set_bytes", "32768")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.read_timeout_ms", "15000")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.write_timeout_ms", "20000")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.request_buffer_bytes", "16384")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.request_chunk_bytes", "2048")
+            .unwrap();
+
+        // Start the server through the Operations tab and confirm the UI readout
+        // reports the configured resource parameters.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dlna").unwrap();
+        app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna start response");
+        assert_eq!(resp["connection_stack_bytes"], 3_145_728, "{resp}");
+        assert_eq!(resp["connection_io_buffer_bytes"], 131_072, "{resp}");
+        assert_eq!(resp["header_working_set_bytes"], 32_768, "{resp}");
+        assert_eq!(resp["read_timeout_ms"], 15_000, "{resp}");
+        assert_eq!(resp["write_timeout_ms"], 20_000, "{resp}");
+        assert_eq!(resp["request_buffer_bytes"], 16_384, "{resp}");
+        assert_eq!(resp["request_chunk_bytes"], 2_048, "{resp}");
+
+        let (lines, heading) =
+            operation_result_lines("dlna", Some(resp), &app.operation.result)
+                .expect("dlna GUI details");
+        assert_eq!(heading, "Details");
+        assert!(
+            lines.iter().any(|l| l.contains("Buffers:") && l.contains("3145728")),
+            "GUI readout should display configured resource parameters: {lines:?}"
+        );
+
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect("dlna stop")["status"],
+            "stopped"
+        );
     }
     #[test]
     fn per_app_audio_form_scopes_targets_codec_options_and_overwrite() {

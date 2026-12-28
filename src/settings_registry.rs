@@ -9468,6 +9468,22 @@ pub const DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 1024 * 1024;
 /// The default concurrent media connection setting: zero follows the measured
 /// Standard or Performance connection budget, and YOLO lifts the cap.
 pub const DLNA_DEFAULT_MAX_CONNECTIONS: u64 = 0;
+/// The default per-connection HTTP worker thread stack size, in bytes (2 MiB).
+pub const DLNA_DEFAULT_CONNECTION_STACK_BYTES: usize = 2 << 20;
+/// The default per-connection I/O buffer size for media delivery, in bytes (64 KiB).
+pub const DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES: usize = 64 * 1024;
+/// The default per-connection request header working set, in bytes (64 KiB).
+pub const DLNA_DEFAULT_HEADER_WORKING_SET_BYTES: usize = 64 * 1024;
+/// The default HTTP connection read timeout, in milliseconds (30 seconds; zero waits indefinitely).
+pub const DLNA_DEFAULT_READ_TIMEOUT_MS: u64 = 30_000;
+/// The default HTTP connection write timeout, in milliseconds (30 seconds; zero waits indefinitely).
+pub const DLNA_DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
+/// The default SSDP discovery socket read timeout, in milliseconds.
+pub const DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS: u64 = 500;
+/// The default initial HTTP request buffer capacity, in bytes (8 KiB).
+pub const DLNA_DEFAULT_REQUEST_BUFFER_BYTES: usize = 8 * 1024;
+/// The default HTTP request read chunk size, in bytes (4 KiB).
+pub const DLNA_DEFAULT_REQUEST_CHUNK_BYTES: usize = 4 * 1024;
 
 /// Shared defaults, units and ranges for the network media server.
 pub fn dlna_settings() -> Vec<SettingDescriptor> {
@@ -9569,6 +9585,86 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             Unit::Count,
             SettingValue::Int(DLNA_DEFAULT_MAX_CONNECTIONS as i64),
             Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.connection_stack_bytes",
+            "HTTP connection worker thread stack size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_CONNECTION_STACK_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.connection_io_buffer_bytes",
+            "HTTP connection I/O buffer size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.header_working_set_bytes",
+            "HTTP request header working set in bytes (excess charged to measured budget; lifted in YOLO mode)",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_HEADER_WORKING_SET_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.read_timeout_ms",
+            "HTTP connection read timeout in milliseconds (zero disables the timeout)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DLNA_DEFAULT_READ_TIMEOUT_MS as i64),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.write_timeout_ms",
+            "HTTP connection write timeout in milliseconds (zero disables the timeout)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DLNA_DEFAULT_WRITE_TIMEOUT_MS as i64),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.ssdp_read_timeout_ms",
+            "SSDP discovery socket read timeout in milliseconds",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.request_buffer_bytes",
+            "Initial HTTP request buffer capacity in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_REQUEST_BUFFER_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.request_chunk_bytes",
+            "HTTP request read chunk size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_REQUEST_CHUNK_BYTES as i64),
+            Rule::Positive,
             BOTH_MODES,
             1,
         ),
