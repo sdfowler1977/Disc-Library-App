@@ -4293,6 +4293,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "tiff_sequence_export",
+        "TIFF image-sequence export (source, output, start, end, count, step, start_time_ms, end_time_ms, bits_per_sample, sample_format, compression, compression_level, predictor, planar, big_tiff, big_endian, rows_per_strip, pixel_format, resolution, workers, overwrite)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -4752,6 +4757,85 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
     ));
+    for (key, label, value, rule) in [
+        (
+            "tiff_sequence.bits_per_sample",
+            "TIFF sequence sample width in bits",
+            8,
+            Rule::BoundedInt { min: 1, max: 64 },
+        ),
+        (
+            "tiff_sequence.compression_level",
+            "TIFF sequence Deflate search effort",
+            6,
+            Rule::BoundedInt { min: 0, max: 12 },
+        ),
+        (
+            "tiff_sequence.rows_per_strip",
+            "TIFF sequence rows per strip (zero holds the whole picture)",
+            0,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tiff_sequence.step",
+            "TIFF sequence frame step",
+            1,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tiff_sequence.workers",
+            "TIFF sequence export workers (zero takes the measured CPU topology)",
+            0,
+            Rule::NonNegativeU32,
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::None,
+            SettingValue::Int(value), rule, BOTH_MODES, 2,
+        ));
+    }
+    entries.push(descriptor(
+        "tiff_sequence.compression", "TIFF sequence strip compression", ValueType::Text, Unit::Choice,
+        SettingValue::Text("none".into()),
+        Rule::Choice(&["none", "lzw", "deflate", "deflate_adobe", "packbits"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.sample_format", "TIFF sequence sample storage", ValueType::Text, Unit::Choice,
+        SettingValue::Text("unsigned".into()),
+        Rule::Choice(&["unsigned", "signed", "float"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.pixel_format", "TIFF sequence colour layout", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gray", "rgb", "rgba", "cmyk"]),
+        BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        (
+            "tiff_sequence.predictor",
+            "Store TIFF sequence samples as differences from an earlier one",
+        ),
+        (
+            "tiff_sequence.planar",
+            "Store each TIFF sequence plane in its own strip section",
+        ),
+        ("tiff_sequence.big_tiff", "Write the TIFF sequence as BigTIFF"),
+        (
+            "tiff_sequence.big_endian",
+            "Write the TIFF sequence most-significant-byte-first",
+        ),
+        (
+            "tiff_sequence.overwrite",
+            "Replace a TIFF sequence file that already exists",
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+        ));
+    }
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
         ("time_remap.window_radius", "Motion window radius (automatic by default)"),
@@ -7061,6 +7145,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "tiff_sequence_export"
+        || key.starts_with("tiff_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

@@ -3047,6 +3047,54 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_tiff_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let storage = response["sample_format"].as_str().unwrap_or("unsigned");
+    let compression = response["compression"].as_str().unwrap_or("none");
+    let layout = response["pixel_format"].as_str().unwrap_or("rgb");
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {depth}-bit {storage} {compression} {layout}"
+    ));
+    let mut container: Vec<String> = Vec::new();
+    if response["big_tiff"].as_bool().unwrap_or(false) {
+        container.push("BigTIFF".to_owned());
+    }
+    if response["planar"].as_bool().unwrap_or(false) {
+        container.push("separate planes".to_owned());
+    }
+    if response["predictor"].as_bool().unwrap_or(false) {
+        container.push("predictor".to_owned());
+    }
+    if response["big_endian"].as_bool().unwrap_or(false) {
+        container.push("MSB first".to_owned());
+    }
+    if let Some(rows) = response["rows_per_strip"].as_u64().filter(|&rows| rows > 0) {
+        container.push(format!("{rows} rows per strip"));
+    }
+    if !container.is_empty() {
+        lines.push(format!("Container: {}", container.join(" · ")));
+    }
+    if response["verified"].as_bool().unwrap_or(false) {
+        lines.push("Every picture read back against the encoder raster".to_owned());
+    } else {
+        lines.push("Read-back verification did not run".to_owned());
+    }
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    let elapsed = response["elapsed_ms"].as_u64().unwrap_or(0);
+    let bytes = response["total_bytes"].as_u64().unwrap_or(0);
+    lines.push(format!(
+        "{workers} workers · {elapsed} ms · {bytes} bytes written"
+    ));
+    if let Some(first) = response["first"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("First picture: {first}"));
+    }
+    lines
+}
+
 fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -5385,6 +5433,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "tiff_sequence_export" {
+            let lines = format_tiff_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -7492,6 +7546,27 @@ impl App {
                 self.operation.bool_defaults.insert("include_menu".into(), true);
                 self.operation.bool_defaults.insert("write_cdtext_binary".into(), true);
                 self.operation.bool_defaults.insert("write_playlist".into(), true);
+            }
+            if value == "tiff_sequence_export" {
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                for key in [
+                    "predictor",
+                    "planar",
+                    "big_tiff",
+                    "big_endian",
+                    "overwrite",
+                ] {
+                    let saved = format!("tiff_sequence.{key}");
+                    let (_, origin) = settings
+                        .get_with_origin(&saved)
+                        .map_err(|e| e.to_string())?;
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), settings.get_bool(&saved).unwrap_or(false));
+                }
             }
             if matches!(
                 value,

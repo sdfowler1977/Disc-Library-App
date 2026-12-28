@@ -4767,6 +4767,7 @@ pub enum OutputFormat {
     Pam,
     Png,
     Bmp,
+    Tiff,
 }
 
 impl OutputFormat {
@@ -4776,10 +4777,15 @@ impl OutputFormat {
             Some(ext) if ext.eq_ignore_ascii_case("pam") => Ok(Self::Pam),
             Some(ext) if ext.eq_ignore_ascii_case("png") => Ok(Self::Png),
             Some(ext) if ext.eq_ignore_ascii_case("bmp") => Ok(Self::Bmp),
+            Some(ext) if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") => {
+                Ok(Self::Tiff)
+            }
             Some(ext) => Err(format!(
-                "The preview output must use .ppm, .pam, .png, or .bmp, got .{ext}"
+                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff, got .{ext}"
             )),
-            None => Err("The preview output must use .ppm, .pam, .png, or .bmp".into()),
+            None => Err(
+                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff".into()
+            ),
         }
     }
 
@@ -4789,6 +4795,7 @@ impl OutputFormat {
             Self::Pam => "pam",
             Self::Png => "png",
             Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
         }
     }
 }
@@ -4808,8 +4815,9 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Write a rendered [`FrameData`] in the format indicated by `path` (`.ppm`, `.pam`,
-/// `.png`, or `.bmp`), never overwriting an existing file.
+/// Write a rendered [`FrameData`] in the format indicated by `path` (`.ppm`,
+/// `.pam`, `.png`, `.bmp`, `.tif` or `.tiff`), never overwriting an existing
+/// file.
 pub fn write_output_frame(
     path: &Path,
     frame: &FrameData,
@@ -4866,6 +4874,19 @@ pub fn write_output_frame(
         }
         OutputFormat::Bmp => {
             let bytes = encode_bmp_bgra(frame);
+            write_new_file(path, &bytes)?;
+        }
+        OutputFormat::Tiff => {
+            let bytes = crate::tiff::encode(
+                frame.width,
+                frame.height,
+                &frame.rgba16,
+                frame.has_alpha,
+                crate::tiff::PixelFormat::Rgba,
+                if depth == 16 { 16 } else { 8 },
+                crate::tiff::SampleFormat::Unsigned,
+                &crate::tiff::EncodeOptions::default(),
+            )?;
             write_new_file(path, &bytes)?;
         }
     }

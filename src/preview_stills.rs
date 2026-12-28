@@ -808,7 +808,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
 // TIFF Decoder (8/16-bit, LE/BE, Uncompressed / PackBits / Deflate / LZW)
 // ===========================================================================
 
-fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut bit_pos = 0usize;
     let read_code = |bit_pos: &mut usize, width: usize| -> Option<u16> {
@@ -882,7 +882,7 @@ fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn packbits_decode(data: &[u8], expected: usize) -> Vec<u8> {
+pub(crate) fn packbits_decode(data: &[u8], expected: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(expected);
     let mut i = 0usize;
     while i < data.len() && out.len() < expected {
