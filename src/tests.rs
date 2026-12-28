@@ -17,6 +17,7 @@ fn shipped_widget_declarations() {
     disc_library::studio_shell::validate_shipped_studio_shell().unwrap();
     disc_library::hdr_replay_widgets::validate_shipped_declarations().unwrap();
     crate::codec_widgets::validate_shipped_codec_declarations().unwrap();
+    crate::jpeg2000_widgets::validate_shipped_declaration().unwrap();
     crate::monitor_picker::validate_shipped_declaration().unwrap();
     crate::restore_widgets::validate_shipped_restore_declarations().unwrap();
     crate::scaling_widgets::validate_shipped_scaling_declarations().unwrap();

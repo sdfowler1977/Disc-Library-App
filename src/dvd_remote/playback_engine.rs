@@ -2275,7 +2275,7 @@ fn convert_h264_yuvs_parallel(yuvs: &[h264::DecodedYuvFrame]) -> Result<Vec<Deco
         .map(|n| n.get())
         .unwrap_or(1);
     let convert_one = |yuv: &h264::DecodedYuvFrame| -> Result<DecodedFrame, String> {
-        let rgb = color::yuv420p_to_rgb24(&yuv.y, &yuv.u, &yuv.v, yuv.width, yuv.height)?;
+        let rgb = yuv.to_rgb24(6, false)?;
         let mut rgba = Vec::new();
         let needed = yuv.width.saturating_mul(yuv.height).saturating_mul(4);
         rgba.try_reserve(needed)

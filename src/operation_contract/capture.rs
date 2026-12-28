@@ -208,7 +208,7 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
 /// snapshot only; the server derives authoritative values from its runtime.
 pub(super) fn properties(props: &mut Value) {
     let source = closed(
-        json!({"kind":{"type":"string","enum":["screen","window","camera","microphone","media","sdi","color","web_page"]},"name":{"type":"string"}}),
+        json!({"kind":{"type":"string","enum":["screen","window","game_capture","camera","microphone","media","image","text","browser","sdi","color","web_page"]},"name":{"type":"string"}}),
         &["kind", "name"],
     );
     let studio = closed(

@@ -29,16 +29,16 @@ use std::time::{Duration, Instant};
 #[path = "application_audio.rs"]
 pub(super) mod application_audio;
 
-/// The kinds of input a Studio scene layer can name (full OBS Studio source
-/// parity — browser view included — plus broadcast SDI, SRT, Network, and WHEP
-/// inputs).
+/// The kinds of input a Studio scene layer can name (full Studio source set
+/// including pure-Rust web page, markup/SVG, Game Capture, Image/Slideshow, Text,
+/// Nested Scene, and Group sources, plus broadcast SDI, SRT, Network, and WHEP inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     /// A monitor region grab (Display Capture).
     Screen,
     /// One top-level window (Window Capture).
     Window,
-    /// Dedicated fullscreen/application game capture.
+    /// Dedicated fullscreen or windowed game capture.
     GameCapture,
     /// A camera or video capture device at this device index.
     Camera,
@@ -52,13 +52,15 @@ pub enum SourceKind {
     ApplicationAudio,
     /// A media file played through the engine.
     MediaFile,
-    /// A static image overlay source.
+    /// A static or live-reloading image overlay source (PNG/BMP/PPM/TGA).
     Image,
     /// A timed image slideshow source.
     ImageSlideshow,
-    /// A native vector/bitmap text overlay source.
+    /// A pure-Rust text / lower-third / file-backed overlay source.
     Text,
-    /// A nested scene rendered as a source layer (OBS Scene-as-Source).
+    /// A self-contained pure-Rust HTML/CSS/SVG scene source.
+    Browser,
+    /// A nested scene rendered as a source layer (Scene-as-Source).
     NestedScene,
     /// A logical group of child sources sharing transform, visibility, and filters.
     Group,
@@ -83,7 +85,7 @@ impl SourceKind {
         match self {
             SourceKind::Screen => "screen",
             SourceKind::Window => "window",
-            SourceKind::GameCapture => "game",
+            SourceKind::GameCapture => "game_capture",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
             SourceKind::AudioInput => "audio_input",
@@ -93,6 +95,7 @@ impl SourceKind {
             SourceKind::Image => "image",
             SourceKind::ImageSlideshow => "slideshow",
             SourceKind::Text => "text",
+            SourceKind::Browser => "browser",
             SourceKind::NestedScene => "scene",
             SourceKind::Group => "group",
             SourceKind::Sdi => "sdi",
@@ -105,19 +108,20 @@ impl SourceKind {
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
             "screen" | "display" => SourceKind::Screen,
             "window" => SourceKind::Window,
-            "game" | "game_capture" => SourceKind::GameCapture,
+            "game" | "game_capture" | "game_hook" => SourceKind::GameCapture,
             "camera" | "video_capture" => SourceKind::Camera,
             "microphone" => SourceKind::Microphone,
             "audio_input" => SourceKind::AudioInput,
             "audio_output" => SourceKind::AudioOutput,
             "app_audio" | "application_audio" => SourceKind::ApplicationAudio,
             "media" => SourceKind::MediaFile,
-            "image" => SourceKind::Image,
+            "image" | "picture" | "still" => SourceKind::Image,
             "slideshow" | "image_slideshow" => SourceKind::ImageSlideshow,
-            "text" => SourceKind::Text,
+            "text" | "label" | "freetype" | "gdi_text" => SourceKind::Text,
+            "browser" | "web" | "html" => SourceKind::Browser,
             "scene" | "nested_scene" => SourceKind::NestedScene,
             "group" => SourceKind::Group,
             "sdi" => SourceKind::Sdi,
@@ -143,6 +147,7 @@ impl SourceKind {
         SourceKind::Image,
         SourceKind::ImageSlideshow,
         SourceKind::Text,
+        SourceKind::Browser,
         SourceKind::NestedScene,
         SourceKind::Group,
         SourceKind::Sdi,
@@ -171,11 +176,33 @@ pub use super::scene::SourceSpec;
 /// SDI interface, plus the screen source. Pure metadata - reading pixels goes
 /// through a registered [`FrameSource`].
 pub fn list_sources() -> Vec<SourceInfo> {
-    let mut out = vec![SourceInfo {
-        id: "screen".into(),
-        kind: SourceKind::Screen,
-        name: "Screen".into(),
-    }];
+    let mut out = vec![
+        SourceInfo {
+            id: "screen".into(),
+            kind: SourceKind::Screen,
+            name: "Screen".into(),
+        },
+        SourceInfo {
+            id: "game_capture:any_fullscreen".into(),
+            kind: SourceKind::GameCapture,
+            name: "Game Capture (Fullscreen)".into(),
+        },
+        SourceInfo {
+            id: "image".into(),
+            kind: SourceKind::Image,
+            name: "Image / Slideshow".into(),
+        },
+        SourceInfo {
+            id: "text".into(),
+            kind: SourceKind::Text,
+            name: "Text Overlay".into(),
+        },
+        SourceInfo {
+            id: "browser".into(),
+            kind: SourceKind::Browser,
+            name: "Browser Source".into(),
+        },
+    ];
     for camera in list_cameras() {
         let (kind, prefix) = match camera.kind {
             DeviceKind::Camera => (SourceKind::Camera, "camera"),
@@ -209,6 +236,11 @@ pub fn list_sources() -> Vec<SourceInfo> {
 /// compositor treats as "skip this layer", never as a failure.
 pub trait FrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>>;
+    /// Media sources can skip the time spent off air without emitting a backlog.
+    fn take_audio_since(&mut self, _start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.take_audio(end_ms)
+    }
+
     fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> { Ok(None) }
 }
 
@@ -680,6 +712,39 @@ impl SourceRegistry {
         Ok(())
     }
 
+    /// Register an Image / Image Slideshow scene source (PNG/BMP/PPM/TGA).
+    pub fn register_image(&mut self, id: &str, spec: &str) -> R<()> {
+        let source = super::scene_sources::ImageFrameSource::open_spec(spec)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a pure-Rust Text / File-Backed Text overlay scene source.
+    pub fn register_text(&mut self, id: &str, spec: &str, width: u32, height: u32) {
+        let source = super::scene_sources::TextFrameSource::from_spec(spec, width, height);
+        self.register(id, Box::new(source));
+    }
+
+    /// Register a pure-Rust HTML/CSS/SVG Browser scene source.
+    pub fn register_browser(
+        &mut self,
+        id: &str,
+        spec: &str,
+        width: u32,
+        height: u32,
+        stop: Arc<AtomicBool>,
+    ) -> R<()> {
+        let source = super::scene_sources::BrowserFrameSource::open_spec(spec, width, height, stop)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a dedicated Game Capture scene source.
+    pub fn register_game_capture(&mut self, id: &str, spec: &str) {
+        let source = super::scene_sources::GameCaptureFrameSource::from_spec(spec);
+        self.register(id, Box::new(source));
+    }
+
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {
         match self.sources.get_mut(id) {
             Some(source) => Some(&mut **source),
@@ -696,7 +761,7 @@ impl SourceRegistry {
     }
 }
 
-/// Pure-Rust static image frame source (wraps an owned BGRA frame for OBS Image sources).
+/// Pure-Rust static image frame source (wraps an owned BGRA frame for Studio Image sources).
 pub struct ImageFrameSource {
     frame: Frame,
 }
@@ -778,9 +843,13 @@ mod tests {
         for kind in [
             SourceKind::Screen,
             SourceKind::Window,
+            SourceKind::GameCapture,
             SourceKind::Camera,
             SourceKind::Microphone,
             SourceKind::MediaFile,
+            SourceKind::Image,
+            SourceKind::Text,
+            SourceKind::Browser,
             SourceKind::Sdi,
             SourceKind::Color,
             SourceKind::Srt,
@@ -789,13 +858,15 @@ mod tests {
         ] {
             assert_eq!(SourceKind::parse(kind.name()), Some(kind));
         }
+        assert_eq!(SourceKind::parse("game"), Some(SourceKind::GameCapture));
+        assert_eq!(SourceKind::parse("html"), Some(SourceKind::Browser));
         assert_eq!(SourceKind::parse("nonsense"), None);
     }
 
     #[test]
     fn network_stream_source_decodes_live_h264_annex_b_into_studio_bgra_frame() {
         let (w, h) = (64usize, 64usize);
-        let topo = crate::media_pipeline::active_topology(false);
+        let topo = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
         let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 30, 800);
         let y = vec![180u8; w * h];
         let u = vec![128u8; (w / 2) * (h / 2)];

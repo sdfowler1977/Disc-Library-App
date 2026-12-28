@@ -3,6 +3,7 @@
 
 pub mod accel;
 pub mod capture_devices;
+pub mod cdda;
 pub mod compute;
 pub mod drives;
 pub mod encode_settings;
@@ -14,7 +15,9 @@ pub mod audio_sessions;
 #[cfg(target_os = "linux")]
 pub mod window_inventory;
 pub mod optical_burn;
+pub mod pure_tls;
 pub mod signal;
+pub mod simd_kernels;
 pub mod stop_signal;
 pub mod tls_http;
 #[cfg(target_os = "linux")]

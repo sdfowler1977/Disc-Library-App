@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:bb5aec0ad58ca091c44defaf066dcb80aa608287240303e7b7c08a1578f9306b",
+  "content_digest": "sha256:29c6a20b7592468141a49cc56502f652dcbeb85b21a963217fa3a752e953c2bd",
   "data_contracts": [
     "capture.studio",
     "capture.studio.status",
@@ -263,7 +263,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.capture-studio.content.mode-state.basic",
+                "id": "widget.disc-library.capture-studio.content.mode-state.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -275,19 +275,19 @@
                   "translation_expansion_percent": 100
                 },
                 "properties": {
-                  "label": "Basic Mode",
-                  "mode": "basic",
-                  "off_state": "Basic Mode off",
-                  "on_state": "Basic Mode on",
+                  "label": "Standard Mode",
+                  "mode": "standard",
+                  "off_state": "Standard Mode off",
+                  "on_state": "Standard Mode on",
                   "summary": "Hands-free automatic capture: the engine holds the source, the rate, the rate-control and the codec.",
-                  "title": "Basic Mode"
+                  "title": "Standard Mode"
                 },
                 "semantics": {
                   "chart_or_scene_alternative": "not_applicable",
                   "description": "Hands-free automatic capture: the engine holds the source, the rate, the rate-control and the codec.",
                   "focusable": true,
                   "keyboard_operation": "complete",
-                  "name": "Basic Mode",
+                  "name": "Standard Mode",
                   "non_drag_alternative": "required",
                   "protected": false,
                   "role": "button",
@@ -354,7 +354,7 @@
               "gap_dip": 8,
               "label": "Product mode",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Product mode",
@@ -400,9 +400,13 @@
               "source_kinds": [
                 "screen",
                 "window",
+                "game_capture",
                 "camera",
                 "microphone",
                 "media",
+                "image",
+                "text",
+                "browser",
                 "sdi",
                 "color",
                 "web_page"
@@ -1017,7 +1021,7 @@
     "runtime_authority": false
   },
   "state_matrix": [
-    "basic",
+    "standard",
     "professional",
     "idle",
     "recording",
