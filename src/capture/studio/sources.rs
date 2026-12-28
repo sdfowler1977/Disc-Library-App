@@ -790,6 +790,17 @@ impl FrameSource for NetworkStreamFrameSource {
                     }
                 }
                 if let Some(dec) = self.decoder.as_mut() {
+                    let sei_triplets = crate::captions_operation::extract_length_prefixed_sei_triplets(
+                        &packed.avcc_sample,
+                        4,
+                        false,
+                    );
+                    if !sei_triplets.is_empty() {
+                        crate::caption_burn_in::ingest_active_live_sei_triplets(
+                            &sei_triplets,
+                            self.pts_ms,
+                        );
+                    }
                     if let Ok(decoded) = dec.decode_avcc_sample(&packed.avcc_sample) {
                         if let Ok(rgb) = yuv420p_to_rgb24(
                             &decoded.y,
@@ -877,6 +888,24 @@ impl SourceRegistry {
         let source = super::whep::WhepFrameSource::connect_url(url, token, stop)?;
         self.register(id, Box::new(source));
         Ok(())
+    }
+
+    /// Register a broadcast SDI scene source (live OS SDI hardware or recorded
+    /// SDI fixture) using the shared [`super::sdi::SdiFrameSource`] interface.
+    pub fn register_sdi(
+        &mut self,
+        id: &str,
+        config: &super::sdi::SdiSourceConfig,
+    ) -> R<Arc<std::sync::Mutex<super::sdi::SdiLiveTelemetry>>> {
+        let source = super::sdi::SdiFrameSource::open(config)?;
+        let telemetry = source.telemetry();
+        self.register(id, Box::new(source));
+        Ok(telemetry)
+    }
+
+    /// Register an already-constructed [`super::sdi::SdiFrameSource`].
+    pub fn register_sdi_source(&mut self, id: &str, source: super::sdi::SdiFrameSource) {
+        self.register(id, Box::new(source));
     }
 
     /// Register an Image / Image Slideshow scene source (PNG/BMP/PPM/TGA).
