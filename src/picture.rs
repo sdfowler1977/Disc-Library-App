@@ -1258,7 +1258,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
                 &settings,
                 0,
                 &policy,
-            );
+            )?;
             if format == "png" {
                 let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
                 write_new(output, &png_bytes)?;
@@ -1339,7 +1339,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
             &settings,
             0,
             &policy,
-        );
+        )?;
         if format == "png" {
             if source_depth > 8 {
                 let png_bytes = crate::color_scopes::encode_samples16_png(
@@ -1449,7 +1449,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
             &settings,
             frame as u64,
             &policy,
-        );
+        )?;
         halftone_report = Some(match halftone_report {
             Some(mut into) => {
                 into.merge(&measured);

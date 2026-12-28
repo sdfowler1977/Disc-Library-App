@@ -1322,3 +1322,98 @@ fn a_sixteen_bit_png_preserves_sixteen_bit_sample_precision_end_to_end() {
         "8-bit PNG input must keep emitting 8-bit RGBA PNG"
     );
 }
+
+/// Requests with `cell_size` and `workers` above 64 succeed end-to-end over
+/// both CLI and served MCP RPC with no artificial cap in the published schema,
+/// and a scoped error leaves no partial output and does not impair later calls.
+#[test]
+fn cell_size_and_workers_above_64_work_over_cli_and_rpc() {
+    let home = ScratchDir::new("uncapped");
+    let source = home.join("picture.ppm");
+    let rows = vec![
+        vec![[32u8, 32, 32]; 16],
+        vec![[128, 128, 128]; 16],
+        vec![[224, 224, 224]; 16],
+        vec![[128, 128, 128]; 16],
+    ];
+    let (width, height) = write_ppm_rows(&source, &rows);
+
+    let cli_output = home.join("cli-uncapped.ppm");
+    let cli_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_output,
+            "cell_size": 96,
+            "angle": 0.0,
+            "shape": "circle",
+            "mode": "monochrome",
+            "dither": "none",
+            "workers": 96,
+        }),
+    );
+    assert_eq!(cli_res["halftone"]["cell_size"], json!(96));
+    assert_eq!(
+        cli_res["halftone"]["pixels"],
+        json!(width as u64 * height as u64)
+    );
+
+    let mut expected = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        expected.extend(reference_row(
+            row,
+            "circle",
+            0.0,
+            96.0,
+            [0, 0, 0],
+            [255, 255, 255],
+            y,
+        ));
+    }
+    let (_, _, cli_written) = read_ppm(&cli_output);
+    assert_eq!(cli_written, expected);
+
+    let server = ServeHarness::start(&home);
+    let tool = server.tool("halftone_print");
+    let props = &tool["inputSchema"]["properties"];
+    assert!(
+        props["workers"].get("maximum").is_none(),
+        "served schema must not cap workers: {}",
+        props["workers"]
+    );
+    assert!(
+        props["cell_size"].get("maximum").is_none(),
+        "served schema must not cap cell_size: {}",
+        props["cell_size"]
+    );
+
+    // Scoped failure publishes no output file and leaves the server healthy.
+    let failed_output = home.join("should-not-exist.ppm");
+    let refused = server.call_err(json!({
+        "source": source,
+        "output": failed_output,
+        "cell_size": 0,
+    }));
+    assert!(refused.contains("cell_size"), "{refused}");
+    assert!(
+        !failed_output.exists(),
+        "scoped failure must not publish any output file"
+    );
+
+    let rpc_output = home.join("rpc-uncapped.ppm");
+    let rpc_res = server.call_ok(json!({
+        "source": source,
+        "output": rpc_output,
+        "cell_size": 96,
+        "angle": 0.0,
+        "shape": "circle",
+        "mode": "monochrome",
+        "dither": "none",
+        "workers": 96,
+    }));
+    assert_eq!(rpc_res["halftone"]["cell_size"], json!(96));
+    assert_eq!(
+        fs::read(&cli_output).unwrap(),
+        fs::read(&rpc_output).unwrap()
+    );
+}

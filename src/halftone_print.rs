@@ -335,11 +335,8 @@ impl Settings {
 
     /// Whether the control set is within the range the screen can work with.
     pub fn validate(&self) -> R<()> {
-        if !(1..=64).contains(&self.cell_size) {
-            return Err(format!(
-                "cell_size carries {}, which is outside the cell widths of 1 to 64 pixels",
-                self.cell_size
-            ));
+        if self.cell_size == 0 {
+            return Err("cell_size must be at least 1 pixel".into());
         }
         if !(0.0..=180.0).contains(&self.angle) {
             return Err(format!(
@@ -665,7 +662,7 @@ pub fn preview(request: &Value) -> R<Preview> {
         &settings,
         0,
         &crate::memory_budget::shared_system_policy(),
-    );
+    )?;
     let mut rgba = Vec::with_capacity(count * 4);
     for sample in &samples {
         rgba.extend_from_slice(&sample.to_rgba8());
@@ -878,41 +875,98 @@ fn screen_setup(settings: &Settings, frame: u64) -> (Vec<Ink>, Vec<Lattice>) {
     (inks, lattices)
 }
 
+/// Extract a readable message from a panicked worker payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "worker thread aborted unexpectedly".to_owned()
+    }
+}
+
 /// Screen a set of band planes at once and report what the screen measured.
 ///
 /// Every band is read by a worker of its own, so a picture that is wide
-/// enough is screened on several cores at the same time.
+/// enough is screened on several cores at the same time. Any worker panic is
+/// propagated as a scoped error after joining all workers so a partially
+/// screened picture is never returned as success.
 fn screen_planes<P: ScreenPlane>(
     planes: Vec<P>,
     settings: &Settings,
     inks: &[Ink],
     lattices: &[Lattice],
-) -> Report {
+) -> R<Report> {
+    let expected_pixels: u64 = planes.iter().try_fold(0u64, |acc, plane| {
+        let band_pixels = u64::try_from(
+            plane
+                .width()
+                .checked_mul(plane.height())
+                .ok_or("Picture dimensions overflow")?,
+        )
+        .map_err(|_| "Picture pixel count overflows")?;
+        acc.checked_add(band_pixels)
+            .ok_or_else(|| "Picture pixel count overflows".to_owned())
+    })?;
     let mut report = Report {
         inks: inks.len(),
         ..Report::default()
     };
+    let mut worker_error: Option<String> = None;
+    let mut spawned_workers: usize = 0;
     std::thread::scope(|scope| {
-        let handles: Vec<_> = planes
-            .into_iter()
-            .map(|mut plane| {
-                scope.spawn(move || {
-                    let mut band_report = Report {
-                        inks: inks.len(),
-                        ..Report::default()
-                    };
-                    screen_band(&mut plane, settings, inks, lattices, &mut band_report);
-                    band_report
-                })
-            })
-            .collect();
-        for handle in handles {
-            if let Ok(band_report) = handle.join() {
-                report.merge(&band_report);
+        let mut handles = Vec::with_capacity(planes.len());
+        for (band_index, mut plane) in planes.into_iter().enumerate() {
+            match std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut band_report = Report {
+                    inks: inks.len(),
+                    ..Report::default()
+                };
+                screen_band(&mut plane, settings, inks, lattices, &mut band_report);
+                band_report
+            }) {
+                Ok(handle) => {
+                    spawned_workers += 1;
+                    handles.push((band_index, handle));
+                }
+                Err(err) => {
+                    if worker_error.is_none() {
+                        worker_error = Some(format!(
+                            "Halftone screen worker band {} could not start: {err}",
+                            band_index + 1,
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        for (band_index, handle) in handles {
+            match handle.join() {
+                Ok(band_report) => report.merge(&band_report),
+                Err(payload) => {
+                    if worker_error.is_none() {
+                        worker_error = Some(format!(
+                            "Halftone screen worker band {} panicked: {}",
+                            band_index + 1,
+                            panic_message(payload.as_ref()),
+                        ));
+                    }
+                }
             }
         }
     });
-    report
+    if let Some(error) = worker_error {
+        return Err(error);
+    }
+    if report.pixels != expected_pixels {
+        return Err(format!(
+            "Halftone screen covered {} of {} pixels; refusing partial output",
+            report.pixels, expected_pixels
+        ));
+    }
+    report.workers = spawned_workers.max(1);
+    Ok(report)
 }
 
 /// The rows of every band a picture is read in.
@@ -987,7 +1041,7 @@ pub fn screen_bytes(
     settings: &Settings,
     frame: u64,
     policy: &crate::memory_budget::BudgetPolicy,
-) -> Report {
+) -> R<Report> {
     let started = Instant::now();
     let (inks, lattices) = screen_setup(settings, frame);
     let mut report = Report {
@@ -996,8 +1050,21 @@ pub fn screen_bytes(
     };
     if width == 0 || height == 0 {
         report.elapsed_ms = started.elapsed().as_millis();
-        return report;
+        return Ok(report);
     }
+    let expected_pixels = width
+        .checked_mul(height)
+        .ok_or("Picture dimensions overflow")?;
+    let expected_bytes = expected_pixels
+        .checked_mul(4)
+        .ok_or("Picture byte count overflows")?;
+    if rgba.len() < expected_bytes {
+        return Err(format!(
+            "Halftone RGBA buffer is short: expected {expected_bytes} bytes, got {}",
+            rgba.len()
+        ));
+    }
+    let rgba = &mut rgba[..expected_bytes];
     if settings.dither == DitherMode::ErrorDiffusion {
         // The tone the screen misses travels along the row and into the row
         // below it, so the picture is read in one run.
@@ -1011,8 +1078,8 @@ pub fn screen_bytes(
         screen_band(&mut plane, settings, &inks, &lattices, &mut report);
     } else {
         let plan = band_plan(height, settings.workers, policy);
-        report.workers = plan.len();
         if plan.len() == 1 {
+            report.workers = 1;
             let mut plane = Bytes {
                 data: rgba,
                 width,
@@ -1036,12 +1103,12 @@ pub fn screen_bytes(
                     band
                 })
                 .collect();
-            let band_report = screen_planes(planes, settings, &inks, &lattices);
+            let band_report = screen_planes(planes, settings, &inks, &lattices)?;
             report.merge(&band_report);
         }
     }
     report.elapsed_ms = started.elapsed().as_millis();
-    report
+    Ok(report)
 }
 
 /// A picture of sixteen bit pixels.
@@ -1099,7 +1166,7 @@ pub fn screen_samples(
     settings: &Settings,
     frame: u64,
     policy: &crate::memory_budget::BudgetPolicy,
-) -> Report {
+) -> R<Report> {
     let started = Instant::now();
     let (inks, lattices) = screen_setup(settings, frame);
     let mut report = Report {
@@ -1108,8 +1175,18 @@ pub fn screen_samples(
     };
     if width == 0 || height == 0 {
         report.elapsed_ms = started.elapsed().as_millis();
-        return report;
+        return Ok(report);
     }
+    let expected_pixels = width
+        .checked_mul(height)
+        .ok_or("Picture dimensions overflow")?;
+    if samples.len() < expected_pixels {
+        return Err(format!(
+            "Halftone 16-bit sample buffer is short: expected {expected_pixels} pixels, got {}",
+            samples.len()
+        ));
+    }
+    let samples = &mut samples[..expected_pixels];
     if settings.dither == DitherMode::ErrorDiffusion {
         report.workers = 1;
         let mut plane = Samples {
@@ -1121,8 +1198,8 @@ pub fn screen_samples(
         screen_band(&mut plane, settings, &inks, &lattices, &mut report);
     } else {
         let plan = band_plan(height, settings.workers, policy);
-        report.workers = plan.len();
         if plan.len() == 1 {
+            report.workers = 1;
             let mut plane = Samples {
                 data: samples,
                 width,
@@ -1146,12 +1223,12 @@ pub fn screen_samples(
                     band
                 })
                 .collect();
-            let band_report = screen_planes(planes, settings, &inks, &lattices);
+            let band_report = screen_planes(planes, settings, &inks, &lattices)?;
             report.merge(&band_report);
         }
     }
     report.elapsed_ms = started.elapsed().as_millis();
-    report
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1184,7 +1261,7 @@ mod tests {
             let tone = f64::from(level) / 255.0;
             let settings = Settings::from_json(&json!({"cell_size": 4})).expect("settings");
             let mut picture = flat_picture(32, 32, level);
-            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy());
+            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy()).expect("screen");
             let share = coverage(&report, 0);
             assert!(
                 (share - tone).abs() < 0.06,
@@ -1199,7 +1276,7 @@ mod tests {
             let settings =
                 Settings::from_json(&json!({"cell_size": 8, "shape": shape})).expect("settings");
             let mut picture = flat_picture(32, 32, 128);
-            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy());
+            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy()).expect("screen");
             let share = coverage(&report, 0);
             assert!(
                 (share - 0.5).abs() < 0.08,
@@ -1214,10 +1291,10 @@ mod tests {
             let settings =
                 Settings::from_json(&json!({"cell_size": 6, "shape": shape})).expect("settings");
             let mut full = flat_picture(24, 24, 255);
-            let report = screen_bytes(&mut full, 24, 24, &settings, 0, &policy());
+            let report = screen_bytes(&mut full, 24, 24, &settings, 0, &policy()).expect("screen");
             assert_eq!(report.ink_pixels, report.pixels, "the {shape} screen left paper");
             let mut empty = flat_picture(24, 24, 0);
-            let report = screen_bytes(&mut empty, 24, 24, &settings, 0, &policy());
+            let report = screen_bytes(&mut empty, 24, 24, &settings, 0, &policy()).expect("screen");
             assert_eq!(report.ink_pixels, 0, "the {shape} screen laid ink on black");
         }
     }
@@ -1226,13 +1303,13 @@ mod tests {
     fn the_colour_mode_separates_the_picture() {
         let settings = Settings::from_json(&json!({"mode": "monochrome"})).expect("settings");
         let mut picture = flat_picture(16, 16, 128);
-        let report = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy());
+        let report = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy()).expect("screen");
         assert_eq!(report.inks, 1);
         assert_eq!(settings.mode.inks(), &["ink"]);
 
         let settings = Settings::from_json(&json!({"mode": "cmyk"})).expect("settings");
         let mut picture = flat_picture(16, 16, 128);
-        let report = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy());
+        let report = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy()).expect("screen");
         assert_eq!(report.inks, 4);
         assert_eq!(settings.mode.inks(), &["cyan", "magenta", "yellow", "black"]);
     }
@@ -1251,7 +1328,7 @@ mod tests {
             let settings =
                 Settings::from_json(&json!({"cell_size": 4, "dither": dither})).expect("settings");
             let mut picture = flat_picture(32, 32, 128);
-            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy());
+            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy()).expect("screen");
             assert!(report.ink_pixels > 0, "the {dither} screen laid no ink");
             let share = coverage(&report, 0);
             assert!(
@@ -1270,7 +1347,7 @@ mod tests {
         }))
         .expect("settings");
         let mut picture = flat_picture(32, 32, 128);
-        let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy());
+        let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy()).expect("screen");
         assert_eq!(report.workers, 1);
     }
 
@@ -1280,8 +1357,8 @@ mod tests {
             Settings::from_json(&json!({"cell_size": 6, "angle_step": 5.0})).expect("settings");
         let mut first = flat_picture(24, 24, 128);
         let mut second = flat_picture(24, 24, 128);
-        screen_bytes(&mut first, 24, 24, &settings, 0, &policy());
-        screen_bytes(&mut second, 24, 24, &settings, 1, &policy());
+        screen_bytes(&mut first, 24, 24, &settings, 0, &policy()).expect("screen");
+        screen_bytes(&mut second, 24, 24, &settings, 1, &policy()).expect("screen");
         assert_ne!(first, second, "the screen stood still on the second frame");
     }
 
@@ -1290,8 +1367,8 @@ mod tests {
         let settings = Settings::from_json(&json!({"cell_size": 6})).expect("settings");
         let mut first = flat_picture(24, 24, 128);
         let mut second = flat_picture(24, 24, 128);
-        screen_bytes(&mut first, 24, 24, &settings, 3, &policy());
-        screen_bytes(&mut second, 24, 24, &settings, 3, &policy());
+        screen_bytes(&mut first, 24, 24, &settings, 3, &policy()).expect("screen");
+        screen_bytes(&mut second, 24, 24, &settings, 3, &policy()).expect("screen");
         assert_eq!(first, second);
     }
 
@@ -1301,11 +1378,127 @@ mod tests {
         let many = Settings::from_json(&json!({"cell_size": 5, "workers": 4})).expect("settings");
         let mut first = flat_picture(37, 29, 128);
         let mut second = flat_picture(37, 29, 128);
-        let one_report = screen_bytes(&mut first, 37, 29, &one, 0, &policy());
-        let many_report = screen_bytes(&mut second, 37, 29, &many, 0, &policy());
+        let one_report = screen_bytes(&mut first, 37, 29, &one, 0, &policy()).expect("screen");
+        let many_report = screen_bytes(&mut second, 37, 29, &many, 0, &policy()).expect("screen");
         assert_eq!(first, second, "the bands did not read the picture the same way");
         assert_eq!(one_report.ink_pixels, many_report.ink_pixels);
         assert!(many_report.workers > 1, "the picture was not read on several workers");
+    }
+
+    #[test]
+    fn a_worker_panic_returns_a_scoped_error_instead_of_a_partial_report() {
+        struct PanicBandPlane {
+            width: usize,
+            height: usize,
+            top: usize,
+            should_panic: bool,
+            pixels: Vec<([f64; 3], f64)>,
+        }
+
+        impl ScreenPlane for PanicBandPlane {
+            fn width(&self) -> usize {
+                self.width
+            }
+            fn height(&self) -> usize {
+                self.height
+            }
+            fn row_offset(&self) -> usize {
+                self.top
+            }
+            fn read(&self, index: usize) -> ([f64; 3], f64) {
+                if self.should_panic {
+                    panic!("injected halftone band panic");
+                }
+                self.pixels[index]
+            }
+            fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
+                self.pixels[index] = (rgb, alpha);
+            }
+        }
+
+        let settings = Settings::from_json(&json!({"cell_size": 4})).expect("settings");
+        let (inks, lattices) = screen_setup(&settings, 0);
+        let planes = vec![
+            PanicBandPlane {
+                width: 8,
+                height: 4,
+                top: 0,
+                should_panic: false,
+                pixels: vec![([0.5, 0.5, 0.5], 1.0); 32],
+            },
+            PanicBandPlane {
+                width: 8,
+                height: 4,
+                top: 4,
+                should_panic: true,
+                pixels: vec![([0.5, 0.5, 0.5], 1.0); 32],
+            },
+        ];
+
+        let err = screen_planes(planes, &settings, &inks, &lattices)
+            .expect_err("a panicked worker band must not return a partial report");
+        assert!(
+            err.contains("panicked") && err.contains("injected halftone band panic"),
+            "unexpected worker panic error: {err}"
+        );
+
+        // Subsequent screening remains healthy after the scoped failure.
+        let mut picture = flat_picture(16, 16, 128);
+        let ok = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy())
+            .expect("subsequent screen succeeds after scoped worker failure");
+        assert_eq!(ok.pixels, 256);
+    }
+
+    #[test]
+    fn cell_size_and_workers_above_64_are_accepted() {
+        let settings = Settings::from_json(&json!({
+            "cell_size": 128,
+            "workers": 96,
+        }))
+        .expect("cell_size and workers above 64 must be accepted");
+        assert_eq!(settings.cell_size, 128);
+        assert_eq!(settings.workers, 96);
+        validate_defaults(&json!({"cell_size": 256, "workers": 128}))
+            .expect("defaults above 64 must validate");
+
+        let yolo = crate::memory_budget::BudgetPolicy::new(
+            crate::memory_budget::ResourceMode::Yolo,
+            crate::memory_budget::measure_cached(),
+        );
+        assert_eq!(effective_workers(128, 96, &yolo), 96);
+
+        let one = Settings::from_json(&json!({"cell_size": 96, "workers": 1})).expect("settings");
+        let many = Settings::from_json(&json!({"cell_size": 96, "workers": 96})).expect("settings");
+        let mut single = flat_picture(16, 128, 128);
+        let mut parallel = flat_picture(16, 128, 128);
+        let one_report = screen_bytes(&mut single, 16, 128, &one, 0, &yolo).expect("single");
+        let many_report = screen_bytes(&mut parallel, 16, 128, &many, 0, &yolo).expect("parallel");
+        assert_eq!(single, parallel);
+        assert_eq!(one_report.pixels, 16 * 128);
+        assert_eq!(many_report.pixels, 16 * 128);
+        assert_eq!(one_report.ink_pixels, many_report.ink_pixels);
+    }
+
+    #[test]
+    fn short_buffers_return_scoped_errors() {
+        let settings = Settings::from_json(&json!({"cell_size": 4})).expect("settings");
+        let mut bytes = vec![0u8; 8];
+        let err = screen_bytes(&mut bytes, 4, 4, &settings, 0, &policy())
+            .expect_err("short RGBA buffer must return a scoped error");
+        assert!(err.contains("short"), "{err}");
+
+        let mut samples = vec![
+            crate::video_filters::Sample16 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 65535,
+            };
+            4
+        ];
+        let err = screen_samples(&mut samples, 4, 4, &settings, 0, &policy())
+            .expect_err("short 16-bit sample buffer must return a scoped error");
+        assert!(err.contains("short"), "{err}");
     }
 
     #[test]
