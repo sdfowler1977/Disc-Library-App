@@ -208,7 +208,7 @@ fn frame_marker(data: &[u8]) -> Option<u8> {
 /// The baseline stream is read by the decoder below. A progressive stream is
 /// read by the product's own reader, which takes every kind of stream the
 /// format defines, so a sequence the exporter writes comes back whole.
-pub(super) fn decode(data: &[u8]) -> R<Picture> {
+pub(crate) fn decode(data: &[u8]) -> R<Picture> {
     match frame_marker(data) {
         Some(0xc1) | Some(0xc2) => decode_progressive(data),
         Some(0xc0) => decode_baseline(data),

@@ -2463,6 +2463,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "loudness_normalizer" => {
+            let allowed = crate::loudness_normalizer::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown loudness_normalizer action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown loudness_normalizer field {key:?}"));
+                }
+            }
+        }
         "live_voice_chain" => {
             const MEDIA: &[&str] = &["source", "output", "format", "track", "downmix", "bitrate_kbps"];
             for (key, value) in fields {
@@ -6854,6 +6865,9 @@ fn operation_defaults_inner(
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "loudness_normalizer" {
+        crate::loudness_normalizer::validate_defaults(&values)?;
+    }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
@@ -7500,6 +7514,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_mastering"
             | "audio_route"
             | "game_capture"
+            | "loudness_normalizer"
             | "video_stabilizer"
             | "live_voice_chain"
             | "spectral_audio_editor"
@@ -7728,6 +7743,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "loudness_normalizer"
                 | "spectral_audio_editor"
                 | "cd_rip"
         ) {
@@ -7748,6 +7764,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
@@ -7760,6 +7777,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "loudness_normalizer" {
+                crate::loudness_normalizer::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -7837,6 +7857,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "cineon_sequence_export" => Some("cineon_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
@@ -7946,6 +7967,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 || (name == "output_projector" && fields.contains_key(field))
             {
                 continue;
+            }
+            if name == "cineon_sequence_export" {
+                let is_probe = explicit
+                    .get("action")
+                    .or_else(|| fields.get("action"))
+                    .and_then(Value::as_str)
+                    == Some("probe");
+                let has_source = explicit.contains_key("source")
+                    || named_request_keys.iter().any(|named| named == "source");
+                let has_text = explicit.contains_key("text")
+                    || named_request_keys.iter().any(|named| named == "text");
+                if is_probe && matches!(field, "text_file" | "sources") {
+                    continue;
+                }
+                if field == "text_file" && (has_source || has_text) {
+                    continue;
+                }
+                if field == "sources" && has_source {
+                    continue;
+                }
             }
             if name == "midi_control"
                 && midi_control_action == "feedback"
@@ -8101,6 +8142,23 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     .as_i64()
                     .is_some_and(|n| (16..=2304).contains(&n));
                 if !any_lossy && globally_valid {
+                    continue;
+                }
+            }
+            if name == "cineon_sequence_export" && field == "text_file" {
+                if value.as_str().map(str::trim).unwrap_or("").is_empty() {
+                    continue;
+                }
+            }
+            if name == "cineon_sequence_export" && field == "sources" {
+                if let Some(raw) = value.as_str() {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed: Value = serde_json::from_str(trimmed)
+                        .map_err(|e| format!("cineon_sequence_export.sources: {e}"))?;
+                    fields.insert(field.into(), parsed);
                     continue;
                 }
             }
@@ -8532,6 +8590,7 @@ pub(crate) fn run_operation(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
@@ -8574,6 +8633,10 @@ pub(crate) fn run_operation(
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "loudness_normalizer" => {
+            sync_memory_budget_settings()?;
+            crate::loudness_normalizer::operation(&x)
         }
         "spectral_audio_editor" => {
             sync_memory_budget_settings()?;
