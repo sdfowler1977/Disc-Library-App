@@ -156,7 +156,7 @@ pub struct KeyEvent {
 
 /// One action the engine applies: the vocabulary shared by hotkey bindings
 /// and macro steps.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     /// Switch to the named scene.
     SwitchScene { scene: String },
@@ -221,22 +221,50 @@ impl TryFrom<Operation> for ExpandedAction {
 }
 
 impl Operation {
+    /// Every action the vocabulary offers, with the arguments each one carries.
+    pub fn catalog() -> Vec<Operation> {
+        vec![
+            Operation::SwitchScene { scene: String::new() },
+            Operation::ToggleSourceMute,
+            Operation::FlushReplayBuffer,
+            Operation::ToggleRecording,
+            Operation::ToggleStreaming,
+            Operation::AddChapterMarker { label: String::new() },
+            Operation::SplitRecording,
+            Operation::RunMacro { name: String::new() },
+        ]
+    }
+
+    /// The name the operation carries in its persisted form.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Operation::SwitchScene { .. } => "switch_scene",
+            Operation::ToggleSourceMute => "toggle_source_mute",
+            Operation::FlushReplayBuffer => "flush_replay_buffer",
+            Operation::ToggleRecording => "toggle_recording",
+            Operation::ToggleStreaming => "toggle_streaming",
+            Operation::AddChapterMarker { .. } => "add_chapter_marker",
+            Operation::SplitRecording => "split_recording",
+            Operation::RunMacro { .. } => "run_macro",
+        }
+    }
+
     /// The persisted form of the operation.
     pub fn to_json(&self) -> Value {
         match self {
             Operation::SwitchScene { scene } => {
-                json!({ "kind": "switch_scene", "scene": scene })
+                json!({ "kind": self.name(), "scene": scene })
             }
-            Operation::ToggleSourceMute => json!({ "kind": "toggle_source_mute" }),
-            Operation::FlushReplayBuffer => json!({ "kind": "flush_replay_buffer" }),
-            Operation::ToggleRecording => json!({ "kind": "toggle_recording" }),
-            Operation::ToggleStreaming => json!({ "kind": "toggle_streaming" }),
+            Operation::ToggleSourceMute => json!({ "kind": self.name() }),
+            Operation::FlushReplayBuffer => json!({ "kind": self.name() }),
+            Operation::ToggleRecording => json!({ "kind": self.name() }),
+            Operation::ToggleStreaming => json!({ "kind": self.name() }),
             Operation::AddChapterMarker { label } => {
-                json!({ "kind": "add_chapter_marker", "label": label })
+                json!({ "kind": self.name(), "label": label })
             }
-            Operation::SplitRecording => json!({ "kind": "split_recording" }),
+            Operation::SplitRecording => json!({ "kind": self.name() }),
             Operation::RunMacro { name } => {
-                json!({ "kind": "run_macro", "name": name })
+                json!({ "kind": self.name(), "name": name })
             }
         }
     }
