@@ -3874,6 +3874,112 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The panel lines of one beat and tempo analysis: the source, the detected
+/// tempo with its confidence, the onset, beat and downbeat counts, every
+/// tempo run and change, and the files an export or split wrote.
+fn format_beat_analysis_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Analyzed: {input}"));
+    }
+    let tempo = match response["tempo_bpm"].as_f64() {
+        Some(bpm) => format!("{bpm:.2} BPM"),
+        None => "no tempo found".to_owned(),
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{tempo}  ·  confidence {:.2}  ·  {} onsets  ·  {} beats  ·  {} downbeats",
+            response["tempo_confidence"].as_f64().unwrap_or(0.0),
+            response["onset_count"].as_u64().unwrap_or(0),
+            response["beat_count"].as_u64().unwrap_or(0),
+            response["downbeat_count"].as_u64().unwrap_or(0),
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{:.1}s at {} Hz / {} ch",
+            response["duration_seconds"].as_f64().unwrap_or(0.0),
+            response["sample_rate"].as_u64().unwrap_or(0),
+            response["channels"].as_u64().unwrap_or(0),
+        ),
+    );
+    if let Some(runs) = response["tempo_runs"].as_array() {
+        for run in runs {
+            let index = run["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Tempo run {index}: {:.2} BPM  ·  {:.1}s - {:.1}s  ·  {} onsets",
+                    run["bpm"].as_f64().unwrap_or(0.0),
+                    run["start_seconds"].as_f64().unwrap_or(0.0),
+                    run["end_seconds"].as_f64().unwrap_or(0.0),
+                    run["onset_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    if let Some(changes) = response["tempo_changes"].as_array() {
+        for change in changes {
+            let index = change["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Tempo change {index}: {:.2} -> {:.2} BPM at {:.1}s",
+                    change["from_bpm"].as_f64().unwrap_or(0.0),
+                    change["to_bpm"].as_f64().unwrap_or(0.0),
+                    change["at_seconds"].as_f64().unwrap_or(0.0),
+                ),
+            );
+        }
+    }
+    if let Some(sidecar) = response["bpm_sidecar"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("BPM tag: {sidecar}"));
+    }
+    if let Some(files) = response["files"].as_array() {
+        let mode = response["split_mode"].as_str().unwrap_or("beats");
+        let format = response["split_format"].as_str().unwrap_or("pcm16");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Split by {mode} as {format}: {} segment(s)",
+                files.len()
+            ),
+        );
+        for file in files {
+            let index = file["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Segment {index}: {}  ·  {:.1}s - {:.1}s  ·  {} bytes",
+                    file["file"].as_str().unwrap_or(""),
+                    file["start_seconds"].as_f64().unwrap_or(0.0),
+                    file["end_seconds"].as_f64().unwrap_or(0.0),
+                    file["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    if let Some(exports) = response["exports"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!("{} export(s) written", exports.len()),
+        );
+        for file in exports {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Wrote {}  ·  {} bytes",
+                    file["file"].as_str().unwrap_or(""),
+                    file["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    lines
+}
+
 /// The lines the music video ripper's own report is read as.
 fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -4568,6 +4674,78 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the room acoustics panel shows after a run.
+fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let engine = response["engine"].as_str().unwrap_or("algorithmic");
+    let room = response["room"].as_str().unwrap_or("hall");
+    let action = response["action"].as_str().unwrap_or("render");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let mode = response["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!("Room acoustics: {engine} engine  ·  {room} room  ·  {processed} file(s)  ·  mode {mode}"),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let report = &file["report"];
+        let name = file["output"]
+            .as_str()
+            .or_else(|| file["source"].as_str())
+            .unwrap_or("");
+        let decay = report["decay_s"].as_f64().unwrap_or(0.0);
+        let measured = report["measured_rt60_s"].as_f64();
+        let mix = report["mix"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{name}  ·  {decay:.2} s decay  ·  mix {mix:.2}  ·  {}",
+                match measured {
+                    Some(value) => format!("measured {value:.2} s"),
+                    None => "decay not measured".to_owned(),
+                }
+            ),
+        );
+        let diffusion = report["diffusion"].as_f64().unwrap_or(0.0);
+        let predelay = report["predelay_ms"].as_f64().unwrap_or(0.0);
+        let damping = report["damping"].as_f64().unwrap_or(0.0);
+        let width = report["stereo_width"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Diffusion {diffusion:.2}  ·  pre-delay {predelay:.0} ms  ·  damping {damping:.2}  ·  width {width:.2}"
+            ),
+        );
+        if action == "monitor" {
+            let backend = report["backend"].as_str().unwrap_or("headless");
+            let hardware = report["hardware_active"].as_bool().unwrap_or(false);
+            let latency = report["latency_frames"].as_u64().unwrap_or(0);
+            let duration = report["duration_seconds"].as_f64().unwrap_or(0.0);
+            let peak = report["peak_dbfs"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Live room: {backend}  ·  {}  ·  latency {latency} frames  ·  {duration:.2} s  ·  {peak:.1} dBFS",
+                    if hardware {
+                        "hardware output"
+                    } else {
+                        "headless monitor"
+                    }
+                ),
+            );
+        } else {
+            let output_peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
+            let trim = report["ceiling_trim_db"].as_f64().unwrap_or(0.0);
+            let tail = report["tail_seconds"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Output {output_peak:.1} dBFS  ·  tail {tail:.2} s  ·  trim {trim:.2} dB"
+                ),
+            );
+        }
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -5177,6 +5355,103 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let bit_depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let endianness = response["endianness"].as_str().unwrap_or("unknown");
+    let descriptor = response["descriptor"].as_str().unwrap_or("unknown");
+    let transfer = response["transfer"].as_str().unwrap_or("unknown");
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {bit_depth}-bit {endianness}-endian {descriptor}"
+    ));
+    lines.push(format!("Transfer: {transfer}"));
+    let first = response["first"].as_u64().unwrap_or(0);
+    let last = response["last"].as_u64().unwrap_or(0);
+    let name_start = response["name_start"].as_i64().unwrap_or(0);
+    lines.push(format!(
+        "Frames {first} to {last} · numbering from {name_start}"
+    ));
+    let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+    lines.push(format!("Bytes written: {bytes}"));
+    if let Some(mode) = response["resource_mode"].as_str() {
+        let workers = response["workers"].as_u64().unwrap_or(1);
+        let frame_workers = response["frame_workers"].as_u64().unwrap_or(1);
+        let row_workers = response["row_workers"].as_u64().unwrap_or(1);
+        let read_cache = response["read_cache_frames"].as_u64().unwrap_or(0);
+        let probe_cache = response["probe_cache_frames"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "Resources: {mode} · {workers} workers ({frame_workers} frame x {row_workers} row) · cache {read_cache}/{probe_cache}"
+        ));
+    }
+    if let Some(directory) = response["directory"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Directory: {directory}"));
+    }
+    lines
+}
+
+fn format_radiance_hdr_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let unit = if frames == 1 { "frame" } else { "frames" };
+    let compression = if response["compression"].as_str() == Some("rle") {
+        "RLE"
+    } else {
+        "uncompressed"
+    };
+    lines.push(format!(
+        "Radiance HDR sequence   ·   {frames} {unit}   ·   {} × {}   ·   {}",
+        response["width"], response["height"], compression
+    ));
+    let output_dir = response["output_dir"].as_str().unwrap_or("?");
+    let names: Vec<&str> = response["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str())
+        .collect();
+    let name_list = match names.len() {
+        0 => String::new(),
+        1 => names[0].to_owned(),
+        _ => format!("{} … {}", names[0], names[names.len() - 1]),
+    };
+    let mut output = format!("Output: {output_dir}");
+    if !name_list.is_empty() {
+        output.push_str(&format!(" ({name_list})"));
+    }
+    push_wrapped(&mut lines, output);
+    let mut light = format!(
+        "Light   ·   exposure {}   ·   {} rows   ·   {} background",
+        response["exposure"],
+        if response["row_order"].as_str() == Some("bottom_up") {
+            "bottom-up"
+        } else {
+            "top-down"
+        },
+        response["background"].as_str().unwrap_or("?"),
+    );
+    if response["alpha_composited"] == true {
+        light.push_str("   ·   alpha composited");
+    }
+    lines.push(light);
+    let primaries = response["primaries"].as_str().unwrap_or("?");
+    lines.push(format!(
+        "Source   ·   {primaries}   ·   transfer {}   ·   {}   ·   peak {:.0} cd/m²",
+        response["transfer"].as_str().unwrap_or("?"),
+        if response["hdr"] == true { "HDR" } else { "SDR" },
+        response["content_peak_nits"].as_f64().unwrap_or(0.0),
+    ));
+    if response["verified"] == true {
+        lines.push(format!(
+            "Verified   ·   worst round-trip error {:.3}",
+            response["max_round_trip_error"].as_f64().unwrap_or(0.0),
+        ));
+    }
+    lines
+}
+
 fn format_png_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -5310,6 +5585,46 @@ fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String>
         "{width} x {height} · {frames} frames · {bit_depth}-bit {encoding} Cineon"
     ));
     let mut details = format!("Orientation {orientation}");
+    if let Some(workers) = response["workers"].as_u64() {
+        details.push_str(&format!(" · workers {workers}"));
+    }
+    lines.push(details);
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    push_wrapped(&mut lines, format!("File: {first}"));
+                } else {
+                    push_wrapped(&mut lines, format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+fn format_contact_sheet_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let sampling = response["sampling"].as_str().unwrap_or("interval");
+    let frames = response["sampled_frames"].as_u64().unwrap_or(0);
+    let sheets = response["sheets"].as_u64().unwrap_or(0);
+    let width = response["sheet_width"].as_u64().unwrap_or(0);
+    let height = response["sheet_height"].as_u64().unwrap_or(0);
+    let thumb_w = response["thumbnail_width"].as_u64().unwrap_or(0);
+    let thumb_h = response["thumbnail_height"].as_u64().unwrap_or(0);
+    let rows = response["rows"].as_u64().unwrap_or(0);
+    let columns = response["columns"].as_u64().unwrap_or(0);
+    let format = response["format"].as_str().unwrap_or("png").to_uppercase();
+    let sheet_word = if sheets == 1 { "sheet" } else { "sheets" };
+    lines.push(format!(
+        "{frames} frames on {sheets} {sheet_word} · {width} x {height} {format}"
+    ));
+    let mut details = format!(
+        "{rows} x {columns} grid · {thumb_w} x {thumb_h} thumbnails · {sampling} sampling"
+    );
     if let Some(workers) = response["workers"].as_u64() {
         details.push_str(&format!(" · workers {workers}"));
     }
@@ -9220,6 +9535,18 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "dpx_sequence_export" {
+            let lines = format_dpx_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "radiance_hdr_export" {
+            let lines = format_radiance_hdr_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "png_sequence" {
             let lines = format_png_sequence_lines(resp);
             if !lines.is_empty() {
@@ -9266,6 +9593,12 @@ fn operation_result_lines(
             let lines = format_cineon_sequence_export_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Cineon"));
+            }
+        }
+        if kind == "contact_sheet" {
+            let lines = format_contact_sheet_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Contact sheet"));
             }
         }
         if kind == "dvd_remote" {
@@ -9481,6 +9814,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_reverb" {
+            let lines = format_audio_reverb_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
         if kind == "desktop_audio_loopback" {
             let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
@@ -9648,8 +9987,20 @@ fn operation_result_lines(
                 return Some((lines, "Cut list"));
             }
         }
+        if kind == "beat_analysis" {
+            let lines = format_beat_analysis_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Beats"));
+            }
+        }
         if kind == "watch_folder_auto_convert" {
             let lines = format_watch_folder_convert_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "dlna" {
+            let lines = format_dlna_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -9848,9 +10199,11 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_reverb"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
+                | "dlna"
                 | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
@@ -9880,6 +10233,172 @@ fn operation_result_lines(
         return Some((lines, "Readout"));
     }
     None
+}
+
+fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(status) = resp["status"].as_str() {
+        let degraded = resp["degraded"].as_bool().unwrap_or(false)
+            || matches!(resp["ssdp_status"].as_str(), Some("failed" | "degraded"))
+            || matches!(status, "degraded" | "degraded_elsewhere");
+        let headline = match status {
+            "running" => "Media server: running",
+            "running_elsewhere" => "Media server: running (another process)",
+            "degraded" => "Media server: degraded (HTTP running · SSDP discovery degraded)",
+            "degraded_elsewhere" => {
+                "Media server: degraded in another process (HTTP running · SSDP discovery degraded)"
+            }
+            "already_running" if degraded => {
+                "Media server: already running (degraded · SSDP discovery degraded)"
+            }
+            "already_running" => "Media server: already running",
+            "stopped" => "Media server: stopped",
+            "not_running" => "Media server: not running",
+            "playing" => "Playback: playing",
+            "ok" => "Control: ok",
+            other => other,
+        };
+        push_wrapped(&mut lines, headline.to_owned());
+        if let Some(name) = resp["server_name"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(url) = resp["base_url"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Server: {name}  ·  {url}"));
+            } else {
+                push_wrapped(&mut lines, format!("Server: {name}"));
+            }
+        } else if let Some(url) = resp["base_url"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("URL: {url}"));
+        }
+        if let Some(http_port) = resp["http_port"].as_u64() {
+            let http_state = resp["http_status"].as_str().unwrap_or("running");
+            push_wrapped(&mut lines, format!("HTTP media port: {http_port} ({http_state})"));
+        }
+        if let Some(ssdp_status) = resp["ssdp_status"].as_str() {
+            let port_note = resp["ssdp_port"]
+                .as_u64()
+                .map(|port| format!(" (UDP port {port})"))
+                .unwrap_or_default();
+            match ssdp_status {
+                "failed" => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: failed{port_note}"));
+                    if let Some(error) = resp["ssdp_error"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("SSDP error: {error}"));
+                    }
+                    push_wrapped(
+                        &mut lines,
+                        "Scope: HTTP media serving and library browsing remain active".to_owned(),
+                    );
+                }
+                "degraded" => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: degraded{port_note}"));
+                    if let Some(failures) = resp["ssdp_send_failures"].as_u64().filter(|&n| n > 0) {
+                        push_wrapped(&mut lines, format!("SSDP send failures: {failures}"));
+                    }
+                    if let Some(error) = resp["ssdp_error"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("SSDP error: {error}"));
+                    }
+                    push_wrapped(
+                        &mut lines,
+                        "Scope: HTTP media serving and library browsing remain active".to_owned(),
+                    );
+                }
+                "running" => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: active{port_note}"));
+                }
+                other => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: {other}{port_note}"));
+                }
+            }
+        } else if let Some(error) = resp["ssdp_error"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("SSDP error: {error}"));
+        }
+        if let Some(count) = resp["object_count"].as_u64() {
+            let root = resp["library_root"].as_str().unwrap_or("");
+            if root.is_empty() {
+                push_wrapped(&mut lines, format!("Library: {count} object(s)"));
+            } else {
+                push_wrapped(&mut lines, format!("Library: {count} object(s)  ·  {root}"));
+            }
+        }
+        if let Some(mode) = resp["resource_mode"].as_str() {
+            let max_conn = resp["max_connections"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "uncapped".to_owned());
+            let active = resp["active_connections"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Budget: {mode}  ·  Connections: {active}/{max_conn}"),
+            );
+            if let (Some(stack), Some(io_buf), Some(hdr), Some(req_buf), Some(req_chunk)) = (
+                resp["connection_stack_bytes"].as_u64(),
+                resp["connection_io_buffer_bytes"].as_u64(),
+                resp["header_working_set_bytes"].as_u64(),
+                resp["request_buffer_bytes"].as_u64(),
+                resp["request_chunk_bytes"].as_u64(),
+            ) {
+                let r_ms = resp["read_timeout_ms"].as_u64().unwrap_or(0);
+                let w_ms = resp["write_timeout_ms"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Buffers: stack {stack} B · io {io_buf} B · header {hdr} B · req {req_buf}/{req_chunk} B · timeout {r_ms}/{w_ms} ms"
+                    ),
+                );
+            }
+        }
+        if status == "playing" {
+            if let Some(renderer) = resp["renderer"].as_str() {
+                push_wrapped(&mut lines, format!("Renderer: {renderer}"));
+            }
+            if let Some(title) = resp["title"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Title: {title}"));
+            }
+            if let Some(url) = resp["url"].as_str() {
+                push_wrapped(&mut lines, format!("Stream: {url}"));
+            }
+        } else if status == "ok" {
+            if let (Some(renderer), Some(command)) =
+                (resp["renderer"].as_str(), resp["command"].as_str())
+            {
+                push_wrapped(&mut lines, format!("Renderer: {renderer}  ·  Command: {command}"));
+            }
+        }
+        return lines;
+    }
+    if let Some(objects) = resp["objects"].as_array() {
+        let count = resp["count"].as_u64().unwrap_or(objects.len() as u64);
+        if let Some(filter) = resp["filter"].as_str() {
+            push_wrapped(&mut lines, format!("Search \"{filter}\": {count} match(es)"));
+        } else {
+            let oid = resp["object_id"].as_str().unwrap_or("0");
+            push_wrapped(&mut lines, format!("Browse {oid}: {count} item(s)"));
+        }
+        for object in objects {
+            let id = object["id"].as_str().unwrap_or("");
+            let title = object["title"].as_str().unwrap_or("");
+            let kind = if object["container"].as_bool() == Some(true) {
+                "folder"
+            } else {
+                object["mime"].as_str().unwrap_or("media")
+            };
+            push_wrapped(&mut lines, format!("[{id}] {title}  ·  {kind}"));
+        }
+        return lines;
+    }
+    if let Some(renderers) = resp["renderers"].as_array() {
+        let count = resp["count"].as_u64().unwrap_or(renderers.len() as u64);
+        push_wrapped(&mut lines, format!("Renderers: {count}"));
+        for renderer in renderers {
+            let name = renderer["friendly_name"].as_str().unwrap_or("Renderer");
+            let url = renderer["description_url"].as_str().unwrap_or("");
+            if url.is_empty() {
+                push_wrapped(&mut lines, name.to_owned());
+            } else {
+                push_wrapped(&mut lines, format!("{name}  ·  {url}"));
+            }
+        }
+    }
+    lines
 }
 
 fn format_video_capture_device_lines(resp: &OperationValue) -> Vec<String> {
@@ -11325,6 +11844,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "beat_analysis" {
+            if let Ok(allowed) = crate::beat_analysis::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "library_export" {
             if let Ok(allowed) = crate::library_export::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -11527,6 +12054,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "network_delivery"
+                | "dlna"
                 | "memory_budget"
                 | "autopilot"
                 | "library_catalog"
@@ -11578,6 +12106,7 @@ impl OperationPanel {
                 | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
+                | "contact_sheet"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -12149,6 +12678,12 @@ impl OperationPanel {
             {
                 continue;
             }
+            if self.kind == "beat_analysis"
+                && !crate::beat_analysis::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
             if self.kind == "clip_color_match"
                 && !crate::clip_color_match::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
@@ -12227,6 +12762,12 @@ impl OperationPanel {
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(markers));
                 } else if self.kind == "loudness_normalizer" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
+                } else if self.kind == "audio_reverb" && key == "sources" {
                     let paths: Vec<OperationValue> = rows
                         .iter()
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
@@ -13335,6 +13876,7 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "dlna"
                 || value == "watch_folder_auto_convert"
                 || value == "premiere_ingest"
                 || value == "radio_podcast"
@@ -13397,7 +13939,7 @@ impl App {
                 "track"
             } else if value == "scene_cut" {
                 "analyze"
-            } else if value == "cineon_sequence_export" {
+            } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
             } else if value == "midi_control" {
                 "devices"
@@ -13757,6 +14299,28 @@ impl App {
                     ("yolo", false),
                     ("limit", true),
                     ("shape_range", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "audio_reverb" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", true),
+                    ("early_reflections", true),
                 ] {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()
@@ -15513,6 +16077,8 @@ impl App {
                             format_jpeg2000_lines(&v).join("\n")
                         } else if self.operation.kind == "bmp_sequence" {
                             format_bmp_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "dlna" {
+                            format_dlna_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -16664,6 +17230,7 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
+                        ("audio_reverb", "resource_mode") => "Resource mode".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
                         ("photo_slideshow", "controls") => "Controls".into(),
@@ -19421,6 +19988,300 @@ mod operation_tests {
             let path = PathBuf::from(root).join(format!("{name}.png"));
             canvas.save_snapshot(path.to_str().unwrap(), name);
         }
+    }
+    #[test]
+    fn merged_operations_keep_dlna_and_premiere_ingest_controls_defaults_and_errors() {
+        use sha2::{Digest, Sha256};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dlna-premiere-merge");
+        // The real declaration parses as JSON, carries both entries, and its
+        // content digest matches the canonical sorted-key body.
+        let widget: OperationValue = serde_json::from_str(OPERATION_WIDGET).expect("widget JSON");
+        let controls = widget["controls"].as_object().expect("controls");
+        assert_eq!(controls["dlna"]["label"], "Media server");
+        assert_eq!(controls["premiere_ingest"]["label"], "Premiere ingest");
+        for kind in [
+            "dlna",
+            "premiere_ingest",
+            "cd_rip",
+            "jpeg2000",
+            "radio_podcast",
+            "audio_track_splitter",
+        ] {
+            assert!(controls.contains_key(kind), "operations widget lost {kind}");
+            assert!(operation_names().contains(&kind), "operation list lost {kind}");
+        }
+        let mut body = widget.clone();
+        let declared = body
+            .as_object_mut()
+            .unwrap()
+            .remove("content_digest")
+            .expect("content digest");
+        let computed = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_string(&body).unwrap().as_bytes())
+        );
+        assert_eq!(declared, computed, "operations widget digest is stale");
+
+        // Both operations keep their error rendering.
+        for kind in ["dlna", "premiere_ingest"] {
+            let (lines, heading) = operation_result_lines(kind, None, "Error: refused here")
+                .unwrap_or_else(|| panic!("{kind} error rendering"));
+            assert_eq!(heading, "Details");
+            assert!(lines.iter().any(|l| l.contains("Error: refused here")), "{kind}: {lines:?}");
+        }
+
+        // Both default to their status action, and the DLNA status runs
+        // through the real dispatch from the UI.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        fs::write(
+            data.path.join("studio.json"),
+            format!(r#"{{"overrides":{{"dlna.http_port":{port}}}}}"#),
+        )
+        .unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:premiere_ingest").unwrap();
+        assert_eq!(app.operation.action, "status");
+        app.action("op:kind:dlna").unwrap();
+        assert_eq!(app.operation.action, "status");
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect("dlna status")["status"],
+            "stopped",
+            "{}",
+            app.operation.result
+        );
+    }
+    #[test]
+    fn dlna_gui_surfaces_ssdp_bind_failure_and_keeps_http_and_browse_working() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dlna-ssdp-gui-failure");
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = crate::dlna::stop_server();
+            }
+        }
+        let _stop_guard = StopGuard;
+
+        let library = data.path.join("library");
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("sample.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+
+        let occupied = std::net::UdpSocket::bind("0.0.0.0:0").expect("occupy UDP port");
+        let ssdp_port = occupied.local_addr().unwrap().port();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = free.local_addr().unwrap().port();
+        drop(free);
+
+        fs::write(
+            data.path.join("studio.json"),
+            serde_json::json!({
+                "overrides": {
+                    "dlna.http_port": http_port,
+                    "dlna.ssdp_port": ssdp_port,
+                    "dlna.library_root": library.display().to_string(),
+                    "dlna.advertise_interval_seconds": 3600,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dlna").unwrap();
+        app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna start response");
+        assert_eq!(resp["status"], "degraded", "{resp}");
+        assert_eq!(resp["degraded"], true, "{resp}");
+        assert_eq!(resp["http_status"], "running", "{resp}");
+        assert_eq!(resp["ssdp_status"], "failed", "{resp}");
+        assert_eq!(resp["ssdp_bound"], false, "{resp}");
+        assert_eq!(resp["discovery_available"], false, "{resp}");
+        let ssdp_error = resp["ssdp_error"].as_str().expect("ssdp_error").to_owned();
+        assert!(ssdp_error.contains(&ssdp_port.to_string()), "{ssdp_error}");
+
+        let (lines, heading) =
+            operation_result_lines("dlna", Some(resp), &app.operation.result)
+                .expect("dlna GUI details format");
+        assert_eq!(heading, "Details");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "GUI readout must format human-readable lines, not raw JSON: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("degraded")),
+            "GUI must show degraded status: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("SSDP discovery: failed") && l.contains(&ssdp_port.to_string())),
+            "GUI must show SSDP discovery failure and port: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("SSDP error:")),
+            "GUI must surface the SSDP error detail: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("HTTP media serving")),
+            "GUI must report that HTTP serving stays active: {lines:?}"
+        );
+        app.draw(&mut canvas);
+
+        // Status action in GUI reports the same SSDP failure.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let status_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna status response");
+        assert_eq!(status_resp["status"], "degraded", "{status_resp}");
+        assert_eq!(status_resp["ssdp_status"], "failed", "{status_resp}");
+        assert_eq!(status_resp["ssdp_error"], ssdp_error, "{status_resp}");
+
+        // Browse still succeeds through GUI while SSDP is failed.
+        app.action("op:action:browse").unwrap();
+        execute(&mut app, &mut canvas);
+        let browse_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna browse response");
+        assert_eq!(browse_resp["count"], 1, "{browse_resp}");
+
+        // Stop cleanly through GUI.
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect("dlna stop")["status"],
+            "stopped"
+        );
+        drop(occupied);
+    }
+    #[test]
+    fn dlna_resource_settings_are_configurable_in_ui_and_reflected_by_running_server() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dlna-resource-ui");
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = crate::dlna::stop_server();
+            }
+        }
+        let _stop_guard = StopGuard;
+
+        let library = data.path.join("library");
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("sample.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+
+        let free_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = free_http.local_addr().unwrap().port();
+        drop(free_http);
+        let free_udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let ssdp_port = free_udp.local_addr().unwrap().port();
+        drop(free_udp);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Confirm every DLNA resource parameter is listed in the Broadcast & Output UI settings tab.
+        let broadcast_keys: Vec<&'static str> = app
+            .settings_category_keys(1)
+            .into_iter()
+            .map(|view| view.key)
+            .collect();
+        for key in [
+            "dlna.connection_stack_bytes",
+            "dlna.connection_io_buffer_bytes",
+            "dlna.header_working_set_bytes",
+            "dlna.read_timeout_ms",
+            "dlna.write_timeout_ms",
+            "dlna.ssdp_read_timeout_ms",
+            "dlna.request_buffer_bytes",
+            "dlna.request_chunk_bytes",
+        ] {
+            assert!(
+                broadcast_keys.contains(&key),
+                "UI Settings tab missing {key}"
+            );
+        }
+
+        // Configure the resource parameters through the UI settings path.
+        app.apply_studio_json_setting("dlna.http_port", &http_port.to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.ssdp_port", &ssdp_port.to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.library_root", &library.display().to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.advertise_interval_seconds", "3600")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.connection_stack_bytes", "3145728")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.connection_io_buffer_bytes", "131072")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.header_working_set_bytes", "32768")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.read_timeout_ms", "15000")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.write_timeout_ms", "20000")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.request_buffer_bytes", "16384")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.request_chunk_bytes", "2048")
+            .unwrap();
+
+        // Start the server through the Operations tab and confirm the UI readout
+        // reports the configured resource parameters.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dlna").unwrap();
+        app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna start response");
+        assert_eq!(resp["connection_stack_bytes"], 3_145_728, "{resp}");
+        assert_eq!(resp["connection_io_buffer_bytes"], 131_072, "{resp}");
+        assert_eq!(resp["header_working_set_bytes"], 32_768, "{resp}");
+        assert_eq!(resp["read_timeout_ms"], 15_000, "{resp}");
+        assert_eq!(resp["write_timeout_ms"], 20_000, "{resp}");
+        assert_eq!(resp["request_buffer_bytes"], 16_384, "{resp}");
+        assert_eq!(resp["request_chunk_bytes"], 2_048, "{resp}");
+
+        let (lines, heading) =
+            operation_result_lines("dlna", Some(resp), &app.operation.result)
+                .expect("dlna GUI details");
+        assert_eq!(heading, "Details");
+        assert!(
+            lines.iter().any(|l| l.contains("Buffers:") && l.contains("3145728")),
+            "GUI readout should display configured resource parameters: {lines:?}"
+        );
+
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect("dlna stop")["status"],
+            "stopped"
+        );
     }
     #[test]
     fn per_app_audio_form_scopes_targets_codec_options_and_overwrite() {
@@ -27684,6 +28545,143 @@ mod operation_tests {
     }
 
     #[test]
+    fn the_room_acoustics_panel_reverbs_a_programme_and_shows_the_room() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-audio-reverb");
+        let source = data.path.join("src.flac");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..48_000usize)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32
+                        * 0.08;
+                    [v, v]
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &source,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_reverb").unwrap();
+
+        // Every parameter the room publishes is offered by the panel, on
+        // whichever page of fields it sits.
+        let fields = app.operation.visible_fields();
+        let mut reached = std::collections::BTreeSet::new();
+        let mut room_page = 0usize;
+        let mut room_hit = String::new();
+        for page in 0..fields.len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
+            // The room offers seven choices, so the panel steps through them
+            // with a single button rather than seven.
+            if let Some(hit) = app
+                .hits
+                .iter()
+                .find(|hit| hit.action.starts_with("op:choice:room:"))
+            {
+                room_page = page;
+                room_hit = hit.action.clone();
+            }
+        }
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:diffusion",
+            "op:field:decay_s",
+            "op:field:predelay_ms",
+            "op:field:damping",
+            "op:field:stereo_width",
+            "op:field:mix",
+            "op:choice:action:monitor",
+        ] {
+            assert!(reached.contains(action), "{action}");
+        }
+        assert!(
+            reached
+                .iter()
+                .any(|action| action.starts_with("op:choice:resource_mode:")),
+            "the panel offers the resource_mode cycle control"
+        );
+        assert!(!room_hit.is_empty(), "the panel offers the room choices");
+
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let out = data.path.join("room.wav");
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action(&format!("op:fields:{room_page}")).unwrap();
+        for _ in 0..8 {
+            if app.operation.field("room") == "cathedral" {
+                break;
+            }
+            app.action(&room_hit).unwrap();
+            app.draw(&mut canvas);
+            if let Some(hit) = app
+                .hits
+                .iter()
+                .find(|hit| hit.action.starts_with("op:choice:room:"))
+            {
+                room_hit = hit.action.clone();
+            }
+        }
+        assert_eq!(app.operation.field("room"), "cathedral");
+        app.operation.fields.insert("diffusion".into(), "0.9".into());
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "{}", app.operation.result);
+        let reverb: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(reverb["room"], serde_json::json!("cathedral"));
+        assert_eq!(
+            reverb["files"][0]["report"]["diffusion"],
+            serde_json::json!(0.9)
+        );
+        let (lines, _) = operation_result_lines(
+            "audio_reverb",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_reverb formats human-readable lines");
+        assert!(lines[0].starts_with("Room acoustics:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Diffusion 0.90")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // An out-of-range diffusion is refused, names the field, and leaves
+        // no delivery behind.
+        let bad = data.path.join("bad.wav");
+        app.operation.output = bad.to_str().unwrap().to_owned();
+        app.operation.fields.insert("diffusion".into(), "1.5".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            !bad.exists(),
+            "an out-of-range diffusion must not write a delivery"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("diffusion"),
+            "{}",
+            app.operation.result
+        );
+    }
+
+    #[test]
     fn audio_ducking_configures_max_output_tracks_above_six_through_operations_panel() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("ops-audio-ducking-max-tracks");
@@ -30062,6 +31060,158 @@ mod operation_tests {
     }
 
     #[test]
+    fn radiance_hdr_export_gui_writes_an_hdr_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radiance-hdr-gui");
+        let source = data.path.join("radiance-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for _pixel in 0..32usize {
+                    rgba.extend_from_slice(&[60_000u16, 30_000, 8_000, 65_535]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    false,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    9,
+                    16,
+                    9,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let output_dir = data.path.join("hdr");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radiance_hdr_export").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:field:source",
+            "op:field:output_dir",
+            "op:choice:compression:rle",
+            "op:choice:compression:none",
+            "op:field:exposure",
+            "op:field:frame_rate",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == hit),
+                "the radiance HDR panel exposes {hit}"
+            );
+        }
+
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output_dir").unwrap();
+        app.input(output_dir.to_str().unwrap());
+        app.action("op:choice:compression:none").unwrap();
+        execute(&mut app, &mut canvas);
+
+        for index in 0..3u32 {
+            assert!(
+                output_dir.join(format!("frame{index:04}.hdr")).is_file(),
+                "the GUI radiance export writes frame {index}"
+            );
+        }
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the radiance HDR export response");
+        assert_eq!(response["frames"].as_u64(), Some(3));
+        assert_eq!(response["transfer"], "pq");
+        assert_eq!(response["primaries"], "bt2020");
+        assert_eq!(response["hdr"], true);
+        assert_eq!(response["compression"], "none");
+        assert_eq!(response["verified"], true);
+        let written_hdr = std::fs::read(output_dir.join("frame0000.hdr")).unwrap();
+        let decoded_hdr = disc_library::radiance_hdr::decode(&written_hdr).unwrap();
+        assert_eq!(
+            decoded_hdr
+                .primaries
+                .as_ref()
+                .and_then(disc_library::radiance_hdr::primaries_name),
+            Some("bt2020")
+        );
+
+        let (lines, label) =
+            operation_result_lines("radiance_hdr_export", Some(response), "")
+                .expect("the radiance HDR export details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("Radiance HDR sequence"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("bt2020")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Output:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Verified")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+
+        // Re-running into the same output directory with overwrite at its
+        // default (false) refuses cleanly and preserves the existing files.
+        app.operation.last_response = None;
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "refused overwrite must not record a success response"
+        );
+        assert!(
+            app.operation.result.contains("already exists")
+                && app.operation.result.contains("overwrite"),
+            "GUI refusal must explain the collision and overwrite option: {}",
+            app.operation.result
+        );
+        assert_eq!(
+            std::fs::read(output_dir.join("frame0000.hdr")).unwrap(),
+            written_hdr,
+            "refused GUI export must keep existing files intact"
+        );
+
+        // Enabling the Operations GUI overwrite toggle on page 2 allows
+        // replacing the sequence cleanly with new settings.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
+            "the radiance HDR panel must expose op:toggle:overwrite on page 2"
+        );
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        app.action("op:fields:0").unwrap();
+        app.action("op:choice:compression:rle").unwrap();
+        execute(&mut app, &mut canvas);
+
+        let overwritten = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("explicit overwrite in GUI records a success response");
+        assert_eq!(overwritten["overwrite"], true);
+        assert_eq!(overwritten["compression"], "rle");
+        assert_eq!(overwritten["verified"], true);
+        let replaced_hdr = std::fs::read(output_dir.join("frame0000.hdr")).unwrap();
+        let decoded_replaced = disc_library::radiance_hdr::decode(&replaced_hdr).unwrap();
+        assert!(decoded_replaced.rle, "overwritten file reflects the new RLE setting");
+    }
+
+    #[test]
     fn png_sequence_gui_writes_a_numbered_png_sequence_and_formats_details() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("png-sequence-gui");
@@ -31135,6 +32285,116 @@ mod operation_tests {
     }
 
     #[test]
+    fn dpx_sequence_export_gui_writes_the_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dpx-sequence-export-gui");
+        let source = data.path.join("dpx-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for _ in 0..32usize {
+                    rgba.extend_from_slice(&[60_000u16, 30_000, 10_000, 65_535]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dpx_sequence_export").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the dpx sequence export panel exposes the source field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:bit_depth:")),
+            "the dpx sequence export panel exposes the bit depth choice"
+        );
+
+        let output = data.path.join("gui-dpx");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:bit_depth:16").unwrap();
+        app.action("op:choice:endianness:big").unwrap();
+        app.action("op:choice:descriptor:rgb").unwrap();
+        execute(&mut app, &mut canvas);
+        let first = output.with_file_name("gui-dpx_0000.dpx");
+        assert!(
+            first.is_file(),
+            "the GUI dpx sequence export must write the first frame"
+        );
+        let bytes = std::fs::read(&first).unwrap();
+        let decoded = disc_library::preview_stills::decode_dpx_bytes(&bytes, 0)
+            .expect("the GUI DPX export must decode cleanly");
+        assert_eq!((decoded.width, decoded.height), (8, 4));
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the dpx sequence export response");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["bit_depth"], 16);
+        assert_eq!(response["endianness"], "big");
+        assert_eq!(response["descriptor"], "rgb");
+        assert!(
+            response["workers"].as_u64().unwrap_or(0) >= 1,
+            "the GUI response reports resolved CPU workers: {response}"
+        );
+        assert!(
+            response["resource_mode"].as_str().is_some(),
+            "the GUI response reports active resource_mode: {response}"
+        );
+
+        let (lines, label) =
+            operation_result_lines("dpx_sequence_export", Some(response), "")
+                .expect("the dpx sequence export details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("16-bit big-endian rgb")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Resources:")),
+            "the details report active resource mode and workers: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
     fn pcx_sequence_gui_writes_the_sequence_and_names_the_pictures() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("pcx-sequence-gui");
@@ -31440,6 +32700,134 @@ mod operation_tests {
         }));
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
+    }
+
+    #[test]
+    fn contact_sheet_gui_wires_the_controls_exports_and_reports() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("contact-sheet-gui");
+        let source = data.path.join("contact-sheet-source.mov");
+        {
+            // A real uncompressed movie the contact sheet can decode: eight
+            // frames at twenty four frames per second, each carrying its own
+            // solid colour.
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                96,
+                64,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..8u32 {
+                let base = 2_000 + frame as u16 * 3_000;
+                let mut sample = Vec::with_capacity(96 * 64 * 8);
+                for _ in 0..(96 * 64) {
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&base.to_be_bytes());
+                    sample.extend_from_slice(&base.to_be_bytes());
+                    sample.extend_from_slice(&(base + 4_000).to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:contact_sheet").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel exposes the operation's controls across its field pages,
+        // and the action is fixed to the export.
+        assert_eq!(app.operation.action, "export");
+        for action in [
+            "op:field:source",
+            "op:field:output_dir",
+            "op:field:frame_count",
+            "op:field:rows",
+            "op:execute",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:sampling:")),
+            "the sampling choice is exposed"
+        );
+
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:field:columns",
+            "op:field:thumbnail_width",
+            "op:toggle:label_timestamp",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:format:")),
+            "the format choice is exposed"
+        );
+
+        // Drive the export through the same controls a user would touch; the
+        // field handlers answer on every page, not only the visible one.
+        let output = data.path.join("gui-sheets");
+        for (key, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output_dir", output.to_str().unwrap()),
+            ("frame_count", "2"),
+            ("rows", "1"),
+            ("columns", "2"),
+            ("thumbnail_width", "48"),
+            ("thumbnail_height", "32"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:sampling:count").unwrap();
+        app.action("op:choice:format:png").unwrap();
+        execute(&mut app, &mut canvas);
+
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the contact sheet response");
+        assert_eq!(response["operation"], "contact_sheet");
+        assert_eq!(response["sampling"], "count");
+        // Two frames spread evenly across eight are the first and the last,
+        // on a single one by two sheet.
+        assert_eq!(response["sampled_frames"], 2);
+        assert_eq!(response["sheets"], 1);
+
+        // The sheet is written and carries the PNG signature.
+        let files = response["files"].as_array().expect("the response names its files");
+        assert_eq!(files.len(), 1);
+        let sheet = output.join(files[0].as_str().unwrap());
+        let bytes = fs::read(&sheet).expect("the written sheet is read");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "the sheet is a PNG");
+
+        // The details render as a receipt, never as raw JSON.
+        let (lines, label) = operation_result_lines("contact_sheet", Some(response), "")
+            .expect("the contact sheet details format");
+        assert_eq!(label, "Contact sheet");
+        assert!(lines[0].contains("2 frames"), "{lines:?}");
+        assert!(lines[0].contains("1 sheet"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("count sampling")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
     }
 
     #[test]

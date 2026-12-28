@@ -1569,13 +1569,13 @@ fn render_delay_operation(x: &Value) -> R<Value> {
                     settings
                         .set_user(
                             "render_delay.frame_rate_num",
-                            SettingValue::Int(i64::from(spec.frame_rate_num)),
+                            SettingValue::Int(i128::from(spec.frame_rate_num)),
                         )
                         .map_err(|e| e.to_string())?;
                     settings
                         .set_user(
                             "render_delay.frame_rate_den",
-                            SettingValue::Int(i64::from(spec.frame_rate_den)),
+                            SettingValue::Int(i128::from(spec.frame_rate_den)),
                         )
                         .map_err(|e| e.to_string())?;
                     settings
@@ -1585,12 +1585,12 @@ fn render_delay_operation(x: &Value) -> R<Value> {
                         )
                         .map_err(|e| e.to_string())?;
                     settings
-                        .set_user("render_delay.delay_ms", SettingValue::Int(delay_ms))
+                        .set_user("render_delay.delay_ms", SettingValue::Int(i128::from(delay_ms)))
                         .map_err(|e| e.to_string())?;
                     settings
                         .set_user(
                             "render_delay.delay_frames",
-                            SettingValue::Int(delay_frames),
+                            SettingValue::Int(i128::from(delay_frames)),
                         )
                         .map_err(|e| e.to_string())?;
                     if spec.enabled {
@@ -1979,6 +1979,15 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "dlna" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The media server action must be text")?,
+            };
+            crate::dlna::validate_request(action, fields)?;
+        }
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
@@ -1996,6 +2005,9 @@ fn validate_strict_operation_fields(
         }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
+        }
+        "beat_analysis" => {
+            crate::beat_analysis::validate_request_fields(fields)?;
         }
         "midi_control" => {
             // The list below is the mapping module's own per-action field
@@ -2966,6 +2978,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown loudness_normalizer field {key:?}"));
+                }
+            }
+        }
+        "audio_reverb" => {
+            let allowed = crate::audio_reverb::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown audio_reverb action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_reverb field {key:?}"));
                 }
             }
         }
@@ -4062,7 +4085,7 @@ fn persist_memory_budget_changes(
             crate::memory_budget::Ceiling::Bytes(bytes) => {
                 if let Ok(signed) = i64::try_from(bytes) {
                     settings
-                        .set_user("memory_budget.ceiling_bytes", SettingValue::Int(signed))
+                        .set_user("memory_budget.ceiling_bytes", SettingValue::Int(i128::from(signed)))
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -4072,7 +4095,7 @@ fn persist_memory_budget_changes(
     if let Some(r) = reserve {
         if let Ok(signed) = i64::try_from(r) {
             settings
-                .set_user("memory_budget.reserve_bytes", SettingValue::Int(signed))
+                .set_user("memory_budget.reserve_bytes", SettingValue::Int(i128::from(signed)))
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -7106,6 +7129,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_queue"
             | "dvd_remote"
             | "network_delivery"
+            | "dlna"
             | "memory_budget"
             | "legacy_intake"
             | "radio_podcast"
@@ -7140,6 +7164,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
             | "sdi_input"
@@ -7340,7 +7365,7 @@ pub(crate) fn sync_daemon_endpoints_from_settings(
         ("daemon.advertise", SettingValue::Bool(cfg.advertise)),
         (
             "daemon.serve_port",
-            SettingValue::Int(i64::from(
+            SettingValue::Int(i128::from(
                 crate::overrides::resolve_serve_port(&cfg.extra)
                     .value
                     .unwrap_or(crate::serve_controls::SERVE_PORT),
@@ -7456,14 +7481,14 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         let parsed = raw
             .parse::<u32>()
             .map_err(|_| format!("Invalid --max-fanout-frames override: {raw:?}"))?;
-        reg.set_session("stream.max_fanout_frames", SettingValue::Int(i64::from(parsed)))
+        reg.set_session("stream.max_fanout_frames", SettingValue::Int(i128::from(parsed)))
             .map_err(|e| e.to_string())?;
     }
     if let Some((_, raw)) = crate::overrides::get_cli_override("stream_max_buffer_frames") {
         let parsed = raw
             .parse::<u32>()
             .map_err(|_| format!("Invalid --max-buffer-frames override: {raw:?}"))?;
-        reg.set_session("stream.max_buffer_frames", SettingValue::Int(i64::from(parsed)))
+        reg.set_session("stream.max_buffer_frames", SettingValue::Int(i128::from(parsed)))
             .map_err(|e| e.to_string())?;
     }
     for (setting_key, cli_key) in [
@@ -7621,6 +7646,9 @@ fn operation_defaults_inner(
     }
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
+    }
+    if name == "audio_reverb" {
+        crate::audio_reverb::validate_defaults(&values)?;
     }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
@@ -7805,6 +7833,9 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "beat_analysis" {
+        crate::beat_analysis::validate_defaults(&values)?;
+    }
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
     }
@@ -7813,6 +7844,9 @@ fn operation_defaults_inner(
     }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
+    }
+    if name == "radiance_hdr_export" {
+        crate::radiance_hdr::validate_defaults(&values)?;
     }
     if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
         | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
@@ -7853,6 +7887,9 @@ pub(crate) fn validate_dotted_operation_setting(
     if let Some(field) = key.strip_prefix("scene_cut.") {
         crate::scene_cut::validate_default_field(field, value.to_json())?;
     }
+    if let Some(field) = key.strip_prefix("beat_analysis.") {
+        crate::beat_analysis::validate_default_field(field, value.to_json())?;
+    }
     if key == "ab_compare.output_fps" {
         crate::comparison::parse_output_fps(&value.to_json())?;
     }
@@ -7888,6 +7925,11 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::sound::validate_remap_options(&map)?;
+    }
+    if let Some(field) = key.strip_prefix("radiance_hdr_export.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::radiance_hdr::validate_defaults(&map)?;
     }
     if let Some(field) = key.strip_prefix("spherical_video.") {
         crate::spherical_video::validate_default_field(field, value.to_json())?;
@@ -8284,6 +8326,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if matches!(
         name,
         "network_delivery"
+            | "dlna"
             | "memory_budget"
             | "library_catalog"
             | "per_app_audio"
@@ -8312,6 +8355,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "beat_analysis"
             | "whep_studio"
             | "sdi_input"
             | "radio_podcast"
@@ -8382,6 +8426,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("analyze");
         let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The beat and tempo analyzer reads a different field set per action,
+    // and a saved default is a standing settings document that never names
+    // the source, the destination or the replace switch.
+    let beat_analysis_allowed = if name == "beat_analysis" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("analyze");
+        let allowed = crate::beat_analysis::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -8554,6 +8612,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
+                | "beat_analysis"
                 | "radio_recorder"
                 | "podcast_manager"
                 | "bmp_sequence"
@@ -8599,6 +8658,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_ducking"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "audio_reverb"
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
@@ -8624,6 +8684,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "audio_ducking" => crate::audio_ducking::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
+                "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
@@ -8648,6 +8709,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "loudness_normalizer" {
                 crate::loudness_normalizer::validate_defaults(&saved_map)?;
+            }
+            if name == "audio_reverb" {
+                crate::audio_reverb::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -8675,6 +8739,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = scene_cut_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
+        if let Some(allowed) = beat_analysis_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = caption_burn_in_allowed {
@@ -8737,9 +8804,12 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "dpx_sequence_export" => Some("dpx_sequence_export."),
+        "radiance_hdr_export" => Some("radiance_hdr_export."),
         "png_sequence" => Some("png_sequence."),
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
+        "contact_sheet" => Some("contact_sheet."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
@@ -8767,6 +8837,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
         // surface starts on.
@@ -8895,6 +8966,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 }
             }
             if let Some(allowed) = scene_cut_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(allowed) = beat_analysis_allowed {
                 if !allowed.contains(&field) {
                     continue;
                 }
@@ -9616,9 +9692,12 @@ fn run_operation_inner(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
+        "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
+        "contact_sheet" => crate::contact_sheet::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
@@ -9642,6 +9721,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
@@ -9672,6 +9752,10 @@ fn run_operation_inner(
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
+        }
+        "audio_reverb" => {
+            sync_memory_budget_settings()?;
+            crate::audio_reverb::operation(&x)
         }
         "desktop_audio_loopback" => {
             use crate::desktop_audio_loopback as desktop;
@@ -9877,6 +9961,15 @@ fn run_operation_inner(
                 }
             }
             crate::live_chapter_markers::operation(&x, live)
+        }
+        "dlna" => {
+            let action = x
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let fields = x.as_object().cloned().unwrap_or_default();
+            crate::dlna::validate_request(action, &fields)?;
+            crate::dlna::operation(&x)
         }
         _ => Err("Unknown operation".into()),
     };
@@ -11274,10 +11367,10 @@ fn profile_settings(
         SettingValue::Text(profile.name.clone()),
     )];
     if profile.video.width >= 2 && profile.video.width % 2 == 0 {
-        updates.push(("video.canvas_width", SettingValue::Int(i64::from(profile.video.width))));
+        updates.push(("video.canvas_width", SettingValue::Int(i128::from(profile.video.width))));
     }
     if profile.video.height >= 2 && profile.video.height % 2 == 0 {
-        updates.push(("video.canvas_height", SettingValue::Int(i64::from(profile.video.height))));
+        updates.push(("video.canvas_height", SettingValue::Int(i128::from(profile.video.height))));
     }
     let out_w = if profile.video.output_width > 0 {
         profile.video.output_width
@@ -11290,25 +11383,25 @@ fn profile_settings(
         profile.video.height
     };
     if out_w >= 2 && out_w % 2 == 0 {
-        updates.push(("video.output_width", SettingValue::Int(i64::from(out_w))));
+        updates.push(("video.output_width", SettingValue::Int(i128::from(out_w))));
     }
     if out_h >= 2 && out_h % 2 == 0 {
-        updates.push(("video.output_height", SettingValue::Int(i64::from(out_h))));
+        updates.push(("video.output_height", SettingValue::Int(i128::from(out_h))));
     }
     if profile.video.frame_rate_numerator > 0 {
         updates.push((
             "video.fps_num",
-            SettingValue::Int(i64::from(profile.video.frame_rate_numerator)),
+            SettingValue::Int(i128::from(profile.video.frame_rate_numerator)),
         ));
         updates.push((
             "video.fps_den",
-            SettingValue::Int(i64::from(profile.video.frame_rate_denominator.max(1))),
+            SettingValue::Int(i128::from(profile.video.frame_rate_denominator.max(1))),
         ));
     }
     if profile.audio.sample_rate_hz > 0 {
         updates.push((
             "audio.sample_rate_hz",
-            SettingValue::Int(i64::from(profile.audio.sample_rate_hz)),
+            SettingValue::Int(i128::from(profile.audio.sample_rate_hz)),
         ));
     }
     if let Some(layout) = map_profile_audio_channels(profile.audio.channels) {
@@ -11336,7 +11429,7 @@ fn profile_settings(
     }
     if profile.encoder.video_bitrate_kbps > 0 {
         if let Ok(kbps) = i64::try_from(profile.encoder.video_bitrate_kbps) {
-            updates.push(("output.video_bitrate_kbps", SettingValue::Int(kbps)));
+            updates.push(("output.video_bitrate_kbps", SettingValue::Int(i128::from(kbps))));
         }
     }
     if let Some(preset) = map_profile_encoder_preset(&profile.encoder.preset) {
@@ -12525,6 +12618,8 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
                         ValueType::Int => s
                             .trim()
                             .parse::<i64>()
+                            .map(i128::from)
+                            .or_else(|_| s.trim().parse::<u64>().map(i128::from))
                             .ok()
                             .map(SettingValue::Int),
                         ValueType::Float => s

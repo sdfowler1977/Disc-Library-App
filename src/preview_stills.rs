@@ -1642,12 +1642,18 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     let bit_size = data[803];
     let packing = r16(804); // 0=packed, 1=filled Method A, 2=filled Method B
     let elem_offset = r32(808) as usize;
+    let raw_eol_padding = r32(812);
+    let eol_padding = if raw_eol_padding == 0xFFFF_FFFF {
+        0usize
+    } else {
+        raw_eol_padding as usize
+    };
     let start = if elem_offset != 0 && elem_offset != 0xFFFF_FFFF {
         elem_offset
     } else {
         data_offset
     };
-    if width == 0 || height == 0 || start >= data.len() {
+    if width == 0 || height == 0 || start < 1664 || start >= data.len() {
         return Err("Invalid DPX dimensions or pixel data offset".into());
     }
     let pixels = width
@@ -1663,79 +1669,204 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     };
     let payload = &data[start..];
 
-    if bit_size == 10 && channels == 3 && matches!(packing, 1 | 2) {
-        if payload.len() < pixels * 4 {
-            return Err("Truncated 10-bit DPX raster".into());
+    // Map on-disk component datums to RGBA16 per interoperable SMPTE 268M-2003
+    // interchange: 6 = Luma [Y], 50 = RGB [R, G, B], 51 = RGBA [R, G, B, A],
+    // 52 = ABGR [A, B, G, R].
+    let store_pixel = |rgba16: &mut [u16], pixel_idx: usize, d: [u16; 4]| {
+        let dst = &mut rgba16[pixel_idx * 4..pixel_idx * 4 + 4];
+        match descriptor {
+            6 => dst.copy_from_slice(&[d[0], d[0], d[0], 65_535]),
+            51 => dst.copy_from_slice(&[d[0], d[1], d[2], d[3]]),
+            52 => dst.copy_from_slice(&[d[3], d[2], d[1], d[0]]),
+            _ => dst.copy_from_slice(&[d[0], d[1], d[2], 65_535]),
         }
-        for i in 0..pixels {
-            let p = i * 4;
-            let w = if be {
-                u32::from_be_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]])
-            } else {
-                u32::from_le_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]])
-            };
-            let (r10, g10, b10) = if packing == 1 {
-                ((w >> 22) & 0x3FF, (w >> 12) & 0x3FF, (w >> 2) & 0x3FF)
-            } else {
-                (w & 0x3FF, (w >> 10) & 0x3FF, (w >> 20) & 0x3FF)
-            };
-            rgba16[i * 4] = ((r10 * 65_535 + 511) / 1023) as u16;
-            rgba16[i * 4 + 1] = ((g10 * 65_535 + 511) / 1023) as u16;
-            rgba16[i * 4 + 2] = ((b10 * 65_535 + 511) / 1023) as u16;
-            rgba16[i * 4 + 3] = 65_535;
+    };
+
+    if bit_size == 10 && matches!(packing, 0 | 1 | 2) {
+        let datums_per_line = width
+            .checked_mul(channels)
+            .ok_or("DPX dimensions overflow")?;
+        if packing == 0 {
+            let words_per_line = (datums_per_line * 10).div_ceil(32);
+            let line_stride = words_per_line
+                .checked_mul(4)
+                .and_then(|v| v.checked_add(eol_padding))
+                .ok_or("DPX dimensions overflow")?;
+            if payload.len() < height.saturating_mul(line_stride) {
+                return Err("Truncated 10-bit DPX raster".into());
+            }
+            for row in 0..height {
+                let line = &payload[row * line_stride..row * line_stride + words_per_line * 4];
+                let mut bit_cursor = 0usize;
+                let mut read_10 = || -> u16 {
+                    let mut raw = 0u32;
+                    for _ in 0..10 {
+                        let word_idx = bit_cursor / 32;
+                        let bit_in_word = 31 - (bit_cursor % 32);
+                        let w = if be {
+                            u32::from_be_bytes([
+                                line[word_idx * 4],
+                                line[word_idx * 4 + 1],
+                                line[word_idx * 4 + 2],
+                                line[word_idx * 4 + 3],
+                            ])
+                        } else {
+                            u32::from_le_bytes([
+                                line[word_idx * 4],
+                                line[word_idx * 4 + 1],
+                                line[word_idx * 4 + 2],
+                                line[word_idx * 4 + 3],
+                            ])
+                        };
+                        raw = (raw << 1) | ((w >> bit_in_word) & 1);
+                        bit_cursor += 1;
+                    }
+                    ((raw * 65_535 + 511) / 1_023) as u16
+                };
+                for col in 0..width {
+                    let mut d = [0u16; 4];
+                    for c in 0..channels {
+                        d[c] = read_10();
+                    }
+                    store_pixel(&mut rgba16, row * width + col, d);
+                }
+            }
+        } else {
+            let words_per_line = datums_per_line.div_ceil(3);
+            let line_stride = words_per_line
+                .checked_mul(4)
+                .and_then(|v| v.checked_add(eol_padding))
+                .ok_or("DPX dimensions overflow")?;
+            if payload.len() < height.saturating_mul(line_stride) {
+                return Err("Truncated 10-bit DPX raster".into());
+            }
+            for row in 0..height {
+                let line = &payload[row * line_stride..row * line_stride + words_per_line * 4];
+                let mut datum_idx = 0usize;
+                let mut next_datum = || -> u16 {
+                    let word_idx = datum_idx / 3;
+                    let slot = datum_idx % 3;
+                    datum_idx += 1;
+                    let p = word_idx * 4;
+                    let w = if be {
+                        u32::from_be_bytes([line[p], line[p + 1], line[p + 2], line[p + 3]])
+                    } else {
+                        u32::from_le_bytes([line[p], line[p + 1], line[p + 2], line[p + 3]])
+                    };
+                    let raw = if packing == 1 {
+                        // Method A: 2 trailing padding bits in bits 1..0.
+                        // Single-component Luma (descriptor 6) packs datum 0..2 from LSB to MSB;
+                        // multi-component RGB/RGBA/ABGR pack datum 0..2 from MSB to LSB.
+                        if descriptor == 6 {
+                            (w >> (2 + slot * 10)) & 0x3FF
+                        } else {
+                            (w >> (22 - slot * 10)) & 0x3FF
+                        }
+                    } else {
+                        // Method B: 2 leading padding bits in bits 31..30.
+                        if descriptor == 6 {
+                            (w >> (slot * 10)) & 0x3FF
+                        } else {
+                            (w >> (20 - slot * 10)) & 0x3FF
+                        }
+                    };
+                    ((raw * 65_535 + 511) / 1_023) as u16
+                };
+                for col in 0..width {
+                    let mut d = [0u16; 4];
+                    for c in 0..channels {
+                        d[c] = next_datum();
+                    }
+                    store_pixel(&mut rgba16, row * width + col, d);
+                }
+            }
         }
     } else if bit_size == 16 {
-        if payload.len() < pixels * channels * 2 {
+        let raw_line = width
+            .checked_mul(channels)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or("DPX dimensions overflow")?;
+        let line_stride = raw_line
+            .checked_add(eol_padding)
+            .ok_or("DPX dimensions overflow")?;
+        if payload.len() < height.saturating_mul(line_stride) {
             return Err("Truncated 16-bit DPX raster".into());
         }
-        for i in 0..pixels {
-            let s = i * channels * 2;
-            let rd = |c: usize| -> u16 {
-                if be {
-                    u16::from_be_bytes([payload[s + c * 2], payload[s + c * 2 + 1]])
-                } else {
-                    u16::from_le_bytes([payload[s + c * 2], payload[s + c * 2 + 1]])
+        for row in 0..height {
+            let line = &payload[row * line_stride..row * line_stride + raw_line];
+            for col in 0..width {
+                let s = col * channels * 2;
+                let mut d = [0u16; 4];
+                for c in 0..channels {
+                    d[c] = if be {
+                        u16::from_be_bytes([line[s + c * 2], line[s + c * 2 + 1]])
+                    } else {
+                        u16::from_le_bytes([line[s + c * 2], line[s + c * 2 + 1]])
+                    };
                 }
-            };
-            match descriptor {
-                6 => {
-                    let g = rd(0);
-                    rgba16[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 65_535]);
+                store_pixel(&mut rgba16, row * width + col, d);
+            }
+        }
+    } else if bit_size == 12 && matches!(packing, 1 | 2) {
+        let raw_line = width
+            .checked_mul(channels)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or("DPX dimensions overflow")?;
+        let line_stride = raw_line
+            .checked_add(eol_padding)
+            .ok_or("DPX dimensions overflow")?;
+        if payload.len() < height.saturating_mul(line_stride) {
+            return Err("Truncated 12-bit DPX raster".into());
+        }
+        for row in 0..height {
+            let line = &payload[row * line_stride..row * line_stride + raw_line];
+            for col in 0..width {
+                let s = col * channels * 2;
+                let mut d = [0u16; 4];
+                for c in 0..channels {
+                    let container = if be {
+                        u16::from_be_bytes([line[s + c * 2], line[s + c * 2 + 1]])
+                    } else {
+                        u16::from_le_bytes([line[s + c * 2], line[s + c * 2 + 1]])
+                    };
+                    let raw = if packing == 1 {
+                        // Method A: 12-bit value in bits 15..4, 4 trailing padding bits (bits 3..0).
+                        container >> 4
+                    } else {
+                        // Method B: 4 leading padding bits (bits 15..12), 12-bit value in bits 11..0.
+                        container & 0x0FFF
+                    };
+                    d[c] = ((u32::from(raw) * 65_535 + 2_047) / 4_095) as u16;
                 }
-                51 => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(0), rd(1), rd(2), rd(3)]),
-                52 => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(3), rd(2), rd(1), rd(0)]),
-                _ => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(0), rd(1), rd(2), 65_535]),
+                store_pixel(&mut rgba16, row * width + col, d);
             }
         }
     } else if bit_size == 8 {
-        if payload.len() < pixels * channels {
+        let raw_line = width
+            .checked_mul(channels)
+            .ok_or("DPX dimensions overflow")?;
+        let aligned_line = raw_line.div_ceil(4) * 4;
+        let line_stride = if eol_padding > 0 {
+            raw_line
+                .checked_add(eol_padding)
+                .ok_or("DPX dimensions overflow")?
+        } else if payload.len() >= height.saturating_mul(aligned_line) {
+            aligned_line
+        } else {
+            raw_line
+        };
+        if payload.len() < height.saturating_mul(line_stride) {
             return Err("Truncated 8-bit DPX raster".into());
         }
-        for i in 0..pixels {
-            let s = i * channels;
-            match descriptor {
-                6 => {
-                    let g = u16::from(payload[s]) * 257;
-                    rgba16[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 65_535]);
+        for row in 0..height {
+            let line = &payload[row * line_stride..row * line_stride + raw_line];
+            for col in 0..width {
+                let s = col * channels;
+                let mut d = [0u16; 4];
+                for c in 0..channels {
+                    d[c] = u16::from(line[s + c]) * 257;
                 }
-                51 => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[
-                    u16::from(payload[s]) * 257,
-                    u16::from(payload[s + 1]) * 257,
-                    u16::from(payload[s + 2]) * 257,
-                    u16::from(payload[s + 3]) * 257,
-                ]),
-                52 => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[
-                    u16::from(payload[s + 3]) * 257,
-                    u16::from(payload[s + 2]) * 257,
-                    u16::from(payload[s + 1]) * 257,
-                    u16::from(payload[s]) * 257,
-                ]),
-                _ => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[
-                    u16::from(payload[s]) * 257,
-                    u16::from(payload[s + 1]) * 257,
-                    u16::from(payload[s + 2]) * 257,
-                    65_535,
-                ]),
+                store_pixel(&mut rgba16, row * width + col, d);
             }
         }
     } else {

@@ -240,7 +240,7 @@ pub fn apply_studio(
         )
         .then_some(val)
     };
-    let pixels_or_rate = |key: &str, n: i64| {
+    let pixels_or_rate = |key: &str, n: i128| {
         u32::try_from(n).map_err(|_| format!("studio.json: {key} exceeds the encoder field range"))
     };
 
@@ -303,7 +303,7 @@ pub fn apply_studio(
             }
             _ => (num / den).max(1),
         };
-        let fps = pixels_or_rate("video.fps_num", resolved_fps)?;
+        let fps = pixels_or_rate("video.fps_num", i128::from(resolved_fps))?;
         engine.basic.fps = fps;
         engine.studio.fps = fps;
     }

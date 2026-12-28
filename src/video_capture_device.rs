@@ -958,7 +958,7 @@ fn saved_int(key: &str) -> Option<i64> {
         return None;
     }
     match value {
-        SettingValue::Int(value) => Some(value),
+        SettingValue::Int(value) => i64::try_from(value).ok(),
         _ => None,
     }
 }
@@ -1627,11 +1627,11 @@ fn configure(input: &Value) -> R<Value> {
         ),
         (
             "video_capture_device.width".to_owned(),
-            SettingValue::Int(i64::from(selection.request.width)),
+            SettingValue::Int(i128::from(selection.request.width)),
         ),
         (
             "video_capture_device.height".to_owned(),
-            SettingValue::Int(i64::from(selection.request.height)),
+            SettingValue::Int(i128::from(selection.request.height)),
         ),
         (
             "video_capture_device.pixel_format".to_owned(),
@@ -1648,7 +1648,7 @@ fn configure(input: &Value) -> R<Value> {
     if let Some(index) = selection.request.input {
         pairs.push((
             "video_capture_device.input".to_owned(),
-            SettingValue::Int(i64::from(index)),
+            SettingValue::Int(i128::from(index)),
         ));
     }
     persist(&pairs)?;
@@ -1740,7 +1740,7 @@ fn set_control(input: &Value) -> R<Value> {
     session.stop();
     persist(&[(
         format!("video_capture_device.control_{role}"),
-        SettingValue::Int(value),
+        SettingValue::Int(i128::from(value)),
     )])?;
     Ok(json!({
         "status": "set",

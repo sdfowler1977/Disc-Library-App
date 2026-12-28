@@ -16,6 +16,7 @@ mod auto_reframe;
 mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
+mod beat_analysis;
 mod bridge;
 mod capture;
 mod capture_select;
@@ -37,6 +38,7 @@ mod drive_widgets;
 mod color_scopes;
 mod motion_tracking_masks;
 mod loudness_normalizer;
+mod audio_reverb;
 mod clip_color_match;
 mod command;
 pub use disc_library::content_match;
@@ -86,6 +88,7 @@ mod codec_widgets;
 mod jpeg2000_widgets;
 mod detail;
 mod detail_reconstruct;
+mod dlna;
 mod engine_cli;
 mod operation_contract;
 mod streaming_backend;
@@ -127,8 +130,10 @@ mod grain_dither;
 mod footage;
 mod legacy_footage;
 mod alpha_channel;
+mod dpx_sequence;
 mod tiff_sequence;
 mod cineon_sequence;
+mod contact_sheet;
 mod webp;
 mod webp_sequence;
 mod jpeg_sequence;
@@ -157,7 +162,7 @@ mod queue;
 mod queue_device;
 mod serve_controls;
 mod watch_folder_convert_live;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, radiance_hdr, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::jpeg;
 use disc_library::{simulcast_failover, streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
@@ -508,7 +513,11 @@ fn main() {
             output_projector::close_all_native_windows_on_exit();
         }
         match result {
-            Ok(s) => println!("{s}"),
+            Ok(s) => {
+                if !s.is_empty() {
+                    println!("{s}");
+                }
+            }
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1)

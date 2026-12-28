@@ -114,6 +114,18 @@ pub fn ck(h: i32, ctx: &str) -> R<()> {
         Ok(())
     }
 }
+
+fn classify_native_media_type_hr(hr: i32, ptr: P) -> R<Option<P>> {
+    const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+    if hr == MF_E_NO_MORE_TYPES {
+        return Ok(None);
+    }
+    ck(hr, "Native media type")?;
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(ptr))
+}
 fn path(p: &Path) -> R<Vec<u16>> {
     Ok(std::path::absolute(p)
         .map_err(|e| e.to_string())?
@@ -379,20 +391,16 @@ impl C {
     /// Enumerate a native media type on an `IMFSourceReader` (`GetNativeMediaType`, slot 5).
     /// Returns `Ok(None)` when `MF_E_NO_MORE_TYPES` (`0xC00D36B9`) is reached.
     pub fn native_media_type(&self, stream: u32, index: u32) -> R<Option<Self>> {
-        const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+        let session = self.session()?.clone();
         let mut ptr = nil();
         let hr = invoke!(self, Reader, 5, u32 => stream, u32 => index, *mut P => &mut ptr);
-        if hr == MF_E_NO_MORE_TYPES {
+        let Some(ptr) = classify_native_media_type_hr(hr, ptr)? else {
             return Ok(None);
-        }
-        ck(hr, "Native media type")?;
-        if ptr.is_null() {
-            return Ok(None);
-        }
+        };
         Ok(Some(Self(
             ptr,
             Interface::MediaType,
-            Some(self.session()?.clone()),
+            Some(session),
             Cell::default(),
         )))
     }
@@ -3432,5 +3440,20 @@ mod tests {
         assert!(keyframes >= 1, "expected at least one IDR keyframe");
         assert!(bytes > 2048, "expected compressed H.264 bytes");
         assert_eq!(seen_avcc.or_else(|| enc.config_record()).unwrap()[0], 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_media_type_signature_and_status_classification() {
+        let _sig: fn(&C, u32, u32) -> R<Option<C>> = C::native_media_type;
+        assert!(C::default().native_media_type(V, 0).is_err());
+
+        const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+        const MF_E_INVALIDSTREAMNUMBER: i32 = 0xC00D_36B3u32 as i32;
+        assert_eq!(classify_native_media_type_hr(MF_E_NO_MORE_TYPES, nil()), Ok(None));
+        assert_eq!(classify_native_media_type_hr(0, nil()), Ok(None));
+        let sentinel = 0x10usize as P;
+        assert_eq!(classify_native_media_type_hr(0, sentinel), Ok(Some(sentinel)));
+        assert!(classify_native_media_type_hr(MF_E_INVALIDSTREAMNUMBER, nil()).is_err());
     }
 }

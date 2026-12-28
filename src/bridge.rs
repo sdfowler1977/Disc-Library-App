@@ -8944,6 +8944,56 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "freeze_min_frames": {"type": "integer", "minimum": 0}
                 });
                 entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
+            } else if name == "beat_analysis" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {"type": "string", "enum": ["analyze", "export", "split"]},
+                    "input": {"type": ["string", "object"], "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "overwrite": {"type": "boolean"},
+                    "sensitivity": {"type": "number", "exclusiveMinimum": 0.0},
+                    "tempo_min_bpm": {
+                        "type": "integer",
+                        "minimum": crate::beat_analysis::MIN_TEMPO_BPM,
+                        "maximum": crate::beat_analysis::MAX_TEMPO_BPM
+                    },
+                    "tempo_max_bpm": {
+                        "type": "integer",
+                        "minimum": crate::beat_analysis::MIN_TEMPO_BPM,
+                        "maximum": crate::beat_analysis::MAX_TEMPO_BPM
+                    },
+                    "window_ms": {
+                        "type": "number",
+                        "minimum": crate::beat_analysis::MIN_WINDOW_MS,
+                        "maximum": crate::beat_analysis::MAX_WINDOW_MS
+                    },
+                    "beats_per_bar": {
+                        "type": "integer",
+                        "minimum": crate::beat_analysis::MIN_BEATS_PER_BAR,
+                        "maximum": crate::beat_analysis::MAX_BEATS_PER_BAR
+                    },
+                    "tempo_window_seconds": {
+                        "type": "number",
+                        "minimum": crate::beat_analysis::MIN_TEMPO_WINDOW_SECONDS,
+                        "maximum": crate::beat_analysis::MAX_TEMPO_WINDOW_SECONDS
+                    },
+                    "tempo_change_tolerance_percent": {
+                        "type": "integer",
+                        "minimum": crate::beat_analysis::MIN_TOLERANCE_PERCENT,
+                        "maximum": crate::beat_analysis::MAX_TOLERANCE_PERCENT
+                    },
+                    "split_mode": {
+                        "type": "string",
+                        "enum": crate::beat_analysis::SPLIT_MODES
+                    },
+                    "split_format": {
+                        "type": "string",
+                        "enum": crate::beat_analysis::SPLIT_FORMATS
+                    },
+                    "write_bpm_tag": {"type": "boolean"},
+                    "workers": {"type": "integer", "minimum": 0}
+                });
+                entry["inputSchema"]["allOf"] = crate::net::beat_analysis_constraints();
             } else if matches!(
                 name,
                 "vhs_calibration" | "vhs_restore"
@@ -9408,6 +9458,91 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 }
                 props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "audio_reverb" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": ["render", "monitor"]}),
+                );
+                for path_key in [
+                    "source",
+                    "output",
+                    "output_directory",
+                    "report",
+                    "impulse_response",
+                ] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "engine".into(),
+                    json!({"type": "string", "enum": ["algorithmic", "convolution"]}),
+                );
+                props.insert(
+                    "room".into(),
+                    json!({
+                        "type": "string",
+                        "enum": [
+                            "studio",
+                            "room",
+                            "chamber",
+                            "hall",
+                            "cathedral",
+                            "plate",
+                            "spring"
+                        ]
+                    }),
+                );
+                props.insert("room_size".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert("decay_s".into(), json!({"type": "number", "minimum": 0.1, "maximum": 20}));
+                props.insert("damping".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert("diffusion".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert(
+                    "predelay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 500}),
+                );
+                props.insert("mix".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert(
+                    "reverb_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 24}),
+                );
+                props.insert(
+                    "low_cut_hz".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 20000}),
+                );
+                props.insert(
+                    "stereo_width".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert("early_reflections".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "peak_ceiling_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 0}),
+                );
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "resource_mode".into(),
+                    json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "clip_color_match" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -9563,6 +9698,28 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }},
                     "silence_threshold_db": {"type": "number"},
                     "min_silence_seconds": {"type": "number"}
+                });
+            } else if name == "dlna" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "start", "stop", "discover", "renderers",
+                                 "browse", "search", "send", "control"]
+                    },
+                    "renderer": {"type": "string", "minLength": 1},
+                    "source": {"type": "string", "minLength": 1},
+                    "object_id": {"type": "string", "minLength": 1},
+                    "filter": {"type": "string", "minLength": 1},
+                    "command": {
+                        "type": "string",
+                        "enum": ["play", "pause", "stop", "next", "previous", "seek",
+                                 "volume", "transport_info", "position_info"]
+                    },
+                    "position": {"type": "string", "minLength": 1},
+                    "volume": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "timeout_ms": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string"}
                 });
             } else if name == "audio_track_splitter" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -11219,13 +11376,13 @@ impl App for Desktop {
                                 let v = n.as_i64().ok_or_else(|| {
                                     format!("Setting '{key}' expects an integer")
                                 })?;
-                                crate::settings_registry::SettingValue::Int(v)
+                                crate::settings_registry::SettingValue::Int(i128::from(v))
                             }
                             V::String(s) => {
                                 let v = s.trim().parse::<i64>().map_err(|_| {
                                     format!("Setting '{key}' expects an integer")
                                 })?;
-                                crate::settings_registry::SettingValue::Int(v)
+                                crate::settings_registry::SettingValue::Int(i128::from(v))
                             }
                             _ => return Err(format!("Setting '{key}' expects an integer")),
                         },

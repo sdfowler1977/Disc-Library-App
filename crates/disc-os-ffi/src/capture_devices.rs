@@ -1882,10 +1882,7 @@ mod platform {
         fn GetCursorPos(point: *mut Point) -> i32;
     }
 
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmGetWindowAttribute(window: H, attribute: u32, value: *mut u32, size: u32) -> i32;
-    }
+    use crate::win_dwm::DwmGetWindowAttribute;
 
     const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
     const EVENT_OBJECT_REORDER: u32 = 0x8004;
@@ -1958,7 +1955,14 @@ mod platform {
         // still reports it as visible.
         let mut cloaked = 0u32;
         // SAFETY: the attribute value is a u32 out parameter of the documented size.
-        let _ = unsafe { DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked, 4) };
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
         let visible = visible && cloaked == 0;
         let rect = super::CaptureRect::new(
             bounds.l,
