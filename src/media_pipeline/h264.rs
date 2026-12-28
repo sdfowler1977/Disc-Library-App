@@ -4327,6 +4327,7 @@ impl RealH264Encoder {
                 self.mb_h,
                 fps_num,
                 fps_den,
+                self.config.resolved_profile_idc(),
                 self.config.use_cabac,
                 sps_refs,
                 self.config.color_primaries,

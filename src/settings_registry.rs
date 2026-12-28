@@ -2310,7 +2310,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.6),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2320,7 +2320,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.5),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2330,7 +2330,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("balanced".into()),
             Rule::Choice(VOICE_QUALITY_CHOICES),
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2340,7 +2340,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(false),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2350,7 +2350,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Hertz,
             SettingValue::Float(5000.0),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2360,7 +2360,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Decibels,
             SettingValue::Float(6.0),
             Rule::NonNegative,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2380,7 +2380,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Decibels,
             SettingValue::Float(-16.0),
             Rule::SoundLevel,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2390,7 +2390,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Decibels,
             SettingValue::Float(-1.0),
             Rule::SoundLevel,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2400,7 +2400,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Float(120.0),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2410,7 +2410,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Float(5.0),
             Rule::NonNegative,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2420,7 +2420,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2430,7 +2430,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Decibels,
             SettingValue::Float(-30.0),
             Rule::SoundLevel,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2440,7 +2440,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Decibels,
             SettingValue::Float(12.0),
             Rule::NonNegative,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2450,7 +2450,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Float(0.0),
             Rule::NonNegative,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2460,7 +2460,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Float(5.0),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2470,7 +2470,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Float(60.0),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2480,7 +2480,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(1.0),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2490,7 +2490,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Float(1500.0),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2500,7 +2500,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Decibels,
             SettingValue::Float(15.0),
             Rule::NonNegative,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2510,7 +2510,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Decibels,
             SettingValue::Float(15.0),
             Rule::NonNegative,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         descriptor(
@@ -2520,7 +2520,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Float(0.5),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             1,
         ),
         // The disc: where the files go and what the drive does.
