@@ -198,7 +198,12 @@ impl App {
                 if v.key.starts_with("output.") { 0 }
                 else if v.key.starts_with("stream.") { 1 }
                 else if v.key.starts_with("studio.") || v.key.starts_with("pro.") { 2 }
-                else if v.key.starts_with("hotkeys.") || v.key.starts_with("automation.") { 3 }
+                else if v.key.starts_with("hotkeys.")
+                    || v.key.starts_with("automation.")
+                    || v.key.starts_with("midi.")
+                {
+                    3
+                }
                 else if v.key == crate::settings_registry::MODE_KEY { 4 }
                 else { 5 }
             }
