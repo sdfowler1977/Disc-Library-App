@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:aa060109331003f77d765bdc332b47fedcc0c39978c3432709fa824dc3368a88",
+  "content_digest": "sha256:c72abf741a710304694febae5068c48a87448740830c431c67e3bcc5f3b7236a",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -15,6 +15,26 @@
         "fps:uint",
         "denominator:uint",
         "sources:list:reel.text|path.path",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "nested_sequences": {
+      "label": "Nested sequences",
+      "fields": [
+        "source:path",
+        "output:path",
+        "preview:path",
+        "fps:uint",
+        "denominator:uint",
+        "root:text",
+        "sequences:list:name.text|text_file.path",
+        "changes:list:sequence.text|text_file.path",
+        "placements:list:parent.text|sequence.text|track.uint|at.float|source_in.float|source_out.float|transition.text",
+        "sources:list:reel.text|path.path",
+        "carry_markers:bool",
+        "carry_effects:bool",
+        "mix_audio:bool",
+        "follow_source_length:bool",
         "bitrate_kbps:uint"
       ]
     },

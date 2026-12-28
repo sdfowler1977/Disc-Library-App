@@ -3732,10 +3732,6 @@ mod per_app_audio {
 mod game_capture;
 
 mod engine_cli {
-    pub fn sync_memory_budget_settings() -> Result<(), String> {
-        Ok(())
-    }
-
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
         if path.is_file() {
@@ -3746,6 +3742,11 @@ mod engine_cli {
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
         }
+    }
+
+    pub fn sync_memory_budget_settings() -> Result<(), String> {
+        let _ = runtime_settings()?;
+        Ok(())
     }
 
     pub(crate) fn load_streaming_outputs_secrets_snapshot(
