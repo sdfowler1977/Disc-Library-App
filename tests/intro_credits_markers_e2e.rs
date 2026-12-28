@@ -206,7 +206,7 @@ fn checkerboard() -> Vec<u8> {
 /// plus one mono AAC track, as a real H.264 + AAC MP4. Every picture is a
 /// keyframe in lossless mode, so the decoded picture is the picture asked
 /// for and the sampled-frame timings are exact.
-fn write_fixture(path: &Path, frames: usize, luma_at: &dyn Fn(usize) -> Vec<u8>, audio: &[i16]) {
+fn write_fixture(path: &Path, frames: usize, luma_at: &dyn Fn(usize) -> Vec<u8>, audio: &[i16]) -> PathBuf {
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, FPS, 2_000);
     config.rate_control = RateControlMode::Lossless;
@@ -769,7 +769,7 @@ fn scoped_bad_requests_are_refused_with_clear_errors() {
     fs::write(&plain, "not media").expect("the plain file is written");
     let failure = cli_fails(
         &root,
-        &["--intro-credits-markers", format!(r#"{{"action":"analyze","source":"{}"}}"#, plain.display())],
+        &["--intro-credits-markers", format!(r#"{{"action":"analyze","source":"{}"}}"#, plain.display()).as_str()],
     );
     assert!(failure.contains(&plain.to_string_lossy().into_owned()), "{failure}");
 
@@ -778,7 +778,7 @@ fn scoped_bad_requests_are_refused_with_clear_errors() {
     fs::create_dir_all(&empty).expect("the empty folder is created");
     let failure = cli_fails(
         &root,
-        &["--intro-credits-markers", format!(r#"{{"action":"analyze","source":"{}"}}"#, empty.display())],
+        &["--intro-credits-markers", format!(r#"{{"action":"analyze","source":"{}"}}"#, empty.display()).as_str()],
     );
     assert!(failure.contains("holds no video file"), "{failure}");
 
