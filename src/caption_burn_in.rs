@@ -1989,6 +1989,7 @@ fn presentation_timestamps_ms(path: &Path) -> R<Vec<u64>> {
 /// presentation time.
 fn burn_movie(
     source: &Path,
+    output: &Path,
     out: &mut std::fs::File,
     style: &Style,
     track: &LoadedTrack,
@@ -2001,7 +2002,7 @@ fn burn_movie(
     let timestamps = presentation_timestamps_ms(source)?;
     let counter = std::cell::Cell::new(0usize);
     let mut written = 0usize;
-    writer(source, out, false, cancelled, &mut |picture| {
+    writer(source, output, out, false, cancelled, &mut |picture| {
         let index = counter.get();
         counter.set(index + 1);
         let timestamp_ms = timestamps.get(index).copied().unwrap_or(0);
@@ -3689,10 +3690,12 @@ fn sync_live_session_locked(
             if let Some((mut disk, path)) = load_persisted_live_session_locked(store)? {
                 if disk.session_id == prev_session_id {
                     if disk.revision <= prev_rev {
-                        let mut guard = existing.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.checkpoint_seq = disk.checkpoint_seq;
-                        guard.checkpoint_bytes = disk.checkpoint_bytes;
-                        guard.journal_offset = disk.journal_offset;
+                        {
+                            let mut guard = existing.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.checkpoint_seq = disk.checkpoint_seq;
+                            guard.checkpoint_bytes = disk.checkpoint_bytes;
+                            guard.journal_offset = disk.journal_offset;
+                        }
                         return Ok(Some((existing, Some(path))));
                     }
                     disk.frames_processed = disk.frames_processed.max(fp);
@@ -4649,7 +4652,7 @@ fn staged_burn_mov(
         "caption movie",
         yolo,
     )?;
-    let render = burn_movie(video_path, &mut staged_file, style, track, yolo, &|| false);
+    let render = burn_movie(video_path, output, &mut staged_file, style, track, yolo, &|| false);
     drop(staged_file);
     match render {
         Ok(frames) => {
@@ -6348,7 +6351,7 @@ mod tests {
                 "font_size": 14,
                 "position": "bottom",
             }),
-            LiveRuntimeMode::Server,
+            LiveRuntimeMode::PersistentServer,
         )
         .expect("live_start succeeds");
         assert_eq!(started["live"]["active"], json!(true));
@@ -6398,7 +6401,7 @@ mod tests {
                             "text": format!("RPC {i}"),
                             "duration_ms": 500,
                         }),
-                        LiveRuntimeMode::Server,
+                        LiveRuntimeMode::PersistentServer,
                     );
                     assert!(res.is_ok(), "concurrent live_ingest must succeed: {res:?}");
                 } else {
@@ -6407,7 +6410,7 @@ mod tests {
                             "action": "live_status",
                             "timestamp_ms": ts,
                         }),
-                        LiveRuntimeMode::Server,
+                        LiveRuntimeMode::PersistentServer,
                     );
                     assert!(res.is_ok(), "concurrent live_status must succeed: {res:?}");
                 }
@@ -6423,8 +6426,9 @@ mod tests {
             b3.wait();
             let mut frame = CaptureFrame::from_bgra(160, 96, 0, vec![0u8; 160 * 96 * 4]).unwrap();
             for i in 0u64..80 {
-                frame.pts_ms = 1_000 + i * 20;
-                let _ = burn_active_live_preview_frame(&mut frame, frame.pts_ms);
+                let pts_ms = 1_000 + i * 20;
+                frame.pts_ms = pts_ms;
+                let _ = burn_active_live_preview_frame(&mut frame, pts_ms);
                 sync_persisted_counters_if_active(&s3);
             }
         });
@@ -6437,7 +6441,7 @@ mod tests {
 
         let stopped = operation_with_runtime(
             &json!({ "action": "live_stop", "timestamp_ms": 30_000 }),
-            LiveRuntimeMode::Server,
+            LiveRuntimeMode::PersistentServer,
         )
         .expect("live_stop succeeds after concurrent traffic");
         assert_eq!(stopped["was_active"], json!(true));
@@ -6463,7 +6467,7 @@ mod tests {
                 "font_size": 14,
                 "position": "bottom",
             }),
-            LiveRuntimeMode::Server,
+            LiveRuntimeMode::PersistentServer,
         )
         .expect("live_start succeeds");
         assert_eq!(started["live"]["active"], json!(true));
@@ -6610,7 +6614,7 @@ mod tests {
 
         let stopped = operation_with_runtime(
             &json!({ "action": "live_stop", "timestamp_ms": 26_000 }),
-            LiveRuntimeMode::Server,
+            LiveRuntimeMode::PersistentServer,
         )
         .unwrap();
         assert_eq!(stopped["was_active"], json!(true));
@@ -6648,7 +6652,7 @@ mod tests {
 
         let status = operation_with_runtime(
             &json!({ "action": "live_status", "timestamp_ms": 1100 }),
-            LiveRuntimeMode::Persisted,
+            LiveRuntimeMode::PersistedCli,
         )
         .expect("legacy snapshot loads cleanly");
         assert_eq!(status["live"]["active"], json!(true));

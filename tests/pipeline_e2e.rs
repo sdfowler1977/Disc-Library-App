@@ -3660,9 +3660,6 @@ pub use disc_library::{
 };
 
 #[cfg(windows)]
-#[path = "../src/color_scopes.rs"]
-mod color_scopes;
-#[cfg(windows)]
 #[path = "../src/captions_operation.rs"]
 mod captions_operation;
 #[cfg(windows)]
