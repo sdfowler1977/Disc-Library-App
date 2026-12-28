@@ -3945,6 +3945,63 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_video_stabilizer_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let w = response["width"].as_u64().unwrap_or(0);
+    let h = response["height"].as_u64().unwrap_or(0);
+    let count = response["frames"].as_u64().unwrap_or(0);
+    let fps_num = response["fps_num"].as_u64().unwrap_or(0);
+    let fps_den = response["fps_den"].as_u64().unwrap_or(0);
+    let elapsed = response["elapsed_ms"].as_u64().unwrap_or(0);
+    let rate = if fps_den == 0 {
+        fps_num as f64
+    } else {
+        fps_num as f64 / fps_den as f64
+    };
+    lines.push(format!(
+        "Stabilised {w}x{h} · {count} pictures · {rate:.3} fps · {elapsed} ms"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let motion = &response["motion"];
+    lines.push(format!(
+        "Motion: {} pairs measured · mean {:.1} px · max {:.1} px",
+        motion["pairs_measured"].as_u64().unwrap_or(0),
+        motion["mean_shift_px"].as_f64().unwrap_or(0.0),
+        motion["max_shift_px"].as_f64().unwrap_or(0.0),
+    ));
+    let correction = &response["correction"];
+    lines.push(format!(
+        "Correction: {} frames moved · mean {:.1} px · max {:.1} px",
+        correction["applied"].as_u64().unwrap_or(0),
+        correction["mean_px"].as_f64().unwrap_or(0.0),
+        correction["max_px"].as_f64().unwrap_or(0.0),
+    ));
+    let mix = &response["estimator_mix"];
+    let border = response["border"].as_str().unwrap_or("crop");
+    let shutter = if response["rolling_shutter"].as_bool().unwrap_or(false) {
+        "on"
+    } else {
+        "off"
+    };
+    lines.push(format!(
+        "Estimators: {} phase · {} block · border {border} · rolling shutter {shutter}",
+        mix["phase"].as_u64().unwrap_or(0),
+        mix["block"].as_u64().unwrap_or(0),
+    ));
+    let audio_tracks = response["audio_tracks"].as_u64().unwrap_or(0);
+    if audio_tracks == 0 {
+        lines.push("Audio: silent track synthesised".to_owned());
+    } else {
+        lines.push(format!(
+            "Audio: {audio_tracks} track{} preserved",
+            if audio_tracks == 1 { "" } else { "s" }
+        ));
+    }
+    lines
+}
+
 fn format_intake_action(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("probe");
@@ -6936,6 +6993,12 @@ fn operation_result_lines(
                 return Some((lines, "Match"));
             }
         }
+        if kind == "video_stabilizer" {
+            let lines = format_video_stabilizer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
             if !lines.is_empty() {
@@ -7069,6 +7132,7 @@ fn operation_result_lines(
                 | "restore_presets"
                 | "color_scopes"
                 | "clip_color_match"
+                | "video_stabilizer"
                 | "timecode_slate"
                 | "render_delay"
                 | "streaming_outputs"
@@ -9442,6 +9506,24 @@ impl App {
                     );
                 }
             }
+            if value == "video_stabilizer" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let built_in = crate::settings_registry::OPERATIONS.iter()
+                    .find(|row| row.0 == value).ok_or("Missing stabilisation settings")?.2;
+                let mut defaults: OperationValue = serde_json::from_str(built_in)
+                    .map_err(|e| e.to_string())?;
+                if let (Some(fields), Some(saved)) = (defaults.as_object_mut(), configured.as_object()) {
+                    fields.extend(saved.clone());
+                }
+                // This is an editable per-job default, just like the border
+                // and estimator. Only explicit changes go into the payload.
+                let key = "rolling_shutter";
+                self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(false));
+                self.operation.remap_defaults = defaults;
+            }
             if value == "restore_presets" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -9910,7 +9992,7 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = self.operation.kind == "photo_slideshow" && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir"
@@ -9927,7 +10009,11 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if movie {
+                if self.operation.kind == "video_stabilizer" && movie {
+                    let stem = std::path::Path::new(&self.operation.source).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    path.push(format!("{stem}-stabilised.mp4"));
+                } else if movie {
                     let mov = self.operation.field("container") == "mov"
                         || self.operation.field("codec") == "prores";
                     path.push(if mov { "Slideshow.mov" } else { "Slideshow.mp4" });
@@ -10209,6 +10295,16 @@ impl App {
                 "view_fov" => "90 degrees".into(),
                 _ => "Click to enter".into(),
             }
+        } else if self.operation.kind == "video_stabilizer" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "MP4, MOV, MKV or AVI".into(),
+                "output" => "New MP4, MOV or MKV path".into(),
+                "workers" if default == 0 => "Automatic (0)".into(),
+                "audio_bitrate_kbps" if default == 0 => "Automatic (0)".into(),
+                _ if default.is_number() => format!("Default   {default}"),
+                _ => "Click to enter".into(),
+            }
         } else if self.operation.kind == "time_remap" {
             let defaults = &self.operation.remap_defaults;
             match key {
@@ -10246,7 +10342,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow");
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
@@ -11371,6 +11467,17 @@ impl App {
                     state, if state == "On" { 2 } else { 0 },
                 );
             } else if kind == "bool" {
+                let enabled = self.operation.effective_bool(key);
+                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                    format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
+                } else {
+                    format!(
+                        "{}: {}{}",
+                        key.replace('_', " "),
+                        enabled,
+                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                    )
+                };
                 self.btn(
                     c,
                     fx,
@@ -11378,17 +11485,8 @@ impl App {
                     col,
                     35,
                     &format!("op:toggle:{key}"),
-                    &format!(
-                        "{}: {}{}",
-                        key.replace('_', " "),
-                        self.operation.effective_bool(key),
-                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
-                    ),
-                    if self.operation.effective_bool(key) {
-                        2
-                    } else {
-                        0
-                    },
+                    &label,
+                    if enabled { 2 } else { 0 },
                 );
             } else if kind == "choice" {
                 let label = if self.operation.kind == "time_remap" {
@@ -11429,6 +11527,8 @@ impl App {
                         ("photo_slideshow", "motion") => "Motion".into(),
                         ("photo_slideshow", "codec") => "Video codec".into(),
                         ("photo_slideshow", "container") => "Container".into(),
+                        ("video_stabilizer", "border") => "Border".into(),
+                        ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -11536,6 +11636,16 @@ impl App {
                             "smooth" => "Smooth", "bezier" => "Bezier", "hold" => "Hold", "linear" => "Linear",
                             other => other,
                         }
+                    } else if self.operation.kind == "video_stabilizer" {
+                        match *choice {
+                            "crop" => "Crop",
+                            "zoom" => "Zoom",
+                            "mirror" => "Mirror",
+                            "phase" => "Phase",
+                            "block" => "Block",
+                            "both" => "Both",
+                            other => other,
+                        }
                     } else if self.operation.kind == "preview_viewport" {
                         match *choice {
                             "fit" => "Fit",
@@ -11594,7 +11704,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (self.operation.kind == "time_remap"
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -11643,6 +11753,31 @@ impl App {
                         "bitrate_kbps" => format!("AAC kbps (16–4608, default {})", self.operation.field("default_bitrate")),
                         "duration_ms" => "Duration in ms (blank for manual stop)".to_owned(),
                         _ => key.replace('_', " "),
+                    }
+                } else if self.operation.kind == "video_stabilizer" {
+                    let label = match key {
+                        "source" => "Source",
+                        "output" => "Output",
+                        "smoothing_window" => "Smoothing window (frames)",
+                        "strength" => "Strength (0–1)",
+                        "max_shift" => "Maximum shift (px)",
+                        "readout_ms" => "Sensor readout (ms)",
+                        "block_size" => "Block size (px)",
+                        "search_range" => "Search range (px)",
+                        "estimator_scale" => "Estimator downsampling factor",
+                        "workers" => "Workers",
+                        "bitrate_kbps" => "Video bitrate (kbps)",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        _ => key,
+                    };
+                    // Keep the filename visible even when a long directory
+                    // fills the editable path control.
+                    let path = std::path::Path::new(self.operation.field(key));
+                    match path.file_name().and_then(|s| s.to_str()) {
+                        Some(name) if matches!(key, "source" | "output") && path.components().count() > 1 => {
+                            format!("{label}   ·   {name}")
+                        }
+                        _ => label.to_owned(),
                     }
                 } else if self.operation.kind == "time_remap" {
                     match key {
@@ -12156,6 +12291,7 @@ impl App {
                                     | "restore_presets"
                                     | "color_scopes"
                                     | "clip_color_match"
+                                    | "video_stabilizer"
                                     | "timecode_slate"
                                     | "render_delay"
                                     | "streaming_outputs"
@@ -15068,6 +15204,84 @@ mod operation_tests {
             seg_high_frames > seg_low_frames,
             "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
         );
+    }
+
+    #[test]
+    fn video_stabilizer_panel_applies_live_defaults_and_publishes_a_movie() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("stabilisation-panel");
+        let source = data.path.join("input.mp4");
+        let output = data.path.join("output.mkv");
+        let mut movie = crate::footage::MovieSink::create(&source, 64, 48, (25, 1), 2000, None).unwrap();
+        for shift in [0, 2, 0, 2] {
+            let mut pixels = Vec::new();
+            for y in 0..48 {
+                for x in 0..64 {
+                    let v = ((x + shift) * 19 + y * 13 + x * y) as u8;
+                    pixels.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            movie.push_bgra(&pixels).unwrap();
+        }
+        movie.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:video_stabilizer:{"smoothing_window":5,"border":"zoom","rolling_shutter":true,"workers":2}"#).unwrap();
+        assert!(app.action(r#"cfg:set:video_stabilizer:{"output":"elsewhere.mkv"}"#).is_err());
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "video_stabilizer").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:video_stabilizer"));
+        app.action("op:kind:video_stabilizer").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.remap_defaults["border"], "zoom");
+        assert_eq!(app.operation.remap_defaults["estimator"], "both");
+        for key in ["op:field:source", "op:field:output", "op:choice:border:mirror",
+                    "op:toggle:rolling_shutter", "op:choice:estimator:block", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        for (key, path) in [("source", &source), ("output", &output)] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(path.to_str().unwrap());
+        }
+        app.action("op:choice:border:mirror").unwrap();
+        assert!(app.operation.effective_bool("rolling_shutter"));
+        let initial: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(initial.get("rolling_shutter").is_none());
+        app.action("op:toggle:rolling_shutter").unwrap();
+        let edited: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(edited["rolling_shutter"], false);
+        app.action("op:choice:estimator:block").unwrap();
+        app.draw(&mut canvas);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_STABILIZER_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{name}.png"));
+                canvas.save_snapshot(path.to_str().unwrap(), name);
+            }
+        };
+        snapshot(&mut canvas, "stabilisation-controls");
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["block_size", "search_range", "estimator_scale", "workers", "bitrate_kbps", "audio_bitrate_kbps"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")), "{key}");
+        }
+        app.action("op:field:block_size").unwrap();
+        app.input("8");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["frames"], 4, "{response}");
+        assert_eq!(response["border"], "mirror");
+        assert_eq!(response["estimator"], "block");
+        assert_eq!(response["block_size"], 8);
+        assert_eq!(response["rolling_shutter"], false);
+        assert_eq!(response["workers"], 2);
+        assert_eq!(response["smoothing_window"], 5);
+        let lines = format_video_stabilizer_lines(response);
+        assert!(lines.iter().any(|line| line.contains("4 pictures")));
+        assert_eq!(crate::footage::read(&output).unwrap().frames.len(), 4);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "stabilisation-output");
     }
 
     #[test]

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:199b62c4654e574a156a9f270ade237ae55d6d6e0b632c6aab1ea4f273565dea",
+  "content_digest": "sha256:9633b0d61c7f8bbce52842b266b17831893fe89ffa6990da738a7ba358052b92",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -2021,6 +2021,10 @@
         "label:text",
         "execute:bool"
       ]
+    },
+    "video_stabilizer": {
+      "label": "Video stabilisation",
+      "fields": ["source:path", "output:path", "smoothing_window:uint", "strength:float", "max_shift:float", "border:choice:crop|zoom|mirror", "rolling_shutter:bool", "readout_ms:float", "estimator:choice:phase|block|both", "block_size:uint", "search_range:uint", "estimator_scale:uint", "workers:uint", "bitrate_kbps:uint", "audio_bitrate_kbps:uint"]
     }
   }
 }

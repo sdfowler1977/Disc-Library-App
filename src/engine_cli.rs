@@ -2148,6 +2148,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "clip_color_match" => {
             crate::clip_color_match::validate_request(&Value::Object(fields.clone()))?;
         }
+        "video_stabilizer" => {
+            crate::video_stabilizer::validate_request(&Value::Object(fields.clone()))?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -6596,6 +6599,9 @@ fn operation_defaults_inner(
     if name == "clip_color_match" {
         crate::clip_color_match::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "video_stabilizer" {
+        crate::video_stabilizer::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "timecode_slate" {
         crate::timecode_slate::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -6990,6 +6996,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "video_stabilizer"
             | "midi_control"
             | "premiere_ingest"
     ) {
@@ -7121,6 +7128,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "preview_viewport"
                 | "photo_slideshow"
                 | "recording_recovery_prompt"
+                | "video_stabilizer"
                 | "time_remap"
                 | "interchange_atoms"
                 | "autopilot"
@@ -8038,6 +8046,11 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             render_delay_operation(&x)
         }
+        "video_stabilizer" => {
+            sync_memory_budget_settings()?;
+            register_stabilizer_host();
+            crate::video_stabilizer::operation(&x)
+        }
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the
@@ -8090,6 +8103,15 @@ pub(crate) use scope_movie::samples as scope_samples;
 fn register_scope_codecs() {
     let _ = crate::color_scopes::VIDEO_DECODER.set(decode_color_scopes_video);
     let _ = crate::color_scopes::MOVIE_WRITER.set(scope_movie::render);
+}
+
+#[path = "video_stabilizer_media.rs"]
+mod video_stabilizer_media;
+
+/// Registers the streaming host media services the video stabilisation
+/// operation runs through.
+fn register_stabilizer_host() {
+    video_stabilizer_media::register_host();
 }
 
 pub(crate) fn color_preview(

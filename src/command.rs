@@ -191,7 +191,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "preview_viewport" | "autopilot"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-            | "streaming_outputs" | "disc_mastering" | "broadcast_capture") {
+            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;

@@ -162,6 +162,7 @@ pub struct MkvWriter {
     tracks_written: bool,
     current_cluster_ts: Option<u64>,
     cluster_buf: Vec<u8>,
+    direct_blocks: bool,
     max_ts_ms: u64,
 }
 
@@ -169,7 +170,21 @@ impl MkvWriter {
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        Self::with_file(file, title, tracks, false)
+    }
+
+    /// A seekable output owned by the caller. Emit each block directly in
+    /// its own sized cluster instead of buffering copies of media payloads.
+    pub fn streaming(file: File, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
+        Self::with_file(file, title, tracks, true)
+    }
+
+    fn with_file(file: File, title: &str, tracks: &[MkvTrackSpec], direct_blocks: bool) -> R<Self> {
+        let mut writer = if direct_blocks {
+            BufWriter::new(file)
+        } else {
+            BufWriter::with_capacity(4 * 1024 * 1024, file)
+        };
 
         // 1. EBML Header (0x1A45DFA3)
         let mut ebml_body = Vec::new();
@@ -295,7 +310,8 @@ impl MkvWriter {
             duration_pos,
             tracks_written: true,
             current_cluster_ts: None,
-            cluster_buf: Vec::with_capacity(512 * 1024),
+            cluster_buf: if direct_blocks { Vec::new() } else { Vec::with_capacity(512 * 1024) },
+            direct_blocks,
             max_ts_ms: 0,
         })
     }
@@ -331,6 +347,23 @@ impl MkvWriter {
         payload: &[u8],
     ) -> R<()> {
         if !self.tracks_written || payload.is_empty() {
+            return Ok(());
+        }
+        if self.direct_blocks {
+            let timestamp = elem_uint(0xE7, pts_ms);
+            let mut block = Vec::with_capacity(11);
+            write_vint_track_num(&mut block, track_number);
+            block.extend_from_slice(&[0, 0, if keyframe { 0x80 } else { 0 }]);
+            let size = block.len() as u64 + payload.len() as u64;
+            let mut simple = vec![0xA3];
+            write_ebml_vint_size(&mut simple, size);
+            let mut cluster = Vec::with_capacity(12);
+            write_ebml_id(&mut cluster, 0x1F43_B675);
+            write_ebml_vint_size(&mut cluster, size + (simple.len() + timestamp.len()) as u64);
+            for bytes in [&cluster[..], &timestamp, &simple, &block, payload] {
+                self.writer.write_all(bytes).map_err(|e| format!("Write Matroska block: {e}"))?;
+            }
+            self.max_ts_ms = self.max_ts_ms.max(pts_ms);
             return Ok(());
         }
         let start_new = match self.current_cluster_ts {
