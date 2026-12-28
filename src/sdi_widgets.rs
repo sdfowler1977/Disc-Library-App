@@ -395,11 +395,14 @@ impl SdiInputWidgetSurface {
         registry
             .set_user(
                 "cap.pro.sdi_key_fill_max_skew_ms",
-                SettingValue::Int(self.key_fill_max_skew_ms as i64),
+                SettingValue::Int(i128::from(self.key_fill_max_skew_ms as i64)),
             )
             .map_err(|e| e.to_string())?;
         registry
-            .set_user("cap.pro.sdi_workers", SettingValue::Int(self.workers as i64))
+            .set_user(
+                "cap.pro.sdi_workers",
+                SettingValue::Int(i128::from(self.workers as i64)),
+            )
             .map_err(|e| e.to_string())?;
         registry
             .set_user("cap.pro.sdi_yolo", SettingValue::Bool(self.yolo))
