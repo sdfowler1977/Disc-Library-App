@@ -606,15 +606,18 @@ fn cache_bits_for(count: usize) -> u32 {
     bits.saturating_sub(4).clamp(1, 11)
 }
 
-/// Encode one picture as a lossless image stream.
-///
-/// The stream carries the transform flag, the coded pixels and nothing else:
-/// the header that names the picture size is added by the caller, and the
-/// alpha chunk of an extended file holds the stream on its own.
-pub fn encode_stream(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
-    let count = width
-        .checked_mul(height)
-        .ok_or("the picture is too large to encode")?;
+/// Both VP8L and compressed ALPH have byte-aligned headers. Keep the
+/// header and compressed payload in a single allocation throughout.
+fn encode_stream(
+    mut writer: BitWriter,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width > 1 << 14 || height > 1 << 14 {
+        return Err("the picture size is outside the range the format allows".into());
+    }
+    let count = width * height;
     if pixels.len() != count * 4 {
         return Err("the pixel buffer does not match the picture size".into());
     }
@@ -642,17 +645,12 @@ pub fn encode_stream(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u
                 let slot = cache_slot(pixel, cache_bits);
                 green[LITERAL_CODES + LENGTH_CODES + slot] += 1;
             }
-            Step::Copy { length, .. } => {
+            Step::Copy { length, distance: reach } => {
                 let (code, _, _) = length_code(usize::from(length));
                 green[LITERAL_CODES + usize::from(code)] += 1;
+                let (_, symbol, _, _) = distance_plane(reach as usize, width);
+                distance[usize::from(symbol)] += 1;
             }
-        }
-    }
-    // The copy distances are counted once the picture width is known.
-    for step in &steps {
-        if let Step::Copy { distance: reach, .. } = *step {
-            let (_, symbol, _, _) = distance_plane(reach as usize, width);
-            distance[usize::from(symbol)] += 1;
         }
     }
 
@@ -662,7 +660,6 @@ pub fn encode_stream(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u
     let alpha_code = PrefixCode::canonical(&huffman_lengths(&alpha, MAX_CODE_LENGTH));
     let distance_code = PrefixCode::canonical(&huffman_lengths(&distance, MAX_CODE_LENGTH));
 
-    let mut writer = BitWriter::new();
     // The picture travels without a transform.
     writer.write_bits(0, 1);
     if cache_bits > 0 {
@@ -679,6 +676,9 @@ pub fn encode_stream(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u
     write_prefix_code(&mut writer, &alpha_code);
     write_prefix_code(&mut writer, &distance_code);
 
+    // At most 60 bits per literal, 58 per copy, or 15 per cache hit.
+    // Reserve before emitting pixels so allocation failure stays scoped.
+    writer.bytes.try_reserve_exact(steps.len() * 8 + 1).map_err(|e| e.to_string())?;
     for step in &steps {
         match *step {
             Step::Literal(pixel) => {
@@ -715,52 +715,44 @@ pub fn encode_stream(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u
     Ok(writer.finish())
 }
 
-/// Encode one picture as a lossless bitstream, header and all.
-pub fn encode(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
-    let count = width
-        .checked_mul(height)
-        .ok_or("the picture is too large to encode")?;
-    if pixels.len() != count * 4 {
-        return Err("the pixel buffer does not match the picture size".into());
-    }
-    if width == 0 || height == 0 || width > 1 << 14 || height > 1 << 14 {
-        return Err("the picture size is outside the range the format allows".into());
-    }
+pub(super) fn encode_alpha(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
     let mut writer = BitWriter::new();
-    writer.write_bits(SIGNATURE, 8);
-    writer.write_bits(width as u32 - 1, 14);
-    writer.write_bits(height as u32 - 1, 14);
-    writer.write_bits(1, 1);
-    writer.write_bits(0, 3);
-    // The header ends on a byte, so the stream starts on the next one.
-    let mut out = writer.finish();
-    out.extend_from_slice(&encode_stream(pixels, width, height)?);
-    Ok(out)
+    writer.write_bits(u32::from(super::ALPH_LOSSLESS), 8);
+    encode_stream(writer, pixels, width, height)
 }
 
-/// Encode one picture as a lossless bitstream that carries no alpha.
-///
-/// The header names the absence of an alpha channel, which lets a reader
-/// hand the picture back without an alpha plane.
-pub fn encode_opaque(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
-    let count = width
-        .checked_mul(height)
-        .ok_or("the picture is too large to encode")?;
-    if pixels.len() != count * 4 {
-        return Err("the pixel buffer does not match the picture size".into());
-    }
+/// The opaque flag is a decoder hint. The coded samples must agree with it
+/// even if a caller supplies an ARGB buffer containing transparent pixels.
+pub(super) fn encode(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    alpha: bool,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 || width > 1 << 14 || height > 1 << 14 {
         return Err("the picture size is outside the range the format allows".into());
     }
+    if pixels.len() != width * height * 4 {
+        return Err("the pixel buffer does not match the picture size".into());
+    }
+    let mut opaque = Vec::new();
+    let pixels = if !alpha && pixels.chunks_exact(4).any(|p| p[0] != 255) {
+        opaque.try_reserve_exact(pixels.len()).map_err(|e| e.to_string())?;
+        opaque.extend_from_slice(pixels);
+        for p in opaque.chunks_exact_mut(4) {
+            p[0] = 255;
+        }
+        &opaque[..]
+    } else {
+        pixels
+    };
     let mut writer = BitWriter::new();
     writer.write_bits(SIGNATURE, 8);
     writer.write_bits(width as u32 - 1, 14);
     writer.write_bits(height as u32 - 1, 14);
-    writer.write_bits(0, 1);
+    writer.write_bits(u32::from(alpha), 1);
     writer.write_bits(0, 3);
-    let mut out = writer.finish();
-    out.extend_from_slice(&encode_stream(pixels, width, height)?);
-    Ok(out)
+    encode_stream(writer, pixels, width, height)
 }
 
 #[cfg(test)]
@@ -782,13 +774,16 @@ mod tests {
     #[test]
     fn the_header_names_the_picture_size() {
         let pixels = sample(16);
-        let bytes = encode_opaque(&pixels, 4, 4).expect("the picture encodes");
+        let mut bytes = encode(&pixels, 4, 4, false).expect("the picture encodes");
         assert_eq!(bytes[0], 0x2f, "the signature opens the bitstream");
         let width = u32::from_le_bytes([bytes[1], bytes[2], 0, 0]) & 0x3fff;
         assert_eq!(width as usize + 1, 4, "the width travels in fourteen bits");
         let height = (u32::from_le_bytes([bytes[2], bytes[3], bytes[4], 0]) >> 6) & 0x3fff;
         assert_eq!(height as usize + 1, 4, "the height travels in fourteen bits");
         assert_eq!(bytes[4] & 0x10, 0, "an opaque picture names no alpha");
+        bytes[4] |= 0x10;
+        let decoded = disc_library::preview_stills::decode_vp8l_chunk(&bytes, 0).unwrap();
+        assert!(decoded.rgba16.chunks_exact(4).all(|p| p[3] == u16::MAX));
     }
 
     #[test]

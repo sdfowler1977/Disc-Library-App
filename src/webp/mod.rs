@@ -233,11 +233,7 @@ pub fn encode_lossless(
     height: usize,
     alpha: bool,
 ) -> Result<Vec<u8>, String> {
-    let body = if alpha {
-        lossless::encode(pixels, width, height)?
-    } else {
-        lossless::encode_opaque(pixels, width, height)?
-    };
+    let body = lossless::encode(pixels, width, height, alpha)?;
     container(&[(VP8L, &body)])
 }
 
@@ -247,9 +243,7 @@ pub fn encode_lossless(
 /// carries the plane, which is the shape the format names.
 pub fn encode_alpha_chunk(alpha: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
     let picture = alpha_picture(alpha)?;
-    let mut body = vec![ALPH_LOSSLESS];
-    body.extend_from_slice(&lossless::encode_stream(&picture, width, height)?);
-    Ok(body)
+    lossless::encode_alpha(&picture, width, height)
 }
 
 /// Encode a picture as a lossy WebP file.

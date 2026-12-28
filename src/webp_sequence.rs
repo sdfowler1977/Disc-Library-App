@@ -338,6 +338,36 @@ fn validate_name(prefix: &str, digits: u32, last: u64) -> Result<(), String> {
             "{OPERATION_NAME}: prefix and digits must fit a filename (1 or more digits)"
         ));
     }
+    #[cfg(windows)]
+    {
+        // Device aliases are reserved even with an extension. Check the
+        // completed stem: COM0001 is a file, while COM1 addresses a port.
+        let stem = match prefix.split_once('.') {
+            Some((stem, _)) => stem.trim_end_matches(' ').to_ascii_uppercase(),
+            None => format!(
+                "{}{:0width$}",
+                prefix.to_ascii_uppercase(),
+                last,
+                width = width as usize
+            ),
+        };
+        let port = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        if matches!(
+            stem.as_str(),
+            "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
+        ) || port.is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        }) {
+            return Err(format!(
+                "{OPERATION_NAME}: prefix produces a reserved device name"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -498,7 +528,7 @@ fn reader_peak(header: &PrecisionHeader, source_len: u64) -> Result<u64, String>
     let pixels = header.width as u128 * header.height as u128;
     let count = header.frame_count as u128;
     let frame = pixels * 8 + std::mem::size_of::<PrecisionFrame>() as u128;
-    let decoder = 4 * frame; // packet, reconstruction, reference and return buffers
+    let decoder = 3 * frame; // reconstruction, reference and return buffers
     if header.supports_streaming {
         // Timing vectors, sample sizes/offsets, display/decode permutations,
         // sort scratch, and the reader's minimum two cached frames.
@@ -506,7 +536,13 @@ fn reader_peak(header: &PrecisionHeader, source_len: u64) -> Result<u64, String>
     } else {
         let audio = u128::from(header.estimated_audio_bytes);
         // The demuxed input and the elementary decoder's copy can coexist.
-        bytes(decoder + 2 * u128::from(source_len) + 2 * audio + count * (frame + pixels * 3 + 24))
+        bytes(
+            decoder
+                + frame
+                + 2 * u128::from(source_len)
+                + 2 * audio
+                + count * (frame + pixels * 3 + 24),
+        )
     }
 }
 
@@ -580,42 +616,11 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
     // A legacy probe estimates duration. Use the admitted reader's actual
     // frame count for that case, including for range and output numbering.
     let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
-    let mut loaded = None;
-    if !probe.supports_streaming {
-        let reader = PrecisionVideoReader::open(
-            &options.source,
-            topology.resolve_workers(0, probe.frame_count),
-        )
-        .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?;
-        let header = reader.header();
-        let resident = bytes(
-            u128::from(reader.cache_resident_bytes())
-                + u128::from(header.estimated_audio_bytes)
-                + header.frame_count as u128 * std::mem::size_of::<PrecisionFrame>() as u128,
-        )?;
-        if resident > reader_lease.bytes() {
-            reader_lease.expand(resident - reader_lease.bytes(), 0)?;
-        } else {
-            reader_lease.shrink(resident);
-        }
-        loaded = Some(reader);
-    }
-    let header = loaded.as_ref().map_or(&probe, PrecisionVideoReader::header);
-    let (samples, fps) = selection(options, header)?;
-    let files_lease = reserve_files(options, samples.len)?;
-    let slot = slot_bytes(written_width, written_height, options.mode)?;
-    let desired = topology
-        .resolve_workers(0, samples.len)
-        .min(compute::active_pool_threads(samples.len));
-    let preferred = bytes(u128::from(slot) * desired as u128)?;
-    let (_batch_lease, granted) = reserve_host_chunk(preferred, slot, slot, 0)
-        .map_err(|e| format!("{OPERATION_NAME}: encoding: {e}"))?;
-    let workers = (granted / slot) as usize;
-    let mut reader = match loaded {
-        Some(reader) => reader,
-        None => PrecisionVideoReader::open(&options.source, workers)
-            .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?,
-    };
+    let reader = PrecisionVideoReader::open(
+        &options.source,
+        topology.resolve_workers(0, probe.frame_count),
+    )
+    .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?;
     let header = reader.header();
     if (header.width, header.height, header.supports_streaming)
         != (probe.width, probe.height, probe.supports_streaming)
@@ -626,8 +631,37 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
             "{OPERATION_NAME}: source changed during preparation"
         ));
     }
-    let (width, height, source_has_alpha) = (header.width, header.height, header.has_alpha);
     drop(probe);
+    if header.supports_streaming {
+        // The packet index is now available. Admit the largest live group
+        // before assigning the remaining headroom to encoder workers.
+        reader_lease
+            .expand(reader.decode_group_bytes()?, 0)
+            .map_err(|e| format!("{OPERATION_NAME}: source packets: {e}"))?;
+    } else {
+        let resident = bytes(
+            u128::from(reader.cache_resident_bytes())
+                + u128::from(header.estimated_audio_bytes)
+                + header.frame_count as u128 * std::mem::size_of::<PrecisionFrame>() as u128,
+        )?;
+        if resident > reader_lease.bytes() {
+            reader_lease.expand(resident - reader_lease.bytes(), 0)?;
+        } else {
+            reader_lease.shrink(resident);
+        }
+    }
+    let (samples, fps) = selection(options, header)?;
+    let files_lease = reserve_files(options, samples.len)?;
+    let slot = slot_bytes(written_width, written_height, options.mode)?;
+    let desired = topology
+        .resolve_workers(0, samples.len)
+        .min(compute::active_pool_threads(samples.len));
+    let preferred = bytes(u128::from(slot) * desired as u128)?;
+    let (_batch_lease, granted) = reserve_host_chunk(preferred, slot, slot, 0)
+        .map_err(|e| format!("{OPERATION_NAME}: encoding: {e}"))?;
+    let workers = (granted / slot) as usize;
+    let (width, height, source_has_alpha) = (header.width, header.height, header.has_alpha);
+    let mut reader = reader.with_cache_capacity(workers);
     let mut files = Vec::new();
     files
         .try_reserve_exact(samples.len)
@@ -860,6 +894,16 @@ mod tests {
         ] {
             assert!(validate_defaults(&invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filenames_cannot_address_devices() {
+        for prefix in ["CoN.", "nul.test", "LPT².", "com", "Lpt"] {
+            assert!(validate_name(prefix, 1, 1).is_err(), "{prefix}");
+        }
+        assert!(validate_name("COM", 4, 1).is_ok());
+        assert!(validate_name("LPT", 1, 10).is_ok());
     }
 
     #[test]

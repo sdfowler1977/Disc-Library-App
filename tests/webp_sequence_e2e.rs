@@ -511,6 +511,51 @@ fn raw_timed_hevc_uses_its_signalled_geometry_and_rate() {
 }
 
 #[test]
+fn streaming_hevc_admits_packet_and_picture_storage_before_encoding() {
+    use disc_library::media_pipeline::hevc::HevcPrecisionIntraEncoder;
+    use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+    let scratch = Scratch::new("packet-budget");
+    let data = scratch.data();
+    let source = scratch.path().join("source.mp4");
+    let output = scratch.path().join("sequence");
+    let color = ColorMetadata::bt709();
+    let encoder =
+        HevcPrecisionIntraEncoder::new(128, 64, (FPS, 1), 8, ChromaSubsampling::Yuv420, color)
+            .unwrap();
+    let mut movie = Mp4Writer::create(&source, 128, 64, FPS, &MediaTags::default(), &[]).unwrap();
+    movie.set_video_codec(*b"hvc1", *b"hvcC", encoder.hvcc());
+    for level in [32, 96, 192] {
+        let picture =
+            YuvPicture::from_yuv420p8(128, 64, color, &[level; 8192], &[128; 2048], &[128; 2048])
+                .unwrap();
+        movie
+            .write_video_sample(&encoder.encode_idr_hvcc(&picture).unwrap(), true)
+            .unwrap();
+    }
+    movie.finish().unwrap();
+    let request = json!({"source":source, "output":output});
+    // Room for the reader and indexes, but not the decoder's live group.
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=360448"],
+    );
+    let error = cli_fails(&data, &["--webp-sequence", &request.to_string()]);
+    assert!(
+        error.contains("source packets") && error.contains("budget"),
+        "{error}"
+    );
+    assert!(!output.exists());
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=4194304"],
+    );
+    let result = export(&data, request);
+    assert_eq!(result["frames"], 3);
+    let levels = [1, 2, 3].map(|n| read_webp(&output.join(format!("frame{n:04}.webp"))).rgb[0]);
+    assert!(levels[0] < levels[1] && levels[1] < levels[2], "{levels:?}");
+}
+
+#[test]
 fn memory_admission_precedes_output_and_yolo_lifts_the_ceiling() {
     let scratch = Scratch::new("budget");
     let data = scratch.data();
@@ -698,6 +743,38 @@ fn a_saved_setting_names_the_encoding() {
         json!("keep"),
         "the saved alpha choice is the default"
     );
+}
+
+#[test]
+fn saved_sequence_fields_and_explicit_overrides_reach_the_exporter() {
+    let scratch = Scratch::new("saved-sequence");
+    let source = scratch.path().join("source.mov");
+    let output = scratch.path().join("sequence");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let data = scratch.data();
+    let defaults = json!({
+        "prefix":"take-", "start_number":7, "digits":2, "frame_start":1,
+        "frame_count":1, "frame_rate":"48", "mode":"lossy", "quality":63,
+        "alpha":"discard"
+    });
+    cli_ok(
+        &data,
+        &["--settings-set", &format!("webp_sequence={defaults}")],
+    );
+    let result = export(
+        &data,
+        json!({"source":source, "output":output, "alpha":"keep"}),
+    );
+    assert_eq!(result["frames"], 2);
+    assert_eq!(result["fps"], 48);
+    assert_eq!(result["mode"], "lossy");
+    assert_eq!(result["quality"], 63);
+    assert_eq!(result["alpha_written"], true);
+    for name in ["take-07.webp", "take-08.webp"] {
+        let frame = read_webp(&output.join(name));
+        assert!(frame.has_alpha);
+        assert_eq!(frame.rgba16[3], 128 * 257);
+    }
 }
 
 #[test]
@@ -946,6 +1023,14 @@ fn the_served_surface_writes_the_sequence() {
         server.tools_list()["tools"].as_array().unwrap().len(),
         tools["tools"].as_array().unwrap().len()
     );
+    let capabilities = server.call("get_capabilities", json!({}));
+    assert_eq!(capabilities["isError"], false, "{capabilities}");
+    let live: Value =
+        serde_json::from_str(capabilities["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(live["tools"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("webp_sequence")));
 
     let answer = server.call(
         "webp_sequence",

@@ -1960,6 +1960,56 @@ impl PrecisionVideoReader {
         self.cache_bytes
     }
 
+    /// Additional input and decoded-picture storage needed by a streaming
+    /// read. Most codecs consume one packet. The HEVC reader can collect
+    /// every packet and decoded picture back to the preceding sync sample.
+    pub(crate) fn decode_group_bytes(&self) -> Result<u64, String> {
+        let mut group = 0u128;
+        let mut peak = 0u128;
+        let picture = self.header.width as u128 * self.header.height as u128 * 8
+            + std::mem::size_of::<PrecisionFrame>() as u128;
+        let mut account = |len: usize, sync: bool, hevc: bool| {
+            if sync || !hevc {
+                group = 0;
+            }
+            group += len as u128;
+            if hevc {
+                group += picture + std::mem::size_of::<Vec<u8>>() as u128;
+            }
+            peak = peak.max(group);
+        };
+        match &self.backend {
+            PrecisionReaderBackend::Mp4 { video, .. } => {
+                let hevc = matches!(video.codec.as_str(), "hvc1" | "hev1");
+                let mut sync = video.sync_samples.iter().copied().peekable();
+                for (i, &len) in video.sizes.iter().enumerate() {
+                    let key = video.sync_samples.is_empty()
+                        || sync.next_if_eq(&(i as u32 + 1)).is_some();
+                    account(len as usize, key, hevc);
+                }
+            }
+            PrecisionReaderBackend::Matroska { index, .. } => {
+                for &(_, len, key) in &index.frames {
+                    account(len, key, index.codec == "V_MPEGH/ISO/HEVC");
+                }
+            }
+            PrecisionReaderBackend::Avi { index, .. } => {
+                for &(_, len) in &index.frames {
+                    account(len, true, false);
+                }
+            }
+            PrecisionReaderBackend::Loaded { .. } => {}
+        }
+        u64::try_from(peak).map_err(|_| "Video decode group size overflow".into())
+    }
+
+    /// Apply the admitted batch size before decoding any frame.
+    pub(crate) fn with_cache_capacity(mut self, frames: usize) -> Self {
+        self.clear_cache();
+        self.max_cached_frames = frames.max(2);
+        self
+    }
+
     pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.lru.clear();
