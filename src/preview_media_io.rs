@@ -1681,8 +1681,26 @@ pub fn read_source_frame_with_chunk(
             .max(frame.retained_bytes().saturating_add(file_len));
         return Ok(frame);
     }
+    if head_len >= 4
+        && magic[0] == crate::pcx::MANUFACTURER
+        && matches!(magic[1], 0 | 2 | 3 | 4 | 5)
+        && magic[2] <= 1
+        && matches!(magic[3], 1 | 2 | 4 | 8)
+    {
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
+        let file_len = bytes.len();
+        let mut frame = crate::preview_stills::decode_pcx_bytes(&bytes, resident_bytes)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
+    }
 
-    if head_len >= 10 && &magic[..10] == b"#?RADIANCE" {
+    if (head_len >= 10 && &magic[..10] == b"#?RADIANCE")
+        || (head_len >= 6 && &magic[..6] == b"#?RGBE")
+    {
         return read_hdr(path, resident_bytes);
     }
 
@@ -3938,10 +3956,13 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
 /// Read a Radiance HDR picture as a still source. The decoded light values
 /// ride a 16-bit carrier: pictures that reach past 1.0 travel on the PQ curve
 /// against the 10000 nit reference, and pictures that stay at or below 1.0
-/// travel as linear light.
+/// travel as linear light. Source CIE 1931 `PRIMARIES` are preserved when the
+/// header carries them.
 fn read_hdr(path: &Path, resident: usize) -> Result<FrameData, String> {
     let bytes = reserve_file_within_budget(path, resident)?;
-    let decoded = crate::radiance_hdr::decode(&bytes)?;
+    let decoded = crate::radiance_hdr::decode_with_resident(&bytes, resident)?;
+    let width = decoded.width as usize;
+    let height = decoded.height as usize;
     let peak = decoded
         .pixels
         .iter()
@@ -3950,23 +3971,46 @@ fn read_hdr(path: &Path, resident: usize) -> Result<FrameData, String> {
     let hdr = peak > 1.0;
     let pixels = decoded.pixels.len();
     let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
-    for (pixel, channels) in rgba16.chunks_exact_mut(4).zip(decoded.pixels.iter()) {
-        for (channel, light) in pixel.iter_mut().zip(channels) {
-            let light = light.max(0.0);
-            let signal = if hdr {
-                TransferFunction::PerceptualQuantiser
-                    .from_linear(light / crate::hdr_color::QUANTISER_PEAK)
-            } else {
-                light.min(1.0)
-            };
-            *channel = (signal * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+    for dst_row in 0..height {
+        let src_row = if decoded.top_down {
+            dst_row
+        } else {
+            height - 1 - dst_row
+        };
+        for col in 0..width {
+            let channels = decoded.pixels[src_row * width + col];
+            let base = (dst_row * width + col) * 4;
+            for c in 0..3 {
+                let light = channels[c].max(0.0);
+                let signal = if hdr {
+                    TransferFunction::PerceptualQuantiser
+                        .from_linear(light / crate::hdr_color::QUANTISER_PEAK)
+                } else {
+                    light.min(1.0)
+                };
+                rgba16[base + c] = (signal * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+            }
+            rgba16[base + 3] = 65_535;
         }
-        pixel[3] = 65_535;
     }
     let peak_with_file = bytes
         .len()
+        .saturating_add(decoded.leased_bytes() as usize)
         .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>()));
+    let decoded_width = decoded.width;
+    let decoded_height = decoded.height;
+    let decoded_primaries = decoded.primaries;
+    drop(decoded);
     drop(bytes);
+    let primaries_name = decoded_primaries
+        .as_ref()
+        .and_then(crate::radiance_hdr::primaries_name)
+        .unwrap_or(if hdr { "bt2020" } else { "bt709" });
+    let space_name = if primaries_name == "bt709" && !hdr {
+        "srgb"
+    } else {
+        primaries_name
+    };
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "radiance_hdr".to_owned(),
@@ -3977,19 +4021,19 @@ fn read_hdr(path: &Path, resident: usize) -> Result<FrameData, String> {
         ..Default::default()
     };
     let color = ColorMetadata {
-        primaries: if hdr { "bt2020" } else { "bt709" }.to_owned(),
+        primaries: primaries_name.to_owned(),
         transfer: if hdr { "pq" } else { "linear" }.to_owned(),
         matrix: "rgb".to_owned(),
         range: "full".to_owned(),
-        space: if hdr { "bt2020" } else { "srgb" }.to_owned(),
-        hdr,
+        space: space_name.to_owned(),
+        hdr: hdr || primaries_name == "bt2020",
         content_peak_nits: if hdr { 1000.0 } else { 100.0 },
         display_peak_nits: if hdr { 1000.0 } else { 100.0 },
         ..Default::default()
     };
     let mut frame = FrameData::from_leased_rgba16(
-        decoded.width,
-        decoded.height,
+        decoded_width,
+        decoded_height,
         rgba16,
         16,
         false,

@@ -21,12 +21,15 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use disc_library::hdr_color::{TransferFunction, QUANTISER_PEAK};
+use disc_library::hdr_color::{ColourSpace, TransferFunction, QUANTISER_PEAK};
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use disc_library::media_pipeline::types::MediaTags;
 use disc_library::mezzanine_codecs::{ProResProfile, encode_prores_rgba16};
 use disc_library::preview_media_io::{read_source_frame, FrameSelector};
-use disc_library::radiance_hdr::{decode, encode_frame, DecodedHdr};
+use disc_library::radiance_hdr::{
+    decode, encode_frame, format_primaries_header, primaries_close, primaries_name,
+    try_encode_frame, DecodedHdr, DISPLAY_P3_PRIMARIES, RADIANCE_FORMAT_RGBE,
+};
 
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 8;
@@ -462,6 +465,7 @@ fn the_cli_exports_a_pq_sequence_that_reaches_past_the_sdr_range() {
     assert_eq!(answer["source_frame_rate"], json!("24/1"));
     assert_eq!(answer["output_frame_rate"], json!("24"));
     assert_eq!(answer["transfer"], json!("pq"));
+    assert_eq!(answer["primaries"], json!("bt2020"));
     assert_eq!(answer["hdr"], json!(true));
     assert_eq!(answer["source_has_alpha"], json!(false));
     assert_eq!(answer["verified"], json!(true));
@@ -482,6 +486,12 @@ fn the_cli_exports_a_pq_sequence_that_reaches_past_the_sdr_range() {
     for index in 0..FRAMES as u64 {
         let decoded = read_exported(&output_dir.join(format!("frame{index:04}.hdr")));
         assert!(decoded.rle, "frame {index} carries run-length encoding");
+        assert!(decoded.top_down, "frame {index} declares top-down row order");
+        assert_eq!(
+            decoded.primaries.as_ref().and_then(primaries_name),
+            Some("bt2020"),
+            "frame {index} preserves BT.2020 primaries"
+        );
         assert!(
             (decoded.exposure - 1.0).abs() < 1e-9,
             "frame {index} records its exposure"
@@ -519,6 +529,7 @@ fn the_cli_exports_an_ldr_sequence_as_relative_light() {
 
     assert_eq!(answer["frames"], json!(FRAMES));
     assert_eq!(answer["transfer"], json!("bt709"));
+    assert_eq!(answer["primaries"], json!("bt709"));
     // The product's mezzanine reader flags any 10-bit-or-higher material as
     // HDR-capable regardless of its transfer, so this 16-bit ProRes carries
     // hdr=true even though its light stays relative; the brightness bound
@@ -528,6 +539,11 @@ fn the_cli_exports_an_ldr_sequence_as_relative_light() {
 
     for index in 0..FRAMES as u64 {
         let decoded = read_exported(&output_dir.join(format!("frame{index:04}.hdr")));
+        assert_eq!(
+            decoded.primaries.as_ref().and_then(primaries_name),
+            Some("bt709"),
+            "frame {index} preserves BT.709 primaries"
+        );
         let (width, height, light) = expected_light(&source, index, 1.0);
         assert_matches_light(&decoded, width, height, &light, true);
         assert!(
@@ -562,10 +578,28 @@ fn the_compression_choice_round_trips_both_ways() {
     );
     assert_eq!(answer["compression"], json!("rle"));
     let rle_file = fs::read(rle_dir.join("frame0000.hdr")).expect("the RLE file exists");
-    let text = String::from_utf8_lossy(&rle_file[..64.min(rle_file.len())]).to_owned();
+    let marker = format!("\n\n-Y {HEIGHT} +X {WIDTH}\n");
+    let rle_split = rle_file
+        .windows(marker.len())
+        .position(|w| w == marker.as_bytes())
+        .expect("the RLE header ends with a blank line before the resolution line");
+    let text = String::from_utf8_lossy(&rle_file[..rle_split + marker.len()]).to_owned();
     assert!(
-        text.contains("FORMAT=32-bit-rle"),
-        "the RLE header names its compression: {text:?}"
+        text.contains(&format!("FORMAT={RADIANCE_FORMAT_RGBE}\n")),
+        "the RLE header names the standard Radiance format: {text:?}"
+    );
+    assert!(
+        text.contains(&format!(
+            "PRIMARIES={}\n",
+            format_primaries_header(&ColourSpace::WideGamut.primaries())
+        )),
+        "the RLE header preserves BT.2020 PRIMARIES: {text:?}"
+    );
+    let rle_payload = &rle_file[rle_split + marker.len()..];
+    assert_eq!(
+        &rle_payload[..4],
+        &[2, 2, (WIDTH >> 8) as u8, (WIDTH & 0xff) as u8],
+        "the RLE payload begins with a Radiance adaptive scanline RLE header"
     );
     let rle_decoded = decode(&rle_file).expect("the RLE file decodes");
     assert!(rle_decoded.rle);
@@ -582,10 +616,20 @@ fn the_compression_choice_round_trips_both_ways() {
     );
     assert_eq!(answer["compression"], json!("none"));
     let none_file = fs::read(none_dir.join("frame0000.hdr")).expect("the plain file exists");
-    let text = String::from_utf8_lossy(&none_file[..64.min(none_file.len())]).to_owned();
+    let none_split = none_file
+        .windows(marker.len())
+        .position(|w| w == marker.as_bytes())
+        .expect("the uncompressed header ends with a blank line before the resolution line");
+    let text = String::from_utf8_lossy(&none_file[..none_split + marker.len()]).to_owned();
     assert!(
-        text.contains("FORMAT=32-bit-no-rle"),
-        "the plain header names its compression: {text:?}"
+        text.contains(&format!("FORMAT={RADIANCE_FORMAT_RGBE}\n")),
+        "the uncompressed header still declares standard 32-bit_rle_rgbe: {text:?}"
+    );
+    let none_payload = &none_file[none_split + marker.len()..];
+    assert_eq!(
+        none_payload.len(),
+        (WIDTH * HEIGHT * 4) as usize,
+        "the uncompressed payload carries flat 4-byte RGBE pixels"
     );
     let none_decoded = decode(&none_file).expect("the plain file decodes");
     assert!(!none_decoded.rle);
@@ -1152,6 +1196,7 @@ fn an_exported_hdr_file_reads_back_as_a_source() {
     );
     assert_eq!(answer["frames"], json!(1));
     assert_eq!(answer["transfer"], json!("pq"));
+    assert_eq!(answer["primaries"], json!("bt2020"));
     assert_eq!(answer["hdr"], json!(true));
     let second = read_exported(&second_dir.join("frame0000.hdr"));
     let peak = brightest(&first);
@@ -1197,31 +1242,52 @@ fn the_codec_round_trips_light_values_in_both_compressions() {
 
     for rle in [true, false] {
         let encoded = encode_frame(&light, width, height, rle, 2.5, true);
-        let text = String::from_utf8_lossy(&encoded[..64.min(encoded.len())]).to_owned();
+        let marker = format!("\n\n-Y {height} +X {width}\n");
+        let split = encoded
+            .windows(marker.len())
+            .position(|w| w == marker.as_bytes())
+            .expect("header terminates with a blank line before resolution");
+        let text = String::from_utf8_lossy(&encoded[..split + marker.len()]).to_owned();
         assert!(
             text.starts_with("#?RADIANCE\n"),
             "the stream opens with the Radiance magic: {text:?}"
         );
-        let format = if rle { "FORMAT=32-bit-rle" } else { "FORMAT=32-bit-no-rle" };
-        assert!(text.contains(format), "the stream names its form: {text:?}");
-        assert!(text.contains("EXPOSURE=2.5"), "the stream records its exposure: {text:?}");
         assert!(
-            text.contains(&format!("-Y {height} +X {width}")),
-            "the stream records its resolution: {text:?}"
+            text.contains(&format!("FORMAT={RADIANCE_FORMAT_RGBE}\n")),
+            "the stream names the standard Radiance RGBE format: {text:?}"
         );
+        assert!(text.contains("EXPOSURE=2.5\n"), "the stream records its exposure: {text:?}");
+        assert!(
+            text.ends_with(&marker),
+            "the stream terminates its header with a blank line before resolution: {text:?}"
+        );
+        let payload = &encoded[split + marker.len()..];
+        if rle {
+            assert_eq!(&payload[..4], &[2, 2, 0, width as u8]);
+        } else {
+            assert_eq!(payload.len(), (width * height * 4) as usize);
+        }
 
         let decoded = decode(&encoded).expect("the stream decodes");
         assert_eq!(decoded.width, width);
         assert_eq!(decoded.height, height);
         assert_eq!(decoded.rle, rle);
+        assert!(decoded.top_down);
         assert!((decoded.exposure - 2.5).abs() < 1e-9);
         assert_matches_light(&decoded, width, height, &light, true);
     }
 
-    // A bottom-up stream reads back upside down because the format records
-    // no row order.
+    // A bottom-up stream declares +Y and stores rows bottom-to-top.
     let encoded = encode_frame(&light, width, height, true, 1.0, false);
+    let bottom_marker = format!("\n\n+Y {height} +X {width}\n");
+    assert!(
+        encoded
+            .windows(bottom_marker.len())
+            .any(|w| w == bottom_marker.as_bytes()),
+        "bottom-up stream declares +Y resolution after blank header line"
+    );
     let decoded = decode(&encoded).expect("the bottom-up stream decodes");
+    assert!(!decoded.top_down);
     assert_matches_light(&decoded, width, height, &light, false);
 
     // The zero threshold: values below it decode to black.
@@ -1229,6 +1295,7 @@ fn the_codec_round_trips_light_values_in_both_compressions() {
     tiny[0] = [0.0, 0.0, 0.0];
     let encoded = encode_frame(&tiny, 2, 2, true, 1.0, true);
     let decoded = decode(&encoded).expect("the tiny stream decodes");
+    assert!(!decoded.rle, "widths below 8 use uncompressed scanlines per Radiance spec");
     assert_eq!(decoded.pixels[1], [0.0, 0.0, 0.0], "the sub-threshold pixel is black");
     assert_eq!(decoded.pixels[0], [0.0, 0.0, 0.0], "the black pixel stays black");
 
@@ -1238,4 +1305,400 @@ fn the_codec_round_trips_light_values_in_both_compressions() {
         error.contains("#?RADIANCE"),
         "the refusal names the magic: {error}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Independent Radiance specification parser: proves external interoperability
+// for FORMAT=32-bit_rle_rgbe, blank header terminator, adaptive scanline RLE,
+// and CIE 1931 PRIMARIES on real exported BT.2020 PQ and BT.709 material.
+// ---------------------------------------------------------------------------
+
+/// Standalone spec-level parser for standard Radiance `32-bit_rle_rgbe` files,
+/// independent of `disc_library::radiance_hdr::decode`.
+fn parse_radiance_spec_independent(bytes: &[u8]) -> (u32, u32, Option<[f64; 8]>, Vec<[f64; 3]>) {
+    assert!(
+        bytes.starts_with(b"#?RADIANCE\n"),
+        "standard Radiance file must begin with #?RADIANCE\\n"
+    );
+    let mut pos = b"#?RADIANCE\n".len();
+    let mut format = None;
+    let mut primaries = None;
+    let mut saw_blank = false;
+    while pos < bytes.len() {
+        let nl = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .expect("header line terminates with LF")
+            + pos;
+        let line = std::str::from_utf8(&bytes[pos..nl]).expect("ASCII header line");
+        pos = nl + 1;
+        if line.is_empty() {
+            saw_blank = true;
+            break;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "FORMAT" => format = Some(v.trim().to_owned()),
+                "PRIMARIES" => {
+                    let vals: Vec<f64> = v
+                        .split_whitespace()
+                        .map(|t| t.parse::<f64>().expect("numeric primary"))
+                        .collect();
+                    assert_eq!(vals.len(), 8, "PRIMARIES has 8 coordinates");
+                    primaries = Some(vals.try_into().unwrap());
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_blank, "header must terminate with a blank line");
+    assert_eq!(
+        format.as_deref(),
+        Some("32-bit_rle_rgbe"),
+        "FORMAT must be 32-bit_rle_rgbe"
+    );
+
+    let res_nl = bytes[pos..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .expect("resolution line terminates with LF")
+        + pos;
+    let res = std::str::from_utf8(&bytes[pos..res_nl]).expect("ASCII resolution line");
+    pos = res_nl + 1;
+    let parts: Vec<&str> = res.split_whitespace().collect();
+    assert_eq!(parts.len(), 4, "resolution line has 4 tokens: {res:?}");
+    assert_eq!(parts[0], "-Y");
+    assert_eq!(parts[2], "+X");
+    let height: u32 = parts[1].parse().unwrap();
+    let width: u32 = parts[3].parse().unwrap();
+
+    let w = width as usize;
+    let h = height as usize;
+    let mut pixels = Vec::with_capacity(w * h);
+    for _row in 0..h {
+        let mut scan = vec![[0u8; 4]; w];
+        if w >= 8
+            && w <= 32_767
+            && bytes[pos] == 2
+            && bytes[pos + 1] == 2
+            && (bytes[pos + 2] & 0x80) == 0
+        {
+            let scan_w = ((bytes[pos + 2] as usize) << 8) | (bytes[pos + 3] as usize);
+            assert_eq!(scan_w, w, "adaptive RLE header encodes exact scanline width");
+            pos += 4;
+            for c in 0..4 {
+                let mut col = 0;
+                while col < w {
+                    let code = bytes[pos];
+                    pos += 1;
+                    if code > 128 {
+                        let count = (code - 128) as usize;
+                        let val = bytes[pos];
+                        pos += 1;
+                        for x in col..col + count {
+                            scan[x][c] = val;
+                        }
+                        col += count;
+                    } else {
+                        assert!(code > 0, "RLE count must be non-zero");
+                        let count = code as usize;
+                        for i in 0..count {
+                            scan[col + i][c] = bytes[pos + i];
+                        }
+                        pos += count;
+                        col += count;
+                    }
+                }
+            }
+        } else {
+            for px in &mut scan {
+                px.copy_from_slice(&bytes[pos..pos + 4]);
+                pos += 4;
+            }
+        }
+        for [r, g, b, e] in scan {
+            if e == 0 {
+                pixels.push([0.0; 3]);
+            } else {
+                let scale = 2f64.powi(i32::from(e) - 136);
+                pixels.push([
+                    f64::from(r) * scale,
+                    f64::from(g) * scale,
+                    f64::from(b) * scale,
+                ]);
+            }
+        }
+    }
+    assert_eq!(pos, bytes.len(), "scanlines consume the entire payload cleanly");
+    (width, height, primaries, pixels)
+}
+
+#[test]
+fn exported_files_conform_to_independent_radiance_spec_parser_with_primaries() {
+    let scratch = Scratch::new("spec-interop");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real BT.2020 PQ ProRes source.
+    let pq_source = root.join("bt2020_pq.mov");
+    write_pq_prores(&pq_source, &fixture_pictures());
+    let pq_out = root.join("pq_hdr");
+    let answer = export(
+        &data,
+        json!({
+            "source": pq_source.to_string_lossy(),
+            "output_dir": pq_out.to_string_lossy(),
+            "compression": "rle",
+        }),
+    );
+    assert_eq!(answer["primaries"], json!("bt2020"));
+    let pq_bytes = fs::read(pq_out.join("frame0000.hdr")).expect("PQ frame exists");
+    let (w, h, primaries, pixels) = parse_radiance_spec_independent(&pq_bytes);
+    assert_eq!((w, h), (WIDTH, HEIGHT));
+    let prim = primaries.expect("BT.2020 PQ export must carry PRIMARIES header");
+    let expected_bt2020 = [0.7080, 0.2920, 0.1700, 0.7970, 0.1310, 0.0460, 0.3127, 0.3290];
+    for (actual, expected) in prim.iter().zip(expected_bt2020.iter()) {
+        assert!((actual - expected).abs() < 1e-4, "{prim:?} vs {expected_bt2020:?}");
+    }
+    let (_, _, expected) = expected_light(&pq_source, 0, 1.0);
+    for (idx, (act, exp)) in pixels.iter().zip(expected.iter()).enumerate() {
+        let peak = exp[0].max(exp[1]).max(exp[2]).max(0.0);
+        let tol = (peak / 256.0).max(1e-32);
+        for c in 0..3 {
+            assert!(
+                (act[c] - exp[c]).abs() <= tol,
+                "independent spec decode pixel {idx} channel {c}: {} vs {}",
+                act[c],
+                exp[c]
+            );
+        }
+    }
+
+    // Real BT.709 SDR ProRes source.
+    let sdr_source = root.join("bt709_sdr.mov");
+    write_ldr_prores(&sdr_source, &fixture_pictures());
+    let sdr_out = root.join("sdr_hdr");
+    let answer = export(
+        &data,
+        json!({
+            "source": sdr_source.to_string_lossy(),
+            "output_dir": sdr_out.to_string_lossy(),
+            "compression": "none",
+        }),
+    );
+    assert_eq!(answer["primaries"], json!("bt709"));
+    let sdr_bytes = fs::read(sdr_out.join("frame0000.hdr")).expect("SDR frame exists");
+    let (w, h, primaries, _) = parse_radiance_spec_independent(&sdr_bytes);
+    assert_eq!((w, h), (WIDTH, HEIGHT));
+    let prim = primaries.expect("BT.709 export must carry PRIMARIES header");
+    let expected_bt709 = [0.6400, 0.3300, 0.3000, 0.6000, 0.1500, 0.0600, 0.3127, 0.3290];
+    for (actual, expected) in prim.iter().zip(expected_bt709.iter()) {
+        assert!((actual - expected).abs() < 1e-4, "{prim:?} vs {expected_bt709:?}");
+    }
+}
+
+#[test]
+fn standard_32bit_rle_rgbe_inputs_with_primaries_round_trip_through_cli() {
+    let scratch = Scratch::new("standard-inputs");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 1. Standard 1x1 uncompressed 32-bit_rle_rgbe file with blank header
+    //    terminator and BT.2020 PRIMARIES carrying HDR light (> 1.0 nit).
+    let one_by_one = root.join("standard_1x1_bt2020.hdr");
+    let mut raw_1x1 = Vec::new();
+    raw_1x1.extend_from_slice(
+        b"#?RADIANCE\n\
+          FORMAT=32-bit_rle_rgbe\n\
+          EXPOSURE=1.0\n\
+          PRIMARIES=0.7080 0.2920 0.1700 0.7970 0.1310 0.0460 0.3127 0.3290\n\
+          \n\
+          -Y 1 +X 1\n",
+    );
+    // [128, 64, 32, 136] => 2^0 * [128, 64, 32] = [128.0, 64.0, 32.0] nits.
+    raw_1x1.extend_from_slice(&[128, 64, 32, 136]);
+    fs::write(&one_by_one, &raw_1x1).expect("writes standard 1x1 HDR");
+
+    let out_1x1 = root.join("out_1x1");
+    let answer = export(
+        &data,
+        json!({
+            "source": one_by_one.to_string_lossy(),
+            "output_dir": out_1x1.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["frames"], json!(1));
+    assert_eq!(answer["width"], json!(1));
+    assert_eq!(answer["height"], json!(1));
+    assert_eq!(answer["primaries"], json!("bt2020"));
+    assert_eq!(answer["transfer"], json!("pq"));
+    assert_eq!(answer["verified"], json!(true));
+    let decoded = read_exported(&out_1x1.join("frame0000.hdr"));
+    assert_eq!(
+        decoded.primaries.as_ref().and_then(primaries_name),
+        Some("bt2020")
+    );
+    assert!((decoded.pixels[0][0] - 128.0).abs() <= 1.0);
+    assert!((decoded.pixels[0][1] - 64.0).abs() <= 1.0);
+    assert!((decoded.pixels[0][2] - 32.0).abs() <= 1.0);
+
+    // 2. Standard 16x8 adaptive RLE 32-bit_rle_rgbe with Display P3 PRIMARIES.
+    let p3_pixels = vec![[16.0, 8.0, 4.0]; (WIDTH * HEIGHT) as usize];
+    let p3_bytes = try_encode_frame(
+        &p3_pixels,
+        WIDTH,
+        HEIGHT,
+        true,
+        1.0,
+        true,
+        Some(DISPLAY_P3_PRIMARIES),
+    )
+    .expect("encodes Display P3 Radiance file");
+    let p3_path = root.join("standard_p3.hdr");
+    fs::write(&p3_path, &p3_bytes).expect("writes Display P3 HDR");
+
+    let out_p3 = root.join("out_p3");
+    let answer = export(
+        &data,
+        json!({
+            "source": p3_path.to_string_lossy(),
+            "output_dir": out_p3.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["primaries"], json!("display_p3"));
+    let decoded_p3 = read_exported(&out_p3.join("frame0000.hdr"));
+    assert!(
+        decoded_p3
+            .primaries
+            .as_ref()
+            .is_some_and(|p| primaries_close(p, &DISPLAY_P3_PRIMARIES, 1e-4)),
+        "Display P3 PRIMARIES survive CLI round-trip"
+    );
+
+    // 3. Standard old-style [1, 1, 1, count] RLE 32-bit_rle_rgbe with #?RGBE
+    //    magic and BT.709 PRIMARIES.
+    let old_rle_path = root.join("standard_old_rle.hdr");
+    let mut old_rle = Vec::new();
+    old_rle.extend_from_slice(
+        b"#?RGBE\n\
+          pfilt -1\n\
+          FORMAT=32-bit_rle_rgbe\n\
+          PRIMARIES=0.6400 0.3300 0.3000 0.6000 0.1500 0.0600 0.3127 0.3290\n\
+          \n\
+          -Y 2 +X 8\n",
+    );
+    for _ in 0..2 {
+        // [128, 128, 128, 128] => [0.5, 0.5, 0.5], repeated 7 more times.
+        old_rle.extend_from_slice(&[128, 128, 128, 128]);
+        old_rle.extend_from_slice(&[1, 1, 1, 7]);
+    }
+    fs::write(&old_rle_path, &old_rle).expect("writes old-style RLE HDR");
+    let out_old = root.join("out_old_rle");
+    let answer = export(
+        &data,
+        json!({
+            "source": old_rle_path.to_string_lossy(),
+            "output_dir": out_old.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["primaries"], json!("bt709"));
+    let decoded_old = read_exported(&out_old.join("frame0000.hdr"));
+    assert_eq!(decoded_old.pixels.len(), 16);
+    assert_eq!(
+        decoded_old.primaries.as_ref().and_then(primaries_name),
+        Some("bt709")
+    );
+    assert!((decoded_old.pixels[0][0] - 0.5).abs() <= 0.01);
+}
+
+#[test]
+fn r16_memory_budget_and_yolo_replace_fixed_pixel_ceiling() {
+    let scratch = Scratch::new("r16-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_pq_prores(&source, &fixture_pictures());
+
+    // Configure a tight R16 Standard ceiling (4 KiB) that cannot hold a 16x8
+    // frame's working buffers; Standard mode must refuse cleanly via the R16
+    // memory budget and create no output directory.
+    let _ = cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    let _ = cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=4096"],
+    );
+    let refused_dir = root.join("refused_standard");
+    let payload = json!({
+        "source": source.to_string_lossy(),
+        "output_dir": refused_dir.to_string_lossy(),
+    })
+    .to_string();
+    let err = cli_fails(&data, &["--radiance-hdr-export", &payload]);
+    assert!(
+        err.contains("memory budget"),
+        "Standard mode refusal must cite the R16 memory budget: {err}"
+    );
+    assert!(
+        !refused_dir.exists(),
+        "refused export must not create output directory"
+    );
+
+    // Lifting software caps via --yolo succeeds on the exact same source and
+    // configured ceiling.
+    let yolo_flag_dir = root.join("yolo_flag");
+    let yolo_payload = json!({
+        "source": source.to_string_lossy(),
+        "output_dir": yolo_flag_dir.to_string_lossy(),
+    })
+    .to_string();
+    let answer = cli_ok(&data, &["--yolo", "--radiance-hdr-export", &yolo_payload]);
+    assert_eq!(answer["frames"], json!(FRAMES));
+    assert_eq!(answer["resource_mode"], json!("yolo"));
+    assert_eq!(answer["verified"], json!(true));
+    assert!(yolo_flag_dir.join("frame0000.hdr").is_file());
+
+    // Persisted YOLO mode via settings also lifts the ceiling cleanly.
+    let _ = cli_ok(&data, &["--settings-set", "memory_budget.mode=yolo"]);
+    let yolo_setting_dir = root.join("yolo_setting");
+    let answer = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": yolo_setting_dir.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["frames"], json!(FRAMES));
+    assert_eq!(answer["resource_mode"], json!("yolo"));
+    assert_eq!(answer["verified"], json!(true));
+
+    // A synthetic standard header above the removed 268,435,456-pixel ceiling
+    // (400,000,000 pixels = 20000x20000 -> ~9.6 GB for decoded light buffer)
+    // is governed by the R16 memory budget, never by a hardcoded pixel limit.
+    let _ = cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    let _ = cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=67108864"],
+    );
+    let huge_path = root.join("huge_400m_pixels.hdr");
+    fs::write(
+        &huge_path,
+        b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 20000 +X 20000\n",
+    )
+    .expect("writes synthetic 400M-pixel header");
+    let huge_out = root.join("huge_out");
+    let huge_payload = json!({
+        "source": huge_path.to_string_lossy(),
+        "output_dir": huge_out.to_string_lossy(),
+    })
+    .to_string();
+    let err = cli_fails(&data, &["--radiance-hdr-export", &huge_payload]);
+    assert!(
+        err.contains("memory budget"),
+        "400M-pixel header must be governed by R16 memory budget: {err}"
+    );
+    assert!(
+        !err.contains("exceeds the decoder limit"),
+        "hardcoded pixel limit must be gone: {err}"
+    );
+    assert!(!huge_out.exists(), "budget-refused export writes nothing");
 }

@@ -2,13 +2,25 @@
 //! read by the product's own encoder and decoder, with no third-party engine.
 //!
 //! The Radiance HDR (`.hdr`) container stores each picture as RGBE pixels —
-//! three 8-bit mantissas and an 8-bit shared exponent — behind an ASCII header
-//! (the `#?RADIANCE` magic, a `FORMAT` line, an `EXPOSURE` line, and a
-//! `-Y <rows> +X <columns>` resolution line). A pixel whose channels all sit
-//! below 1e-32 is stored as zero; values above 2^127 saturate at the largest
-//! representable exponent. Run-length encoding introduces 1..=128 literal
-//! bytes with a leading count and repeats the next byte 257 minus a leading
-//! count of 129..=255.
+//! three 8-bit mantissas and an 8-bit shared exponent — behind an ASCII
+//! information header (`#?RADIANCE`, `FORMAT=32-bit_rle_rgbe`, `EXPOSURE`,
+//! `PRIMARIES`) terminated by an empty line before the resolution string
+//! (`-Y <rows> +X <columns>` for top-down rows or `+Y <rows> +X <columns>`
+//! for bottom-up rows). A pixel whose channels all sit below `1e-32` is
+//! stored as zero; values above `2^127` saturate at the largest representable
+//! exponent. Compressed scanlines of width `8..=32767` use standard Radiance
+//! adaptive scanline RLE (`[2, 2, width_hi, width_lo]` followed by four
+//! separately run-length-encoded channel streams where codes `1..=128` copy
+//! literal bytes and codes `129..=255` repeat the next byte `code - 128`
+//! times). Uncompressed scanlines and widths outside `8..=32767` store flat
+//! 4-byte RGBE pixels; the decoder also handles old-style `[1, 1, 1, count]`
+//! RLE scanlines.
+//!
+//! All per-frame intermediate buffers and decoded pixel planes are reserved
+//! against the shared R16 memory ledger (`memory_budget::reserve_host_memory`)
+//! with fallible allocations, scaling proportionally to the active resource
+//! mode and lifting software budget ceilings in YOLO mode without any fixed
+//! pixel-count ceiling.
 //!
 //! The operation exports the frames of a media timeline or still source as a
 //! numbered sequence of `.hdr` pictures. Source pixels are lifted to light
@@ -16,27 +28,56 @@
 //! against the 10000 nit reference, HLG signals against the frame's content
 //! peak, and standard signals become relative linear light — then composited
 //! over the chosen background when the source carries alpha, exposed by the
-//! configured factor, and encoded. Every written file is re-read and decoded
-//! and compared against the light values that produced it before the export
-//! reports success.
+//! configured factor, tagged with the source's CIE 1931 `PRIMARIES`, and
+//! encoded. Every written file is re-read, decoded, and compared against the
+//! light values and primaries that produced it before the export reports
+//! success.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
-use crate::hdr_color::{TransferFunction, QUANTISER_PEAK};
-use crate::memory_budget::host_cpu_cores;
+use crate::hdr_color::{Chromaticity, ColourSpace, Primaries, TransferFunction, QUANTISER_PEAK};
+use crate::memory_budget::{
+    host_cpu_cores, reserve_host_memory, shared_ledger, HostMemoryLease,
+};
 use crate::preview_media_io::{read_source_frame, FrameData, FrameSelector};
 
 /// A pixel whose every channel sits below this is stored as a zero pixel.
 const ZERO_THRESHOLD: f64 = 1e-32;
 /// The largest exponent a stored channel can carry; 2^127 saturates above it.
 const MAX_EXPONENT: i32 = 127;
-/// The largest picture the decoder allocates: 268 million pixels, one gibibyte
-/// of RGBE data.
-const MAX_PIXELS: usize = 1 << 28;
+/// Standard Radiance RGBE format identifier.
+pub const RADIANCE_FORMAT_RGBE: &str = "32-bit_rle_rgbe";
+/// Minimum scanline width for Radiance adaptive (new-style) scanline RLE.
+const ADAPTIVE_RLE_MIN_WIDTH: usize = 8;
+/// Maximum scanline width for Radiance adaptive (new-style) scanline RLE.
+const ADAPTIVE_RLE_MAX_WIDTH: usize = 0x7fff;
+/// Minimum identical-byte run length emitted as a Radiance RLE repeat packet.
+const MIN_RLE_RUN: usize = 4;
+
+/// Display P3 CIE 1931 chromaticity coordinates (D65 white point).
+pub const DISPLAY_P3_PRIMARIES: Primaries = Primaries {
+    red: Chromaticity {
+        x: 0.6800,
+        y: 0.3200,
+    },
+    green: Chromaticity {
+        x: 0.2650,
+        y: 0.6900,
+    },
+    blue: Chromaticity {
+        x: 0.1500,
+        y: 0.0600,
+    },
+    white: Chromaticity {
+        x: 0.3127,
+        y: 0.3290,
+    },
+};
 
 /// The field names a request, a saved default, or a dotted setting may carry.
 const FIELDS: [&str; 12] = [
@@ -54,21 +95,152 @@ const FIELDS: [&str; 12] = [
     "background",
 ];
 
-/// One decoded Radiance HDR picture.
+/// One decoded Radiance HDR picture, paired with its active R16 host memory
+/// reservation.
 #[derive(Debug)]
 pub struct DecodedHdr {
     /// The picture width in pixels.
     pub width: u32,
     /// The picture height in pixels.
     pub height: u32,
-    /// True when the pixel data carries run-length encoding.
+    /// True when the decoded scanline data carried Radiance run-length encoding.
     pub rle: bool,
-    /// The EXPOSURE the header records.
+    /// True when the resolution line declared top-down row order (`-Y`),
+    /// false when bottom-up (`+Y`).
+    pub top_down: bool,
+    /// The cumulative EXPOSURE the header records; 1.0 when omitted.
     pub exposure: f64,
     /// The GAMMA the header records; 1.0 when the header omits it.
     pub gamma: f64,
-    /// The picture's light values, top row first, row major.
+    /// The CIE 1931 primaries and white point from the `PRIMARIES` header,
+    /// when present.
+    pub primaries: Option<Primaries>,
+    /// The picture's light values in stored scanline order, row major.
     pub pixels: Vec<[f64; 3]>,
+    /// Live R16 memory reservation for `pixels`; declared after `pixels` so
+    /// heap storage is released before the ledger reservation drops.
+    memory_lease: HostMemoryLease,
+}
+
+impl DecodedHdr {
+    /// Bytes currently reserved in the shared R16 memory ledger for the
+    /// decoded pixel buffer.
+    pub fn leased_bytes(&self) -> u64 {
+        self.memory_lease.bytes()
+    }
+}
+
+/// Heap pixel buffer paired with its live R16 ledger reservation.
+struct LeasedPixels {
+    pixels: Vec<[f64; 3]>,
+    _lease: HostMemoryLease,
+}
+
+/// Heap byte buffer paired with its live R16 ledger reservation.
+struct LeasedBytes {
+    bytes: Vec<u8>,
+    _lease: HostMemoryLease,
+}
+
+// ---------------------------------------------------------------------------
+// Primaries header mapping and parsing.
+// ---------------------------------------------------------------------------
+
+/// Map a named colour primaries identifier (`bt2020`, `bt709`, `srgb`,
+/// `bt601`, `display_p3`) to its CIE 1931 primaries and white point.
+pub fn primaries_for_name(name: &str) -> Option<Primaries> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "bt2020" | "rec2020" => Some(ColourSpace::WideGamut.primaries()),
+        "bt709" | "rec709" | "srgb" => Some(ColourSpace::HighDefinition.primaries()),
+        "bt601" | "rec601" | "smpte170m" | "bt470bg" | "bt470m" => {
+            Some(ColourSpace::StandardDefinition.primaries())
+        }
+        "display_p3" | "p3" | "smpte432" => Some(DISPLAY_P3_PRIMARIES),
+        _ => None,
+    }
+}
+
+/// Identify the canonical primaries name matching `primaries` within CIE
+/// chromaticity rounding tolerance, or `None` for custom primaries.
+pub fn primaries_name(primaries: &Primaries) -> Option<&'static str> {
+    const TOL: f64 = 0.005;
+    if primaries_close(primaries, &ColourSpace::WideGamut.primaries(), TOL) {
+        Some("bt2020")
+    } else if primaries_close(primaries, &DISPLAY_P3_PRIMARIES, TOL) {
+        Some("display_p3")
+    } else if primaries_close(primaries, &ColourSpace::HighDefinition.primaries(), TOL) {
+        Some("bt709")
+    } else if primaries_close(primaries, &ColourSpace::StandardDefinition.primaries(), TOL) {
+        Some("bt601")
+    } else {
+        None
+    }
+}
+
+/// True when two CIE 1931 primaries sets agree within `tol` on all 8 values.
+pub fn primaries_close(a: &Primaries, b: &Primaries, tol: f64) -> bool {
+    (a.red.x - b.red.x).abs() <= tol
+        && (a.red.y - b.red.y).abs() <= tol
+        && (a.green.x - b.green.x).abs() <= tol
+        && (a.green.y - b.green.y).abs() <= tol
+        && (a.blue.x - b.blue.x).abs() <= tol
+        && (a.blue.y - b.blue.y).abs() <= tol
+        && (a.white.x - b.white.x).abs() <= tol
+        && (a.white.y - b.white.y).abs() <= tol
+}
+
+/// Format a `Primaries` set as the 8-value Radiance `PRIMARIES=` header value.
+pub fn format_primaries_header(primaries: &Primaries) -> String {
+    format!(
+        "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
+        primaries.red.x,
+        primaries.red.y,
+        primaries.green.x,
+        primaries.green.y,
+        primaries.blue.x,
+        primaries.blue.y,
+        primaries.white.x,
+        primaries.white.y,
+    )
+}
+
+/// Parse a Radiance `PRIMARIES=` header value (`rx ry gx gy bx by wx wy`).
+fn parse_primaries_header(value: &str) -> Result<Primaries, String> {
+    let mut nums = [0.0f64; 8];
+    let mut count = 0usize;
+    for token in value.split_whitespace() {
+        if count >= 8 {
+            return Err(format!(
+                "Radiance HDR PRIMARIES must carry 8 chromaticity coordinates, found more: {value:?}"
+            ));
+        }
+        let parsed = token
+            .parse::<f64>()
+            .map_err(|_| format!("Radiance HDR PRIMARIES value is not numeric: {value:?}"))?;
+        if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+            return Err(format!(
+                "Radiance HDR PRIMARIES coordinate out of [0, 1]: {value:?}"
+            ));
+        }
+        nums[count] = parsed;
+        count += 1;
+    }
+    if count != 8 {
+        return Err(format!(
+            "Radiance HDR PRIMARIES must carry 8 chromaticity coordinates, found {count}"
+        ));
+    }
+    if nums[1] == 0.0 || nums[3] == 0.0 || nums[5] == 0.0 || nums[7] == 0.0 {
+        return Err(format!(
+            "Radiance HDR PRIMARIES y-coordinates must be positive: {value:?}"
+        ));
+    }
+    Ok(Primaries {
+        red: Chromaticity::new(nums[0], nums[1]),
+        green: Chromaticity::new(nums[2], nums[3]),
+        blue: Chromaticity::new(nums[4], nums[5]),
+        white: Chromaticity::new(nums[6], nums[7]),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -139,7 +311,10 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
     for key in ["start_frame", "end_frame"] {
         if let Some(value) = values.get(key) {
             let number = number(value, key)?;
-            if !number.is_finite() || number.fract() != 0.0 || number < 0.0 || number > u64::MAX as f64
+            if !number.is_finite()
+                || number.fract() != 0.0
+                || number < 0.0
+                || number > u64::MAX as f64
             {
                 return Err(format!(
                     "{key} must be a whole number of 0 or more, found {number}"
@@ -259,11 +434,11 @@ fn rate_error(found: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// The RGBE codec.
+// The standard Radiance RGBE codec.
 // ---------------------------------------------------------------------------
 
-/// Split a positive finite value into a mantissa in [0.5, 1) and an exponent
-/// so that the value equals mantissa * 2^exponent.
+/// Split a positive finite value into a mantissa in `[0.5, 1)` and an exponent
+/// so that the value equals `mantissa * 2^exponent`.
 fn split_power_of_two(value: f64) -> (f64, i32) {
     let mut exponent = value.log2().floor() as i32 + 1;
     let mut mantissa = value * 2f64.powi(-exponent);
@@ -279,7 +454,7 @@ fn split_power_of_two(value: f64) -> (f64, i32) {
 
 /// Encode one pixel into its four RGBE bytes. Channels below the zero
 /// threshold leave the pixel black; the shared exponent tracks the largest
-/// channel and saturates at 2^127 above it.
+/// channel and saturates at `2^127` above it.
 fn encode_rgbe_pixel(rgb: [f64; 3], out: &mut [u8; 4]) {
     let mut channels = [0.0f64; 3];
     let mut value = 0.0f64;
@@ -305,81 +480,323 @@ fn encode_rgbe_pixel(rgb: [f64; 3], out: &mut [u8; 4]) {
     out[3] = (exponent + 128) as u8;
 }
 
-/// Run-length encode the pixel bytes: a count of 1..=128 introduces that many
-/// literal bytes, and a count of 129..=255 repeats the next byte 257 minus the
-/// count times.
-fn run_length_encode(input: &[u8], out: &mut Vec<u8>) {
-    let mut position = 0;
-    while position < input.len() {
+/// True when a scanline of width `columns` uses Radiance adaptive scanline RLE
+/// under the requested `rle` flag.
+fn uses_adaptive_rle(rle: bool, columns: usize) -> bool {
+    rle && (ADAPTIVE_RLE_MIN_WIDTH..=ADAPTIVE_RLE_MAX_WIDTH).contains(&columns)
+}
+
+/// Upper bound in bytes on the encoded payload for one picture of size
+/// `columns x rows` plus its header.
+fn encoded_upper_bound(header_len: usize, columns: usize, rows: usize, rle: bool) -> Result<usize, String> {
+    let scanline_max = if uses_adaptive_rle(rle, columns) {
+        let per_channel = columns
+            .checked_add(columns.div_ceil(128))
+            .ok_or("Radiance HDR RLE scanline bound overflows")?;
+        per_channel
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(4))
+            .ok_or("Radiance HDR RLE scanline bound overflows")?
+    } else {
+        columns
+            .checked_mul(4)
+            .ok_or("Radiance HDR scanline bound overflows")?
+    };
+    let payload_max = scanline_max
+        .checked_mul(rows)
+        .ok_or("Radiance HDR encoded size overflows")?;
+    header_len
+        .checked_add(payload_max)
+        .ok_or_else(|| "Radiance HDR encoded size overflows".to_owned())
+}
+
+/// Run-length encode one channel of a Radiance adaptive RLE scanline.
+///
+/// Codes `1..=128` introduce that many literal bytes; codes `129..=255` repeat
+/// the following byte `code - 128` (`1..=127`) times.
+fn encode_channel_rle(channel: &[u8], out: &mut Vec<u8>) {
+    let len = channel.len();
+    let mut pos = 0;
+    while pos < len {
         let mut run = 1;
-        while run < 128
-            && position + run < input.len()
-            && input[position + run] == input[position]
-        {
+        while run < 127 && pos + run < len && channel[pos + run] == channel[pos] {
             run += 1;
         }
-        if run >= 3 {
-            out.push((257 - run) as u8);
-            out.push(input[position]);
-            position += run;
+        if run >= MIN_RLE_RUN {
+            out.push((128 + run) as u8);
+            out.push(channel[pos]);
+            pos += run;
             continue;
         }
+        let start = pos;
         let mut literal = 0;
-        while literal < 128 && position + literal < input.len() {
-            let next = position + literal;
-            if next + 2 < input.len()
-                && input[next] == input[next + 1]
-                && input[next] == input[next + 2]
+        while literal < 128 && pos + literal < len {
+            let at = pos + literal;
+            let mut ahead = 1;
+            while ahead < MIN_RLE_RUN
+                && at + ahead < len
+                && channel[at + ahead] == channel[at]
             {
+                ahead += 1;
+            }
+            if ahead >= MIN_RLE_RUN && literal > 0 {
                 break;
             }
             literal += 1;
         }
         out.push(literal as u8);
-        out.extend_from_slice(&input[position..position + literal]);
-        position += literal;
+        out.extend_from_slice(&channel[start..start + literal]);
+        pos += literal;
     }
 }
 
-/// Decode a run-length stream into exactly `expected` bytes.
-fn run_length_decode(input: &[u8], expected: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(expected);
-    let mut position = 0;
-    while out.len() < expected {
-        let Some(&count) = input.get(position) else {
-            return Err(
-                "Radiance HDR run-length stream ends before the resolution is filled".into()
-            );
+/// Decode one Radiance RGBE scanline of `width` pixels into `scanline` (which
+/// must have length `width * 4`), advancing `cursor` past the consumed bytes.
+/// Returns `true` if the scanline used adaptive or old-style RLE.
+fn decode_scanline(
+    data: &[u8],
+    cursor: &mut usize,
+    width: usize,
+    scanline: &mut [u8],
+) -> Result<bool, String> {
+    let Some(head) = data.get(*cursor..*cursor + 4) else {
+        return Err("Radiance HDR scanline data is truncated".into());
+    };
+    let is_adaptive = (ADAPTIVE_RLE_MIN_WIDTH..=ADAPTIVE_RLE_MAX_WIDTH).contains(&width)
+        && head[0] == 2
+        && head[1] == 2
+        && (head[2] & 0x80) == 0;
+    if is_adaptive {
+        let declared = ((head[2] as usize) << 8) | (head[3] as usize);
+        if declared != width {
+            return Err(format!(
+                "Radiance HDR scanline width {declared} does not match header width {width}"
+            ));
+        }
+        *cursor += 4;
+        for channel in 0..4 {
+            let mut col = 0usize;
+            while col < width {
+                let Some(&code) = data.get(*cursor) else {
+                    return Err(
+                        "Radiance HDR adaptive RLE stream ends before scanline completes".into(),
+                    );
+                };
+                *cursor += 1;
+                if code > 128 {
+                    let count = (code - 128) as usize;
+                    if col + count > width {
+                        return Err(
+                            "Radiance HDR adaptive RLE repeat overflows scanline width".into(),
+                        );
+                    }
+                    let Some(&value) = data.get(*cursor) else {
+                        return Err("Radiance HDR adaptive RLE stream ends mid-run".into());
+                    };
+                    *cursor += 1;
+                    for i in col..col + count {
+                        scanline[i * 4 + channel] = value;
+                    }
+                    col += count;
+                } else if code > 0 {
+                    let count = code as usize;
+                    if col + count > width {
+                        return Err(
+                            "Radiance HDR adaptive RLE literal overflows scanline width".into(),
+                        );
+                    }
+                    let end = *cursor + count;
+                    let Some(chunk) = data.get(*cursor..end) else {
+                        return Err(
+                            "Radiance HDR adaptive RLE literal run is truncated".into(),
+                        );
+                    };
+                    *cursor = end;
+                    for (offset, &value) in chunk.iter().enumerate() {
+                        scanline[(col + offset) * 4 + channel] = value;
+                    }
+                    col += count;
+                } else {
+                    return Err("Radiance HDR adaptive RLE packet has zero count".into());
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    // Flat uncompressed or old-style RLE scanline.
+    let mut col = 0usize;
+    let mut rshift = 0u32;
+    let mut used_rle = false;
+    while col < width {
+        let Some(px) = data.get(*cursor..*cursor + 4) else {
+            return Err("Radiance HDR pixel data is truncated before scanline completes".into());
         };
-        position += 1;
-        if count > 128 {
-            let repeat = 257 - count as usize;
-            let Some(&byte) = input.get(position) else {
-                return Err("Radiance HDR run-length stream ends mid-run".into());
-            };
-            position += 1;
-            out.resize(out.len() + repeat, byte);
+        *cursor += 4;
+        if px[0] == 1 && px[1] == 1 && px[2] == 1 {
+            if col == 0 {
+                return Err("Radiance HDR old-style RLE repeat has no preceding pixel".into());
+            }
+            if rshift >= usize::BITS {
+                return Err("Radiance HDR old-style RLE repeat count overflows".into());
+            }
+            let repeat = (px[3] as usize).checked_shl(rshift).ok_or_else(|| {
+                "Radiance HDR old-style RLE repeat count overflows".to_owned()
+            })?;
+            rshift = rshift.saturating_add(8);
+            if repeat == 0 || col.checked_add(repeat).is_none_or(|end| end > width) {
+                return Err(
+                    "Radiance HDR old-style RLE repeat overflows scanline width".into(),
+                );
+            }
+            let prev = [
+                scanline[(col - 1) * 4],
+                scanline[(col - 1) * 4 + 1],
+                scanline[(col - 1) * 4 + 2],
+                scanline[(col - 1) * 4 + 3],
+            ];
+            for i in col..col + repeat {
+                scanline[i * 4..i * 4 + 4].copy_from_slice(&prev);
+            }
+            col += repeat;
+            used_rle = true;
         } else {
-            let end = position + count as usize;
-            let Some(chunk) = input.get(position..end) else {
-                return Err("Radiance HDR run-length literal run is truncated".into());
-            };
-            out.extend_from_slice(chunk);
-            position = end;
+            scanline[col * 4..col * 4 + 4].copy_from_slice(px);
+            col += 1;
+            rshift = 0;
         }
     }
-    if out.len() != expected {
+    Ok(used_rle)
+}
+
+/// Encode `pixels` as one standard conforming Radiance HDR picture while
+/// reserving all intermediate and output buffers in the shared R16 memory
+/// ledger. Returns the owned byte buffer together with its live reservation.
+fn try_encode_frame_leased(
+    pixels: &[[f64; 3]],
+    width: u32,
+    height: u32,
+    rle: bool,
+    exposure: f64,
+    top_down: bool,
+    primaries: Option<Primaries>,
+) -> Result<LeasedBytes, String> {
+    let columns = width as usize;
+    let rows = height as usize;
+    let expected_pixels = columns
+        .checked_mul(rows)
+        .ok_or("Radiance HDR dimensions overflow")?;
+    if pixels.len() != expected_pixels {
         return Err(format!(
-            "Radiance HDR run-length stream carries {} bytes, expected {expected}",
-            out.len()
+            "Radiance HDR pixel count {} does not match {}x{}",
+            pixels.len(),
+            width,
+            height
         ));
     }
-    Ok(out)
+    if width == 0 || height == 0 {
+        return Err("Radiance HDR resolution must be positive".into());
+    }
+
+    let mut header = String::new();
+    header.push_str("#?RADIANCE\n");
+    header.push_str(&format!("FORMAT={RADIANCE_FORMAT_RGBE}\n"));
+    header.push_str(&format!("EXPOSURE={exposure}\n"));
+    if let Some(prim) = primaries {
+        header.push_str(&format!("PRIMARIES={}\n", format_primaries_header(&prim)));
+    }
+    // Empty line terminates the information header before the resolution line.
+    header.push('\n');
+    let y_axis = if top_down { "-Y" } else { "+Y" };
+    header.push_str(&format!("{y_axis} {rows} +X {columns}\n"));
+
+    let adaptive = uses_adaptive_rle(rle, columns);
+    let out_upper = encoded_upper_bound(header.len(), columns, rows, rle)?;
+    let scanline_scratch = if adaptive {
+        columns
+            .checked_mul(4)
+            .ok_or("Radiance HDR scanline buffer size overflows")?
+    } else {
+        0
+    };
+    let total_reserve = out_upper
+        .checked_add(scanline_scratch)
+        .ok_or("Radiance HDR encoder memory reservation overflows")?;
+
+    let mut lease = reserve_host_memory(total_reserve as u64, 0)?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_upper)
+        .map_err(|e| format!("Cannot allocate Radiance HDR output buffer: {e}"))?;
+    out.extend_from_slice(header.as_bytes());
+
+    if adaptive {
+        let mut planes = Vec::new();
+        planes
+            .try_reserve_exact(scanline_scratch)
+            .map_err(|e| format!("Cannot allocate Radiance HDR scanline scratch: {e}"))?;
+        planes.resize(scanline_scratch, 0);
+        let mut rgbe = [0u8; 4];
+        let width_hi = (columns >> 8) as u8;
+        let width_lo = (columns & 0xff) as u8;
+        for row in 0..rows {
+            let source_row = if top_down { row } else { rows - 1 - row };
+            let row_slice = &pixels[source_row * columns..(source_row + 1) * columns];
+            for (col, &rgb) in row_slice.iter().enumerate() {
+                encode_rgbe_pixel(rgb, &mut rgbe);
+                planes[col] = rgbe[0];
+                planes[columns + col] = rgbe[1];
+                planes[2 * columns + col] = rgbe[2];
+                planes[3 * columns + col] = rgbe[3];
+            }
+            out.extend_from_slice(&[2, 2, width_hi, width_lo]);
+            for channel in 0..4 {
+                let slice = &planes[channel * columns..(channel + 1) * columns];
+                encode_channel_rle(slice, &mut out);
+            }
+        }
+        drop(planes);
+    } else {
+        let mut rgbe = [0u8; 4];
+        for row in 0..rows {
+            let source_row = if top_down { row } else { rows - 1 - row };
+            let row_slice = &pixels[source_row * columns..(source_row + 1) * columns];
+            for &rgb in row_slice {
+                encode_rgbe_pixel(rgb, &mut rgbe);
+                out.extend_from_slice(&rgbe);
+            }
+        }
+    }
+
+    let retained = out.capacity() as u64;
+    if retained < lease.bytes() {
+        lease.shrink(retained);
+    }
+    Ok(LeasedBytes {
+        bytes: out,
+        _lease: lease,
+    })
+}
+
+/// Encode `pixels` as one standard conforming Radiance HDR picture with
+/// optional CIE 1931 `PRIMARIES`, accounting for memory in the R16 ledger.
+pub fn try_encode_frame(
+    pixels: &[[f64; 3]],
+    width: u32,
+    height: u32,
+    rle: bool,
+    exposure: f64,
+    top_down: bool,
+    primaries: Option<Primaries>,
+) -> Result<Vec<u8>, String> {
+    try_encode_frame_leased(pixels, width, height, rle, exposure, top_down, primaries)
+        .map(|leased| leased.bytes)
 }
 
 /// Encode `pixels` as one Radiance HDR picture. `exposure` is recorded in the
 /// header; the caller has already applied it to the light values. `top_down`
-/// selects whether the first stored row is the top or the bottom row.
+/// selects whether the first stored row is the top (`-Y`) or the bottom (`+Y`)
+/// row.
 pub fn encode_frame(
     pixels: &[[f64; 3]],
     width: u32,
@@ -388,167 +805,248 @@ pub fn encode_frame(
     exposure: f64,
     top_down: bool,
 ) -> Vec<u8> {
-    let columns = width as usize;
-    let rows = height as usize;
-    assert_eq!(
-        pixels.len(),
-        columns * rows,
-        "the pixel count matches the resolution"
-    );
-    let mut header = String::new();
-    header.push_str("#?RADIANCE\n");
-    header.push_str("FORMAT=32-bit");
-    header.push_str(if rle { "-rle" } else { "-no-rle" });
-    header.push_str("\n");
-    header.push_str(&format!("EXPOSURE={}\n", exposure));
-    header.push_str(&format!("-Y {} +X {}\n", rows, columns));
-    let mut out = Vec::new();
-    out.extend_from_slice(header.as_bytes());
-    let mut rgba = Vec::with_capacity(columns * rows * 4);
-    let mut pixel = [0u8; 4];
-    for row in 0..rows {
-        let source_row = if top_down { row } else { rows - 1 - row };
-        for column in 0..columns {
-            encode_rgbe_pixel(pixels[source_row * columns + column], &mut pixel);
-            rgba.extend_from_slice(&pixel);
-        }
-    }
-    if rle {
-        run_length_encode(&rgba, &mut out);
-    } else {
-        out.extend_from_slice(&rgba);
-    }
-    out
+    try_encode_frame(pixels, width, height, rle, exposure, top_down, None)
+        .expect("Radiance HDR frame encoding fits in memory")
 }
 
-/// Decode a Radiance HDR file into its light values. The stored rows are
-/// returned top row first; a file written bottom-up reads back upside down
-/// because the format records no row order.
-pub fn decode(data: &[u8]) -> Result<DecodedHdr, String> {
-    if !data.starts_with(b"#?RADIANCE") {
+/// Decode a standard Radiance HDR (`32-bit_rle_rgbe`) file into its light
+/// values, accounting for all working and output buffers against the shared
+/// R16 memory ledger with `unreserved_resident` caller-held bytes.
+///
+/// The stored scanlines are returned in file order, row major; `top_down`
+/// records whether the resolution line carried `-Y` (`true`) or `+Y` (`false`).
+pub fn decode_with_resident(data: &[u8], unreserved_resident: usize) -> Result<DecodedHdr, String> {
+    let valid_magic = (data.starts_with(b"#?RADIANCE")
+        && data
+            .get(10)
+            .is_none_or(|&b| b == b'\n' || b == b'\r' || b == b' ' || b == b'\t'))
+        || (data.starts_with(b"#?RGBE")
+            && data
+                .get(6)
+                .is_none_or(|&b| b == b'\n' || b == b'\r' || b == b' ' || b == b'\t'));
+    if !valid_magic {
         return Err("Not a Radiance HDR file: the #?RADIANCE magic is missing".into());
     }
-    // The magic line may carry a trailing comment; the header ends at the
-    // resolution line, after which the pixel data begins.
-    let mut cursor = data[10..]
+
+    // Advance past the identification line.
+    let mut cursor = data
         .iter()
         .position(|&byte| byte == b'\n')
-        .map(|offset| 11 + offset)
+        .map(|offset| offset + 1)
         .unwrap_or(data.len());
-    let mut rle = None;
+
+    let mut format_ok = false;
     let mut exposure = 1.0f64;
     let mut gamma = 1.0f64;
-    let mut width = None;
-    let mut height = None;
+    let mut primaries = None;
+    let mut saw_blank_line = false;
+
     while cursor < data.len() {
         let end = data[cursor..]
             .iter()
             .position(|&byte| byte == b'\n')
             .map(|offset| cursor + offset)
             .unwrap_or(data.len());
-        let line = String::from_utf8_lossy(&data[cursor..end]).trim().to_owned();
+        let raw_line = &data[cursor..end];
+        let trimmed_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         cursor = (end + 1).min(data.len());
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('-') || line.starts_with('+') {
-            let mut columns = None;
-            let mut rows = None;
-            let mut tokens = line.split_whitespace();
-            while let Some(token) = tokens.next() {
-                match token {
-                    "-Y" | "-y" => {
-                        rows = tokens.next().and_then(|value| value.parse::<u32>().ok())
-                    }
-                    "+X" | "+x" => {
-                        columns = tokens.next().and_then(|value| value.parse::<u32>().ok())
-                    }
-                    _ => {}
-                }
-            }
-            let (Some(columns), Some(rows)) = (columns, rows) else {
-                return Err(format!(
-                    "Radiance HDR resolution line is incomplete: {line:?}"
-                ));
-            };
-            if columns == 0 || rows == 0 {
-                return Err(format!(
-                    "Radiance HDR resolution must be positive: {line:?}"
-                ));
-            }
-            width = Some(columns);
-            height = Some(rows);
+
+        if trimmed_line.is_empty() {
+            saw_blank_line = true;
             break;
         }
+        let line = String::from_utf8_lossy(trimmed_line).trim().to_owned();
+        if line.is_empty() {
+            saw_blank_line = true;
+            break;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
         let Some((key, value)) = line.split_once('=') else {
-            return Err(format!("Radiance HDR header line is unsupported: {line:?}"));
+            // Standard Radiance information headers may carry command lines
+            // without `=`; ignore unrecognized non-assignment lines.
+            continue;
         };
         let key = key.trim();
         let value = value.trim();
         match key {
-            "FORMAT" => match value {
-                "32-bit-rle" | "32-bit" => rle = Some(true),
-                "32-bit-no-rle" => rle = Some(false),
-                _ => return Err(format!("Radiance HDR FORMAT is unsupported: {value:?}")),
-            },
+            "FORMAT" => {
+                if value == RADIANCE_FORMAT_RGBE {
+                    format_ok = true;
+                } else {
+                    return Err(format!("Radiance HDR FORMAT is unsupported: {value:?}"));
+                }
+            }
             "EXPOSURE" => {
-                exposure = value
+                let parsed: f64 = value
                     .parse()
                     .map_err(|_| format!("Radiance HDR EXPOSURE is not a number: {value:?}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!(
+                        "Radiance HDR EXPOSURE must be finite and non-negative: {value:?}"
+                    ));
+                }
+                exposure *= parsed;
             }
             "GAMMA" => {
-                gamma = value
+                let parsed: f64 = value
                     .parse()
                     .map_err(|_| format!("Radiance HDR GAMMA is not a number: {value:?}"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(format!(
+                        "Radiance HDR GAMMA must be finite and positive: {value:?}"
+                    ));
+                }
+                gamma = parsed;
+            }
+            "PRIMARIES" => {
+                primaries = Some(parse_primaries_header(value)?);
             }
             _ => {}
         }
     }
-    let (Some(width), Some(height)) = (width, height) else {
-        return Err("Radiance HDR header carries no resolution line".into());
-    };
-    let rle = rle.unwrap_or(true);
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or("Radiance HDR dimensions overflow")?;
-    if pixels > MAX_PIXELS {
+
+    if !saw_blank_line {
+        return Err("Radiance HDR header is missing its terminating blank line".into());
+    }
+    if !format_ok {
         return Err(format!(
-            "Radiance HDR resolution {width}x{height} exceeds the decoder limit"
+            "Radiance HDR header is missing FORMAT={RADIANCE_FORMAT_RGBE}"
         ));
     }
-    let expected = pixels * 4;
-    let rgbe = if rle {
-        run_length_decode(&data[cursor..], expected)?
-    } else {
-        if data.len() - cursor < expected {
-            return Err(format!(
-                "Radiance HDR pixel data is truncated: {} of {expected} bytes",
-                data.len() - cursor
-            ));
-        }
-        data[cursor..cursor + expected].to_vec()
-    };
-    let mut decoded = Vec::with_capacity(pixels);
-    for chunk in rgbe.chunks_exact(4) {
-        if chunk[0] == 0 && chunk[1] == 0 && chunk[2] == 0 {
-            decoded.push([0.0; 3]);
-            continue;
-        }
-        let shift = i32::from(chunk[3]) - 136;
-        decoded.push([
-            f64::from(chunk[0]) * 2f64.powi(shift),
-            f64::from(chunk[1]) * 2f64.powi(shift),
-            f64::from(chunk[2]) * 2f64.powi(shift),
-        ]);
+
+    // Parse the resolution line immediately following the empty line.
+    if cursor >= data.len() {
+        return Err("Radiance HDR header carries no resolution line".into());
     }
+    let res_end = data[cursor..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map(|offset| cursor + offset)
+        .unwrap_or(data.len());
+    let res_line = String::from_utf8_lossy(
+        data[cursor..res_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&data[cursor..res_end]),
+    )
+    .trim()
+    .to_owned();
+    cursor = (res_end + 1).min(data.len());
+
+    let mut columns = None;
+    let mut rows = None;
+    let mut top_down = true;
+    let mut left_to_right = true;
+    let mut tokens = res_line.split_whitespace();
+    while let Some(token) = tokens.next() {
+        match token {
+            "-Y" | "-y" => {
+                top_down = true;
+                rows = tokens.next().and_then(|value| value.parse::<u32>().ok());
+            }
+            "+Y" | "+y" => {
+                top_down = false;
+                rows = tokens.next().and_then(|value| value.parse::<u32>().ok());
+            }
+            "+X" | "+x" => {
+                left_to_right = true;
+                columns = tokens.next().and_then(|value| value.parse::<u32>().ok());
+            }
+            "-X" | "-x" => {
+                left_to_right = false;
+                columns = tokens.next().and_then(|value| value.parse::<u32>().ok());
+            }
+            _ => {}
+        }
+    }
+    let (Some(width), Some(height)) = (columns, rows) else {
+        return Err(format!(
+            "Radiance HDR resolution line is incomplete: {res_line:?}"
+        ));
+    };
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "Radiance HDR resolution must be positive: {res_line:?}"
+        ));
+    }
+
+    let cols = width as usize;
+    let row_count = height as usize;
+    let pixel_count = cols
+        .checked_mul(row_count)
+        .ok_or("Radiance HDR dimensions overflow")?;
+    let pixel_bytes = pixel_count
+        .checked_mul(std::mem::size_of::<[f64; 3]>())
+        .ok_or("Radiance HDR pixel buffer size overflows")?;
+    let scanline_bytes = cols
+        .checked_mul(4)
+        .ok_or("Radiance HDR scanline buffer size overflows")?;
+    let working_bytes = pixel_bytes
+        .checked_add(scanline_bytes)
+        .ok_or("Radiance HDR working memory size overflows")?;
+
+    // R16 proportional memory-ledger reservation (uncapped in YOLO mode).
+    let mut lease = reserve_host_memory(working_bytes as u64, unreserved_resident as u64)?;
+
+    let mut scanline = Vec::new();
+    scanline
+        .try_reserve_exact(scanline_bytes)
+        .map_err(|e| format!("Cannot allocate Radiance HDR scanline buffer: {e}"))?;
+    scanline.resize(scanline_bytes, 0);
+
+    let mut decoded = Vec::new();
+    decoded
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("Cannot allocate Radiance HDR pixel buffer: {e}"))?;
+
+    let mut used_rle = false;
+    for _row in 0..row_count {
+        used_rle |= decode_scanline(data, &mut cursor, cols, &mut scanline)?;
+        for col_idx in 0..cols {
+            let src_col = if left_to_right {
+                col_idx
+            } else {
+                cols - 1 - col_idx
+            };
+            let base = src_col * 4;
+            let r = scanline[base];
+            let g = scanline[base + 1];
+            let b = scanline[base + 2];
+            let e = scanline[base + 3];
+            if e == 0 || (r == 0 && g == 0 && b == 0) {
+                decoded.push([0.0; 3]);
+            } else {
+                let scale = 2f64.powi(i32::from(e) - 136);
+                decoded.push([
+                    f64::from(r) * scale,
+                    f64::from(g) * scale,
+                    f64::from(b) * scale,
+                ]);
+            }
+        }
+    }
+
+    drop(scanline);
+    lease.shrink(pixel_bytes as u64);
+
     Ok(DecodedHdr {
         width,
         height,
-        rle,
+        rle: used_rle,
+        top_down,
         exposure,
         gamma,
+        primaries,
         pixels: decoded,
+        memory_lease: lease,
     })
+}
+
+/// Decode a standard Radiance HDR (`32-bit_rle_rgbe`) file into its light
+/// values under the active R16 memory budget.
+pub fn decode(data: &[u8]) -> Result<DecodedHdr, String> {
+    decode_with_resident(data, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -570,21 +1068,31 @@ fn signal_to_light(transfer: &str, content_peak_nits: f64, signal: f64) -> f64 {
     }
 }
 
-/// Lift a decoded frame to its light values, compositing alpha over the
-/// background signal in the source's own signal space before the transfer
-/// curve, then applying the exposure factor.
-pub fn frame_light_values(
+/// Lift a decoded frame to its light values with an active R16 memory-ledger
+/// reservation for the light buffer.
+fn try_frame_light_values_leased(
     frame: &FrameData,
     exposure: f64,
     background: [f64; 3],
-) -> Vec<[f64; 3]> {
+) -> Result<LeasedPixels, String> {
     let columns = frame.width as usize;
     let rows = frame.height as usize;
-    let count = columns * rows;
+    let count = columns
+        .checked_mul(rows)
+        .ok_or("Radiance HDR frame dimensions overflow")?;
+    let bytes = count
+        .checked_mul(std::mem::size_of::<[f64; 3]>())
+        .ok_or("Radiance HDR light buffer size overflows")?;
+    let lease = reserve_host_memory(bytes as u64, 0)?;
+
+    let mut light = Vec::new();
+    light
+        .try_reserve_exact(count)
+        .map_err(|e| format!("Cannot allocate Radiance HDR light buffer: {e}"))?;
+
     let has_alpha = frame.media.has_alpha;
     let transfer = frame.color.transfer.as_str();
     let peak = frame.color.content_peak_nits;
-    let mut light = vec![[0.0f64; 3]; count];
     for pixel in 0..count {
         let base = pixel * 4;
         let alpha = if has_alpha {
@@ -592,6 +1100,7 @@ pub fn frame_light_values(
         } else {
             1.0
         };
+        let mut rgb = [0.0f64; 3];
         for channel in 0..3 {
             let signal = f64::from(frame.rgba16[base + channel]) / 65_535.0;
             let composited = if has_alpha {
@@ -599,10 +1108,52 @@ pub fn frame_light_values(
             } else {
                 signal
             };
-            light[pixel][channel] = signal_to_light(transfer, peak, composited) * exposure;
+            rgb[channel] = signal_to_light(transfer, peak, composited) * exposure;
         }
+        light.push(rgb);
     }
-    light
+    Ok(LeasedPixels {
+        pixels: light,
+        _lease: lease,
+    })
+}
+
+/// Lift a decoded frame to its light values, compositing alpha over the
+/// background signal in the source's own signal space before the transfer
+/// curve, then applying the exposure factor.
+pub fn frame_light_values(
+    frame: &FrameData,
+    exposure: f64,
+    background: [f64; 3],
+) -> Result<Vec<[f64; 3]>, String> {
+    try_frame_light_values_leased(frame, exposure, background).map(|leased| leased.pixels)
+}
+
+/// Read an exported file from disk into a memory-ledger-accounted buffer.
+fn read_file_leased(path: &Path) -> Result<LeasedBytes, String> {
+    let len = fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let cap = usize::try_from(len)
+        .map_err(|_| format!("{}: file size overflows address space", path.display()))?;
+    let mut lease = reserve_host_memory(len, 0)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(cap)
+        .map_err(|e| format!("{}: cannot allocate read buffer: {e}", path.display()))?;
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let actual_cap = bytes.capacity() as u64;
+    if actual_cap > lease.bytes() {
+        lease.expand(actual_cap - lease.bytes(), 0)?;
+    } else if actual_cap < lease.bytes() {
+        lease.shrink(actual_cap);
+    }
+    Ok(LeasedBytes {
+        bytes,
+        _lease: lease,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +1188,7 @@ struct ExportPlan {
     output_fps: f64,
     width: u32,
     height: u32,
+    default_primaries: Option<Primaries>,
 }
 
 impl ExportPlan {
@@ -660,10 +1212,49 @@ impl ExportPlan {
             width = self.number_digits
         ))
     }
+
+    /// Estimate the worst-case simultaneous resident bytes one worker holds
+    /// across its decode, light-conversion, encode, and re-read verification
+    /// phases.
+    fn per_worker_peak_bytes(&self) -> Result<u64, String> {
+        let cols = self.width as usize;
+        let rows = self.height as usize;
+        let pixels = cols
+            .checked_mul(rows)
+            .ok_or("Radiance HDR dimensions overflow")?;
+        let rgba16_bytes = pixels
+            .checked_mul(4 * std::mem::size_of::<u16>())
+            .ok_or("Radiance HDR source buffer size overflows")?;
+        let light_bytes = pixels
+            .checked_mul(std::mem::size_of::<[f64; 3]>())
+            .ok_or("Radiance HDR light buffer size overflows")?;
+        let scanline_bytes = cols
+            .checked_mul(4)
+            .ok_or("Radiance HDR scanline buffer size overflows")?;
+        let encoded_bytes = encoded_upper_bound(512, cols, rows, self.rle)?;
+
+        // Phase 1: FrameData (rgba16) + light
+        let phase1 = rgba16_bytes
+            .checked_add(light_bytes)
+            .ok_or("Radiance HDR worker memory estimate overflows")?;
+        // Phase 2: light + encoded + encode scanline scratch
+        let phase2 = light_bytes
+            .checked_add(encoded_bytes)
+            .and_then(|v| v.checked_add(scanline_bytes))
+            .ok_or("Radiance HDR worker memory estimate overflows")?;
+        // Phase 3: light + written file bytes + decoded pixels + decode scanline scratch
+        let phase3 = light_bytes
+            .checked_add(encoded_bytes)
+            .and_then(|v| v.checked_add(light_bytes))
+            .and_then(|v| v.checked_add(scanline_bytes))
+            .ok_or("Radiance HDR worker memory estimate overflows")?;
+        Ok(phase1.max(phase2).max(phase3) as u64)
+    }
 }
 
-/// Export one output frame: read its source frame, lift it to light, encode,
-/// write, then re-read and verify the written file.
+/// Export one output frame: read its source frame, lift it to light, encode
+/// with its CIE 1931 `PRIMARIES`, write, then re-read and verify the written
+/// file, keeping every intermediate buffer accounted in the shared R16 ledger.
 fn export_frame(plan: &ExportPlan, k: usize) -> Result<FrameOutcome, String> {
     let index = plan.source_index(k);
     let frame = read_source_frame(
@@ -680,26 +1271,43 @@ fn export_frame(plan: &ExportPlan, k: usize) -> Result<FrameOutcome, String> {
             frame.width, frame.height, plan.width, plan.height
         ));
     }
-    let light = frame_light_values(&frame, plan.exposure, plan.background);
-    let encoded = encode_frame(
-        &light,
+    let primaries = primaries_for_name(&frame.color.primaries).or(plan.default_primaries);
+    let light = try_frame_light_values_leased(&frame, plan.exposure, plan.background)?;
+    // Release the decoded 16-bit source frame and its ledger lease before
+    // allocating the encoded output buffer.
+    drop(frame);
+
+    let encoded = try_encode_frame_leased(
+        &light.pixels,
         plan.width,
         plan.height,
         plan.rle,
         plan.exposure,
         plan.top_down,
-    );
+        primaries,
+    )?;
     let name = plan.file_name(k)?;
     let path = plan.output_dir.join(&name);
-    fs::write(&path, &encoded)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    fs::write(&path, &encoded.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = u64::try_from(encoded.bytes.len()).unwrap_or(u64::MAX);
+    // Release the encoded buffer and its ledger lease before re-reading.
+    drop(encoded);
 
-    let written = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let decoded = decode(&written)?;
+    let written = read_file_leased(&path)?;
+    let decoded = decode_with_resident(&written.bytes, 0)?;
+    drop(written);
+
+    let expected_rle = uses_adaptive_rle(plan.rle, plan.width as usize);
+    let primaries_match = match (primaries, decoded.primaries) {
+        (Some(expected), Some(actual)) => primaries_close(&expected, &actual, 1e-3),
+        (None, None) => true,
+        _ => false,
+    };
     if decoded.width != plan.width
         || decoded.height != plan.height
-        || decoded.rle != plan.rle
+        || decoded.rle != expected_rle
+        || decoded.top_down != plan.top_down
+        || !primaries_match
         || (decoded.exposure - plan.exposure).abs() > plan.exposure.abs().max(1.0) * 1e-9
     {
         return Err(format!(
@@ -720,7 +1328,7 @@ fn export_frame(plan: &ExportPlan, k: usize) -> Result<FrameOutcome, String> {
             decoded.height as usize - 1 - file_row
         };
         for column in 0..columns {
-            let expected = light[expected_row * columns + column];
+            let expected = light.pixels[expected_row * columns + column];
             let actual = decoded.pixels[file_row * columns + column];
             let peak = expected[0].max(expected[1]).max(expected[2]).max(0.0);
             let tolerance = if peak.is_finite() && peak <= max_representable {
@@ -779,7 +1387,8 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     };
 
     // Probe the source: one frame carries the geometry, the frame count, the
-    // colour metadata, and the frame rate every output frame derives from.
+    // colour metadata (including primaries and transfer), and the frame rate
+    // every output frame derives from.
     let probe = read_source_frame(
         &source,
         &FrameSelector {
@@ -791,6 +1400,17 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     let width = probe.width;
     let height = probe.height;
     let frame_count = probe.media.frame_count.max(1) as u64;
+    let probe_fps = probe.media.fps;
+    let probe_has_alpha = probe.media.has_alpha;
+    let probe_transfer = probe.color.transfer.clone();
+    let probe_primaries_name = probe.color.primaries.clone();
+    let probe_hdr = probe.color.hdr;
+    let probe_peak_nits = probe.color.content_peak_nits;
+    let default_primaries = primaries_for_name(&probe_primaries_name);
+    // Drop the probe frame before planning worker headroom so its lease does
+    // not reduce the budget available for the export workers.
+    drop(probe);
+
     let start = start_frame.min(frame_count - 1);
     let end = end_frame.unwrap_or(frame_count - 1).min(frame_count - 1);
     if end < start {
@@ -799,7 +1419,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             end_frame.unwrap_or(frame_count - 1)
         ));
     }
-    let (fps_num, fps_den) = probe.media.fps;
+    let (fps_num, fps_den) = probe_fps;
     let source_fps = if fps_den > 0 && fps_num > 0 {
         fps_num as f64 / fps_den as f64
     } else {
@@ -823,25 +1443,47 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         name_prefix,
         number_digits,
         number_start,
-        background: [
-            if background == "white" { 1.0 } else { 0.0 };
-            3
-        ],
+        background: [if background == "white" { 1.0 } else { 0.0 }; 3],
         start,
         end,
         source_fps,
         output_fps,
         width,
         height,
+        default_primaries,
+    };
+
+    // Scale concurrent worker count against the active R16 memory headroom so
+    // multiple workers never oversubscribe the budget in Standard/Performance
+    // modes, while YOLO mode lifts software caps and runs all host cores.
+    let per_worker_peak = plan.per_worker_peak_bytes()?;
+    let host_workers = host_cpu_cores().min(frame_total).max(1);
+    let (resource_mode, workers) = {
+        let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        let mode = ledger.policy().mode;
+        if mode.is_yolo() {
+            (mode, host_workers)
+        } else {
+            let headroom = ledger.headroom_system();
+            if per_worker_peak > headroom {
+                return Err(format!(
+                    "Radiance HDR export needs {per_worker_peak} bytes per frame, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                    mode.label()
+                ));
+            }
+            let budget_workers = (headroom / per_worker_peak.max(1))
+                .min(host_workers as u64)
+                .max(1) as usize;
+            (mode, budget_workers)
+        }
     };
 
     fs::create_dir_all(&output_dir)
         .map_err(|e| format!("{}: {e}", output_dir.display()))?;
 
-    // Frames export in parallel across the measured core count; each worker
+    // Frames export in parallel across the R16-bounded core count; each worker
     // takes one contiguous slice of the output range and verifies its own
     // files, so the assembled result stays in output order.
-    let workers = host_cpu_cores().min(frame_total);
     let plan = &plan;
     let outcomes = std::thread::scope(|scope| -> Result<Vec<FrameOutcome>, String> {
         let mut handles = Vec::new();
@@ -902,16 +1544,19 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         "row_order": row_order,
         "exposure": exposure,
         "background": background,
-        "source_has_alpha": probe.media.has_alpha,
-        "alpha_composited": probe.media.has_alpha,
+        "source_has_alpha": probe_has_alpha,
+        "alpha_composited": probe_has_alpha,
         "start_frame": start,
         "end_frame": end,
         "frame_rate": frame_rate,
         "source_frame_rate": source_frame_rate,
         "output_frame_rate": format_rate(output_fps),
-        "transfer": probe.color.transfer,
-        "hdr": probe.color.hdr,
-        "content_peak_nits": probe.color.content_peak_nits,
+        "transfer": probe_transfer,
+        "primaries": probe_primaries_name,
+        "hdr": probe_hdr,
+        "content_peak_nits": probe_peak_nits,
+        "workers": workers,
+        "resource_mode": resource_mode.key(),
         "verified": true,
         "max_round_trip_error": max_error,
         "duration_ms": started.elapsed().as_millis() as u64,
@@ -938,4 +1583,170 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
         b = next;
     }
     a.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_budget::{
+        apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
+        ResourceMode,
+    };
+
+    /// Guard that restores the shared R16 memory configuration when dropped.
+    struct BudgetGuard {
+        previous: BudgetConfig,
+    }
+
+    impl BudgetGuard {
+        fn set(config: BudgetConfig) -> Self {
+            let previous = shared_config();
+            apply_shared_config(config);
+            Self { previous }
+        }
+    }
+
+    impl Drop for BudgetGuard {
+        fn drop(&mut self) {
+            apply_shared_config(self.previous);
+        }
+    }
+
+    #[test]
+    fn encoder_writes_standard_format_blank_line_adaptive_rle_and_primaries() {
+        let width = 16u32;
+        let height = 4u32;
+        let mut pixels = vec![[0.0f64; 3]; (width * height) as usize];
+        for (i, px) in pixels.iter_mut().enumerate() {
+            if i < 16 {
+                *px = [100.0, 50.0, 12.5];
+            } else {
+                *px = [(i as f64) * 0.25, 1.0, 0.5];
+            }
+        }
+        let bt2020 = ColourSpace::WideGamut.primaries();
+        let bytes = try_encode_frame(&pixels, width, height, true, 1.5, true, Some(bt2020))
+            .expect("encodes standard Radiance RGBE");
+
+        // Verify the header structure: #?RADIANCE, FORMAT=32-bit_rle_rgbe,
+        // PRIMARIES, an empty line terminator, then -Y H +X W.
+        let marker = b"\n\n-Y 4 +X 16\n";
+        let split = bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("header terminates with a blank line before resolution");
+        let header = String::from_utf8_lossy(&bytes[..split + marker.len()]);
+        assert!(header.starts_with("#?RADIANCE\n"));
+        assert!(header.contains("FORMAT=32-bit_rle_rgbe\n"));
+        assert!(header.contains("EXPOSURE=1.5\n"));
+        assert!(header.contains(
+            "PRIMARIES=0.7080 0.2920 0.1700 0.7970 0.1310 0.0460 0.3127 0.3290\n"
+        ));
+
+        // Verify adaptive scanline RLE header [2, 2, 0, 16] at payload start.
+        let payload = &bytes[split + marker.len()..];
+        assert_eq!(&payload[..4], &[2, 2, 0, 16]);
+
+        let decoded = decode(&bytes).expect("decodes standard Radiance RGBE");
+        assert!(decoded.rle);
+        assert!(decoded.top_down);
+        assert!((decoded.exposure - 1.5).abs() < 1e-9);
+        assert_eq!(
+            decoded.primaries.as_ref().and_then(primaries_name),
+            Some("bt2020")
+        );
+        assert_eq!(decoded.pixels.len(), pixels.len());
+    }
+
+    #[test]
+    fn decoder_accepts_external_standard_32bit_rle_rgbe_uncompressed_and_old_rle() {
+        // 1x1 standard Radiance picture with uncompressed scanline (the exact
+        // form used by external Radiance tools for narrow images).
+        let mut raw_1x1 = Vec::new();
+        raw_1x1.extend_from_slice(
+            b"#?RADIANCE\n\
+              pfilt -1\n\
+              FORMAT=32-bit_rle_rgbe\n\
+              EXPOSURE=2.0\n\
+              EXPOSURE=0.5\n\
+              PRIMARIES=0.7080 0.2920 0.1700 0.7970 0.1310 0.0460 0.3127 0.3290\n\
+              \n\
+              -Y 1 +X 1\n",
+        );
+        // [128, 64, 32, 129] => [1.0, 0.5, 0.25]
+        raw_1x1.extend_from_slice(&[128, 64, 32, 129]);
+        let decoded = decode(&raw_1x1).expect("decodes standard 1x1 RGBE");
+        assert_eq!(decoded.width, 1);
+        assert_eq!(decoded.height, 1);
+        assert!(!decoded.rle);
+        assert!((decoded.exposure - 1.0).abs() < 1e-9);
+        assert_eq!(
+            decoded.primaries.as_ref().and_then(primaries_name),
+            Some("bt2020")
+        );
+        assert!((decoded.pixels[0][0] - 1.0).abs() < 1e-9);
+        assert!((decoded.pixels[0][1] - 0.5).abs() < 1e-9);
+        assert!((decoded.pixels[0][2] - 0.25).abs() < 1e-9);
+
+        // Old-style RLE scanline: 1 pixel followed by [1, 1, 1, 3] repeating
+        // it 3 more times for a 4x1 picture.
+        let mut old_rle = Vec::new();
+        old_rle.extend_from_slice(
+            b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 4\n",
+        );
+        old_rle.extend_from_slice(&[128, 128, 128, 130]); // [2.0, 2.0, 2.0]
+        old_rle.extend_from_slice(&[1, 1, 1, 3]); // repeat 3 times
+        let decoded = decode(&old_rle).expect("decodes old-style RLE RGBE");
+        assert!(decoded.rle);
+        assert_eq!(decoded.pixels.len(), 4);
+        for px in &decoded.pixels {
+            assert!((px[0] - 2.0).abs() < 1e-9);
+        }
+
+        // Non-standard legacy format identifiers are rejected.
+        let bogus = b"#?RADIANCE\nFORMAT=32-bit-rle\n\n-Y 1 +X 1\n\x80\x80\x80\x81";
+        let err = decode(bogus).unwrap_err();
+        assert!(err.contains("32-bit-rle"), "{err}");
+    }
+
+    #[test]
+    fn decoder_accounts_memory_in_r16_ledger_and_yolo_lifts_ceiling() {
+        let pixels = vec![[1.0, 2.0, 3.0]; 32 * 32];
+        let encoded =
+            try_encode_frame(&pixels, 32, 32, true, 1.0, true, None).expect("encodes 32x32");
+
+        // Tight Standard ceiling: 32x32 decoded pixels need 24,576 bytes +
+        // 128-byte scanline scratch = 24,704 bytes, exceeding an 8 KiB ceiling.
+        let _guard = BudgetGuard::set(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(8 * 1024),
+            reserve: None,
+        });
+        let err = decode(&encoded).unwrap_err();
+        assert!(
+            err.contains("memory budget"),
+            "Standard ceiling refusal must cite memory budget: {err}"
+        );
+
+        // Switching to YOLO lifts the software ceiling and decodes cleanly,
+        // while still tracking the live reservation truthfully in the ledger.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(8 * 1024),
+            reserve: None,
+        });
+        let before = shared_reserved_host_bytes();
+        let decoded = decode(&encoded).expect("YOLO mode lifts software ceiling");
+        let expected_bytes = (32 * 32 * std::mem::size_of::<[f64; 3]>()) as u64;
+        assert_eq!(decoded.leased_bytes(), expected_bytes);
+        assert!(
+            shared_reserved_host_bytes() >= before + expected_bytes,
+            "live decoded buffer must remain reserved in shared ledger"
+        );
+        drop(decoded);
+        assert!(
+            shared_reserved_host_bytes() <= before,
+            "dropping DecodedHdr must release its shared-ledger reservation"
+        );
+    }
 }
