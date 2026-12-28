@@ -1504,6 +1504,175 @@ fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    match action {
+        "" | "status" => {
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let limits = &response["effective_limits"];
+            let fmt_opt = |v: &OperationValue, unit: &str| -> String {
+                match v.as_u64() {
+                    Some(n) => format!("{n}{unit}"),
+                    None => "uncapped".to_owned(),
+                }
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Web page source ({mode}): HTTP {}, timeout {}, input {}, refreshes {}, workers {}, JS ops {}, JS timeout {}, JS string {}, JS iterable {}",
+                    fmt_opt(&limits["max_http_bytes"], " B"),
+                    fmt_opt(&limits["fetch_timeout_ms"], " ms"),
+                    fmt_opt(&limits["max_input_bytes"], " B"),
+                    fmt_opt(&limits["max_refreshes"], ""),
+                    fmt_opt(&limits["max_workers"], ""),
+                    fmt_opt(&limits["max_js_ops"], ""),
+                    fmt_opt(&limits["js_timeout_ms"], " ms"),
+                    fmt_opt(&limits["max_js_string_bytes"], " B"),
+                    fmt_opt(&limits["max_js_iterable_items"], ""),
+                ),
+            );
+        }
+        "inspect" => {
+            let document = &response["document"];
+            let width = document["width"].as_u64().unwrap_or(0);
+            let height = document["height"].as_u64().unwrap_or(0);
+            if width > 0 || height > 0 {
+                push_wrapped(
+                    &mut lines,
+                    format!("Web page document: {width} by {height} pixels"),
+                );
+            } else {
+                let elements = response["elements"].as_u64().unwrap_or(0);
+                let boxes = response["boxes"].as_u64().unwrap_or(0);
+                let scripts = response["scripts"].as_u64().unwrap_or(0);
+                let scripts_executed = response["scripts_executed"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Web page document: {elements} element(s), {boxes} box(es), {scripts_executed}/{scripts} script(s) executed"
+                    ),
+                );
+            }
+            for picture in document["pictures"]
+                .as_array()
+                .or_else(|| response["pictures"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let source = picture["source"].as_str().unwrap_or("picture");
+                let decoded = picture["decoded"].as_bool().unwrap_or(false);
+                let state = if decoded { "drawn" } else { "not drawn" };
+                let reason = picture["reason"].as_str().unwrap_or("");
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                push_wrapped(&mut lines, format!("Picture {source}: {state}{detail}"));
+            }
+            for media in document["media"]
+                .as_array()
+                .or_else(|| response["media"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let source = media["source"].as_str().unwrap_or("media");
+                let element = media["element"].as_str().unwrap_or("");
+                let decoded = media["decoded"].as_bool().unwrap_or(false);
+                let seconds = media["seconds"].as_f64().unwrap_or(0.0);
+                let state = if decoded {
+                    format!("loaded, {seconds:.1} s")
+                } else {
+                    "not loaded".to_owned()
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!("Media {source} ({element}): {state}"),
+                );
+            }
+            if let Some(audio) = document["audio"].as_object() {
+                let rate = audio["sample_rate"].as_u64().unwrap_or(0);
+                let channels = audio["channels"].as_u64().unwrap_or(0);
+                let seconds = audio["seconds"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
+                );
+            }
+            for err in response["script_errors"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(msg) = err.as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Script error: {msg}"));
+                }
+            }
+            if let Some(status) = response["status"].as_str().filter(|s| !s.is_empty()) {
+                lines.push(status.to_owned());
+            }
+        }
+        "render" => {
+            let frames = response["frames"]
+                .as_u64()
+                .or_else(|| response["refreshes"].as_u64())
+                .unwrap_or(0);
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Rendered {frames} frame(s) at {width} by {height}"),
+            );
+            if let Some(scripts) = response["scripts"].as_u64().filter(|&n| n > 0) {
+                let ran = response["scripts_executed"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Scripts executed: {ran}/{scripts}"),
+                );
+            }
+            for err in response["script_errors"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(msg) = err.as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Script error: {msg}"));
+                }
+            }
+            if response["transparent"].as_bool().unwrap_or(false) {
+                lines.push("Transparency: on".to_owned());
+            }
+            if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(audio) = response["audio"].as_object() {
+                let rate = audio["sample_rate"].as_u64().unwrap_or(0);
+                let channels = audio["channels"].as_u64().unwrap_or(0);
+                let seconds = audio["seconds"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
+                );
+            }
+            for picture in response["pictures"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let source = picture["source"].as_str().unwrap_or("picture");
+                let decoded = picture["decoded"].as_bool().unwrap_or(false);
+                let state = if decoded { "drawn" } else { "not drawn" };
+                let reason = picture["reason"].as_str().unwrap_or("");
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                push_wrapped(&mut lines, format!("Picture {source}: {state}{detail}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -8727,6 +8896,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "web_page" {
+            let lines = format_web_page_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "radio_podcast" && matches!(resp["action"].as_str(), Some("status" | "record_station" | "podcast_refresh")) {
             let mut lines = Vec::new();
             let act = resp["action"].as_str().unwrap_or("status");
@@ -10658,6 +10833,7 @@ impl OperationPanel {
                 | "disc_mastering"
                 | "whep_studio"
                 | "sdi_input"
+                | "web_page"
                 | "radio_podcast"
                 | "iso_archive"
                 | "midi_control"
@@ -12700,6 +12876,34 @@ impl App {
                         self.operation.configured_bools.insert(key.into());
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "web_page" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (field, dotted_key, default_on) in [
+                    ("transparent", "web_page.transparent", true),
+                    ("javascript", "web_page.javascript", true),
+                ] {
+                    let mut effective = configured[field].as_bool().unwrap_or(default_on);
+                    let mut configured_any =
+                        origin != crate::settings_registry::Origin::BuiltInDefault
+                            && configured.get(field).is_some();
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(field.into());
+                    }
+                    self.operation.bool_defaults.insert(field.into(), effective);
                 }
             }
             if value == "loudness_normalizer" {
@@ -15185,6 +15389,10 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("web_page", "negotiate") => "Negotiate",
+                ("web_page", "migrate") => "Migrate",
+                ("web_page", "inspect") => "Inspect",
+                ("web_page", "render") => "Render",
                 ("recording_recovery_prompt", "list") => "List",
                 ("recording_recovery_prompt", "recover") => "Recover",
                 ("recording_recovery_prompt", "keep_partial") => "Keep partial",

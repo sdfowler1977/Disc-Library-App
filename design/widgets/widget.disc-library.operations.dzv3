@@ -4,8 +4,42 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:126b9f171f78607cc91d040db1b83e46bd54458085f3e86eedd2afa6b2f43f90",
+  "content_digest": "sha256:76f2874526aec5418701c6401d17c38c2e8c0560a9f5ab8e139757c911a2d174",
   "controls": {
+    "web_page": {
+      "label": "Web page source",
+      "actions": [
+        "status",
+        "negotiate",
+        "migrate",
+        "inspect",
+        "render"
+      ],
+      "fields": [
+        "source_descriptor:text",
+        "schema:text",
+        "url:text",
+        "width:uint",
+        "height:uint",
+        "fps:uint",
+        "css:text",
+        "refresh_ms:uint",
+        "transparent:bool",
+        "refreshes:uint",
+        "max_http_bytes:uint",
+        "fetch_timeout_ms:uint",
+        "max_input_bytes:uint",
+        "max_refreshes:uint",
+        "max_workers:uint",
+        "javascript:bool",
+        "max_js_ops:uint",
+        "js_timeout_ms:uint",
+        "js_time_advance_ms:uint",
+        "max_js_string_bytes:uint",
+        "max_js_iterable_items:uint",
+        "output:path"
+      ]
+    },
     "timeline_edl": {
       "label": "Timeline cuts",
       "fields": [
@@ -1117,7 +1151,7 @@
     },
     "source_switch": {
       "fields": [
-        "kind:choice:screen|window|game|game_capture|camera|microphone|audio_input|audio_output|app_audio|media|image|slideshow|text|browser|scene|group|sdi|color|srt|rist|network_stream|whep_stream",
+        "kind:choice:screen|window|game|game_capture|camera|microphone|audio_input|audio_output|app_audio|media|image|slideshow|text|browser|scene|group|sdi|color|srt|rist|network_stream|whep_stream|web_page",
         "source_id:text",
         "layer:text",
         "scene:text"
