@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bd30703e86432f87e47483e19818f30d15ed01048317b72bd00afabfc922b58d",
+  "content_digest": "sha256:17dbdade9daace73485c0686897b673d27e6b6b6636b3034b83e6e51ea281abf",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1777,6 +1777,7 @@
         "track:uint",
         "format:choice:source|auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
         "bitrate_kbps:uint",
+        "workers:uint",
         "group_album:bool",
         "preview_only:bool",
         "remove_existing:bool",

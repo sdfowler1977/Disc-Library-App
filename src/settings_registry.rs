@@ -6263,8 +6263,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "playback_gain",
-        "Track and album playback gain measurement and tagging (source, output, report, album, reference_lufs, peak_ceiling_db, track, format, bitrate_kbps, group_album, preview_only, remove_existing, apply_gain, strip_tracking)",
-        r#"{"reference_lufs":-23.0,"peak_ceiling_db":-1.0,"track":0,"group_album":true,"remove_existing":true,"strip_tracking":true,"apply_gain":false,"preview_only":false}"#,
+        "Track and album playback gain measurement and tagging (source, output, report, album, reference_lufs, peak_ceiling_db, track, format, bitrate_kbps, workers, group_album, preview_only, remove_existing, apply_gain, strip_tracking)",
+        r#"{"reference_lufs":-23.0,"peak_ceiling_db":-1.0,"track":0,"format":"source","workers":0,"group_album":true,"remove_existing":true,"strip_tracking":true,"apply_gain":false,"preview_only":false}"#,
     ),
     (
         "music_video_rip",
@@ -8251,6 +8251,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.workers",
+        "Worker threads for folder batches (0 = automatic multicore)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
         BOTH_MODES,
         1,
     ));

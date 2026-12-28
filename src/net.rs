@@ -582,6 +582,11 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                     "minimum": 0,
                     "description": "Zero-based audio stream index to measure (0 selects the first audio stream)"
                 });
+                props["workers"] = json!({
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Worker threads for folder batches (0 = automatic multicore)"
+                });
             }
             "nested_sequences" => {
                 props["source_path"] = json!({"type":"string"});

@@ -20,10 +20,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use crate::audio_io::{read_media, read_media_container_order, write_media};
+use crate::audio_io::{read_media_container_order, write_media_preserving_order};
 use crate::audio_mastering::Soundtrack;
 use disc_library::audio_codecs::AudioFormat;
 use disc_library::audio_track_splitter::audio_codecs::aiff;
@@ -73,9 +75,9 @@ const TRACKED_TAGS: [&str; 8] = [
 ];
 
 /// The file extensions this operation measures and tags.
-const SUPPORTED_EXTENSIONS: [&str; 14] = [
-    "flac", "mp3", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "m4v", "wav", "wave", "aif",
-    "aiff", "aifc",
+const SUPPORTED_EXTENSIONS: [&str; 21] = [
+    "flac", "mp3", "mp2", "aac", "ac3", "ogg", "oga", "opus", "alac", "m4a", "m4b", "mp4", "m4v",
+    "mov", "mkv", "mka", "wav", "wave", "aif", "aiff", "aifc",
 ];
 
 /// What one request asks for.
@@ -99,6 +101,8 @@ pub struct GainRequest {
     pub format: Option<String>,
     /// The bitrate of a converted lossy copy, in kilobits per second.
     pub bitrate_kbps: u32,
+    /// Worker threads for folder batches (0 = automatic multicore scheduling).
+    pub workers: usize,
     /// Group the measured tracks into albums by the folder they sit in.
     pub group_album: bool,
     /// Measure and report without writing any tag.
@@ -196,6 +200,101 @@ struct AlbumGain {
     gain_db: Option<f64>,
 }
 
+/// Resolve the worker count for a folder batch under the active resource mode
+/// and optional runtime `requested_workers` setting (`0` = automatic multicore).
+///
+/// Explicit user-requested worker counts (`requested_workers > 0`) are honored
+/// without clamping to CPU cores per R16 (bounded only by `item_count`, since
+/// at most one worker is needed per independent file). Automatic mode uses a
+/// bounded multicore count in Standard mode and all available CPU cores in
+/// Performance and YOLO modes.
+fn resolve_batch_workers(
+    requested_workers: usize,
+    item_count: usize,
+    cpu_cores: usize,
+    mode: crate::memory_budget::ResourceMode,
+) -> usize {
+    if item_count <= 1 {
+        return item_count;
+    }
+    let cores = cpu_cores.max(1);
+    let target = if requested_workers > 0 {
+        requested_workers
+    } else {
+        match mode {
+            crate::memory_budget::ResourceMode::Standard => {
+                if cores <= 1 {
+                    1
+                } else {
+                    (cores / 2).max(2).min(cores)
+                }
+            }
+            crate::memory_budget::ResourceMode::Performance
+            | crate::memory_budget::ResourceMode::Yolo => cores,
+        }
+    };
+    target.min(item_count).max(1)
+}
+
+/// Run independent indexed work items across `workers` threads using dynamic
+/// work-stealing while collecting results in deterministic input order.
+fn run_parallel<T, U, F>(items: &[T], workers: usize, f: F) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+    F: Fn(usize, &T) -> U + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = workers.min(items.len()).max(1);
+    if worker_count <= 1 {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| f(index, item))
+            .collect();
+    }
+    let slots: Vec<Mutex<Option<U>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let drain = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= items.len() {
+                break;
+            }
+            let value = f(index, &items[index]);
+            *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+        }
+    };
+    std::thread::scope(|scope| {
+        let drain_ref = &drain;
+        let mut handles = Vec::with_capacity(worker_count - 1);
+        for _ in 1..worker_count {
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("playback-gain-worker".to_string())
+                .spawn_scoped(scope, move || drain_ref())
+            {
+                handles.push(handle);
+            }
+        }
+        drain_ref();
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("parallel batch item result")
+        })
+        .collect()
+}
+
 /// Measure every file one request names and write the playback gain.
 pub fn operation(input: &Value) -> R<Value> {
     let request = request_of(input)?;
@@ -211,11 +310,21 @@ pub fn operation(input: &Value) -> R<Value> {
     let planned_outputs = validate_batch_paths(&request, &files, multi_file)?;
     let albums = group(&request, &files);
 
-    let mut measured: Vec<TrackGain> = Vec::with_capacity(files.len());
-    for path in &files {
-        let album = albums.get(path).cloned();
-        measured.push(measure(path, request.track, album, request.reference_lufs)?);
-    }
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let resource_mode = crate::memory_budget::shared_mode();
+    let effective_workers =
+        resolve_batch_workers(request.workers, files.len(), cpu_cores, resource_mode);
+
+    let measured_results: Vec<R<TrackGain>> =
+        run_parallel(&files, effective_workers, |_index, path| {
+            let album = albums.get(path).cloned();
+            measure(path, request.track, album, request.reference_lufs)
+        });
+    let mut measured: Vec<TrackGain> = measured_results.into_iter().collect::<R<Vec<_>>>()?;
+
     let album_gains = if request.group_album {
         measure_album_gains(&measured, &albums, request.reference_lufs)
     } else {
@@ -243,7 +352,7 @@ pub fn operation(input: &Value) -> R<Value> {
     }
 
     if !request.preview_only {
-        write_tags(&measured, &album_gains, &request)?;
+        write_tags(&measured, &album_gains, &request, effective_workers)?;
         for entry in measured.iter_mut() {
             entry.written = true;
         }
@@ -252,7 +361,15 @@ pub fn operation(input: &Value) -> R<Value> {
     let mut written = 0usize;
     let mut outputs = Vec::new();
     if request.output.is_some() && request.apply_gain {
-        for (index, entry) in measured.iter_mut().enumerate() {
+        struct ConvertTask {
+            entry: TrackGain,
+            destination: PathBuf,
+            format_for_writer: Option<String>,
+            applied: f64,
+            additions: Vec<(String, String)>,
+        }
+        let mut tasks = Vec::with_capacity(measured.len());
+        for (index, entry) in measured.iter().enumerate() {
             let gain = if request.group_album {
                 entry.album_gain_db.or(entry.track_gain_db).unwrap_or(0.0)
             } else {
@@ -270,11 +387,34 @@ pub fn operation(input: &Value) -> R<Value> {
                 AlbumGain::default()
             };
             let additions = gain_entries(entry, &gain_album, request.reference_lufs);
-            let destination = planned_outputs
+            let (destination, format_for_writer) = planned_outputs
                 .get(index)
                 .cloned()
                 .ok_or("Missing planned output path")?;
-            let output = convert(entry, &destination, applied, &additions, index as u32, &request)?;
+            tasks.push(ConvertTask {
+                entry: entry.clone(),
+                destination,
+                format_for_writer,
+                applied,
+                additions,
+            });
+        }
+        let converted_results: Vec<R<(f64, PathBuf)>> =
+            run_parallel(&tasks, effective_workers, |index, task| {
+                let output = convert(
+                    &task.entry,
+                    &task.destination,
+                    task.format_for_writer.as_deref(),
+                    task.applied,
+                    &task.additions,
+                    index as u32,
+                    &request,
+                )?;
+                Ok((task.applied, output))
+            });
+        let converted: Vec<(f64, PathBuf)> =
+            converted_results.into_iter().collect::<R<Vec<_>>>()?;
+        for (entry, (applied, output)) in measured.iter_mut().zip(converted) {
             entry.applied_gain_db = Some(applied);
             entry.output = Some(output.clone());
             entry.written = true;
@@ -288,6 +428,7 @@ pub fn operation(input: &Value) -> R<Value> {
         "tagged": if request.preview_only { 0 } else { measured.len() },
         "converted": written,
         "albums": album_gains.len(),
+        "workers": effective_workers,
         "preview_only": request.preview_only,
     });
     let document = json!({
@@ -295,6 +436,8 @@ pub fn operation(input: &Value) -> R<Value> {
         "source": request.source.display().to_string(),
         "reference_lufs": request.reference_lufs,
         "peak_ceiling_db": request.peak_ceiling_db,
+        "workers": effective_workers,
+        "resource_mode": resource_mode.key(),
         "group_album": request.group_album,
         "remove_existing": request.remove_existing,
         "apply_gain": request.apply_gain,
@@ -414,6 +557,7 @@ fn request_of(input: &Value) -> R<GainRequest> {
         track: count("track")?,
         format: text("format").map(str::to_owned),
         bitrate_kbps: bitrate_kbps as u32,
+        workers: count("workers")?,
         group_album: flag("group_album", true)?,
         preview_only: flag("preview_only", false)?,
         remove_existing: flag("remove_existing", true)?,
@@ -519,14 +663,14 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Compute planned converted output paths and reject any collision between
-/// source files, planned converted outputs, and the report path before
-/// writing a single byte to disk.
+/// Compute planned converted output paths and writer format overrides,
+/// rejecting any unsupported format or collision between source files,
+/// planned converted outputs, and the report path before writing a single byte.
 fn validate_batch_paths(
     request: &GainRequest,
     files: &[PathBuf],
     multi_file: bool,
-) -> R<Vec<PathBuf>> {
+) -> R<Vec<(PathBuf, Option<String>)>> {
     let norm_report = match &request.report {
         Some(path) => Some(normalize_path(path)?),
         None => None,
@@ -550,7 +694,6 @@ fn validate_batch_paths(
 
     let mut planned = Vec::new();
     if request.output.is_some() && request.apply_gain {
-        let extension = converted_extension(request)?;
         if let Some(out) = &request.output {
             if multi_file && out.is_file() {
                 return Err(format!(
@@ -561,7 +704,10 @@ fn validate_batch_paths(
         }
         let mut seen_outputs: Vec<PathBuf> = Vec::with_capacity(files.len());
         for file in files {
+            let (extension, format_for_writer) = resolve_output_spec(file, request)?;
             let dest = planned_output_path(file, &extension, request, multi_file);
+            // Validate output extension and explicit format compatibility up front.
+            AudioFormat::resolve_output(&dest, format_for_writer.as_deref())?;
             let norm_dest = normalize_path(&dest)?;
             if norm_sources.iter().any(|src| src == &norm_dest) {
                 return Err(format!(
@@ -585,7 +731,7 @@ fn validate_batch_paths(
                 return Err(format!("{} already exists", dest.display()));
             }
             seen_outputs.push(norm_dest);
-            planned.push(dest);
+            planned.push((dest, format_for_writer));
         }
     }
     Ok(planned)
@@ -803,6 +949,10 @@ fn existing_tags(bytes: &[u8]) -> Option<TrackTags> {
     if bytes.starts_with(b"ID3") {
         return parse_id3v2(bytes);
     }
+    if bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return crate::media_pipeline::mkv::read_mkv_tags(bytes)
+            .map(|fields| overlay(TrackTags::default(), &fields));
+    }
     None
 }
 
@@ -988,13 +1138,15 @@ fn overlay(mut tags: TrackTags, fields: &[(String, String)]) -> TrackTags {
     tags
 }
 
-/// Write the gain tags into every measured file, one format at a time.
+/// Write the gain tags into every measured file in parallel across `workers`
+/// threads while reporting any failure in deterministic input order.
 fn write_tags(
     measured: &[TrackGain],
     albums: &BTreeMap<String, AlbumGain>,
     request: &GainRequest,
+    workers: usize,
 ) -> R<()> {
-    for entry in measured {
+    let results: Vec<R<()>> = run_parallel(measured, workers, |index, entry| {
         let gain = if request.group_album {
             entry
                 .album
@@ -1010,8 +1162,9 @@ fn write_tags(
         let bytes = std::fs::read(&entry.path)
             .map_err(|e| format!("{}: {e}", entry.path.display()))?;
         let updated = retag(&entry.path, &bytes, &tags, &additions, request)?;
-        publish(&entry.path, &updated, 0)?;
-    }
+        publish(&entry.path, &updated, index as u32)
+    });
+    results.into_iter().collect::<R<Vec<()>>>()?;
     Ok(())
 }
 
@@ -1046,14 +1199,14 @@ fn retag(
             extend(&mut fields, additions);
             patch_ogg_comments(bytes, &fields)
         }
-        AudioFormat::Mp3 | AudioFormat::Mp2 => {
+        AudioFormat::Mp3 | AudioFormat::Mp2 | AudioFormat::Aac | AudioFormat::Ac3 => {
             let body = match bytes.strip_prefix(b"ID3") {
                 Some(_) => id3_body_after(bytes),
                 None => bytes.to_vec(),
             };
             Ok(prepend_id3v2_with_extra(body, tags, additions))
         }
-        AudioFormat::M4a | AudioFormat::Mp4 | AudioFormat::Mov => {
+        AudioFormat::Alac | AudioFormat::M4a | AudioFormat::Mp4 | AudioFormat::Mov => {
             let mut dropped: Vec<String> = GAIN_TAGS.iter().map(|t| t.to_string()).collect();
             if request.strip_tracking {
                 dropped.push("ENCODER".to_owned());
@@ -1061,17 +1214,24 @@ fn retag(
             }
             patch_mp4_free_items(bytes, additions, &dropped)
         }
-        AudioFormat::Wav => wave_tag_chunk(bytes, additions),
+        AudioFormat::Mkv => {
+            let mut fields: Vec<(String, String)> = Vec::new();
+            if !request.remove_existing {
+                fields.extend(
+                    crate::media_pipeline::mkv::read_mkv_tags(bytes).unwrap_or_default(),
+                );
+            }
+            push_fields(&mut fields, tags);
+            prune(&mut fields, additions, request);
+            extend(&mut fields, additions);
+            crate::media_pipeline::mkv::patch_mkv_tags(bytes, &fields)
+        }
+        AudioFormat::Wav => wave_tag_chunk(bytes, tags, additions),
         AudioFormat::Aiff | AudioFormat::Aifc => {
             let tag = prepend_id3v2_with_extra(Vec::new(), tags, additions);
             let tag = if tag.is_empty() { None } else { Some(tag) };
             aiff::patch_id3_chunk(bytes, tag.as_deref())
         }
-        other => Err(format!(
-            "{} carries a {} stream, which carries no playback gain tag",
-            path.display(),
-            other.extension()
-        )),
     }
 }
 
@@ -1106,25 +1266,19 @@ fn extend(fields: &mut Vec<(String, String)>, additions: &[(String, String)]) {
     }
 }
 
-/// The bytes of an MP3 that follow any tag at its head.
+/// The bytes of an ID3-tagged elementary stream that follow any leading ID3v2
+/// tag (including an optional ID3v2.4 footer).
 fn id3_body_after(bytes: &[u8]) -> Vec<u8> {
-    if bytes.len() < 10 || !bytes.starts_with(b"ID3") {
-        return bytes.to_vec();
-    }
-    let size = ((u32::from(bytes[6]) & 0x7f) << 21)
-        | ((u32::from(bytes[7]) & 0x7f) << 14)
-        | ((u32::from(bytes[8]) & 0x7f) << 7)
-        | (u32::from(bytes[9]) & 0x7f);
-    let end = (10usize + size as usize).min(bytes.len());
+    let end = crate::footage::skip_id3v2_prefix(bytes);
     bytes[end..].to_vec()
 }
 
 /// Write the gain tags into a wave file as an ID3 tag chunk beside the audio.
 ///
 /// The chunk sits ahead of the format chunk so a reader that walks the chunks
-/// finds the tags and the sound both, and the RIFF size grows by the size of
-/// the chunk it carries.
-fn wave_tag_chunk(bytes: &[u8], additions: &[(String, String)]) -> R<Vec<u8>> {
+/// finds the tags and the sound both, and the RIFF size matches the exact
+/// rewritten body length.
+fn wave_tag_chunk(bytes: &[u8], tags: &TrackTags, additions: &[(String, String)]) -> R<Vec<u8>> {
     if bytes.len() < 12 || (&bytes[..4] != b"RIFF" && &bytes[..4] != b"RF64") || &bytes[8..12] != b"WAVE" {
         return Err("The wave file carries no RIFF header".to_string());
     }
@@ -1133,8 +1287,8 @@ fn wave_tag_chunk(bytes: &[u8], additions: &[(String, String)]) -> R<Vec<u8>> {
     while head + 8 <= bytes.len() {
         let kind = &bytes[head..head + 4];
         let size = u32::from_le_bytes([bytes[head + 4], bytes[head + 5], bytes[head + 6], bytes[head + 7]]) as usize;
-        let end = match head + 8 + size {
-            value if value <= bytes.len() => value,
+        let end = match head.checked_add(8).and_then(|v| v.checked_add(size)) {
+            Some(value) if value <= bytes.len() => value,
             _ => break,
         };
         if kind != b"ID3 " {
@@ -1142,24 +1296,31 @@ fn wave_tag_chunk(bytes: &[u8], additions: &[(String, String)]) -> R<Vec<u8>> {
         }
         head = end + (size % 2);
     }
-    let tag = prepend_id3v2_with_extra(Vec::new(), &TrackTags::default(), additions);
+    let tag = prepend_id3v2_with_extra(Vec::new(), tags, additions);
     if tag.is_empty() {
         return Ok(bytes.to_vec());
     }
-    let mut out = Vec::with_capacity(bytes.len() + tag.len() + 8);
-    out.extend_from_slice(b"RIFF");
-    let size = (bytes.len() as u64 - 8 + tag.len() as u64 + 8).min(u32::MAX as u64) as u32;
+    let tag_pad = tag.len() % 2;
+    let mut riff_body_len: u64 = 4 + 8 + (tag.len() + tag_pad) as u64;
+    for chunk in &kept {
+        riff_body_len += chunk.len() as u64 + (chunk.len() % 2) as u64;
+    }
+    let mut out = Vec::with_capacity(8 + riff_body_len as usize);
+    out.extend_from_slice(&bytes[..4]);
+    let size = riff_body_len.min(u32::MAX as u64) as u32;
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"ID3 ");
-    let chunk = (tag.len() as u32 + (tag.len() % 2) as u32).to_le_bytes();
-    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&(tag.len() as u32).to_le_bytes());
     out.extend_from_slice(&tag);
-    if tag.len() % 2 == 1 {
+    if tag_pad == 1 {
         out.push(0);
     }
     for chunk in kept {
         out.extend_from_slice(chunk);
+        if chunk.len() % 2 == 1 {
+            out.push(0);
+        }
     }
     Ok(out)
 }
@@ -1186,22 +1347,76 @@ fn converted_name(path: &Path, extension: &str) -> String {
     format!("{stem}.gain.{extension}")
 }
 
-/// The file extension a converted copy carries: the requested format when one
-/// is named, and the product's default container otherwise.
-fn converted_extension(request: &GainRequest) -> R<String> {
-    match request.format.as_deref() {
-        Some(raw) => Ok(AudioFormat::parse_option(raw)
-            .map_err(|e| e.to_string())?
-            .map(|format| format.extension().to_owned())
-            .unwrap_or_else(|| "mp4".to_owned())),
-        None => Ok("mp4".to_owned()),
+/// Resolve the file extension (for directory output) and explicit writer format
+/// option for one source file.
+///
+/// `"source"` (the default) and omitted `format` preserve the input file's own
+/// container. `"auto"` uses `"mp4"` for directory outputs and follows the
+/// destination extension for single-file outputs. Any explicit format name is
+/// parsed and validated against `AudioFormat`.
+fn resolve_output_spec(source_path: &Path, request: &GainRequest) -> R<(String, Option<String>)> {
+    match request.format.as_deref().map(str::trim) {
+        None | Some("") => Ok((source_extension(source_path), None)),
+        Some(raw) if raw.eq_ignore_ascii_case("source") => Ok((source_extension(source_path), None)),
+        Some(raw) if raw.eq_ignore_ascii_case("auto") => Ok(("mp4".to_owned(), None)),
+        Some(raw) => {
+            let fmt = AudioFormat::parse_option(raw)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Unsupported audio format {raw:?}"))?;
+            let ext = fmt.extension().to_owned();
+            Ok((ext.clone(), Some(ext)))
+        }
     }
 }
 
-/// Convert one measured file, applying the gain to its samples.
+/// Return the source file's recognized container extension, falling back to
+/// `"mp4"` if the input has no recognized audio extension.
+fn source_extension(source_path: &Path) -> String {
+    source_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .filter(|ext| AudioFormat::from_extension(ext).is_some())
+        .unwrap_or_else(|| "mp4".to_owned())
+}
+
+/// Guard that removes a temporary staging file on drop unless explicitly
+/// disarmed after atomic publication, ensuring no partial or untagged file is
+/// ever left behind on error or panic.
+struct StageGuard(Option<PathBuf>);
+
+impl StageGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("active stage path")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Convert one measured file, applying the gain only to the selected stream and
+/// enforcing the requested true-peak ceiling on every stream in the output.
+///
+/// Encoding and tagging both complete on a temporary staging file before the
+/// final file is atomically renamed into place, so a failure at any stage never
+/// leaves a partial or untagged output file at `destination`.
 fn convert(
     entry: &TrackGain,
     destination: &Path,
+    format_for_writer: Option<&str>,
     gain_db: f64,
     additions: &[(String, String)],
     counter: u32,
@@ -1211,37 +1426,96 @@ fn convert(
     if output.exists() {
         return Err(format!("{} already exists", output.display()));
     }
+    let out_fmt = AudioFormat::resolve_output(&output, format_for_writer)?;
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let mut program = read_media(&entry.path)?;
-    if gain_db != 0.0 {
-        let factor = 10f64.powf(gain_db / 20.0) as f32;
-        for track in program.audio.iter_mut() {
-            for sample in track.samples.iter_mut() {
+
+    let (mut program, mut default_flags) = read_media_container_order(&entry.path)?;
+    if program.audio.is_empty() {
+        return Err(format!("{} carries no audio", entry.path.display()));
+    }
+    let selected_index = select_track(&entry.path, &program.audio, entry.track)?;
+
+    if !out_fmt.supports_multi_track() && program.audio.len() > 1 {
+        let selected = program.audio.swap_remove(selected_index);
+        program.audio = vec![selected];
+        default_flags = vec![true];
+        if gain_db != 0.0 {
+            let factor = 10f64.powf(gain_db / 20.0) as f32;
+            for sample in program.audio[0].samples.iter_mut() {
                 *sample *= factor;
             }
         }
+    } else {
+        for (idx, track) in program.audio.iter_mut().enumerate() {
+            if idx == selected_index {
+                if gain_db != 0.0 {
+                    let factor = 10f64.powf(gain_db / 20.0) as f32;
+                    for sample in track.samples.iter_mut() {
+                        *sample *= factor;
+                    }
+                }
+            } else {
+                // Leave unselected streams unaltered unless they already exceed
+                // the requested true-peak ceiling, in which case attenuate only
+                // enough to keep every stream within the ceiling.
+                let channels = track.channels.max(1);
+                let samples_f64: Vec<f64> = track.samples.iter().map(|v| f64::from(*v)).collect();
+                let report =
+                    crate::planner::measure_soundtrack(&samples_f64, channels, track.sample_rate)?;
+                if report.true_peak > request.peak_ceiling_db {
+                    let limit_db = request.peak_ceiling_db - report.true_peak;
+                    let factor = 10f64.powf(limit_db / 20.0) as f32;
+                    for sample in track.samples.iter_mut() {
+                        *sample *= factor;
+                    }
+                }
+            }
+        }
     }
-    write_media(
-        &output,
+
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or(out_fmt.extension());
+    let stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "track".to_owned());
+    let stage_name = format!(".{stem}.gain-stage-{}-{counter}.{ext}", std::process::id());
+    let stage_path = match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(stage_name),
+        _ => PathBuf::from(stage_name),
+    };
+    let mut stage = StageGuard::new(stage_path);
+
+    write_media_preserving_order(
+        stage.path(),
         &program,
-        request.format.as_deref(),
+        &default_flags,
+        format_for_writer,
         request.bitrate_kbps,
     )
     .map_err(|e| e.to_string())?;
-    let tagged = std::fs::read(&output).map_err(|e| e.to_string())?;
-    let updated = retag(&output, &tagged, &TrackTags::default(), additions, request)?;
-    publish(&output, &updated, counter)?;
+    let encoded = std::fs::read(stage.path()).map_err(|e| e.to_string())?;
+    let updated = retag(stage.path(), &encoded, &TrackTags::default(), additions, request)?;
+    std::fs::write(stage.path(), &updated)
+        .map_err(|e| format!("{}: {e}", stage.path().display()))?;
+    if output.exists() {
+        return Err(format!("{} already exists", output.display()));
+    }
+    std::fs::rename(stage.path(), &output).map_err(|e| format!("{}: {e}", output.display()))?;
+    stage.disarm();
     Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_io::{write_media_preserving_order, MediaProgram};
+    use crate::audio_io::{write_media, write_media_preserving_order, MediaProgram};
 
     fn make_tone(sample_rate: u32, channels: usize, seconds: f64, amplitude: f64, freq: f64) -> Soundtrack {
         let frames = (seconds * sample_rate as f64).round() as usize;
@@ -1407,5 +1681,350 @@ mod tests {
         }))
         .expect_err("out-of-range track must fail");
         assert!(err.contains("track 2 does not exist"), "{err}");
+    }
+
+    #[test]
+    fn multistream_conversion_gains_only_selected_stream_and_respects_peak_ceiling() {
+        let dir = crate::overrides::TestDataDir::new("playback-gain-multistream-ceiling");
+        let src_ogg = dir.path.join("multi.ogg");
+        let out_mp4_dir = dir.path.join("out-mp4");
+        std::fs::create_dir_all(&out_mp4_dir).unwrap();
+
+        let mono_quiet = make_tone(44_100, 1, 1.2, 0.10, 440.0);
+        let stereo_loud = make_tone(44_100, 2, 1.2, 0.50, 880.0);
+        write_media_preserving_order(
+            &src_ogg,
+            &MediaProgram::audio_only(vec![mono_quiet, stereo_loud]),
+            &[true, false],
+            Some("ogg"),
+            128,
+        )
+        .expect("write 2-stream ogg");
+
+        let before1 = operation(&json!({
+            "source": src_ogg.display().to_string(),
+            "track": 1,
+            "preview_only": true,
+        }))
+        .expect("measure before stream 1");
+        let before1_lufs = before1["files"][0]["integrated_lufs"].as_f64().unwrap();
+        let before1_peak = before1["files"][0]["true_peak_db"].as_f64().unwrap();
+
+        let converted = operation(&json!({
+            "source": src_ogg.display().to_string(),
+            "output": out_mp4_dir.display().to_string(),
+            "track": 0,
+            "group_album": false,
+            "reference_lufs": -18.0,
+            "peak_ceiling_db": -1.0,
+            "apply_gain": true,
+            "format": "mp4",
+        }))
+        .expect("convert multistream to mp4");
+        let out_path = PathBuf::from(converted["outputs"][0].as_str().unwrap());
+        assert!(out_path.is_file());
+
+        let after0 = operation(&json!({
+            "source": out_path.display().to_string(),
+            "track": 0,
+            "preview_only": true,
+        }))
+        .expect("measure after stream 0");
+        let after1 = operation(&json!({
+            "source": out_path.display().to_string(),
+            "track": 1,
+            "preview_only": true,
+        }))
+        .expect("measure after stream 1");
+
+        let after0_lufs = after0["files"][0]["integrated_lufs"].as_f64().unwrap();
+        let after0_peak = after0["files"][0]["true_peak_db"].as_f64().unwrap();
+        let after1_lufs = after1["files"][0]["integrated_lufs"].as_f64().unwrap();
+        let after1_peak = after1["files"][0]["true_peak_db"].as_f64().unwrap();
+
+        assert!(
+            (after0_lufs - (-18.0)).abs() < 0.8,
+            "selected stream 0 should reach -18 LUFS: {after0_lufs}"
+        );
+        assert!(
+            after0_peak <= -0.95,
+            "selected stream 0 must stay under ceiling: {after0_peak}"
+        );
+        assert!(
+            after1_peak <= -0.95,
+            "unselected stream 1 must not violate ceiling: {after1_peak}"
+        );
+        assert!(
+            (after1_lufs - before1_lufs).abs() < 0.8,
+            "unselected stream 1 loudness should remain unaltered: before={before1_lufs}, after={after1_lufs}"
+        );
+        assert!(
+            (after1_peak - before1_peak).abs() < 0.8,
+            "unselected stream 1 peak should remain unaltered: before={before1_peak}, after={after1_peak}"
+        );
+
+        // Now verify an unselected stream already hotter than peak_ceiling_db is
+        // attenuated only enough to honor the requested ceiling across every stream.
+        let src_hot = dir.path.join("hot.alac");
+        let out_hot_dir = dir.path.join("out-hot");
+        std::fs::create_dir_all(&out_hot_dir).unwrap();
+        let quiet0 = make_tone(48_000, 1, 1.2, 0.10, 440.0);
+        let hot1 = make_tone(48_000, 2, 1.2, 0.90, 880.0);
+        write_media_preserving_order(
+            &src_hot,
+            &MediaProgram::audio_only(vec![quiet0, hot1]),
+            &[true, false],
+            Some("alac"),
+            0,
+        )
+        .expect("write 2-stream hot alac");
+
+        let limited = operation(&json!({
+            "source": src_hot.display().to_string(),
+            "output": out_hot_dir.display().to_string(),
+            "track": 0,
+            "group_album": false,
+            "reference_lufs": -18.0,
+            "peak_ceiling_db": -3.0,
+            "apply_gain": true,
+            "format": "alac",
+        }))
+        .expect("convert hot multistream to alac");
+        let hot_out = PathBuf::from(limited["outputs"][0].as_str().unwrap());
+        let hot_after0 = operation(&json!({
+            "source": hot_out.display().to_string(),
+            "track": 0,
+            "preview_only": true,
+        }))
+        .unwrap();
+        let hot_after1 = operation(&json!({
+            "source": hot_out.display().to_string(),
+            "track": 1,
+            "preview_only": true,
+        }))
+        .unwrap();
+        assert!(
+            hot_after0["files"][0]["true_peak_db"].as_f64().unwrap() <= -2.95,
+            "selected stream 0 respects -3 dBTP ceiling"
+        );
+        assert!(
+            hot_after1["files"][0]["true_peak_db"].as_f64().unwrap() <= -2.95,
+            "unselected hot stream 1 is limited to -3 dBTP ceiling: {:?}",
+            hot_after1["files"][0]["true_peak_db"]
+        );
+    }
+
+    #[test]
+    fn default_source_format_preserves_input_containers() {
+        let dir = crate::overrides::TestDataDir::new("playback-gain-source-format");
+        let src_dir = dir.path.join("src");
+        let out_explicit_source = dir.path.join("out-source");
+        let out_omitted_format = dir.path.join("out-omitted");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_explicit_source).unwrap();
+        std::fs::create_dir_all(&out_omitted_format).unwrap();
+
+        let wav = src_dir.join("01_tone.wav");
+        let flac = src_dir.join("02_tone.flac");
+        write_media(
+            &wav,
+            &MediaProgram::audio_only(vec![make_tone(44_100, 2, 1.0, 0.15, 440.0)]),
+            Some("wav"),
+            0,
+        )
+        .unwrap();
+        write_media(
+            &flac,
+            &MediaProgram::audio_only(vec![make_tone(44_100, 2, 1.0, 0.20, 660.0)]),
+            Some("flac"),
+            0,
+        )
+        .unwrap();
+
+        // Explicit format: "source" (matching settings_registry default).
+        let res = operation(&json!({
+            "source": src_dir.display().to_string(),
+            "output": out_explicit_source.display().to_string(),
+            "format": "source",
+            "apply_gain": true,
+            "reference_lufs": -18.0,
+        }))
+        .expect("format=source succeeds");
+        let outputs = res["outputs"].as_array().unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs[0].as_str().unwrap().ends_with("01_tone.gain.wav"));
+        assert!(outputs[1].as_str().unwrap().ends_with("02_tone.gain.flac"));
+        assert_eq!(&std::fs::read(outputs[0].as_str().unwrap()).unwrap()[..4], b"RIFF");
+        assert_eq!(&std::fs::read(outputs[1].as_str().unwrap()).unwrap()[..4], b"fLaC");
+
+        // Omitted format also preserves input container.
+        let res2 = operation(&json!({
+            "source": src_dir.display().to_string(),
+            "output": out_omitted_format.display().to_string(),
+            "apply_gain": true,
+            "reference_lufs": -18.0,
+        }))
+        .expect("omitted format succeeds");
+        let outputs2 = res2["outputs"].as_array().unwrap();
+        assert_eq!(outputs2.len(), 2);
+        assert!(outputs2[0].as_str().unwrap().ends_with("01_tone.gain.wav"));
+        assert!(outputs2[1].as_str().unwrap().ends_with("02_tone.gain.flac"));
+    }
+
+    #[test]
+    fn alac_and_every_advertised_format_convert_and_failure_leaves_no_partial_output() {
+        let dir = crate::overrides::TestDataDir::new("playback-gain-all-formats");
+        let src_wav = dir.path.join("tone.wav");
+        write_media(
+            &src_wav,
+            &MediaProgram::audio_only(vec![make_tone(48_000, 2, 1.0, 0.15, 440.0)]),
+            Some("wav"),
+            0,
+        )
+        .unwrap();
+
+        for fmt in [
+            "source", "auto", "wav", "wave", "flac", "alac", "m4a", "m4b", "mp3", "mp2", "aac",
+            "ac3", "aif", "aiff", "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
+        ] {
+            let out_dir = dir.path.join(format!("out-{fmt}"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let doc = operation(&json!({
+                "source": src_wav.display().to_string(),
+                "output": out_dir.display().to_string(),
+                "format": fmt,
+                "apply_gain": true,
+                "preview_only": true,
+                "reference_lufs": -18.0,
+                "peak_ceiling_db": -1.0,
+            }))
+            .unwrap_or_else(|e| panic!("format {fmt} failed: {e}"));
+            assert_eq!(doc["summary"]["converted"], json!(1), "format {fmt}");
+            let out_path = PathBuf::from(doc["outputs"][0].as_str().unwrap());
+            assert!(out_path.is_file(), "format {fmt} produced output file");
+            let recheck = operation(&json!({
+                "source": out_path.display().to_string(),
+                "preview_only": true,
+            }))
+            .unwrap_or_else(|e| panic!("re-measuring {fmt} output failed: {e}"));
+            assert!(
+                recheck["files"][0]["integrated_lufs"].as_f64().is_some(),
+                "re-measured {fmt} has loudness"
+            );
+        }
+
+        // Verify a failed conversion leaves zero partial or temp files behind.
+        // MP3 legal range is 32..=320 kbps, so 500 kbps passes request parsing
+        // and fails inside `convert` -> `write_media_preserving_order`.
+        let fail_dir = dir.path.join("out-fail");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        let err = operation(&json!({
+            "source": src_wav.display().to_string(),
+            "output": fail_dir.display().to_string(),
+            "format": "mp3",
+            "bitrate_kbps": 500,
+            "apply_gain": true,
+            "preview_only": true,
+        }))
+        .expect_err("out-of-range MP3 bitrate must fail inside convert");
+        assert!(err.contains("bitrate"), "{err}");
+        let leftover: Vec<_> = std::fs::read_dir(&fail_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "failed conversion must leave zero partial or temp files: {leftover:?}"
+        );
+
+        // Verify StageGuard removes an already-written staging file on drop
+        // (e.g., if retag fails after encoding).
+        let stage_file = fail_dir.join(".partial.gain-stage-test.alac");
+        {
+            let guard = StageGuard::new(stage_file.clone());
+            std::fs::write(guard.path(), b"encoded-before-retag-failure").unwrap();
+            assert!(stage_file.is_file());
+        }
+        assert!(
+            !stage_file.exists(),
+            "StageGuard drop must remove staging file when not disarmed"
+        );
+    }
+
+    #[test]
+    fn parallel_folder_batch_honors_workers_and_keeps_deterministic_order() {
+        use crate::memory_budget::ResourceMode;
+
+        // Verify worker resolution rules: Standard bounded multicore, Performance/YOLO
+        // full cores, explicit user-requested count honored without clamping to cores.
+        assert_eq!(resolve_batch_workers(0, 1, 8, ResourceMode::Standard), 1);
+        assert_eq!(resolve_batch_workers(0, 12, 1, ResourceMode::Standard), 1);
+        assert_eq!(resolve_batch_workers(0, 12, 2, ResourceMode::Standard), 2);
+        assert_eq!(resolve_batch_workers(0, 12, 8, ResourceMode::Standard), 4);
+        assert_eq!(resolve_batch_workers(0, 12, 8, ResourceMode::Performance), 8);
+        assert_eq!(resolve_batch_workers(0, 12, 8, ResourceMode::Yolo), 8);
+        assert_eq!(resolve_batch_workers(12, 16, 4, ResourceMode::Standard), 12);
+        assert_eq!(resolve_batch_workers(1, 12, 8, ResourceMode::Standard), 1);
+
+        let dir = crate::overrides::TestDataDir::new("playback-gain-parallel");
+        let src_dir = dir.path.join("batch");
+        let out_serial = dir.path.join("out-serial");
+        let out_parallel = dir.path.join("out-parallel");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_serial).unwrap();
+        std::fs::create_dir_all(&out_parallel).unwrap();
+
+        for (i, amp) in [0.10, 0.20, 0.30, 0.40, 0.15, 0.35].iter().enumerate() {
+            let p = src_dir.join(format!("{:02}_track.wav", i + 1));
+            write_media(
+                &p,
+                &MediaProgram::audio_only(vec![make_tone(44_100, 2, 1.0, *amp, 440.0 + i as f64 * 55.0)]),
+                Some("wav"),
+                0,
+            )
+            .unwrap();
+        }
+
+        let serial = operation(&json!({
+            "source": src_dir.display().to_string(),
+            "output": out_serial.display().to_string(),
+            "format": "flac",
+            "apply_gain": true,
+            "workers": 1,
+        }))
+        .expect("serial batch succeeds");
+        let parallel = operation(&json!({
+            "source": src_dir.display().to_string(),
+            "output": out_parallel.display().to_string(),
+            "format": "flac",
+            "apply_gain": true,
+            "workers": 4,
+        }))
+        .expect("parallel batch succeeds");
+
+        assert_eq!(serial["workers"], json!(1));
+        assert_eq!(serial["summary"]["workers"], json!(1));
+        assert_eq!(parallel["workers"], json!(4));
+        assert_eq!(parallel["summary"]["workers"], json!(4));
+
+        let s_files = serial["files"].as_array().unwrap();
+        let p_files = parallel["files"].as_array().unwrap();
+        assert_eq!(s_files.len(), 6);
+        assert_eq!(p_files.len(), 6);
+        for (s, p) in s_files.iter().zip(p_files.iter()) {
+            assert_eq!(s["source"], p["source"], "deterministic source order");
+            assert_eq!(s["integrated_lufs"], p["integrated_lufs"], "identical loudness");
+            assert_eq!(s["true_peak_db"], p["true_peak_db"], "identical true peak");
+            assert_eq!(s["track_gain_db"], p["track_gain_db"], "identical track gain");
+            assert_eq!(s["album_gain_db"], p["album_gain_db"], "identical album gain");
+        }
+        let s_out = serial["outputs"].as_array().unwrap();
+        let p_out = parallel["outputs"].as_array().unwrap();
+        assert_eq!(s_out.len(), p_out.len());
+        for (i, (so, po)) in s_out.iter().zip(p_out.iter()).enumerate() {
+            let expected = format!("{:02}_track.gain.flac", i + 1);
+            assert!(so.as_str().unwrap().ends_with(&expected));
+            assert!(po.as_str().unwrap().ends_with(&expected));
+        }
     }
 }

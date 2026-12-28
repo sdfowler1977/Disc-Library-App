@@ -451,9 +451,94 @@ fn gain_tags_of(path: &Path) -> Vec<(String, String)> {
             cursor = end + (size % 2);
         }
         Vec::new()
+    } else if bytes.starts_with(b"FORM") {
+        // AIFF / AIFC carries an `ID3 ` IFF chunk.
+        let mut cursor = 12usize;
+        while cursor + 8 <= bytes.len() {
+            let kind = &bytes[cursor..cursor + 4];
+            let size = u32::from_be_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+            let end = (cursor + 8 + size).min(bytes.len());
+            if kind == b"ID3 " {
+                return id3_txxx_from(&bytes[cursor + 8..end]);
+            }
+            cursor = end + (size % 2);
+        }
+        Vec::new()
+    } else if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        mkv_simple_tags(&bytes)
     } else {
         mp4_free_items(path)
     }
+}
+
+/// Extract `(TagName, TagString)` pairs from Matroska `SimpleTag` elements.
+fn mkv_simple_tags(bytes: &[u8]) -> Vec<(String, String)> {
+    fn read_vint(data: &[u8], pos: usize, mask_first: bool) -> Option<(u64, usize)> {
+        let first = *data.get(pos)?;
+        if first == 0 {
+            return None;
+        }
+        let len = first.leading_zeros() as usize + 1;
+        if len > 8 || pos + len > data.len() {
+            return None;
+        }
+        let mut val = if mask_first {
+            u64::from(first & if len == 8 { 0 } else { 0xFFu8 >> len })
+        } else {
+            u64::from(first)
+        };
+        for &b in &data[pos + 1..pos + len] {
+            val = (val << 8) | u64::from(b);
+        }
+        Some((val, pos + len))
+    }
+    let mut out = Vec::new();
+    let mut search = 0usize;
+    while let Some(offset) = bytes[search..]
+        .windows(2)
+        .position(|w| w == [0x67, 0xC8])
+        .map(|found| found + search)
+    {
+        if let Some((size, start)) = read_vint(bytes, offset + 2, true) {
+            let end = start.saturating_add(size as usize).min(bytes.len());
+            let mut pos = start;
+            let mut name = None;
+            let mut value = None;
+            while pos < end {
+                let Some((id, after_id)) = read_vint(bytes, pos, false) else {
+                    break;
+                };
+                let Some((sz, data_start)) = read_vint(bytes, after_id, true) else {
+                    break;
+                };
+                let data_end = data_start.saturating_add(sz as usize).min(end);
+                if id == 0x45A3 {
+                    name = Some(
+                        String::from_utf8_lossy(&bytes[data_start..data_end])
+                            .trim()
+                            .to_ascii_uppercase(),
+                    );
+                } else if id == 0x4487 {
+                    value = Some(
+                        String::from_utf8_lossy(&bytes[data_start..data_end])
+                            .trim()
+                            .to_owned(),
+                    );
+                }
+                if data_end <= pos {
+                    break;
+                }
+                pos = data_end;
+            }
+            if let (Some(k), Some(v)) = (name, value) {
+                if k.starts_with("REPLAYGAIN_") {
+                    out.push((k, v));
+                }
+            }
+        }
+        search = offset + 2;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,6 +1132,12 @@ fn the_served_surface_lists_and_runs_playback_gain() {
     assert_eq!(bounded("preview_only")["type"], json!("boolean"));
     assert_eq!(bounded("track")["type"], json!("integer"));
     assert_eq!(bounded("track")["minimum"], json!(0));
+    assert_eq!(bounded("workers")["type"], json!("integer"));
+    assert_eq!(bounded("workers")["minimum"], json!(0));
+    assert!(
+        bounded("workers").get("maximum").is_none(),
+        "workers must have no artificial upper cap"
+    );
     let track_desc = bounded("track")["description"]
         .as_str()
         .expect("track has a schema description")
@@ -1447,4 +1538,327 @@ fn multi_stream_track_selection_matches_zero_based_schema_on_cli_and_rpc() {
     assert_eq!(rpc1["isError"], json!(false), "{rpc1}");
     assert_eq!(rpc1["structuredContent"]["files"][0]["track"], json!(1));
     assert_eq!(rpc1["structuredContent"]["files"][0]["channels"], json!(2));
+}
+
+#[test]
+fn default_source_format_works_over_cli_without_explicit_format() {
+    let scratch = Scratch::new("default-source-format");
+    let data = scratch.data();
+    let src_dir = scratch.path().join("src");
+    let out_dir = scratch.path().join("out");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let wav = src_dir.join("01-quiet.wav");
+    write_wav(&wav, &tone(0.10, 440.0));
+    let flac = encode(&data, &src_dir, &wav, "flac");
+    assert!(flac.is_file());
+
+    // Omit "format" so the settings registry default ("source") is used.
+    let answer = gain_request(
+        &data,
+        &json!({
+            "source": src_dir.display().to_string(),
+            "output": out_dir.display().to_string(),
+            "apply_gain": true,
+            "reference_lufs": -18.0,
+            "peak_ceiling_db": -1.0,
+        }),
+    );
+    assert_eq!(answer["summary"]["sources"], json!(2));
+    assert_eq!(answer["summary"]["converted"], json!(2));
+    let outputs = answer["outputs"].as_array().expect("two outputs");
+    assert_eq!(outputs.len(), 2);
+
+    let has_wav = outputs
+        .iter()
+        .any(|p| p.as_str().unwrap_or("").ends_with(".gain.wav"));
+    let has_flac = outputs
+        .iter()
+        .any(|p| p.as_str().unwrap_or("").ends_with(".gain.flac"));
+    assert!(has_wav, "WAV input preserved WAV container: {outputs:?}");
+    assert!(has_flac, "FLAC input preserved FLAC container: {outputs:?}");
+
+    for out in outputs {
+        let path = Path::new(out.as_str().unwrap());
+        assert!(path.is_file());
+        let tags = gain_tags_of(path);
+        assert!(
+            tags.iter().any(|(k, _)| k == "REPLAYGAIN_TRACK_GAIN"),
+            "default-format output {} carries gain tags: {tags:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn multistream_conversion_respects_selected_stream_and_true_peak_ceiling() {
+    use disc_library::audio_track_splitter::audio_codecs::{ogg::encode_ogg_vorbis, PcmTrack};
+
+    let scratch = Scratch::new("multistream-ceiling-e2e");
+    let data = scratch.data();
+    let out_dir = scratch.path().join("converted");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Stream 0: mono quiet (~-23.7 LUFS, ~-19.7 dBTP)
+    // Stream 1: stereo loud (~-6.2 LUFS, ~-5.8 dBTP)
+    let frames = (SECONDS * RATE).round() as usize;
+    let mono_samples: Vec<f32> = (0..frames)
+        .map(|i| {
+            let t = i as f64 / RATE;
+            ((std::f64::consts::TAU * 440.0 * t).sin() * 0.10) as f32
+        })
+        .collect();
+    let stereo_samples: Vec<f32> = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / RATE;
+            let s = ((std::f64::consts::TAU * 880.0 * t).sin() * 0.50) as f32;
+            [s, s]
+        })
+        .collect();
+    let track0 = PcmTrack::new(RATE as u32, 1, mono_samples);
+    let track1 = PcmTrack::new(RATE as u32, 2, stereo_samples);
+    let multi_path = scratch.path().join("multi.ogg");
+    fs::write(
+        &multi_path,
+        encode_ogg_vorbis(&[track0, track1], 128).expect("encode 2-stream ogg"),
+    )
+    .unwrap();
+
+    let before1 = gain_request(
+        &data,
+        &json!({
+            "source": multi_path.display().to_string(),
+            "track": 1,
+            "preview_only": true,
+        }),
+    );
+    let before1_peak = before1["files"][0]["true_peak_db"].as_f64().unwrap();
+    let before1_lufs = before1["files"][0]["integrated_lufs"].as_f64().unwrap();
+
+    let converted = gain_request(
+        &data,
+        &json!({
+            "source": multi_path.display().to_string(),
+            "output": out_dir.display().to_string(),
+            "track": 0,
+            "group_album": false,
+            "reference_lufs": -18.0,
+            "peak_ceiling_db": -1.0,
+            "apply_gain": true,
+            "format": "mp4",
+        }),
+    );
+    assert_eq!(converted["summary"]["converted"], json!(1));
+    let out_mp4 = PathBuf::from(converted["outputs"][0].as_str().unwrap());
+    assert!(out_mp4.is_file());
+
+    let after0 = gain_request(
+        &data,
+        &json!({
+            "source": out_mp4.display().to_string(),
+            "track": 0,
+            "preview_only": true,
+        }),
+    );
+    let after1 = gain_request(
+        &data,
+        &json!({
+            "source": out_mp4.display().to_string(),
+            "track": 1,
+            "preview_only": true,
+        }),
+    );
+
+    let after0_lufs = after0["files"][0]["integrated_lufs"].as_f64().unwrap();
+    let after0_peak = after0["files"][0]["true_peak_db"].as_f64().unwrap();
+    let after1_lufs = after1["files"][0]["integrated_lufs"].as_f64().unwrap();
+    let after1_peak = after1["files"][0]["true_peak_db"].as_f64().unwrap();
+
+    assert!(
+        (after0_lufs - (-18.0)).abs() < 0.8,
+        "selected stream 0 gained to -18 LUFS: {after0_lufs}"
+    );
+    assert!(after0_peak <= -0.95, "stream 0 peak <= -1 dBTP: {after0_peak}");
+    assert!(
+        after1_peak <= -0.95,
+        "unselected stream 1 peak must respect -1 dBTP ceiling: {after1_peak}"
+    );
+    assert!(
+        (after1_lufs - before1_lufs).abs() < 0.8,
+        "unselected stream 1 loudness untouched: before={before1_lufs}, after={after1_lufs}"
+    );
+    assert!(
+        (after1_peak - before1_peak).abs() < 0.8,
+        "unselected stream 1 peak untouched: before={before1_peak}, after={after1_peak}"
+    );
+}
+
+#[test]
+fn alac_and_advertised_formats_convert_tag_and_failures_leave_no_partial_file() {
+    let scratch = Scratch::new("all-formats-e2e");
+    let data = scratch.data();
+    let src = scratch.path().join("source.wav");
+    write_wav(&src, &tone(0.15, 440.0));
+
+    for fmt in [
+        "alac", "wav", "flac", "m4a", "mp3", "mp2", "aac", "ac3", "aiff", "aifc", "ogg", "opus",
+        "mp4", "mkv", "mov",
+    ] {
+        let out_dir = scratch.path().join(format!("out-{fmt}"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let answer = gain_request(
+            &data,
+            &json!({
+                "source": src.display().to_string(),
+                "output": out_dir.display().to_string(),
+                "format": fmt,
+                "apply_gain": true,
+                "preview_only": true,
+                "reference_lufs": -18.0,
+                "peak_ceiling_db": -1.0,
+            }),
+        );
+        assert_eq!(answer["summary"]["converted"], json!(1), "format {fmt}");
+        let out_path = PathBuf::from(answer["outputs"][0].as_str().unwrap());
+        assert!(out_path.is_file(), "format {fmt} wrote output file");
+        let tags = gain_tags_of(&out_path);
+        assert!(
+            tags.iter().any(|(k, _)| k == "REPLAYGAIN_TRACK_GAIN"),
+            "format {fmt} output carries REPLAYGAIN_TRACK_GAIN: {tags:?}"
+        );
+        let recheck = gain_request(
+            &data,
+            &json!({
+                "source": out_path.display().to_string(),
+                "preview_only": true,
+            }),
+        );
+        assert!(
+            recheck["files"][0]["integrated_lufs"].as_f64().is_some(),
+            "format {fmt} output re-measures cleanly"
+        );
+    }
+
+    // A conversion failure must never leave a partial or untagged file behind.
+    // MP3 legal range is 32..=320 kbps, so 500 kbps fails inside conversion.
+    let fail_dir = scratch.path().join("fail-mp3-bitrate");
+    fs::create_dir_all(&fail_dir).unwrap();
+    let err = cli_fails(
+        &data,
+        &[
+            "--playback-gain",
+            &json!({
+                "source": src.display().to_string(),
+                "output": fail_dir.display().to_string(),
+                "format": "mp3",
+                "bitrate_kbps": 500,
+                "apply_gain": true,
+                "preview_only": true,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(err.contains("bitrate"), "{err}");
+    let leftovers: Vec<_> = fs::read_dir(&fail_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed conversion must leave zero files behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn folder_batch_workers_configurable_via_settings_env_cli_and_rpc_with_deterministic_order() {
+    let scratch = Scratch::new("workers-e2e");
+    let data = scratch.data();
+    let folder = scratch.path().join("batch");
+    let out1 = scratch.path().join("out-w1");
+    let out4 = scratch.path().join("out-w4");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&out1).unwrap();
+    fs::create_dir_all(&out4).unwrap();
+
+    for (i, amp) in [0.10, 0.25, 0.40, 0.15, 0.35].iter().enumerate() {
+        write_wav(
+            &folder.join(format!("{:02}-track.wav", i + 1)),
+            &tone(*amp, 440.0 + i as f64 * 60.0),
+        );
+    }
+
+    // Saved setting playback_gain.workers applies when omitted from request.
+    cli_ok(&data, &["--settings-set", "playback_gain.workers=3"], &[]);
+    let from_setting = gain_request(
+        &data,
+        &json!({
+            "source": folder.display().to_string(),
+            "preview_only": true,
+        }),
+    );
+    assert_eq!(from_setting["workers"], json!(3));
+    assert_eq!(from_setting["summary"]["workers"], json!(3));
+
+    // Env var overrides saved setting.
+    let from_env = cli_ok(
+        &data,
+        &[
+            "--playback-gain",
+            &json!({"source": folder.display().to_string(), "preview_only": true}).to_string(),
+        ],
+        &[("DISC_LIBRARY_PLAYBACK_GAIN_WORKERS", "2")],
+    );
+    assert_eq!(from_env["workers"], json!(2));
+
+    // Explicit workers=1 vs workers=4 produce identical deterministic ordering and results.
+    let serial = gain_request(
+        &data,
+        &json!({
+            "source": folder.display().to_string(),
+            "output": out1.display().to_string(),
+            "format": "flac",
+            "apply_gain": true,
+            "workers": 1,
+        }),
+    );
+    let parallel = gain_request(
+        &data,
+        &json!({
+            "source": folder.display().to_string(),
+            "output": out4.display().to_string(),
+            "format": "flac",
+            "apply_gain": true,
+            "workers": 4,
+        }),
+    );
+    assert_eq!(serial["workers"], json!(1));
+    assert_eq!(parallel["workers"], json!(4));
+    let s_files = serial["files"].as_array().unwrap();
+    let p_files = parallel["files"].as_array().unwrap();
+    assert_eq!(s_files.len(), 5);
+    assert_eq!(p_files.len(), 5);
+    for (s, p) in s_files.iter().zip(p_files.iter()) {
+        assert_eq!(s["source"], p["source"]);
+        assert_eq!(s["integrated_lufs"], p["integrated_lufs"]);
+        assert_eq!(s["track_gain_db"], p["track_gain_db"]);
+    }
+
+    // Served RPC also honors workers and returns deterministic order.
+    let server = Server::start(&data);
+    let rpc = server.call(
+        "playback_gain",
+        json!({
+            "source": folder.display().to_string(),
+            "preview_only": true,
+            "workers": 4,
+        }),
+    );
+    assert_eq!(rpc["isError"], json!(false), "{rpc}");
+    assert_eq!(rpc["structuredContent"]["workers"], json!(4));
+    assert_eq!(
+        rpc["structuredContent"]["files"].as_array().unwrap().len(),
+        5
+    );
 }

@@ -103,6 +103,230 @@ fn build_tags_element(tags: &[(String, String)]) -> Vec<u8> {
     elem_bytes(0x1254_C367, &elem_bytes(0x7373, &tag))
 }
 
+/// Build an EBML `Void` (`0xEC`) element of the exact requested total byte length.
+fn make_void_element(total_len: usize) -> Vec<u8> {
+    if total_len == 0 {
+        return Vec::new();
+    }
+    if total_len == 1 {
+        return vec![0x00];
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.push(0xEC); // Void element ID
+    if total_len <= 128 {
+        let payload = total_len - 2;
+        out.push(0x80 | payload as u8);
+        out.resize(total_len, 0);
+    } else {
+        let payload = (total_len - 9) as u64;
+        let encoded = 0x0100_0000_0000_0000u64 | payload;
+        out.extend_from_slice(&encoded.to_be_bytes());
+        out.resize(total_len, 0);
+    }
+    out
+}
+
+/// Read all `SimpleTag` (`TagName`, `TagString`) entries from a Matroska file's
+/// `Tags` (`0x1254C367`) elements without decoding any media stream.
+pub fn read_mkv_tags(bytes: &[u8]) -> Option<Vec<(String, String)>> {
+    if bytes.len() < 4 || bytes[..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let (id, after_id) = read_vint_id(bytes, pos)?;
+        let (size_opt, data_start) = read_vint_size(bytes, after_id)?;
+        let end = match size_opt {
+            Some(sz) => data_start.checked_add(sz as usize)?.min(bytes.len()),
+            None => find_unknown_ebml_end(id, bytes, data_start, bytes.len()),
+        };
+        if id == 0x1853_8067 {
+            let mut seg_pos = data_start;
+            while seg_pos < end {
+                let Some((cid, after_cid)) = read_vint_id(bytes, seg_pos) else {
+                    break;
+                };
+                let Some((csize_opt, cdata_start)) = read_vint_size(bytes, after_cid) else {
+                    break;
+                };
+                let cend = match csize_opt {
+                    Some(sz) => cdata_start.saturating_add(sz as usize).min(end),
+                    None => find_unknown_ebml_end(cid, bytes, cdata_start, end),
+                };
+                if cid == 0x1254_C367 {
+                    collect_mkv_tags_from_block(&bytes[cdata_start..cend], &mut out);
+                }
+                if cend <= seg_pos {
+                    break;
+                }
+                seg_pos = cend;
+            }
+            break;
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+    Some(out)
+}
+
+fn collect_mkv_tags_from_block(tags_body: &[u8], out: &mut Vec<(String, String)>) {
+    let mut pos = 0usize;
+    while pos < tags_body.len() {
+        let Some((id, after_id)) = read_vint_id(tags_body, pos) else {
+            break;
+        };
+        let Some((size_opt, data_start)) = read_vint_size(tags_body, after_id) else {
+            break;
+        };
+        let end = match size_opt {
+            Some(sz) => data_start.saturating_add(sz as usize).min(tags_body.len()),
+            None => tags_body.len(),
+        };
+        if id == 0x7373 {
+            collect_mkv_simple_tags(&tags_body[data_start..end], out);
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+}
+
+fn collect_mkv_simple_tags(tag_body: &[u8], out: &mut Vec<(String, String)>) {
+    let mut pos = 0usize;
+    while pos < tag_body.len() {
+        let Some((id, after_id)) = read_vint_id(tag_body, pos) else {
+            break;
+        };
+        let Some((size_opt, data_start)) = read_vint_size(tag_body, after_id) else {
+            break;
+        };
+        let end = match size_opt {
+            Some(sz) => data_start.saturating_add(sz as usize).min(tag_body.len()),
+            None => tag_body.len(),
+        };
+        if id == 0x67C8 {
+            let mut name: Option<String> = None;
+            let mut value: Option<String> = None;
+            let mut sp = data_start;
+            while sp < end {
+                let Some((sid, after_sid)) = read_vint_id(tag_body, sp) else {
+                    break;
+                };
+                let Some((ssize_opt, sdata)) = read_vint_size(tag_body, after_sid) else {
+                    break;
+                };
+                let send = match ssize_opt {
+                    Some(sz) => sdata.saturating_add(sz as usize).min(end),
+                    None => end,
+                };
+                if sid == 0x45A3 {
+                    let s = String::from_utf8_lossy(&tag_body[sdata..send]).trim().to_ascii_uppercase();
+                    if !s.is_empty() {
+                        name = Some(s);
+                    }
+                } else if sid == 0x4487 {
+                    let s = String::from_utf8_lossy(&tag_body[sdata..send]).trim().to_owned();
+                    if !s.is_empty() {
+                        value = Some(s);
+                    }
+                }
+                if send <= sp {
+                    break;
+                }
+                sp = send;
+            }
+            if let (Some(k), Some(v)) = (name, value) {
+                out.push((k, v));
+            }
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+}
+
+/// Losslessly replace a Matroska file's `Tags` (`0x1254C367`) metadata without
+/// decoding or re-encoding any media stream or shifting `SeekHead`/`Cues` offsets.
+pub fn patch_mkv_tags(bytes: &[u8], tags: &[(String, String)]) -> R<Vec<u8>> {
+    if bytes.len() < 4 || bytes[..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+        return Err("Matroska file carries no EBML header".into());
+    }
+    let mut pos = 0usize;
+    let mut segment_span: Option<(usize, usize, usize, bool)> = None;
+    while pos < bytes.len() {
+        let Some((id, after_id)) = read_vint_id(bytes, pos) else {
+            return Err("Matroska top-level EBML element is truncated".into());
+        };
+        let Some((size_opt, data_start)) = read_vint_size(bytes, after_id) else {
+            return Err("Matroska top-level EBML element size is truncated".into());
+        };
+        let end = match size_opt {
+            Some(sz) => data_start
+                .checked_add(sz as usize)
+                .ok_or("Matroska element size overflow")?
+                .min(bytes.len()),
+            None => find_unknown_ebml_end(id, bytes, data_start, bytes.len()),
+        };
+        if id == 0x1853_8067 {
+            segment_span = Some((pos, data_start, end, size_opt.is_none()));
+            break;
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+    let (seg_start, seg_data_start, seg_end, unknown_size) =
+        segment_span.ok_or("Matroska file carries no Segment element")?;
+
+    let mut seg_body = Vec::with_capacity((seg_end - seg_data_start) + 256);
+    let mut cursor = seg_data_start;
+    while cursor < seg_end {
+        let Some((cid, after_cid)) = read_vint_id(bytes, cursor) else {
+            seg_body.extend_from_slice(&bytes[cursor..seg_end]);
+            break;
+        };
+        let Some((csize_opt, cdata_start)) = read_vint_size(bytes, after_cid) else {
+            seg_body.extend_from_slice(&bytes[cursor..seg_end]);
+            break;
+        };
+        let cend = match csize_opt {
+            Some(sz) => cdata_start.saturating_add(sz as usize).min(seg_end),
+            None => find_unknown_ebml_end(cid, bytes, cdata_start, seg_end),
+        };
+        if cend <= cursor {
+            seg_body.extend_from_slice(&bytes[cursor..seg_end]);
+            break;
+        }
+        if cid == 0x1254_C367 {
+            seg_body.extend_from_slice(&make_void_element(cend - cursor));
+        } else {
+            seg_body.extend_from_slice(&bytes[cursor..cend]);
+        }
+        cursor = cend;
+    }
+    if !tags.is_empty() {
+        seg_body.extend_from_slice(&build_tags_element(tags));
+    }
+
+    let mut out = Vec::with_capacity(seg_start + 12 + seg_body.len() + (bytes.len() - seg_end));
+    out.extend_from_slice(&bytes[..seg_start]);
+    write_ebml_id(&mut out, 0x1853_8067);
+    if unknown_size {
+        out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    } else {
+        write_ebml_vint_size(&mut out, seg_body.len() as u64);
+    }
+    out.extend_from_slice(&seg_body);
+    out.extend_from_slice(&bytes[seg_end..]);
+    Ok(out)
+}
+
 /// One attached file carried inside a Matroska `Attachments` (`0x1941A469`)
 /// element, such as embedded cover artwork (`cover.jpg` / `cover.png`).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4545,6 +4545,7 @@ fn format_playback_gain_lines(response: &OperationValue) -> Vec<String> {
     let tagged = summary["tagged"].as_u64().unwrap_or(0);
     let converted = summary["converted"].as_u64().unwrap_or(0);
     let albums = summary["albums"].as_u64().unwrap_or(0);
+    let workers = summary["workers"].as_u64().unwrap_or(1);
     let mode = if summary["preview_only"].as_bool().unwrap_or(false) {
         "preview only"
     } else {
@@ -4553,7 +4554,7 @@ fn format_playback_gain_lines(response: &OperationValue) -> Vec<String> {
     push_wrapped(
         &mut lines,
         format!(
-            "Playback gain: {sources} file(s) measured  ·  {tagged} tagged  ·  {converted} converted  ·  {albums} album(s)  ·  {mode}"
+            "Playback gain: {sources} file(s) measured  ·  {tagged} tagged  ·  {converted} converted  ·  {albums} album(s)  ·  {workers} worker(s)  ·  {mode}"
         ),
     );
     if let Some(files) = response["files"].as_array() {

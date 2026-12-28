@@ -410,7 +410,8 @@ pub fn unpack_yuv16(
 }
 
 pub(crate) fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
-    let pcm = ac3::decode_pcm(bytes)?.into_wave();
+    let offset = skip_id3v2_prefix(bytes);
+    let pcm = ac3::decode_pcm(&bytes[offset..])?.into_wave();
     let frames = pcm.planes.first().map_or(0, Vec::len);
     let mut samples = Vec::with_capacity(frames * pcm.channels);
     for index in 0..frames {

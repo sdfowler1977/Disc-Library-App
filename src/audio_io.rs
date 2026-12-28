@@ -542,10 +542,13 @@ fn read_media_inner(
         return finish_audio(vec![crate::footage::pcm_from_ac3(&bytes)?]);
     }
 
-    // 8. ID3v2-prefixed ADTS AAC or MPEG Audio Layer I / II / III
+    // 8. ID3v2-prefixed AC-3, ADTS AAC, or MPEG Audio Layer I / II / III
     if prefix.starts_with(b"ID3") {
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let off = crate::footage::skip_id3v2_prefix(&bytes);
+        if bytes.len() >= off + 7 && bytes[off] == 0x0B && bytes[off + 1] == 0x77 {
+            return finish_audio(vec![crate::footage::pcm_from_ac3(&bytes)?]);
+        }
         if bytes.len() >= off + 7
             && bytes[off] == 0xFF
             && (bytes[off + 1] & 0xF0) == 0xF0

@@ -9708,7 +9708,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
-        "playback_gain" => crate::playback_gain::operation(&x),
+        "playback_gain" => {
+            sync_memory_budget_settings()?;
+            crate::playback_gain::operation(&x)
+        }
         "music_video_rip" => {
             sync_memory_budget_settings()?;
             crate::music_video_rip::operation(&x)
