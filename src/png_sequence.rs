@@ -1142,4 +1142,29 @@ mod tests {
         });
         assert!(options_from_request(&bad).is_err());
     }
+
+    #[test]
+    fn a_read_cache_count_past_the_32_bit_range_is_carried_whole() {
+        let past_the_signed_range = json!({
+            "source": "/tmp/a.mov",
+            "output": "/tmp/out",
+            "read_cache_frames": 4_294_967_296u64
+        });
+        assert_eq!(
+            options_from_request(&past_the_signed_range)
+                .unwrap()
+                .read_cache_frames,
+            4_294_967_296
+        );
+
+        let widest = json!({
+            "source": "/tmp/a.mov",
+            "output": "/tmp/out",
+            "read_cache_frames": u64::MAX
+        });
+        assert_eq!(
+            options_from_request(&widest).unwrap().read_cache_frames,
+            u64::MAX
+        );
+    }
 }
