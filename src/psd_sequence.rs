@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::thread;
@@ -34,7 +34,10 @@ use sha2::{Digest, Sha256};
 use disc_library::psd::{self, Compression, Depth};
 use disc_library::timeline_edl::{Rational, Timeline, TrackKind};
 
-use crate::footage::{Clip, PrecisionFrame, PrecisionVideoReader};
+use crate::footage::{MovieSink, PrecisionFrame, PrecisionVideoReader};
+use crate::memory_budget::{reserve_host_memory, HostMemoryLease};
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The actions the operation accepts.
 pub const ACTIONS: &[&str] = &["export", "export_timeline", "import", "status"];
@@ -63,7 +66,7 @@ pub const SOURCE_FIELDS: &[&str] = &["source", "output"];
 pub const TIMELINE_FIELDS: &[&str] = &["timeline", "timeline_text", "sources", "source", "output"];
 
 /// The fields the import reads.
-pub const IMPORT_FIELDS: &[&str] = &["source", "output", "bitrate_kbps", "fps", "denominator"];
+pub const IMPORT_FIELDS: &[&str] = &["source", "output", "bitrate_kbps", "fps", "denominator", "yolo"];
 
 /// The name of the list that holds the files the operation wrote.
 const WRITTEN_LIST: &str = "written-files.json";
@@ -350,17 +353,17 @@ fn check_prefix(prefix: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One picture of a source, ready to be written.
+/// One picture of a source, held at 16-bit precision end-to-end.
 #[derive(Clone, Debug)]
 struct Picture {
     /// The width of the picture.
     width: u32,
     /// The height of the picture.
     height: u32,
-    /// The colour of the picture, red, green and blue, row after row.
-    rgb: Vec<u8>,
-    /// The transparency of the picture, when it has one.
-    alpha: Option<Vec<u8>>,
+    /// The 16-bit colour of the picture, red, green and blue, row after row.
+    rgb: Vec<u16>,
+    /// The 16-bit transparency of the picture, when it has one.
+    alpha: Option<Vec<u16>>,
 }
 
 /// The digest of the bytes of a file.
@@ -431,7 +434,7 @@ impl WrittenList {
         ))
     }
 
-    /// Writes the list into the output folder.
+    /// Writes the list into the output folder atomically via a staged file.
     fn write(&self, output: &Path) -> Result<(), String> {
         let mut files = serde_json::Map::new();
         for (name, entry) in &self.files {
@@ -444,7 +447,19 @@ impl WrittenList {
         let text = serde_json::to_string_pretty(&value)
             .map_err(|e| format!("writing the list of written files: {e}"))?;
         let path = output.join(WRITTEN_LIST);
-        fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage = output.join(format!(
+            ".psd-written-list-{}-{seq}.tmp",
+            std::process::id()
+        ));
+        fs::write(&stage, text).map_err(|e| {
+            let _ = fs::remove_file(&stage);
+            format!("writing {}: {e}", path.display())
+        })?;
+        fs::rename(&stage, &path).map_err(|e| {
+            let _ = fs::remove_file(&stage);
+            format!("writing {}: {e}", path.display())
+        })
     }
 
     /// Whether the file of the given name may be written again.
@@ -496,11 +511,11 @@ fn samples_of(picture: &Picture, depth: Depth) -> (Vec<u16>, Vec<u16>, Vec<u16>,
     (red, green, blue, alpha)
 }
 
-/// One sample of a picture at the given depth.
-fn sample_at_depth(sample: u8, depth: Depth) -> u16 {
+/// One 16-bit sample of a picture quantized to the given depth.
+fn sample_at_depth(sample: u16, depth: Depth) -> u16 {
     match depth {
-        Depth::Eight => u16::from(sample),
-        Depth::Sixteen => u16::from(sample) * 257,
+        Depth::Eight => u16::from(to_byte(sample)),
+        Depth::Sixteen => sample,
     }
 }
 
@@ -613,31 +628,27 @@ impl Reader {
         })
     }
 
-    /// Reads one picture of the source.
+    /// Reads one picture of the source at 16-bit precision without 8-bit loss.
     fn frame(&mut self, index: usize) -> Result<Picture, String> {
         let frame = self
             .reader
             .load_frame(index)
             .map_err(|e| format!("picture {index}: {e}"))?;
-        let (rgb, alpha) = match frame {
-            PrecisionFrame::Rgb16(picture) => {
-                let rgb = picture.to_rgb24();
-                let alpha = picture
-                    .alpha()
-                    .map(|plane| plane.iter().map(|sample| to_byte(*sample)).collect());
-                (rgb, alpha)
-            }
-            PrecisionFrame::Yuv(picture) => {
-                let rgb = picture.to_rgb24();
-                let alpha = picture
-                    .alpha()
-                    .map(|plane| plane.iter().map(|sample| to_byte(*sample)).collect());
-                (rgb, alpha)
-            }
+        let picture = match frame {
+            PrecisionFrame::Rgb16(picture) => picture,
+            PrecisionFrame::Yuv(picture) => picture.to_picture16(),
         };
+        let pixels = picture.pixels();
+        let mut rgb = Vec::with_capacity(pixels.len() * 3);
+        for colour in pixels {
+            rgb.push(colour.r);
+            rgb.push(colour.g);
+            rgb.push(colour.b);
+        }
+        let alpha = picture.alpha().map(|plane| plane.to_vec());
         Ok(Picture {
-            width: self.width as u32,
-            height: self.height as u32,
+            width: picture.width(),
+            height: picture.height(),
             rgb,
             alpha,
         })
@@ -646,19 +657,35 @@ impl Reader {
 
 /// The frame of a source that a frame of the sequence falls on.
 fn source_frame_for(sequence: u64, sequence_rate: (u32, u32), source_rate: (u32, u32)) -> u64 {
+    let denominator = u128::from(sequence_rate.0) * u128::from(source_rate.1);
+    if denominator == 0 {
+        return 0;
+    }
     let numerator = sequence as u128
         * u128::from(sequence_rate.1)
         * u128::from(source_rate.0);
-    let denominator = u128::from(sequence_rate.0) * u128::from(source_rate.1);
     (numerator / denominator) as u64
 }
 
 /// The number of frames of the sequence that a source of the given length holds.
 fn frames_in_source(source_frames: u64, source_rate: (u32, u32), sequence_rate: (u32, u32)) -> u64 {
+    let denominator = u128::from(source_rate.0) * u128::from(sequence_rate.1);
+    if denominator == 0 {
+        return 0;
+    }
     let numerator = source_frames as u128
         * u128::from(source_rate.1)
         * u128::from(sequence_rate.0);
-    let denominator = u128::from(sequence_rate.0) * u128::from(source_rate.1);
+    (numerator / denominator) as u64
+}
+
+/// Exact count of frames at `rate` contained in a non-negative rational duration.
+fn rational_frames(duration: Rational, rate: (u32, u32)) -> u64 {
+    if duration.num() <= 0 || duration.den() <= 0 || rate.0 == 0 || rate.1 == 0 {
+        return 0;
+    }
+    let numerator = (duration.num() as u128) * u128::from(rate.0);
+    let denominator = (duration.den() as u128) * u128::from(rate.1);
     (numerator / denominator) as u64
 }
 
@@ -694,9 +721,10 @@ fn frame_range(config: &SequenceConfig, available: u64) -> Result<(u64, u64), St
 /// mode.
 fn worker_count(config: &SequenceConfig) -> usize {
     let host = thread::available_parallelism().map_or(1, |count| count.get());
+    let uncapped = config.yolo || crate::memory_budget::shared_mode().is_yolo();
     if config.workers == 0 {
         host
-    } else if config.yolo {
+    } else if uncapped {
         config.workers
     } else {
         config.workers.min(host)
@@ -721,17 +749,121 @@ struct Written {
     frames: u64,
     /// The number of bytes that were written.
     bytes: u64,
+    /// The first frame file actually written.
+    first_file: String,
+    /// The last frame file actually written.
+    last_file: String,
     /// The names of the files that were written, in the order they were written.
     files: Vec<String>,
     /// The names of the files that were not written.
     skipped: Vec<String>,
 }
 
+/// One staged frame waiting to be committed into its final filename.
+#[derive(Clone)]
+struct StagedFrame {
+    index: u64,
+    name: String,
+    stage_path: PathBuf,
+    bytes: u64,
+    digest: String,
+}
+
+/// Composites a slice of bottom-to-top pictures onto a `(width, height)` canvas
+/// using straight-alpha Porter-Duff source-over blending at 16-bit precision.
+fn composite_layers(width: u32, height: u32, layers: &[Picture]) -> Picture {
+    let pixels = width as usize * height as usize;
+    if layers.is_empty() {
+        return Picture {
+            width,
+            height,
+            rgb: vec![0u16; pixels * 3],
+            alpha: Some(vec![0u16; pixels]),
+        };
+    }
+    if layers.len() == 1 && layers[0].width == width && layers[0].height == height {
+        return layers[0].clone();
+    }
+    let (mut dst, start) = if layers[0].width == width && layers[0].height == height {
+        (layers[0].clone(), 1usize)
+    } else {
+        (
+            Picture {
+                width,
+                height,
+                rgb: vec![0u16; pixels * 3],
+                alpha: Some(vec![0u16; pixels]),
+            },
+            0usize,
+        )
+    };
+    for src in &layers[start..] {
+        composite_over(&mut dst, src);
+    }
+    dst
+}
+
+/// Blends `src` over `dst` in place using straight-alpha source-over at 16-bit precision.
+fn composite_over(dst: &mut Picture, src: &Picture) {
+    let dst_w = dst.width as usize;
+    let dst_h = dst.height as usize;
+    let src_w = src.width as usize;
+    let src_h = src.height as usize;
+    let rows = src_h.min(dst_h);
+    let cols = src_w.min(dst_w);
+    if dst.alpha.is_none() && src.alpha.is_some() {
+        dst.alpha = Some(vec![65_535u16; dst_w * dst_h]);
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let si = y * src_w + x;
+            let di = y * dst_w + x;
+            let a_src = src.alpha.as_ref().map_or(65_535u16, |plane| plane[si]);
+            if a_src == 0 {
+                continue;
+            }
+            if a_src == 65_535 {
+                dst.rgb[di * 3] = src.rgb[si * 3];
+                dst.rgb[di * 3 + 1] = src.rgb[si * 3 + 1];
+                dst.rgb[di * 3 + 2] = src.rgb[si * 3 + 2];
+                if let Some(ref mut da) = dst.alpha {
+                    da[di] = 65_535;
+                }
+                continue;
+            }
+            let a_dst = dst.alpha.as_ref().map_or(65_535u16, |plane| plane[di]);
+            let as_f = f64::from(a_src) / 65_535.0;
+            let ad_f = f64::from(a_dst) / 65_535.0;
+            let inv_as = 1.0 - as_f;
+            let a_out = as_f + ad_f * inv_as;
+            if a_out <= 0.0 {
+                dst.rgb[di * 3] = 0;
+                dst.rgb[di * 3 + 1] = 0;
+                dst.rgb[di * 3 + 2] = 0;
+                if let Some(ref mut da) = dst.alpha {
+                    da[di] = 0;
+                }
+            } else {
+                for c in 0..3 {
+                    let cs = f64::from(src.rgb[si * 3 + c]);
+                    let cd = f64::from(dst.rgb[di * 3 + c]);
+                    let blended = (cs * as_f + cd * ad_f * inv_as) / a_out;
+                    dst.rgb[di * 3 + c] = blended.round().clamp(0.0, 65_535.0) as u16;
+                }
+                if let Some(ref mut da) = dst.alpha {
+                    da[di] = (a_out * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+                }
+            }
+        }
+    }
+}
+
 /// Writes the frames of the sequence into the output folder.
 ///
-/// The frames are read one at a time and written by a bounded pool of
-/// threads, so the work spreads over the cores of the machine without the
-/// whole sequence being held in memory.
+/// Frames are encoded and written to staged temporary files by a bounded pool
+/// of threads, then committed atomically once every frame succeeds so a failed
+/// export leaves no untracked partial files and keeps the ownership manifest
+/// consistent.
 fn write_sequence(
     output: &Path,
     config: &SequenceConfig,
@@ -749,13 +881,23 @@ fn write_sequence(
             u64::MAX
         ));
     }
+    let created_output_dir = !output.exists();
     fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
-    let list = WrittenList::read(output)?;
+    let list = match WrittenList::read(output) {
+        Ok(list) => list,
+        Err(error) => {
+            if created_output_dir {
+                let _ = fs::remove_dir(output);
+            }
+            return Err(error);
+        }
+    };
+    let run_id = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let workers = worker_count(config).max(1).min(count.max(1) as usize);
     let (sender, receiver) = mpsc::sync_channel::<Frame>(workers * 2);
     let receiver = Mutex::new(receiver);
     let failed = AtomicBool::new(false);
-    let written = Mutex::new(Vec::with_capacity(count as usize));
+    let staged = Mutex::new(Vec::<StagedFrame>::with_capacity(count as usize));
     let skipped = Mutex::new(Vec::new());
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let failure = &failure;
@@ -763,7 +905,7 @@ fn write_sequence(
         for _ in 0..workers {
             let receiver = &receiver;
             let failed = &failed;
-            let written = &written;
+            let staged = &staged;
             let skipped = &skipped;
             let list = &list;
             scope.spawn(move || loop {
@@ -778,10 +920,10 @@ fn write_sequence(
                     Ok(frame) => frame,
                     Err(_) => break,
                 };
-                match write_frame(output, config, list, &frame) {
-                    Ok(Some((name, bytes, digest))) => {
-                        let mut held = written.lock().expect("the written list is not poisoned");
-                        held.push((frame.index, name, bytes, digest));
+                match stage_frame(output, config, list, run_id, &frame) {
+                    Ok(Some(item)) => {
+                        let mut held = staged.lock().expect("the staged list is not poisoned");
+                        held.push(item);
                     }
                     Ok(None) => {
                         let name = frame_file_name(&config.prefix, frame.number, config.digits);
@@ -841,15 +983,86 @@ fn write_sequence(
         }
         drop(sender);
     });
+    let mut held = staged.lock().expect("the staged list is not poisoned").clone();
     if let Some(error) = failure.lock().expect("the failure is not poisoned").take() {
+        for item in &held {
+            let _ = fs::remove_file(&item.stage_path);
+        }
+        if created_output_dir {
+            let _ = fs::remove_dir(output);
+        }
         return Err(error);
     }
-    let mut held = written.lock().expect("the written list is not poisoned").clone();
-    held.sort_by_key(|(index, _, _, _)| *index);
-    let mut files = Vec::with_capacity(held.len());
+    held.sort_by_key(|item| item.index);
+    if held.is_empty() {
+        if created_output_dir {
+            let _ = fs::remove_dir(output);
+        }
+        let mut skipped = skipped.lock().expect("the skipped list is not poisoned").clone();
+        skipped.sort();
+        return Err(format!(
+            "no frame was written; {} files were not written: {}",
+            skipped.len(),
+            skipped.join(", ")
+        ));
+    }
+    // Commit every staged file into place. If a commit error occurs partway
+    // through, clean up remaining staging files, remove newly created target
+    // files, and keep the ownership manifest consistent with any replaced file.
+    let mut committed: Vec<(String, bool, u64, String)> = Vec::with_capacity(held.len());
+    let mut commit_error: Option<String> = None;
+    for (pos, item) in held.iter().enumerate() {
+        let final_path = output.join(&item.name);
+        let existed_before = final_path.exists();
+        if let Err(error) = fs::rename(&item.stage_path, &final_path) {
+            for remaining in &held[pos..] {
+                let _ = fs::remove_file(&remaining.stage_path);
+            }
+            commit_error = Some(format!("writing {}: {error}", item.name));
+            break;
+        }
+        committed.push((item.name.clone(), existed_before, item.bytes, item.digest.clone()));
+    }
+    if let Some(error) = commit_error {
+        let mut rollback_list = list.clone();
+        let mut manifest_dirty = false;
+        for (name, existed_before, size, digest) in &committed {
+            let final_path = output.join(name);
+            if !existed_before {
+                if fs::remove_file(&final_path).is_err() && final_path.exists() {
+                    rollback_list.files.insert(
+                        name.clone(),
+                        WrittenFile {
+                            size: *size,
+                            digest: digest.clone(),
+                        },
+                    );
+                    manifest_dirty = true;
+                }
+            } else {
+                rollback_list.files.insert(
+                    name.clone(),
+                    WrittenFile {
+                        size: *size,
+                        digest: digest.clone(),
+                    },
+                );
+                manifest_dirty = true;
+            }
+        }
+        if manifest_dirty {
+            rollback_list.files.retain(|name, _| output.join(name).exists());
+            let _ = rollback_list.write(output);
+        }
+        if created_output_dir {
+            let _ = fs::remove_dir(output);
+        }
+        return Err(error);
+    }
+    let mut files = Vec::with_capacity(committed.len() + 1);
     let mut bytes = 0u64;
     let mut updated = list.clone();
-    for (_, name, size, digest) in &held {
+    for (name, _, size, digest) in &committed {
         files.push(name.clone());
         bytes += *size;
         updated.files.insert(
@@ -860,48 +1073,60 @@ fn write_sequence(
             },
         );
     }
-    if held.is_empty() {
-        let mut skipped = skipped.lock().expect("the skipped list is not poisoned").clone();
-        skipped.sort();
-        return Err(format!(
-            "no frame was written; {} files were not written: {}",
-            skipped.len(),
-            skipped.join(", ")
-        ));
-    }
+    let first_file = committed
+        .first()
+        .expect("committed is non-empty")
+        .0
+        .clone();
+    let last_file = committed
+        .last()
+        .expect("committed is non-empty")
+        .0
+        .clone();
     // The list of the files that were written is kept beside them, so a later
     // run knows which files it may write again.
     updated.files.retain(|name, _| output.join(name).exists());
-    updated.write(output)?;
+    if let Err(error) = updated.write(output) {
+        for (name, existed_before, _, _) in &committed {
+            if !existed_before {
+                let _ = fs::remove_file(output.join(name));
+            }
+        }
+        if created_output_dir {
+            let _ = fs::remove_dir(output);
+        }
+        return Err(error);
+    }
     files.push(WRITTEN_LIST.to_owned());
     let mut skipped = skipped.lock().expect("the skipped list is not poisoned").clone();
     skipped.sort();
     Ok(Written {
-        frames: held.len() as u64,
+        frames: committed.len() as u64,
         bytes,
+        first_file,
+        last_file,
         files,
         skipped,
     })
 }
 
-/// Writes one frame of the sequence into the output folder.
+/// Encodes and writes one frame to a staged temporary file in the output folder.
 ///
-/// The answer is the name of the file, the number of bytes it holds and the
-/// digest of those bytes, or nothing when the file was not written because a
-/// file that this operation did not write is already there.
-fn write_frame(
+/// The answer is the staged frame details, or `None` when the target file was
+/// skipped because a file this operation did not write is already there.
+fn stage_frame(
     output: &Path,
     config: &SequenceConfig,
     list: &WrittenList,
+    run_id: u64,
     frame: &Frame,
-) -> Result<Option<(String, u64, String)>, String> {
+) -> Result<Option<StagedFrame>, String> {
     let name = frame_file_name(&config.prefix, frame.number, config.digits);
     if name.len() > 255 {
         return Err(format!(
             "the file name {name} is longer than a file system accepts"
         ));
     }
-    let path = output.join(&name);
     if !list.may_write(output, &name, config.overwrite)? {
         return Ok(None);
     }
@@ -915,9 +1140,23 @@ fn write_frame(
     );
     let bytes = psd::encode(&document, config.compression)
         .map_err(|e| format!("writing {name}: {e}"))?;
-    fs::write(&path, &bytes).map_err(|e| format!("writing {name}: {e}"))?;
+    let stage_path = output.join(format!(
+        ".psd-sequence-stage-{}-{run_id}-{}.tmp",
+        std::process::id(),
+        frame.index
+    ));
+    if let Err(error) = fs::write(&stage_path, &bytes) {
+        let _ = fs::remove_file(&stage_path);
+        return Err(format!("writing {name}: {error}"));
+    }
     let digest = digest_of(&bytes);
-    Ok(Some((name, bytes.len() as u64, digest)))
+    Ok(Some(StagedFrame {
+        index: frame.index,
+        name,
+        stage_path,
+        bytes: bytes.len() as u64,
+        digest,
+    }))
 }
 
 /// The sources of a timeline, named by the reel they stand for.
@@ -1051,12 +1290,8 @@ fn export_source(
         "prefix": config.prefix,
         "start_number": config.start_number,
         "digits": config.digits,
-        "first_file": frame_file_name(&config.prefix, config.start_number, config.digits),
-        "last_file": frame_file_name(
-            &config.prefix,
-            config.start_number + written.frames - 1,
-            config.digits,
-        ),
+        "first_file": written.first_file,
+        "last_file": written.last_file,
         "workers": worker_count(config),
         "yolo": config.yolo,
     }))
@@ -1105,8 +1340,7 @@ fn export_timeline(
         config.rate()
     };
     let duration = timeline_duration(timeline);
-    let available = (duration.to_f64() * f64::from(sequence_rate.0) / f64::from(sequence_rate.1))
-        .floor() as u64;
+    let available = rational_frames(duration, sequence_rate);
     let (first, last) = frame_range(config, available)?;
     let count = last - first + 1;
     let readers = &mut readers;
@@ -1115,11 +1349,11 @@ fn export_timeline(
         config,
         |index| {
             let time = Rational::new(
-                ((index as i64) * i64::from(sequence_rate.1)) as i64,
-                sequence_rate.0 as i64,
+                (index as i64) * i64::from(sequence_rate.1),
+                i64::from(sequence_rate.0),
             );
             let mut layers = Vec::new();
-            let mut composite: Option<Picture> = None;
+            let mut active_pictures = Vec::new();
             for (reel, source_time) in clips_at(timeline, time) {
                 let rate = *source_rates
                     .get(&reel)
@@ -1127,23 +1361,12 @@ fn export_timeline(
                 let reader = readers
                     .get_mut(&reel)
                     .ok_or_else(|| format!("the reel {reel} has no source"))?;
-                let index = (source_time.to_f64() * f64::from(rate.0) / f64::from(rate.1))
-                    .floor()
-                    .max(0.0) as usize;
-                let picture = reader.frame(index)?;
+                let source_index = rational_frames(source_time, rate) as usize;
+                let picture = reader.frame(source_index)?;
                 layers.push(layer_of(&reel, &picture, config.depth, config.alpha));
-                if composite.is_none() {
-                    composite = Some(picture);
-                }
+                active_pictures.push(picture);
             }
-            // A hole in the timeline is a whole transparent picture, the way
-            // the edit list reads.
-            let composite = composite.unwrap_or_else(|| Picture {
-                width,
-                height,
-                rgb: vec![0u8; width as usize * height as usize * 3],
-                alpha: Some(vec![0u8; width as usize * height as usize]),
-            });
+            let composite = composite_layers(width, height, &active_pictures);
             Ok(Frame {
                 index: 0,
                 number: 0,
@@ -1175,12 +1398,8 @@ fn export_timeline(
         "prefix": config.prefix,
         "start_number": config.start_number,
         "digits": config.digits,
-        "first_file": frame_file_name(&config.prefix, config.start_number, config.digits),
-        "last_file": frame_file_name(
-            &config.prefix,
-            config.start_number + written.frames - 1,
-            config.digits,
-        ),
+        "first_file": written.first_file,
+        "last_file": written.last_file,
         "workers": worker_count(config),
         "yolo": config.yolo,
     }))
@@ -1212,12 +1431,17 @@ fn documents_of(source: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     files.sort_by_key(|path| {
+        let stem = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_lowercase();
-        let digits: String = name
+        let digits: String = stem
             .chars()
             .rev()
             .take_while(|character| character.is_ascii_digit())
@@ -1234,56 +1458,106 @@ fn documents_of(source: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// The picture of a document, as the colour of a movie frame.
-fn picture_of(document: &psd::Document, name: &str) -> Result<(Picture, bool), String> {
+/// Converts a decoded document's flattened composite into an RGB24 frame buffer.
+fn rgb24_of(document: &psd::Document, name: &str) -> Result<(u32, u32, Vec<u8>, bool), String> {
     if document.composite.len() < 3 {
         return Err(format!(
             "{name} carries {} channels, which is not a picture",
             document.composite.len()
         ));
     }
-    let pixels = document.width as usize * document.height as usize;
+    let pixels = (document.width as usize)
+        .checked_mul(document.height as usize)
+        .ok_or_else(|| format!("{name} carries dimensions that overflow"))?;
     let red = &document.composite[0].samples;
     let green = &document.composite[1].samples;
     let blue = &document.composite[2].samples;
     if red.len() != pixels || green.len() != pixels || blue.len() != pixels {
         return Err(format!("{name} carries a picture of a different size"));
     }
-    let mut rgb = Vec::with_capacity(pixels * 3);
+    let rgb_len = pixels
+        .checked_mul(3)
+        .ok_or_else(|| format!("{name} carries dimensions that overflow"))?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(rgb_len)
+        .map_err(|e| format!("reading {name}: cannot allocate picture buffer: {e}"))?;
     for pixel in 0..pixels {
         rgb.push(byte_of(red[pixel], document.depth));
         rgb.push(byte_of(green[pixel], document.depth));
         rgb.push(byte_of(blue[pixel], document.depth));
     }
-    let transparency = document.composite_alpha();
-    let carries = transparency.is_some();
-    let alpha = transparency.map(|plane| {
-        plane
-            .samples
-            .iter()
-            .map(|sample| byte_of(*sample, document.depth))
-            .collect()
-    });
-    Ok((
-        Picture {
-            width: document.width,
-            height: document.height,
-            rgb,
-            alpha,
-        },
-        carries,
-    ))
+    let carries = document.composite_alpha().is_some();
+    Ok((document.width, document.height, rgb, carries))
 }
 
 /// One sample of a document as a byte.
 fn byte_of(sample: u16, depth: Depth) -> u8 {
     match depth {
         Depth::Eight => sample as u8,
-        Depth::Sixteen => (sample >> 8) as u8,
+        Depth::Sixteen => to_byte(sample),
     }
 }
 
+/// Estimates the per-frame host working-set bytes from a PSD header before
+/// decoding the full document and converting it to RGB24 + YUV420p.
+fn estimate_decode_work_bytes(bytes: &[u8]) -> Result<u64, String> {
+    if bytes.len() < 26 || &bytes[0..4] != b"8BPS" {
+        return Ok(0);
+    }
+    let channels = u64::from(u16::from_be_bytes([bytes[12], bytes[13]])).max(3);
+    let height = u64::from(u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]));
+    let width = u64::from(u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]));
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("picture dimensions overflow")?;
+    // Decoded composite channels (u16 per sample) + RGB24 (3 B/px) + YUV420p (~2 B/px).
+    let per_pixel = channels
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(5))
+        .ok_or("picture memory estimate overflow")?;
+    pixels
+        .checked_mul(per_pixel)
+        .ok_or_else(|| "picture memory estimate overflow".to_owned())
+}
+
+/// Reserves host memory against the shared R16 memory budget.
+///
+/// Honors Standard, Performance, and YOLO modes from the process-wide shared
+/// budget, and lifts software ceiling refusals when the request explicitly
+/// enables `yolo`.
+fn reserve_import_memory(bytes: u64, yolo_override: bool) -> Result<HostMemoryLease, String> {
+    match reserve_host_memory(bytes, 0) {
+        Ok(lease) => Ok(lease),
+        Err(_) if yolo_override => Ok(HostMemoryLease::empty()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Removes a staging file automatically if the import returns early on error.
+struct StagingGuard(Option<PathBuf>);
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Builds a temporary staging path beside `output` with the `.mp4` extension.
+fn import_staging_path(output: &Path) -> PathBuf {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    output.with_file_name(format!(
+        ".psd-import-stage-{}-{seq}.mp4",
+        std::process::id()
+    ))
+}
+
 /// Reads a folder of documents, or one document, back into a source movie.
+///
+/// Streams one decoded document at a time into the movie sink while reserving
+/// each frame's working set against the shared R16 memory budget, rather than
+/// retaining the full decoded sequence in memory.
 fn import_sequence(
     config: &SequenceConfig,
     source: &Path,
@@ -1296,12 +1570,30 @@ fn import_sequence(
             output.display()
         ));
     }
+    if !output
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+    {
+        return Err("Video output must be MP4".to_owned());
+    }
     let rate = if config.fps_num == 0 {
         (25, 1)
     } else {
         config.rate()
     };
-    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(files.len());
+    let effective_mode = if config.yolo {
+        crate::memory_budget::ResourceMode::Yolo
+    } else {
+        crate::memory_budget::shared_mode()
+    };
+
+    let staging = import_staging_path(output);
+    // Declared before `sink` so `sink` drops and closes the staging file handle
+    // before `staging_guard` deletes it on early return.
+    let mut staging_guard = StagingGuard(Some(staging.clone()));
+    let mut _encoder_lease = HostMemoryLease::empty();
+    let mut sink: Option<MovieSink> = None;
+
     let mut width = 0usize;
     let mut height = 0usize;
     let mut carries_alpha = false;
@@ -1312,40 +1604,75 @@ fn import_sequence(
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_owned();
+        let file_len = fs::metadata(path)
+            .map_err(|e| format!("reading {name}: {e}"))?
+            .len();
+        let file_lease = reserve_import_memory(file_len, config.yolo)
+            .map_err(|e| format!("reading {name}: {e}"))?;
         let bytes = fs::read(path).map_err(|e| format!("reading {name}: {e}"))?;
-        let document =
-            psd::decode(&bytes).map_err(|e| format!("reading {name}: {e}"))?;
-        let (picture, carries) = picture_of(&document, &name)?;
-        if frames.is_empty() {
-            width = picture.width as usize;
-            height = picture.height as usize;
-        } else if picture.width as usize != width || picture.height as usize != height {
+        let decode_work = estimate_decode_work_bytes(&bytes)
+            .map_err(|e| format!("reading {name}: {e}"))?;
+        let decode_lease = reserve_import_memory(decode_work, config.yolo)
+            .map_err(|e| format!("reading {name}: {e}"))?;
+        let document = psd::decode(&bytes).map_err(|e| format!("reading {name}: {e}"))?;
+        drop(bytes);
+        drop(file_lease);
+
+        let (doc_w, doc_h, rgb, carries) = rgb24_of(&document, &name)?;
+        drop(document);
+
+        let w = doc_w as usize;
+        let h = doc_h as usize;
+        if sink.is_none() {
+            // The movie writer takes pictures of an even size of at least sixteen
+            // pixels, so a document of another size is refused before anything is
+            // written.
+            if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
+                return Err(format!(
+                    "the documents carry pictures of {w} by {h} pixels; the movie writer needs an even size of at least sixteen pixels"
+                ));
+            }
+            let encoder_work = (w as u64)
+                .checked_mul(h as u64)
+                .and_then(|px| px.checked_mul(6))
+                .ok_or("picture dimensions overflow")?;
+            _encoder_lease = reserve_import_memory(encoder_work, config.yolo)
+                .map_err(|e| format!("writing {}: {e}", output.display()))?;
+            let created = MovieSink::create(&staging, w, h, rate, config.bitrate_kbps, None)
+                .map_err(|e| format!("writing {}: {e}", output.display()))?;
+            width = w;
+            height = h;
+            sink = Some(created);
+        } else if w != width || h != height {
             return Err(format!(
-                "{name} carries a picture of {} by {} pixels where the first document carries {width} by {height}",
-                picture.width, picture.height
+                "{name} carries a picture of {w} by {h} pixels where the first document carries {width} by {height}"
             ));
         }
+
         carries_alpha = carries_alpha || carries;
-        frames.push(picture.rgb);
+        sink.as_mut()
+            .expect("sink initialized on first frame")
+            .push_rgb24(&rgb)
+            .map_err(|e| format!("writing {}: {e}", output.display()))?;
+        drop(rgb);
+        drop(decode_lease);
         read.push(name);
     }
-    // The movie writer takes pictures of an even size of at least sixteen
-    // pixels, so a document of another size is refused before anything is
-    // written.
-    if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+
+    let sink = sink.ok_or_else(|| format!("{} holds no document of this format", source.display()))?;
+    sink.finish()
+        .map_err(|e| format!("writing {}: {e}", output.display()))?;
+    drop(_encoder_lease);
+
+    if output.exists() {
         return Err(format!(
-            "the documents carry pictures of {width} by {height} pixels; the movie writer needs an even size of at least sixteen pixels"
+            "{} is already there; the import refuses to write over it",
+            output.display()
         ));
     }
-    let clip = Clip {
-        width,
-        height,
-        fps: rate,
-        frames,
-        audio: Vec::new(),
-    };
-    crate::footage::write(output, &clip, config.bitrate_kbps)
-        .map_err(|e| format!("writing {}: {e}", output.display()))?;
+    fs::rename(&staging, output).map_err(|e| format!("writing {}: {e}", output.display()))?;
+    staging_guard.0 = None;
+
     let bytes = fs::metadata(output)
         .map_err(|e| format!("reading {}: {e}", output.display()))?
         .len();
@@ -1369,6 +1696,8 @@ fn import_sequence(
         "fps": format!("{}/{}", rate.0, rate.1),
         "bitrate_kbps": config.bitrate_kbps,
         "alpha": if carries_alpha { "dropped" } else { "none" },
+        "memory_mode": effective_mode.key(),
+        "yolo": effective_mode.is_yolo(),
     }))
 }
 
@@ -1472,15 +1801,27 @@ pub fn operation(request: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
 
-    /// A picture of a colour that changes from pixel to pixel.
+    /// A 16-bit picture of a colour that changes from pixel to pixel.
     fn picture(width: u32, height: u32) -> Picture {
         let pixels = width as usize * height as usize;
         Picture {
             width,
             height,
-            rgb: (0..pixels * 3).map(|index| (index % 251) as u8).collect(),
-            alpha: Some((0..pixels).map(|index| (index % 256) as u8).collect()),
+            rgb: (0..pixels * 3)
+                .map(|index| ((index % 251) as u16) * 257)
+                .collect(),
+            alpha: Some((0..pixels).map(|index| ((index % 256) as u16) * 257).collect()),
         }
+    }
+
+    fn test_scratch(label: &str) -> PathBuf {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("psd-unit-{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
     }
 
     #[test]
@@ -1541,6 +1882,11 @@ mod tests {
 
     #[test]
     fn the_worker_count_is_bounded_to_the_host_outside_yolo_mode() {
+        let _lock = crate::overrides::test_env_lock();
+        let previous = crate::memory_budget::shared_config();
+        let mut standard = previous;
+        standard.mode = crate::memory_budget::ResourceMode::Standard;
+        crate::memory_budget::apply_shared_config(standard);
         let host = thread::available_parallelism().map_or(1, |count| count.get());
         let mut config = SequenceConfig::default();
         config.workers = host + 4;
@@ -1557,6 +1903,7 @@ mod tests {
         );
         config.workers = 0;
         assert_eq!(worker_count(&config), host, "no count means every core");
+        crate::memory_budget::apply_shared_config(previous);
     }
 
     #[test]
@@ -1566,6 +1913,24 @@ mod tests {
         assert_eq!(source_frame_for(2, (50, 1), (25, 1)), 1);
         assert_eq!(source_frame_for(3, (50, 1), (25, 1)), 1);
         assert_eq!(source_frame_for(5, (24, 1), (24, 1)), 5);
+    }
+
+    #[test]
+    fn frames_in_source_converts_duration_for_downsampling_and_upsampling() {
+        assert_eq!(frames_in_source(4, (24, 1), (12, 1)), 2);
+        assert_eq!(source_frame_for(0, (12, 1), (24, 1)), 0);
+        assert_eq!(source_frame_for(1, (12, 1), (24, 1)), 2);
+
+        assert_eq!(frames_in_source(4, (24, 1), (48, 1)), 8);
+        let mapped: Vec<u64> = (0..8)
+            .map(|i| source_frame_for(i, (48, 1), (24, 1)))
+            .collect();
+        assert_eq!(mapped, vec![0, 0, 1, 1, 2, 2, 3, 3]);
+
+        assert_eq!(frames_in_source(24, (24_000, 1001), (30_000, 1001)), 30);
+        assert_eq!(frames_in_source(10, (60, 1), (24, 1)), 4);
+        assert_eq!(frames_in_source(4, (0, 1), (24, 1)), 0);
+        assert_eq!(frames_in_source(4, (24, 1), (24, 0)), 0);
     }
 
     #[test]
@@ -1594,7 +1959,7 @@ mod tests {
             .alpha
             .expect("the alpha")
             .into_iter()
-            .map(u16::from)
+            .map(|sample| u16::from(to_byte(sample)))
             .collect();
         assert_eq!(back.composite[3].samples, alpha);
     }
@@ -1606,5 +1971,279 @@ mod tests {
         assert_eq!(layer.channels.len(), 3);
         let document = document_of(4, 3, Depth::Eight, vec![layer], &picture, AlphaMode::Opaque);
         assert_eq!(document.composite.len(), 3);
+    }
+
+    #[test]
+    fn sixteen_bit_document_preserves_exact_samples_without_eight_bit_quantization() {
+        let pic = Picture {
+            width: 2,
+            height: 2,
+            rgb: vec![
+                4660, 22136, 39612, 12345, 54321, 1001, 65000, 32769, 258, 17, 4097, 61441,
+            ],
+            alpha: Some(vec![43210, 1234, 65535, 32767]),
+        };
+        for compression in [
+            Compression::Raw,
+            Compression::Rle,
+            Compression::Zip,
+            Compression::ZipPrediction,
+        ] {
+            let layer = layer_of(PICTURE_LAYER, &pic, Depth::Sixteen, AlphaMode::Source);
+            let doc = document_of(2, 2, Depth::Sixteen, vec![layer], &pic, AlphaMode::Source);
+            let bytes = psd::encode(&doc, compression).expect("16-bit encode succeeds");
+            let back = psd::decode(&bytes).expect("16-bit decode succeeds");
+            assert_eq!(back.depth, Depth::Sixteen);
+            assert_eq!(back.composite[0].samples, vec![4660, 12345, 65000, 17]);
+            assert_eq!(back.composite[1].samples, vec![22136, 54321, 32769, 4097]);
+            assert_eq!(back.composite[2].samples, vec![39612, 1001, 258, 61441]);
+            assert_eq!(back.composite[3].samples, vec![43210, 1234, 65535, 32767]);
+            let back_layer = &back.layers[0];
+            assert_eq!(back_layer.channels[0].samples, vec![4660, 12345, 65000, 17]);
+            assert_eq!(back_layer.channels[1].samples, vec![22136, 54321, 32769, 4097]);
+            assert_eq!(back_layer.channels[2].samples, vec![39612, 1001, 258, 61441]);
+            assert_eq!(back_layer.channels[3].samples, vec![43210, 1234, 65535, 32767]);
+        }
+    }
+
+    #[test]
+    fn failed_write_leaves_no_partial_files_and_keeps_manifest_consistent() {
+        let fresh = test_scratch("failed-fresh");
+        let config = SequenceConfig {
+            workers: 2,
+            ..SequenceConfig::default()
+        };
+        let err = write_sequence(
+            &fresh,
+            &config,
+            |index| {
+                if index == 2 {
+                    return Err("simulated mid-sequence read fault".to_owned());
+                }
+                let pic = picture(4, 4);
+                let layer = layer_of(PICTURE_LAYER, &pic, config.depth, config.alpha);
+                Ok(Frame {
+                    index: 0,
+                    number: 0,
+                    layers: vec![layer],
+                    composite: pic,
+                })
+            },
+            4,
+        )
+        .err()
+        .expect("mid-sequence read fault must fail");
+        assert!(err.contains("simulated mid-sequence read fault"), "{err}");
+        assert!(
+            !fresh.exists()
+                || fs::read_dir(&fresh)
+                    .expect("dir readable")
+                    .next()
+                    .is_none(),
+            "failed fresh export must leave no untracked partial files or staging temps"
+        );
+        let _ = fs::remove_dir_all(&fresh);
+
+        // Pre-existing owned sequence overwritten by a failing export must stay
+        // untouched and consistent with written-files.json.
+        let existing = test_scratch("failed-overwrite");
+        let ok_res = write_sequence(
+            &existing,
+            &config,
+            |_index| {
+                let pic = picture(4, 4);
+                let layer = layer_of(PICTURE_LAYER, &pic, config.depth, config.alpha);
+                Ok(Frame {
+                    index: 0,
+                    number: 0,
+                    layers: vec![layer],
+                    composite: pic,
+                })
+            },
+            3,
+        )
+        .expect("initial export succeeds");
+        assert_eq!(ok_res.frames, 3);
+        let prior_frame1 = fs::read(existing.join("frame0001.psd")).unwrap();
+        let prior_manifest = fs::read(existing.join(WRITTEN_LIST)).unwrap();
+
+        let overwrite_cfg = SequenceConfig {
+            overwrite: true,
+            workers: 2,
+            ..SequenceConfig::default()
+        };
+        let err2 = write_sequence(
+            &existing,
+            &overwrite_cfg,
+            |index| {
+                if index == 2 {
+                    return Err("simulated overwrite fault".to_owned());
+                }
+                let mut pic = picture(4, 4);
+                pic.rgb[0] = 65_535;
+                let layer = layer_of(PICTURE_LAYER, &pic, overwrite_cfg.depth, overwrite_cfg.alpha);
+                Ok(Frame {
+                    index: 0,
+                    number: 0,
+                    layers: vec![layer],
+                    composite: pic,
+                })
+            },
+            3,
+        )
+        .err()
+        .expect("mid-overwrite fault must fail");
+        assert!(err2.contains("simulated overwrite fault"), "{err2}");
+        assert_eq!(
+            fs::read(existing.join("frame0001.psd")).unwrap(),
+            prior_frame1,
+            "previously committed frame must remain untouched on failed overwrite"
+        );
+        assert_eq!(
+            fs::read(existing.join(WRITTEN_LIST)).unwrap(),
+            prior_manifest,
+            "ownership manifest must remain consistent on failed overwrite"
+        );
+        let mut names: Vec<String> = fs::read_dir(&existing)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["frame0001.psd", "frame0002.psd", "frame0003.psd", WRITTEN_LIST],
+            "no staging temp or untracked partial files may remain"
+        );
+        let _ = fs::remove_dir_all(&existing);
+    }
+
+    #[test]
+    fn write_sequence_reports_actual_first_and_last_written_file_when_targets_are_skipped() {
+        let dir = test_scratch("skipped-range");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("frame0001.psd"), b"foreign first").unwrap();
+        fs::write(dir.join("frame0004.psd"), b"foreign last").unwrap();
+        let config = SequenceConfig {
+            overwrite: true,
+            workers: 2,
+            ..SequenceConfig::default()
+        };
+        let written = write_sequence(
+            &dir,
+            &config,
+            |_index| {
+                let pic = picture(4, 4);
+                let layer = layer_of(PICTURE_LAYER, &pic, config.depth, config.alpha);
+                Ok(Frame {
+                    index: 0,
+                    number: 0,
+                    layers: vec![layer],
+                    composite: pic,
+                })
+            },
+            4,
+        )
+        .expect("partial write skipping foreign files succeeds");
+        assert_eq!(written.frames, 2);
+        assert_eq!(written.first_file, "frame0002.psd");
+        assert_eq!(written.last_file, "frame0003.psd");
+        assert_eq!(written.skipped, vec!["frame0001.psd", "frame0004.psd"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composite_layers_blends_overlapping_clips_and_alpha_at_16_bit_precision() {
+        // Bottom opaque green (0, 65535, 0) over 4x2 canvas.
+        let bg = Picture {
+            width: 4,
+            height: 2,
+            rgb: vec![0, 65_535, 0].repeat(8),
+            alpha: Some(vec![65_535; 8]),
+        };
+        // Top 2x2 overlay: half-transparent red (65535, 0, 0, 32768) at x=0,
+        // fully transparent at x=1.
+        let fg = Picture {
+            width: 2,
+            height: 2,
+            rgb: vec![65_535, 0, 0, 65_535, 65_535, 65_535, 65_535, 0, 0, 65_535, 65_535, 65_535],
+            alpha: Some(vec![32_768, 0, 32_768, 0]),
+        };
+        let out = composite_layers(4, 2, &[bg, fg]);
+        assert_eq!(out.width, 4);
+        assert_eq!(out.height, 2);
+        // Pixel (0, 0): 50% red over 100% green -> (~32768, ~32767, 0, 65535).
+        assert!((i32::from(out.rgb[0]) - 32_768).abs() <= 1, "r={}", out.rgb[0]);
+        assert!((i32::from(out.rgb[1]) - 32_767).abs() <= 1, "g={}", out.rgb[1]);
+        assert_eq!(out.rgb[2], 0);
+        assert_eq!(out.alpha.as_ref().unwrap()[0], 65_535);
+        // Pixel (1, 0): transparent top leaves background green intact.
+        assert_eq!(&out.rgb[3..6], &[0, 65_535, 0]);
+        // Pixel (3, 1): outside 2x2 overlay leaves background green intact.
+        let outside = (1 * 4 + 3) * 3;
+        assert_eq!(&out.rgb[outside..outside + 3], &[0, 65_535, 0]);
+
+        // Two semi-transparent layers (50% over 50% -> 75% alpha, straight RGB = (2*src + dst)/3).
+        let semi_bg = Picture {
+            width: 1,
+            height: 1,
+            rgb: vec![0, 0, 60_000],
+            alpha: Some(vec![32_768]),
+        };
+        let semi_fg = Picture {
+            width: 1,
+            height: 1,
+            rgb: vec![60_000, 0, 0],
+            alpha: Some(vec![32_768]),
+        };
+        let semi = composite_layers(1, 1, &[semi_bg, semi_fg]);
+        assert!((i32::from(semi.rgb[0]) - 40_000).abs() <= 2, "r={}", semi.rgb[0]);
+        assert_eq!(semi.rgb[1], 0);
+        assert!((i32::from(semi.rgb[2]) - 20_000).abs() <= 2, "b={}", semi.rgb[2]);
+        assert!((i32::from(semi.alpha.unwrap()[0]) - 49_151).abs() <= 2);
+    }
+
+    #[test]
+    fn reserve_import_memory_respects_standard_performance_and_yolo_modes() {
+        let _lock = crate::overrides::test_env_lock();
+        let previous = crate::memory_budget::shared_config();
+
+        // Standard mode with a tight configured ceiling refuses an over-budget reservation.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(4096),
+            reserve: None,
+        });
+        let err = reserve_import_memory(16_384, false)
+            .expect_err("Standard mode must refuse reservation above configured ceiling");
+        assert!(err.to_ascii_lowercase().contains("memory budget"), "{err}");
+
+        // Explicit per-request YOLO override lifts the software ceiling refusal.
+        let lease_override = reserve_import_memory(16_384, true)
+            .expect("per-request YOLO override must lift software ceiling");
+        drop(lease_override);
+
+        // Performance mode with a raised ceiling admits the same reservation.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Performance,
+            ceiling: crate::memory_budget::Ceiling::Bytes(65_536),
+            reserve: Some(0),
+        });
+        let perf_lease = reserve_import_memory(16_384, false)
+            .expect("Performance mode must admit reservation within its ceiling");
+        assert_eq!(perf_lease.bytes(), 16_384);
+        drop(perf_lease);
+
+        // Process-wide YOLO mode lifts even a 4096-byte configured ceiling.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Yolo,
+            ceiling: crate::memory_budget::Ceiling::Bytes(4096),
+            reserve: None,
+        });
+        let yolo_lease = reserve_import_memory(16_384, false)
+            .expect("YOLO mode must lift software ceiling");
+        assert_eq!(yolo_lease.bytes(), 16_384);
+        drop(yolo_lease);
+
+        crate::memory_budget::apply_shared_config(previous);
     }
 }

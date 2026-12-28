@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
 // The product's own encoders, reached through the shipped library.
@@ -776,8 +777,8 @@ fn the_depth_and_the_transparency_are_chosen_by_the_caller() {
     assert_eq!(document.depth, 16, "the document carries sixteen bits a sample");
     assert_eq!(
         document.composite[0][0],
-        u16::from(fixture_colour(0, 0).0) * 257,
-        "the sample of the red plane carries the colour in sixteen bits"
+        RED,
+        "the sample of the red plane preserves the exact 16-bit source sample"
     );
 
     // A picture that carries no transparency.
@@ -883,8 +884,10 @@ fn a_file_that_the_operation_did_not_write_is_never_written_over() {
         b"a file this operation did not write",
         "the file of somebody else is untouched"
     );
-    // The other frames were written.
+    // The other frames were written, and first_file/last_file match the actual written range.
     assert_eq!(answer["frames"], json!(FRAMES as u64 - 1));
+    assert_eq!(answer["first_file"], json!("frame0002.psd"));
+    assert_eq!(answer["last_file"], json!("frame0004.psd"));
     assert!(output.join("frame0002.psd").exists());
     // The receipt names every file that was written and every file that was
     // not.
@@ -1486,4 +1489,402 @@ fn the_operation_is_served_and_writes_the_documents() {
     assert_eq!(names.len(), 5, "the served run wrote four documents and the list");
     let document = read_document(&output.join("frame0001.psd"));
     assert_eq!(document.colour(0, 0), fixture_colour(0, 0));
+
+    // A scoped failure on the same live server returns isError=true, writes no
+    // output, and leaves subsequent psd_sequence and unrelated operations healthy.
+    let bad_out = root.join("refused-served");
+    let bad_result = server.rpc(
+        "tools/call",
+        json!({
+            "name": "psd_sequence",
+            "arguments": {
+                "source": source.to_string_lossy(),
+                "output": bad_out.to_string_lossy(),
+                "compression": "invalid_codec",
+            }
+        }),
+    );
+    assert_eq!(bad_result["isError"], json!(true), "invalid compression must fail: {bad_result}");
+    assert!(!bad_out.exists(), "refused served export must leave no output");
+
+    let status_answer = server.call("psd_sequence", json!({ "action": "status" }));
+    assert_eq!(status_answer["operation"], json!("psd_sequence"));
+    assert_eq!(status_answer["action"], json!("status"));
+    let budget_answer = server.call("memory_budget", json!({ "action": "status" }));
+    assert!(
+        budget_answer.get("mode").is_some(),
+        "unrelated memory_budget operation remains healthy after scoped failure: {budget_answer}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Audit repair regression tests on real media.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn frame_rate_conversion_downsamples_and_upsamples_real_media_by_duration() {
+    let scratch = Scratch::new("framerate-conversion");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source-24fps.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // Downsample 4 frames @ 24 fps -> 12 fps: duration-preserving 2 frames (source frames 0 and 2).
+    let down_out = root.join("down-12fps");
+    let down = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": down_out.to_string_lossy(),
+            "fps": 12,
+            "denominator": 1,
+        }),
+    );
+    assert_eq!(down["frames"], json!(2));
+    assert_eq!(down["fps"], json!("12/1"));
+    assert!(
+        down["source_fps"] == json!("24/1") || down["source_fps"] == json!("24000/1000"),
+        "expected 24 fps source rate, got {}",
+        down["source_fps"]
+    );
+    assert_eq!(down["first_file"], json!("frame0001.psd"));
+    assert_eq!(down["last_file"], json!("frame0002.psd"));
+    assert_eq!(
+        files_in(&down_out),
+        vec!["frame0001.psd", "frame0002.psd", "written-files.json"]
+    );
+    assert_eq!(
+        read_document(&down_out.join("frame0001.psd")).colour(0, 0),
+        fixture_colour(0, 0)
+    );
+    assert_eq!(
+        read_document(&down_out.join("frame0002.psd")).colour(0, 0),
+        fixture_colour(2, 0)
+    );
+
+    // Upsample 4 frames @ 24 fps -> 48 fps: duration-preserving 8 frames (0,0,1,1,2,2,3,3).
+    let up_out = root.join("up-48fps");
+    let up = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": up_out.to_string_lossy(),
+            "fps": 48,
+            "denominator": 1,
+        }),
+    );
+    assert_eq!(up["frames"], json!(8));
+    assert_eq!(up["fps"], json!("48/1"));
+    assert_eq!(up["first_file"], json!("frame0001.psd"));
+    assert_eq!(up["last_file"], json!("frame0008.psd"));
+    let expected_sources = [0usize, 0, 1, 1, 2, 2, 3, 3];
+    for (idx, src_idx) in expected_sources.iter().enumerate() {
+        let name = format!("frame{:04}.psd", idx + 1);
+        let doc = read_document(&up_out.join(&name));
+        assert_eq!(
+            doc.colour(0, 0),
+            fixture_colour(*src_idx, 0),
+            "upsampled {name} must sample source frame {src_idx}"
+        );
+    }
+}
+
+#[test]
+fn sixteen_bit_export_preserves_exact_source_samples() {
+    let scratch = Scratch::new("exact-16bit");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("deep-16bit.mov");
+
+    // Non-multiple-of-257 16-bit samples that lose precision if routed through 8-bit.
+    let expected_r = 4660u16; // 0x1234
+    let expected_g = 22136u16; // 0x5678
+    let expected_b = 39612u16; // 0x9abc
+    let expected_a = 43210u16; // 0xa8ca
+    let pixels = vec![Colour::new(expected_r, expected_g, expected_b); (WIDTH * HEIGHT) as usize];
+    let alpha = vec![expected_a; (WIDTH * HEIGHT) as usize];
+    let pic = Picture::with_alpha(WIDTH, HEIGHT, pixels, Some(alpha)).expect("16-bit picture");
+    write_uncompressed_rgba(&source, &[pic]);
+
+    for compression in ["raw", "rle", "zip", "zip_prediction"] {
+        let out = root.join(format!("out-{compression}"));
+        let answer = export(
+            &data,
+            json!({
+                "source": source.to_string_lossy(),
+                "output": out.to_string_lossy(),
+                "bit_depth": 16,
+                "compression": compression,
+            }),
+        );
+        assert_eq!(answer["bit_depth"], json!(16));
+        let doc = read_document(&out.join("frame0001.psd"));
+        assert_eq!(doc.depth, 16);
+        assert_eq!(doc.composite[0][0], expected_r, "{compression} composite R");
+        assert_eq!(doc.composite[1][0], expected_g, "{compression} composite G");
+        assert_eq!(doc.composite[2][0], expected_b, "{compression} composite B");
+        assert_eq!(doc.composite[3][0], expected_a, "{compression} composite A");
+        assert_eq!(doc.layers[0].channels[0].samples[0], expected_r, "{compression} layer R");
+        assert_eq!(doc.layers[0].channels[1].samples[0], expected_g, "{compression} layer G");
+        assert_eq!(doc.layers[0].channels[2].samples[0], expected_b, "{compression} layer B");
+        assert_eq!(doc.layers[0].channels[3].samples[0], expected_a, "{compression} layer A");
+    }
+}
+
+#[test]
+fn multi_clip_timeline_composites_all_active_layers_and_alpha_blends() {
+    let scratch = Scratch::new("multi-clip-timeline");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Background reel BG: 3 frames of opaque blue-green (0, 32768, 16384, 65535).
+    let bg_path = root.join("bg.mov");
+    let bg_pic = Picture::with_alpha(
+        WIDTH,
+        HEIGHT,
+        vec![Colour::new(0, 32_768, 16_384); (WIDTH * HEIGHT) as usize],
+        Some(vec![65_535; (WIDTH * HEIGHT) as usize]),
+    )
+    .expect("bg picture");
+    write_uncompressed_rgba(&bg_path, &[bg_pic.clone(), bg_pic.clone(), bg_pic]);
+
+    // Foreground reel FG: 2 frames where left half is 50% red (65535, 0, 0, 32768)
+    // and right half is completely transparent (0, 0, 0, 0).
+    let fg_path = root.join("fg.mov");
+    let mut fg_pixels = Vec::with_capacity((WIDTH * HEIGHT) as usize);
+    let mut fg_alpha = Vec::with_capacity((WIDTH * HEIGHT) as usize);
+    for _y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            if x < WIDTH / 2 {
+                fg_pixels.push(Colour::new(65_535, 0, 0));
+                fg_alpha.push(32_768);
+            } else {
+                fg_pixels.push(Colour::new(0, 0, 0));
+                fg_alpha.push(0);
+            }
+        }
+    }
+    let fg_pic = Picture::with_alpha(WIDTH, HEIGHT, fg_pixels, Some(fg_alpha)).expect("fg picture");
+    write_uncompressed_rgba(&fg_path, &[fg_pic.clone(), fg_pic]);
+
+    // Two video tracks: V1 holds BG for 3 frames (3/24 = 1/8s),
+    // V2 overlaps with FG for the first 2 frames (2/24 = 1/12s).
+    let timeline = root.join("multi.xml");
+    fs::write(
+        &timeline,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <timeline format=\"timeline.interchange\" title=\"MultiLayer\" frame-rate=\"24/1\">\n\
+           <track kind=\"video\" name=\"V1\" timebase=\"24/1\">\n\
+             <clip name=\"Background\" reel=\"BG\" source-in=\"0/1\" source-out=\"1/8\" timeline-in=\"0/1\"/>\n\
+           </track>\n\
+           <track kind=\"video\" name=\"V2\" timebase=\"24/1\">\n\
+             <clip name=\"Overlay\" reel=\"FG\" source-in=\"0/1\" source-out=\"1/12\" timeline-in=\"0/1\"/>\n\
+           </track>\n\
+         </timeline>\n",
+    )
+    .expect("timeline written");
+
+    let out = root.join("out");
+    let answer = export(
+        &data,
+        json!({
+            "action": "export_timeline",
+            "timeline": timeline.to_string_lossy(),
+            "sources": {
+                "BG": bg_path.to_string_lossy(),
+                "FG": fg_path.to_string_lossy(),
+            },
+            "output": out.to_string_lossy(),
+            "bit_depth": 16,
+        }),
+    );
+    assert_eq!(answer["frames"], json!(3));
+
+    // Frames 1 and 2 have both BG and FG active: 2 layers and alpha-blended composite.
+    for name in ["frame0001.psd", "frame0002.psd"] {
+        let doc = read_document(&out.join(name));
+        assert_eq!(doc.depth, 16);
+        let layer_names: Vec<&str> = doc.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(layer_names, vec!["BG", "FG"], "{name} carries both active reels");
+        // Left pixel (x=0, y=0): 50% red over opaque (0, 32768, 16384).
+        assert!(
+            (i32::from(doc.composite[0][0]) - 32_768).abs() <= 2,
+            "{name} blended R={}",
+            doc.composite[0][0]
+        );
+        assert!(
+            (i32::from(doc.composite[1][0]) - 16_384).abs() <= 2,
+            "{name} blended G={}",
+            doc.composite[1][0]
+        );
+        assert!(
+            (i32::from(doc.composite[2][0]) - 8_192).abs() <= 2,
+            "{name} blended B={}",
+            doc.composite[2][0]
+        );
+        assert_eq!(doc.composite[3][0], 65_535, "{name} blended A");
+
+        // Right pixel (x=WIDTH-1, y=0): FG is transparent so BG shows untouched.
+        let right = (WIDTH - 1) as usize;
+        assert_eq!(doc.composite[0][right], 0, "{name} unblended R");
+        assert_eq!(doc.composite[1][right], 32_768, "{name} unblended G");
+        assert_eq!(doc.composite[2][right], 16_384, "{name} unblended B");
+        assert_eq!(doc.composite[3][right], 65_535, "{name} unblended A");
+    }
+
+    // Frame 3 only has BG active.
+    let doc3 = read_document(&out.join("frame0003.psd"));
+    let layer_names3: Vec<&str> = doc3.layers.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(layer_names3, vec!["BG"]);
+    assert_eq!(doc3.composite[0][0], 0);
+    assert_eq!(doc3.composite[1][0], 32_768);
+    assert_eq!(doc3.composite[2][0], 16_384);
+}
+
+#[test]
+fn import_honors_shared_memory_budget_modes_and_streams_frames() {
+    let scratch = Scratch::new("import-memory-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source-64x48.mov");
+
+    // 16 frames of 64x48: retaining all 16 RGB24 frames (147 KiB) plus the
+    // 64 KiB MP4 writer copy buffer (213 KiB total) would exceed a 128 KiB
+    // ceiling, whereas streaming one frame at a time fits comfortably inside it.
+    let w = 64u32;
+    let h = 48u32;
+    let frame_count = 16usize;
+    let mut writer = Mp4Writer::create(&source, w, h, FPS, &MediaTags::default(), &[])
+        .expect("writer starts");
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    for frame in 0..frame_count {
+        let red = ((frame as u16) * 4000).min(65_535);
+        let mut sample = Vec::with_capacity((w * h) as usize * 8);
+        for _ in 0..(w * h) {
+            sample.extend_from_slice(&65_535u16.to_be_bytes());
+            sample.extend_from_slice(&red.to_be_bytes());
+            sample.extend_from_slice(&GREEN.to_be_bytes());
+            sample.extend_from_slice(&BLUE.to_be_bytes());
+        }
+        writer.write_video_sample(&sample, true).expect("frame written");
+    }
+    writer.finish().expect("movie closed");
+
+    let docs = root.join("docs");
+    let exported = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": docs.to_string_lossy(),
+        }),
+    );
+    assert_eq!(exported["frames"], json!(frame_count as u64));
+
+    // 1. Standard mode with a 4 KiB ceiling refuses import cleanly and leaves no movie or temp.
+    cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=4096"]);
+    let blocked_movie = root.join("blocked.mp4");
+    let err = cli_fails(
+        &data,
+        &[
+            "--psd-sequence",
+            &json!({
+                "action": "import",
+                "source": docs.to_string_lossy(),
+                "output": blocked_movie.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("memory budget"),
+        "Standard mode must refuse over-budget import: {err}"
+    );
+    assert!(!blocked_movie.exists(), "refused import must not create output movie");
+    assert!(
+        !files_in(root).iter().any(|n| n.starts_with(".psd-import-stage-")),
+        "refused import must leave no staging temp file"
+    );
+
+    // 2. YOLO mode (--yolo) lifts the 4 KiB software ceiling and streams all 16 frames cleanly.
+    let yolo_movie = root.join("yolo.mp4");
+    let yolo_res = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--psd-sequence",
+            &json!({
+                "action": "import",
+                "source": docs.to_string_lossy(),
+                "output": yolo_movie.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(yolo_res["frames"], json!(frame_count as u64));
+    assert_eq!(yolo_res["yolo"], json!(true));
+    assert!(yolo_movie.is_file());
+
+    // 3. Tight Standard ceiling (128 KiB) that holds one frame + encoder + 64 KiB
+    // MP4 copy buffer, but NOT all 16 retained frames, streams all 16 frames cleanly.
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=131072"]);
+    let tight_movie = root.join("tight.mp4");
+    let tight_res = import(
+        &data,
+        json!({
+            "action": "import",
+            "source": docs.to_string_lossy(),
+            "output": tight_movie.to_string_lossy(),
+        }),
+    );
+    assert_eq!(tight_res["frames"], json!(frame_count as u64));
+    assert_eq!(tight_res["memory_mode"], json!("standard"));
+    assert!(tight_movie.is_file());
+
+    // 4. Performance mode succeeds and reports performance mode.
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=0"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.mode=performance"]);
+    let perf_movie = root.join("perf.mp4");
+    let perf_res = import(
+        &data,
+        json!({
+            "action": "import",
+            "source": docs.to_string_lossy(),
+            "output": perf_movie.to_string_lossy(),
+        }),
+    );
+    assert_eq!(perf_res["frames"], json!(frame_count as u64));
+    assert_eq!(perf_res["memory_mode"], json!("performance"));
+    assert!(perf_movie.is_file());
+}
+
+#[test]
+fn operations_widget_declaration_preserves_master_controls_and_canonical_digest() {
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("design/widgets/widget.disc-library.operations.dzv3"),
+    )
+    .expect("operations widget readable");
+    let widget: Value = serde_json::from_str(&raw).expect("operations widget parses");
+    let controls = widget["controls"].as_object().expect("controls object");
+    assert!(
+        controls.contains_key("psd_sequence"),
+        "widget declares psd_sequence"
+    );
+    assert!(
+        controls.contains_key("universal_auto_capture"),
+        "merged widget preserves latest master universal_auto_capture control"
+    );
+    let declared = widget["content_digest"]
+        .as_str()
+        .expect("content_digest present");
+    let mut body = widget.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).expect("canonical json");
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(
+        declared, computed,
+        "widget.disc-library.operations.dzv3 content_digest must match canonical document"
+    );
 }
