@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4213d7a60792d46381231689e8bb89c250b76116f530d4f935b3eab43b466dbb",
+  "content_digest": "sha256:e46596d4a5758231dce1607317a068381783a81bde2bfba200c167f92c57a0b9",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1722,6 +1722,30 @@
       "label": "Music video rip",
       "actions": ["status", "detect", "rip", "identify", "lyrics"],
       "fields": ["input:path", "output_dir:path", "output:path", "catalog_dir:path", "cover_path:path", "container:choice:source|mp4|mkv", "cut_mode:choice:stream_copy|reencode", "name_template:text", "lyrics_source:choice:auto|embedded|sidecar|none", "write_tags:bool", "write_cover:bool", "write_lyrics_sidecar:bool", "overwrite:bool", "video_bitrate_kbps:uint", "audio_bitrate_kbps:uint", "workers:uint", "sensitivity:float", "min_clip_ms:uint", "max_clip_ms:uint", "silence_db:float", "min_silence_ms:uint", "boundary_window_ms:uint", "confidence_floor:float", "confidence_span:float", "level_window_ms:uint", "level_hop_ms:uint", "fft_size:uint", "frame_hop_ms:uint", "peak_floor_percent:uint", "peaks_per_frame:uint", "peak_tolerance:uint", "spectral_change_percent:uint", "onset_match_ms:uint", "tempo_min_bpm:float", "tempo_max_bpm:float", "grid_size:uint", "black_luma:uint", "shot_change_level:uint", "still_level:uint", "title_card_frames:uint", "title_card_extreme_percent:uint", "overlay_change_level:uint", "silence_weight:float", "spectral_weight:float", "onset_weight:float", "shot_weight:float", "title_card_weight:float", "letterbox_weight:float", "overlay_weight:float"]
+    },
+    "audio_ducking": {
+      "label": "Audio ducking",
+      "actions": [
+        "duck",
+        "route",
+        "status"
+      ],
+      "fields": [
+        "action:choice:duck|route|status",
+        "sources:list:source.path|role.choice:key,ducked|track.uint|monitor.bool|gain_db.float|mute.bool|audio_track.uint",
+        "output:path",
+        "tracks_dir:path",
+        "monitor:path",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "threshold_db:float",
+        "ratio:float",
+        "amount_db:float",
+        "attack_ms:float",
+        "release_ms:float",
+        "hold_ms:float",
+        "max_output_tracks:uint"
+      ]
     },
     "restore_presets": {
       "label": "Restoration presets",
