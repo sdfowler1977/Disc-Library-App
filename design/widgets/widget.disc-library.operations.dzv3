@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:76ed7c34017deb6bcd4b6ee944d806cb06d711fad0a1010cf7c8145b037d5498",
+  "content_digest": "sha256:18e81a073f04c804f92a995df169a7b9c833b6d1fbae5b8921e56655f460cd7b",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1401,7 +1401,8 @@
         "profiles_delete",
         "profiles_export",
         "profiles_import",
-        "profiles_apply"
+        "profiles_apply",
+        "profiles_switch"
       ],
       "fields": [
         "directory:path",
@@ -2537,6 +2538,24 @@
         "genre:text",
         "match_genre:bool",
         "wishlist_dir:path"
+      ]
+    },
+    "jpeg_sequence": {
+      "label": "JPEG image sequence",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:baseline|progressive",
+        "subsampling:choice:444|422|420",
+        "color_range:choice:full|limited",
+        "quality:uint",
+        "restart_interval:uint",
+        "frame_start:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint"
       ]
     }
   }
