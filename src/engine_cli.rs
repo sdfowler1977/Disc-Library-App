@@ -8556,6 +8556,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         } else if name == "premiere_ingest" {
             crate::premiere_ingest::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        } else if name == "png_sequence" {
+            crate::png_sequence::validate_defaults(&saved_map)
+                .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
         if let Some(allowed) = action_allowed.or(library_export_allowed) {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
@@ -8623,6 +8626,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "png_sequence" => Some("png_sequence."),
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
@@ -8818,13 +8822,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
-                None if name == "premiere_ingest"
+                None if matches!(name, "premiere_ingest" | "png_sequence")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // The Premiere ingest panel sends the values its own
-                    // dropdowns hold. The built-in defaults of those settings
-                    // are where the panel starts, not a choice the caller
-                    // made, so they do not ride into a request.
+                    // dropdowns hold, and the PNG sequence operation derives
+                    // its colour type and bit depth from the source. The
+                    // built-in defaults of those settings are where the panel
+                    // or the operation starts, not a choice the caller made,
+                    // so they do not ride into a request.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -9492,6 +9498,7 @@ fn run_operation_inner(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),

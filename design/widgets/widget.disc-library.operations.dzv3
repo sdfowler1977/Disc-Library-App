@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:85667db3561b11f206cead9343eae3438cbd485db432629663c817cd8bd87923",
+  "content_digest": "sha256:4e6b9778e1eb221b7f5b597cf3f3abd01f080a09b6e54b7648b8ebbd320780bf",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -332,6 +332,24 @@
         "alpha:choice:keep|premultiplied|straight|discard",
         "source_alpha:choice:auto|straight|premultiplied",
         "background:text"
+      ]
+    },
+    "png_sequence": {
+      "label": "PNG image sequence export",
+      "fields": [
+        "source:path",
+        "output:path",
+        "colour_type:choice:rgb|rgba",
+        "bit_depth:choice:8|16",
+        "compression_level:uint",
+        "row_filter:choice:auto|none|sub|up|avg|paeth",
+        "interlace:choice:none|adam7",
+        "workers:uint",
+        "read_cache_frames:uint",
+        "name_pattern:text",
+        "first_frame:uint",
+        "last_frame:uint",
+        "frame_rate:text"
       ]
     },
     "tiff_sequence_export": {

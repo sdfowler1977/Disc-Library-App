@@ -593,16 +593,16 @@ pub fn encode_png(image: &J2kImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decodes a non-interlaced PNG (Grayscale 1/2/4/8/16-bit, GrayAlpha 8/16-bit,
-/// RGB 8/16-bit, RGBA 8/16-bit, and Indexed color type 3 1/2/4/8-bit including
-/// `PLTE` + `tRNS` palette transparency).
+/// Decodes a PNG (Grayscale 1/2/4/8/16-bit, GrayAlpha 8/16-bit, RGB 8/16-bit,
+/// RGBA 8/16-bit, and Indexed color type 3 1/2/4/8-bit including `PLTE` +
+/// `tRNS` palette transparency), interlaced (Adam7) or not.
 pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
     decode_png_with_options(data, false)
 }
 
-/// Decodes a non-interlaced PNG while strictly bounding zlib inflation to the
-/// declared IHDR scanline size and enforcing the active runtime memory policy
-/// (or lifting software budget caps when `yolo` is true).
+/// Decodes a PNG, interlaced (Adam7) or not, while strictly bounding zlib
+/// inflation to the declared IHDR scanline size and enforcing the active
+/// runtime memory policy (or lifting software budget caps when `yolo` is true).
 pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, String> {
     if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("invalid PNG signature".into());
@@ -616,6 +616,7 @@ pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, Stri
     let mut plte: Option<Vec<u8>> = None;
     let mut trns: Option<Vec<u8>> = None;
     let mut idat = Vec::new();
+    let mut interlace = 0u8;
 
     while pos + 12 <= data.len() {
         let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
@@ -634,9 +635,10 @@ pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, Stri
                 h = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
                 bit_depth = body[8];
                 color_type = body[9];
-                if body[12] != 0 {
-                    return Err("interlaced PNG input is not supported".into());
+                if body[12] > 1 {
+                    return Err(format!("unsupported PNG interlace method {}", body[12]));
                 }
+                interlace = body[12];
             }
             b"PLTE" => plte = Some(body.to_vec()),
             b"tRNS" => trns = Some(body.to_vec()),
@@ -670,6 +672,9 @@ pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, Stri
 
     // Color type 3: Indexed-color (1, 2, 4, or 8-bit palette indices + optional tRNS alpha).
     if color_type == 3 {
+        if interlace == 1 {
+            return Err("interlaced indexed PNG input is not supported".into());
+        }
         let palette = plte.ok_or("indexed PNG (color type 3) is missing required PLTE chunk")?;
         if palette.is_empty() || palette.len() % 3 != 0 || palette.len() > 256 * 3 {
             return Err(format!(
@@ -807,9 +812,29 @@ pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, Stri
     let stride = row_bytes
         .checked_add(1)
         .ok_or("PNG scanline stride overflow")?;
-    let expected_raw_bytes = h
-        .checked_mul(stride)
-        .ok_or("PNG scanline size overflow")?;
+    // An interlaced PNG inflates to seven passes, each of its own size; an
+    // empty pass carries no bytes at all. The de-interlaced buffer the rest of
+    // the decoder reads always has the full non-interlaced size.
+    let pass_sizes = png_pass_sizes(w, h);
+    let expected_raw_bytes = if interlace == 1 {
+        let mut total = 0usize;
+        for &(pw, ph) in pass_sizes.iter().filter(|&&(pw, ph)| pw > 0 && ph > 0) {
+            let pass_row = pw
+                .checked_mul(bits_per_pixel)
+                .ok_or("Adam7 pass row overflow")?
+                .div_ceil(8);
+            let pass_bytes = ph
+                .checked_mul(pass_row + 1)
+                .ok_or("Adam7 pass size overflow")?;
+            total = total
+                .checked_add(pass_bytes)
+                .ok_or("Adam7 scanline size overflow")?;
+        }
+        total
+    } else {
+        h.checked_mul(stride)
+            .ok_or("PNG scanline size overflow")?
+    };
 
     // Optional single-color transparency (tRNS) on Grayscale (0) or RGB (2).
     let gray_trns_key: Option<i64> = if color_type == 0 {
@@ -837,19 +862,31 @@ pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, Stri
         .checked_mul(out_nc as u64)
         .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
         .ok_or("PNG decoded plane size overflow")?;
+    let deinterlaced_bytes = if interlace == 1 {
+        h.checked_mul(stride)
+            .ok_or("PNG scanline size overflow")? as u64
+    } else {
+        0
+    };
     let decode_bytes = (expected_raw_bytes as u64)
         .checked_add((row_bytes as u64).saturating_mul(2))
+        .and_then(|v| v.checked_add(deinterlaced_bytes))
         .and_then(|v| v.checked_add(planes_bytes))
         .ok_or("PNG working memory overflow")?;
     let _decode_lease = reserve_decode_memory("jpeg2000.png_decode", decode_bytes, yolo)?;
 
-    let raw = inflate_zlib_bounded(&idat, expected_raw_bytes)?;
-    if raw.len() != expected_raw_bytes {
+    let inflated = inflate_zlib_bounded(&idat, expected_raw_bytes)?;
+    if inflated.len() != expected_raw_bytes {
         return Err(format!(
             "truncated decompressed PNG scanlines: expected {expected_raw_bytes} bytes, got {}",
-            raw.len()
+            inflated.len()
         ));
     }
+    let raw = if interlace == 1 {
+        deinterlace_png(&inflated, h, bits_per_pixel, bpp, stride, &pass_sizes)?
+    } else {
+        inflated
+    };
 
     let (mut prev, _prev_l) = try_alloc_zeroed::<u8>(
         row_bytes,
@@ -1004,6 +1041,113 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     } else {
         c as u8
     }
+}
+
+/// The seven Adam7 passes: `(x start, y start, x step, y step)`.
+const PNG_ADAM7_PASSES: [(usize, usize, usize, usize); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+
+/// The pixel and scanline count of each Adam7 pass for one image size. A pass
+/// whose width or height rounds to zero is empty and carries no bytes.
+fn png_pass_sizes(width: usize, height: usize) -> [(usize, usize); 7] {
+    let mut sizes = [(0, 0); 7];
+    for (slot, &(x0, y0, xstep, ystep)) in PNG_ADAM7_PASSES.iter().enumerate() {
+        sizes[slot] = (
+            width.saturating_sub(x0).div_ceil(xstep),
+            height.saturating_sub(y0).div_ceil(ystep),
+        );
+    }
+    sizes
+}
+
+/// Reassembles Adam7 passes into the single non-interlaced scanline layout the
+/// rest of the decoder reads, where every row carries a filter type byte of
+/// zero and its reconstructed bytes. Each pass filters against its own
+/// previous row, starting from zero.
+fn deinterlace_png(
+    inflated: &[u8],
+    height: usize,
+    bits_per_pixel: usize,
+    bpp: usize,
+    stride: usize,
+    pass_sizes: &[(usize, usize)],
+) -> Result<Vec<u8>, String> {
+    let full_size = height
+        .checked_mul(stride)
+        .ok_or("PNG scanline size overflow")?;
+    let (mut full, _full_l) = try_alloc_zeroed::<u8>(
+        full_size,
+        "jpeg2000.png_deinterlaced",
+        "PNG de-interlaced scanline buffer",
+        true,
+    )?;
+    let mut src = 0usize;
+    for (&(x0, y0, xstep, ystep), &(pw, ph)) in
+        PNG_ADAM7_PASSES.iter().zip(pass_sizes.iter())
+    {
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+        let pass_row_bytes = pw
+            .checked_mul(bits_per_pixel)
+            .and_then(|bits| bits.checked_add(7))
+            .map(|bits| bits / 8)
+            .ok_or("Adam7 pass row overflow")?;
+        let (mut prev, _prev_l) = try_alloc_zeroed::<u8>(
+            pass_row_bytes,
+            "jpeg2000.png_pass_row",
+            "PNG Adam7 previous scanline buffer",
+            true,
+        )?;
+        let (mut cur, _cur_l) = try_alloc_zeroed::<u8>(
+            pass_row_bytes,
+            "jpeg2000.png_pass_row",
+            "PNG Adam7 current scanline buffer",
+            true,
+        )?;
+        for y in 0..ph {
+            let ftype = *inflated.get(src).ok_or("truncated Adam7 pass")?;
+            src += 1;
+            let end = src + pass_row_bytes;
+            let line = inflated
+                .get(src..end)
+                .ok_or_else(|| format!("truncated Adam7 pass at byte {src}"))?;
+            src = end;
+            unfilter_png_row(ftype, line, &prev, &mut cur, bpp)?;
+            let dy = y0 + y * ystep;
+            let base = dy * stride + 1;
+            if bits_per_pixel >= 8 {
+                let bytes_per_pixel = bits_per_pixel / 8;
+                for x in 0..pw {
+                    let dx = x0 + x * xstep;
+                    full[base + dx * bytes_per_pixel..base + (dx + 1) * bytes_per_pixel]
+                        .copy_from_slice(&cur[x * bytes_per_pixel..(x + 1) * bytes_per_pixel]);
+                }
+            } else {
+                // Sub-byte grayscale: one component, so bits per pixel is the
+                // pixel depth and every destination bit is written exactly once.
+                for x in 0..pw {
+                    let dx = x0 + x * xstep;
+                    for bit in 0..bits_per_pixel {
+                        let from = x * bits_per_pixel + bit;
+                        let to = dx * bits_per_pixel + bit;
+                        if (cur[from / 8] >> (7 - (from % 8))) & 1 != 0 {
+                            full[base + to / 8] |= 1 << (7 - (to % 8));
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+    }
+    Ok(full)
 }
 
 // ---------------------------------------------------------------------------
