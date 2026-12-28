@@ -5217,6 +5217,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"fft_size":2048,"hop_size":512,"fade_ms":10.0,"history_limit":32}"#,
     ),
     (
+        "audio_fingerprint",
+        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, index_path, threshold_percent, min_match_seconds, fft_size, hop_samples, workers, recursive, prune)",
+        r#"{"threshold_percent":40.0,"min_match_seconds":3.0,"fft_size":4096,"hop_samples":1024,"workers":0,"recursive":true}"#,
+    ),
+    (
         "cd_rip",
         "Audio CD rip into the library (status, drives, inspect, cdtext, rip; source, output_dir, tracks, output_format, name_template, write_tags, write_track_sheet, include_pregap, overwrite, bitrate_kbps, extraction_mode, verify_reads, max_rereads, jitter_correction, overlap_frames, read_offset_samples, abort_on_unrecoverable, block_frames, transfer_frames)",
         r#"{}"#,
@@ -6932,6 +6937,80 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Int(32),
         Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    // Acoustic fingerprint matching: the agreement and the overlap a match
+    // must reach, the index the fingerprints persist in, the transform
+    // geometry they run at, the workers batch work spreads across, and the
+    // folder depth a scan follows.
+    entries.push(descriptor(
+        "audio_fingerprint.threshold_percent",
+        "Agreement percentage a fingerprint match must reach",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(40.0),
+        Rule::Percentage,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.min_match_seconds",
+        "Overlap seconds a fingerprint match must keep",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(3.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.index_path",
+        "File the fingerprints persist in",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text("audio-fingerprint-index.jsonl".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.fft_size",
+        "Fingerprint analysis window in samples (a power of two)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4096),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.hop_samples",
+        "Fingerprint analysis hop in samples",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1024),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.workers",
+        "Worker threads batch fingerprinting runs on, zero for every core",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.recursive",
+        "Folder scans follow subfolders",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
         BOTH_MODES,
         1,
     ));

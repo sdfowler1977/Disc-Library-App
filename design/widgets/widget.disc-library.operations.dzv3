@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:929ac68f6d15ee226eacf8aa513aa8a8f2d3d4a3d0b451a64544eef2c72e6483",
+  "content_digest": "sha256:bbab75f93de28ca4ac84b63f2e2484244f1e47924c9c975b7ca5f6b8eb471922",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -2391,6 +2391,12 @@
       "label": "Desktop audio loopback",
       "actions": ["list", "select", "start", "stop", "status"],
       "fields": ["device:text", "device_name:text", "kind:choice:monitor|application", "enabled:bool", "output:path", "native_format:bool", "sample_rate:uint", "channels:uint", "bit_depth:uint", "sync_offset_ms:float", "duration_ms:uint", "queue_limit_ms:uint", "chunk_frames:uint", "write_buffer_bytes:uint", "poll_interval_ms:uint", "resource_mode:choice:auto|standard|performance|yolo", "wav_format:choice:auto|wav|rf64", "label:text"]
+    },
+    "audio_fingerprint": {
+      "label": "Acoustic fingerprint",
+      "description": "Find matching recordings across files and folders after re-encoding, gain change or trimming.",
+      "actions": ["status", "fingerprint", "scan", "match", "index"],
+      "fields": ["source:path", "sources:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "fft_size:uint", "hop_samples:uint", "workers:uint", "recursive:bool", "prune:bool"]
     },
     "autopilot": {
       "label": "Autopilot",

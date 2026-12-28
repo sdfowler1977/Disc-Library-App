@@ -32,6 +32,7 @@ mod drive_widgets;
 mod color_scopes;
 mod loudness_normalizer;
 mod clip_color_match;
+mod audio_fingerprint;
 mod command;
 mod content_match;
 mod crash_safe_mp4;

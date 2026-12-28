@@ -8731,6 +8731,30 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 });
                 entry["inputSchema"]["required"] = json!(["source"]);
                 entry["inputSchema"]["additionalProperties"] = json!(false);
+            } else if name == "audio_fingerprint" {
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "fingerprint", "scan", "match", "index"],
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "sources": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "minLength": 1}
+                    },
+                    "index_path": {"type": "string", "minLength": 1},
+                    "threshold_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "min_match_seconds": {"type": "number", "minimum": 0},
+                    "fft_size": {"type": "integer", "minimum": 256},
+                    "hop_samples": {"type": "integer", "minimum": 1},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "recursive": {"type": "boolean"},
+                    "prune": {"type": "boolean"},
+                    "input": {"type": ["object", "string"]},
+                });
+                entry["inputSchema"]["required"] = json!([]);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
             } else if name == "cd_rip" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

@@ -3140,6 +3140,171 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
     lines
 }
 
+fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let seconds = |value: f64| format!("{value:.2} s");
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fingerprint index: {}  ·  {} record(s){}",
+                    response["index_path"].as_str().unwrap_or(""),
+                    response["records"].as_u64().unwrap_or(0),
+                    if response["skipped_records"].as_u64().unwrap_or(0) > 0 {
+                        format!("  ·  {} skipped", response["skipped_records"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Threshold {}  ·  minimum overlap {}  ·  window {} / hop {} samples  ·  workers {}  ·  subfolders {}",
+                    format!("{:.1}%", response["threshold_percent"].as_f64().unwrap_or(0.0)),
+                    seconds(response["min_match_seconds"].as_f64().unwrap_or(0.0)),
+                    response["fft_size"].as_u64().unwrap_or(0),
+                    response["hop_samples"].as_u64().unwrap_or(0),
+                    response["workers"].as_u64().unwrap_or(0),
+                    if response["recursive"].as_bool().unwrap_or(true) { "on" } else { "off" },
+                ),
+            );
+        }
+        "fingerprint" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fingerprinted {}: {}  ·  {} peak(s)  ·  {} hash(es)",
+                    response["source"].as_str().unwrap_or(""),
+                    seconds(response["duration_seconds"].as_f64().unwrap_or(0.0)),
+                    response["peak_count"].as_u64().unwrap_or(0),
+                    response["hash_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "scan" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Scan: {} file(s)  ·  {} indexed  ·  {} failed  ·  {} record(s) in {}",
+                    response["scanned"].as_u64().unwrap_or(0),
+                    response["indexed"].as_u64().unwrap_or(0),
+                    response["failed"].as_u64().unwrap_or(0),
+                    response["records"].as_u64().unwrap_or(0),
+                    response["index_path"].as_str().unwrap_or(""),
+                ),
+            );
+            if let Some(results) = response["results"].as_array() {
+                for result in results.iter().take(24) {
+                    let source = result["source"].as_str().unwrap_or("");
+                    match result["error"].as_str() {
+                        Some(error) => push_wrapped(&mut lines, format!("  {source}: {error}")),
+                        None => push_wrapped(
+                            &mut lines,
+                            format!(
+                                "  {source}: {} @ {} Hz, {} hash(es)",
+                                seconds(result["duration_seconds"].as_f64().unwrap_or(0.0)),
+                                result["sample_rate"].as_u64().unwrap_or(0),
+                                result["hash_count"].as_u64().unwrap_or(0),
+                            ),
+                        ),
+                    }
+                }
+                if results.len() > 24 {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  … and {} more", results.len() - 24),
+                    );
+                }
+            }
+        }
+        "match" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Match against {}: {} candidate(s)  ·  {} match(es) at {}% and {} overlap",
+                    response["source"].as_str().unwrap_or(""),
+                    response["candidates"].as_u64().unwrap_or(0),
+                    response["matched"].as_u64().unwrap_or(0),
+                    format!("{:.1}", response["threshold_percent"].as_f64().unwrap_or(0.0)),
+                    seconds(response["min_match_seconds"].as_f64().unwrap_or(0.0)),
+                ),
+            );
+            if let Some(matches) = response["matches"].as_array() {
+                for entry in matches.iter().take(24) {
+                    let record = entry["record"].as_str().unwrap_or("");
+                    let verdict = if entry["matched"] == true { "match" } else { "below" };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "  [{verdict}] {record}: offset {}, overlap {}, {}% agreement",
+                            seconds(entry["offset_seconds"].as_f64().unwrap_or(0.0)),
+                            seconds(entry["overlap_seconds"].as_f64().unwrap_or(0.0)),
+                            format!("{:.1}", entry["confidence_percent"].as_f64().unwrap_or(0.0)),
+                        ),
+                    );
+                }
+                if matches.len() > 24 {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  … and {} more", matches.len() - 24),
+                    );
+                }
+            }
+        }
+        "index" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Index {}: {} record(s){}{}",
+                    response["index_path"].as_str().unwrap_or(""),
+                    response["records"].as_array().map_or(0, |rows| rows.len()),
+                    if response["skipped_records"].as_u64().unwrap_or(0) > 0 {
+                        format!("  ·  {} skipped", response["skipped_records"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if response["removed"].as_u64().unwrap_or(0) > 0 {
+                        format!("  ·  {} pruned", response["removed"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                ),
+            );
+            if let Some(records) = response["records"].as_array() {
+                for record in records.iter().take(24) {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "  {}: {} @ {} Hz, {} hash(es)",
+                            record["path"].as_str().unwrap_or(""),
+                            seconds(record["duration_seconds"].as_f64().unwrap_or(0.0)),
+                            record["sample_rate"].as_u64().unwrap_or(0),
+                            record["hash_count"].as_u64().unwrap_or(0),
+                        ),
+                    );
+                }
+                if records.len() > 24 {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  … and {} more", records.len() - 24),
+                    );
+                }
+            }
+        }
+        other => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Acoustic fingerprint response  ·  action: {other}"
+                ),
+            );
+        }
+    }
+    lines
+}
+
 fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     match response["action"].as_str().unwrap_or("") {
@@ -8119,6 +8284,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "audio_fingerprint" {
+            let lines = format_audio_fingerprint_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "spectral_audio_editor" {
             let lines = format_spectral_audio_editor_lines(resp);
             if !lines.is_empty() {
@@ -8434,6 +8605,7 @@ fn operation_result_lines(
                 | "loudness_normalizer"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "disc_mastering"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
@@ -9128,6 +9300,13 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "audio_fingerprint" {
+            if let Ok(allowed) = crate::audio_fingerprint::allowed_fields_for_action(&self.action) {
+                fields.retain(|field| {
+                    let key = field.split(':').next().unwrap_or("");
+                    allowed.iter().any(|name| name == key)
+                });
+            }
         } else if self.kind == "premiere_ingest" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -9775,6 +9954,7 @@ impl OperationPanel {
                 | "audio_track_splitter"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "cd_rip"
                 | "recording_recovery_prompt"
                 | "radio_recorder"
@@ -9863,6 +10043,18 @@ impl OperationPanel {
                         return Err("Enter station IDs separated by commas.".into());
                     }
                     OperationValue::Array(ids)
+                }
+                "text" if self.kind == "audio_fingerprint" && key == "sources" => {
+                    let inputs: Vec<_> = raw
+                        .split([',', ';', '\n'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| OperationValue::String(s.to_owned()))
+                        .collect();
+                    if inputs.is_empty() {
+                        return Err("Enter file or folder paths separated by commas.".into());
+                    }
+                    OperationValue::Array(inputs)
                 }
                 "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
@@ -11455,6 +11647,7 @@ impl App {
                 || value == "radio_podcast"
                 || value == "stream_health"
                 || value == "jpeg2000"
+                || value == "audio_fingerprint"
             {
                 "status"
             } else if value == "library_export" {
@@ -11524,6 +11717,12 @@ impl App {
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
+                    self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
+                }
+            }
+            if value == "audio_fingerprint" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for (key, fallback) in [("recursive", true), ("prune", false)] {
                     self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
                 }
             }
@@ -13975,6 +14174,10 @@ impl App {
                 ("desktop_audio_loopback", "select") => "Select",
                 ("desktop_audio_loopback", "start") => "Start",
                 ("desktop_audio_loopback", "stop") => "Stop",
+                ("audio_fingerprint", "fingerprint") => "Fingerprint",
+                ("audio_fingerprint", "scan") => "Scan",
+                ("audio_fingerprint", "match") => "Match",
+                ("audio_fingerprint", "index") => "Index",
                 ("per_app_audio", "list_sessions") => "Sessions",
                 ("per_app_audio", "start") => "Start",
                 ("per_app_audio", "stop") => "Stop",
@@ -14322,6 +14525,17 @@ impl App {
                         match key {
                             "enabled" => "Studio audio".to_owned(),
                             "native_format" => "Use source format".to_owned(),
+                            _ => key.replace('_', " "),
+                        },
+                        if enabled { "On" } else { "Off" },
+                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                    )
+                } else if self.operation.kind == "audio_fingerprint" {
+                    format!(
+                        "{}: {}{}",
+                        match key {
+                            "recursive" => "Include subfolders".to_owned(),
+                            "prune" => "Drop missing records".to_owned(),
                             _ => key.replace('_', " "),
                         },
                         if enabled { "On" } else { "Off" },

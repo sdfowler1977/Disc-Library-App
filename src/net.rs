@@ -434,6 +434,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "scene_cut"
                 | "audio_track_splitter"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "radio_recorder"
                 | "podcast_manager"
                 | "recording_recovery_prompt"

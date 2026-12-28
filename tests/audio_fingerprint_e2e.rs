@@ -1,0 +1,1054 @@
+//! Exercise acoustic fingerprint matching end to end: the command line, the
+//! served RPC surface, the settings surfaces, and real synthesized material
+//! that has been gain-changed, trimmed, lossily re-encoded, resampled and
+//! left as an unrelated control.
+
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, SystemTime},
+};
+
+use disc_library::audio_codecs::{
+    flac::encode_flac, mpeg_audio::encode_mp3, ogg::encode_ogg_vorbis, resample_f32, PcmTrack,
+};
+
+// ---------------------------------------------------------------------------
+// The synthesized material.
+// ---------------------------------------------------------------------------
+
+const RATE: u32 = 44_100;
+const SECONDS: usize = 12;
+
+/// A multi-segment tone performance: four segments, each mixing two tones at
+/// different amplitudes, so the constellation carries stable, distinctive
+/// peaks through the whole file.
+fn performance_samples() -> Vec<f32> {
+    let frames = SECONDS * RATE as usize;
+    let mut samples = vec![0.0f32; frames];
+    let segments: [(f64, f64, [(f64, f64); 2]); 4] = [
+        (0.0, 3.0, [(440.0, 0.55), (1320.0, 0.20)]),
+        (3.0, 6.0, [(660.0, 0.50), (990.0, 0.25)]),
+        (6.0, 9.0, [(880.0, 0.45), (1760.0, 0.15)]),
+        (9.0, 12.0, [(550.0, 0.50), (1100.0, 0.22)]),
+    ];
+    for (start, end, tones) in segments {
+        let from = (start * RATE as f64) as usize;
+        let to = (end * RATE as f64) as usize;
+        for index in from..to {
+            let t = index as f64 / RATE as f64;
+            let mut value = 0.0f32;
+            for &(hz, amplitude) in &tones {
+                value += ((2.0 * std::f64::consts::PI * hz * t).sin() * amplitude) as f32;
+            }
+            samples[index] = value;
+        }
+    }
+    samples
+}
+
+/// A deterministic noise signal: the unrelated control that shares no
+/// constellation with the performance.
+fn noise_samples(frames: usize) -> Vec<f32> {
+    let mut state = 0x9E3779B97F4A7C15u64;
+    (0..frames)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 33) as f32 / 268_435_456.0) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// A 16-bit PCM mono WAV file.
+fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) {
+    let data_len = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        let quantised = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        bytes.extend_from_slice(&quantised.to_le_bytes());
+    }
+    fs::write(path, bytes).unwrap_or_else(|e| panic!("{} is written: {e}", path.display()));
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("bloat/tmp")
+        .join(format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+/// One scratch workspace: a fixture folder, a data folder for the product's
+/// own state, and every copy of the performance the matching has to find.
+struct Fixtures {
+    root: PathBuf,
+    data: PathBuf,
+    index: PathBuf,
+    original: PathBuf,
+    gained: PathBuf,
+    trimmed: PathBuf,
+    mp3: PathBuf,
+    ogg: PathBuf,
+    flac: PathBuf,
+    resampled: PathBuf,
+    unrelated: PathBuf,
+    nested: PathBuf,
+}
+
+impl Fixtures {
+    fn build(name: &str) -> Self {
+        let root = scratch(name);
+        let data = root.join("data");
+        fs::create_dir_all(&data).expect("the data directory is created");
+        let samples = performance_samples();
+
+        let original = root.join("performance.wav");
+        write_wav(&original, RATE, &samples);
+
+        let gained_samples: Vec<f32> = samples.iter().map(|sample| sample * 0.31).collect();
+        let gained = root.join("performance-gain.wav");
+        write_wav(&gained, RATE, &gained_samples);
+
+        let from = 2 * RATE as usize;
+        let to = 10 * RATE as usize;
+        let trimmed = root.join("performance-trimmed.wav");
+        write_wav(&trimmed, RATE, &samples[from..to]);
+
+        let track = PcmTrack::new(RATE, 1, samples.clone());
+        let mp3 = root.join("performance.mp3");
+        fs::write(&mp3, encode_mp3(&track, 192).expect("the mp3 encodes"))
+            .expect("the mp3 is written");
+        let ogg = root.join("performance.ogg");
+        fs::write(&ogg, encode_ogg_vorbis(&[track.clone()], 160).expect("the ogg encodes"))
+            .expect("the ogg is written");
+        let flac = root.join("performance.flac");
+        fs::write(&flac, encode_flac(&track).expect("the flac encodes"))
+            .expect("the flac is written");
+
+        let resampled_samples = resample_f32(&samples, 1, RATE, 48_000);
+        let resampled = root.join("performance-48k.wav");
+        write_wav(&resampled, 48_000, &resampled_samples);
+
+        let unrelated = root.join("unrelated-noise.wav");
+        write_wav(&unrelated, RATE, &noise_samples(SECONDS * RATE as usize));
+
+        let album = root.join("album");
+        fs::create_dir_all(&album).expect("the nested folder is created");
+        let nested = album.join("performance-copy.wav");
+        write_wav(&nested, RATE, &samples);
+
+        Fixtures {
+            index: root.join("fingerprint-index.jsonl"),
+            root,
+            data,
+            original,
+            gained,
+            trimmed,
+            mp3,
+            ogg,
+            flac,
+            resampled,
+            unrelated,
+            nested,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command line helpers.
+// ---------------------------------------------------------------------------
+
+fn command(data: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.env("DISC_LIBRARY_DATA", data);
+    command.args(args);
+    command
+}
+
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn cli_ok(data: &Path, args: &[&str]) -> Value {
+    let output = command(data, args).output().expect("the product binary runs");
+    assert!(
+        output.status.success(),
+        "the command {args:?} succeeds: {}",
+        combined(&output)
+    );
+    let text = String::from_utf8(output.stdout).expect("the answer is UTF-8");
+    serde_json::from_str(text.trim()).unwrap_or_else(|e| {
+        panic!("the command {args:?} answers with JSON: {e}: {text}")
+    })
+}
+
+fn cli_fails(data: &Path, args: &[&str]) -> String {
+    let output = command(data, args).output().expect("the product binary runs");
+    assert!(
+        !output.status.success(),
+        "the command {args:?} must fail: {}",
+        combined(&output)
+    );
+    combined(&output)
+}
+
+fn fingerprint_ok(data: &Path, request: &Value) -> Value {
+    cli_ok(data, &["--audio-fingerprint", &request.to_string()])
+}
+
+fn fingerprint_fails(data: &Path, request: &Value) -> String {
+    cli_fails(data, &["--audio-fingerprint", &request.to_string()])
+}
+
+fn settings_set(data: &Path, pair: &str) -> Value {
+    cli_ok(data, &["--settings-set", pair])
+}
+
+fn settings_get(data: &Path, key: &str) -> Value {
+    cli_ok(data, &["--settings-get", key])
+}
+
+fn scan(data: &Path, index: &Path, sources: &[&Path], recursive: bool) -> Value {
+    fingerprint_ok(
+        data,
+        &json!({
+            "action": "scan",
+            "sources": sources.iter().map(|s| json!(s.display().to_string())).collect::<Vec<Value>>(),
+            "index_path": index.display().to_string(),
+            "recursive": recursive,
+        }),
+    )
+}
+
+fn list_index(data: &Path, index: &Path) -> Value {
+    fingerprint_ok(
+        data,
+        &json!({"action": "index", "index_path": index.display().to_string()}),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Answer helpers.
+// ---------------------------------------------------------------------------
+
+fn between(value: f64, low: f64, high: f64) -> bool {
+    value >= low && value <= high
+}
+
+fn find_match<'a>(response: &'a Value, suffix: &str) -> &'a Value {
+    response["matches"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the response carries matches: {response}"))
+        .iter()
+        .find(|entry| {
+            entry["record"]
+                .as_str()
+                .is_some_and(|record| record.ends_with(suffix))
+        })
+        .unwrap_or_else(|| panic!("the {suffix} candidate is reported: {response}"))
+}
+
+fn offset_of(entry: &Value) -> f64 {
+    entry["offset_seconds"].as_f64().expect("an offset")
+}
+
+fn overlap_of(entry: &Value) -> f64 {
+    entry["overlap_seconds"].as_f64().expect("an overlap")
+}
+
+fn confidence_of(entry: &Value) -> f64 {
+    entry["confidence_percent"]
+        .as_f64()
+        .expect("a confidence")
+}
+
+// ---------------------------------------------------------------------------
+// The served RPC helper.
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
+    listener.local_addr().expect("the port is reported").port()
+}
+
+/// The sixteen-line settings file the served product reads; line index 9 is
+/// the MCP door and must be true before --serve will listen.
+fn seed_settings(data: &Path) {
+    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(data.join("settings"), settings).expect("the settings file is written");
+}
+
+struct Server {
+    port: u16,
+    key: String,
+    child: Child,
+}
+
+impl Server {
+    fn start(data: &Path) -> Self {
+        seed_settings(data);
+        let port = free_port();
+        let mut child = command(data, &["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
+        let address = line.trim().to_string();
+        if !address.starts_with("http://127.0.0.1:") {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("the server did not serve on loopback: {address:?} {err}");
+        }
+        let key = fs::read_to_string(data.join("server.key"))
+            .expect("the bearer key exists once the server starts");
+        Server {
+            port,
+            key: key.trim().to_string(),
+            child,
+        }
+    }
+
+    fn post(&self, body: &Value) -> (u16, Value) {
+        let payload = body.to_string();
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(300)))
+            .expect("the read timeout is set");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the response is a complete HTTP message");
+        let status = String::from_utf8_lossy(&raw[..split])
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = &raw[split + 4..];
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body)
+                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+        };
+        (status, value)
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let (status, value) = self.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }));
+        assert_eq!(status, 200, "the {method} request is answered");
+        value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {method} request returns a result: {value}"))
+            .clone()
+    }
+
+    fn tools_list(&self) -> Value {
+        self.rpc("tools/list", json!({}))
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The status and the index lifecycle.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn status_reports_the_settings_and_the_index() {
+    let fixtures = Fixtures::build("status");
+    let data = &fixtures.data;
+
+    // A fresh status reports the defaults and an empty index.
+    let status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(status["action"], json!("status"));
+    assert_eq!(status["records"], json!(0));
+    assert_eq!(status["skipped_records"], json!(0));
+    assert_eq!(status["threshold_percent"], json!(40.0));
+    assert_eq!(status["min_match_seconds"], json!(3.0));
+    assert_eq!(status["fft_size"], json!(4096));
+    assert_eq!(status["hop_samples"], json!(1024));
+    assert_eq!(status["workers"], json!(0));
+    assert_eq!(status["recursive"], json!(true));
+    assert_eq!(status["format"], json!("audio-fingerprint.constellation"));
+    assert!(
+        status["index_path"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty()),
+        "the status names the index it watches: {status}"
+    );
+
+    // Saved settings replace the reported settings and the index location.
+    settings_set(
+        data,
+        &format!("audio_fingerprint.index_path={}", fixtures.index.display()),
+    );
+    settings_set(data, "audio_fingerprint.threshold_percent=72.5");
+    let status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(status["index_path"], json!(fixtures.index.display().to_string()));
+    assert_eq!(status["threshold_percent"], json!(72.5));
+
+    // Scanning fills the index the status then reports.
+    let scanned = scan(data, &fixtures.index, &[&fixtures.root], true);
+    assert_eq!(scanned["action"], json!("scan"));
+    assert_eq!(scanned["indexed"], json!(9));
+    let status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(status["records"], json!(9));
+    assert_eq!(status["skipped_records"], json!(0));
+}
+
+#[test]
+fn fingerprint_measures_one_file() {
+    let fixtures = Fixtures::build("fingerprint");
+    let data = &fixtures.data;
+
+    let measured = fingerprint_ok(
+        data,
+        &json!({"action": "fingerprint", "source": fixtures.original.display().to_string()}),
+    );
+    assert_eq!(measured["action"], json!("fingerprint"));
+    assert_eq!(measured["source"], json!(fixtures.original.display().to_string()));
+    assert_eq!(measured["sample_rate"], json!(RATE));
+    assert!(
+        between(measured["duration_seconds"].as_f64().expect("a duration"), 11.9, 12.1),
+        "the duration is the file's: {measured}"
+    );
+    assert!(measured["peak_count"].as_u64().expect("peaks") > 100);
+    assert!(measured["hash_count"].as_u64().expect("hashes") > 100);
+
+    // The copy at another sample rate reports its own rate and carries the
+    // same content.
+    let resampled = fingerprint_ok(
+        data,
+        &json!({"action": "fingerprint", "source": fixtures.resampled.display().to_string()}),
+    );
+    assert_eq!(resampled["sample_rate"], json!(48_000));
+    assert!(
+        between(resampled["duration_seconds"].as_f64().expect("a duration"), 11.9, 12.1),
+        "the resampled copy keeps the duration: {resampled}"
+    );
+    assert!(resampled["hash_count"].as_u64().expect("hashes") > 100);
+
+    // A missing file is refused by name.
+    let missing = fixtures.root.join("absent.wav");
+    let fault = fingerprint_fails(
+        data,
+        &json!({"action": "fingerprint", "source": missing.display().to_string()}),
+    );
+    assert!(fault.contains("absent.wav"), "the refusal names the file: {fault}");
+}
+
+// ---------------------------------------------------------------------------
+// The batch scan.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scan_indexes_files_and_folders() {
+    let fixtures = Fixtures::build("scan");
+    let data = &fixtures.data;
+
+    // A non-recursive scan indexes the top level only.
+    let scanned = scan(data, &fixtures.index, &[&fixtures.root], false);
+    assert_eq!(scanned["action"], json!("scan"));
+    assert_eq!(scanned["scanned"], json!(8));
+    assert_eq!(scanned["indexed"], json!(8));
+    assert_eq!(scanned["failed"], json!(0));
+    assert_eq!(scanned["records"], json!(8));
+    let results = scanned["results"].as_array().expect("the results");
+    assert_eq!(results.len(), 8);
+    for result in results {
+        assert_eq!(result["indexed"], json!(true), "every file indexes: {result}");
+        assert!(result["hash_count"].as_u64().expect("hashes") > 0);
+    }
+    assert!(fixtures.index.exists(), "the index file is written");
+
+    // The index action lists the records.
+    let listed = list_index(data, &fixtures.index);
+    assert_eq!(listed["action"], json!("index"));
+    assert_eq!(listed["records"].as_array().expect("the records").len(), 8);
+    assert_eq!(listed["skipped_records"], json!(0));
+    assert_eq!(listed["removed"], json!(0));
+
+    // A recursive scan adds the nested folder's copy.
+    let scanned = scan(data, &fixtures.index, &[&fixtures.root], true);
+    assert_eq!(scanned["indexed"], json!(9));
+    assert_eq!(scanned["records"], json!(9));
+    let listed = list_index(data, &fixtures.index);
+    assert_eq!(listed["records"].as_array().expect("the records").len(), 9);
+
+    // An unreadable explicit input fails on its own without costing the batch.
+    let note = fixtures.root.join("note.txt");
+    fs::write(&note, "not audio at all").expect("the note is written");
+    let scanned = scan(data, &fixtures.index, &[&note, &fixtures.original], false);
+    assert_eq!(scanned["indexed"], json!(1));
+    assert_eq!(scanned["failed"], json!(1));
+    let failure = &scanned["results"][0];
+    assert_eq!(failure["indexed"], json!(false), "the note fails: {failure}");
+    assert!(
+        failure["error"].as_str().is_some_and(|text| !text.trim().is_empty()),
+        "the failure explains itself: {failure}"
+    );
+
+    // A corrupt index line is skipped and counted, never fatal.
+    let mut document = fs::read_to_string(&fixtures.index).expect("the index reads");
+    document.push_str("{not json at all}\n");
+    fs::write(&fixtures.index, document).expect("the index is rewritten");
+    let listed = list_index(data, &fixtures.index);
+    assert_eq!(listed["skipped_records"], json!(1));
+    assert_eq!(listed["records"].as_array().expect("the records").len(), 9);
+}
+
+// ---------------------------------------------------------------------------
+// The match.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn match_finds_copies_across_gain_trim_reencodes_and_rates() {
+    let fixtures = Fixtures::build("match");
+    let data = &fixtures.data;
+    let scanned = scan(data, &fixtures.index, &[&fixtures.root], true);
+    assert_eq!(scanned["indexed"], json!(9));
+
+    let matched = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(matched["action"], json!("match"));
+    assert_eq!(matched["source"], json!(fixtures.original.display().to_string()));
+    // The nine indexed records minus the query itself.
+    assert_eq!(matched["candidates"], json!(8));
+    assert_eq!(matched["threshold_percent"], json!(40.0));
+    assert_eq!(matched["min_match_seconds"], json!(3.0));
+
+    // The gain-changed copy matches at offset zero with the full overlap.
+    let gained = find_match(&matched, "performance-gain.wav");
+    assert_eq!(gained["matched"], json!(true), "the gain copy matches: {gained}");
+    assert!(
+        between(offset_of(gained), -0.1, 0.1),
+        "the gain copy sits at offset zero: {gained}"
+    );
+    assert!(
+        overlap_of(gained) >= 11.0,
+        "the gain copy keeps the whole overlap: {gained}"
+    );
+    assert!(confidence_of(gained) >= 40.0);
+
+    // The trimmed copy matches at its trim offset.
+    let trimmed = find_match(&matched, "performance-trimmed.wav");
+    assert_eq!(trimmed["matched"], json!(true), "the trimmed copy matches: {trimmed}");
+    assert!(
+        between(offset_of(trimmed), 1.85, 2.15),
+        "the trimmed copy reports its trim offset: {trimmed}"
+    );
+    assert!(
+        between(overlap_of(trimmed), 5.5, 6.5),
+        "the trimmed copy reports the overlap that survives: {trimmed}"
+    );
+
+    // Every lossy and lossless re-encode matches.
+    for suffix in ["performance.mp3", "performance.ogg", "performance.flac"] {
+        let copy = find_match(&matched, suffix);
+        assert_eq!(copy["matched"], json!(true), "the {suffix} copy matches: {copy}");
+        assert!(
+            between(offset_of(copy), -0.3, 0.3),
+            "the {suffix} copy sits at offset zero: {copy}"
+        );
+        assert!(confidence_of(copy) >= 40.0, "the {suffix} copy agrees: {copy}");
+    }
+
+    // The copy at another sample rate matches.
+    let resampled = find_match(&matched, "performance-48k.wav");
+    assert_eq!(resampled["matched"], json!(true), "the 48k copy matches: {resampled}");
+    assert!(
+        between(offset_of(resampled), -0.1, 0.1),
+        "the 48k copy sits at offset zero: {resampled}"
+    );
+
+    // The nested folder's copy matches too.
+    let nested = find_match(&matched, "performance-copy.wav");
+    assert_eq!(nested["matched"], json!(true), "the nested copy matches: {nested}");
+
+    // The unrelated noise control does not.
+    let noise = find_match(&matched, "unrelated-noise.wav");
+    assert_eq!(noise["matched"], json!(false), "the noise stays out: {noise}");
+    assert!(
+        confidence_of(noise) < 40.0,
+        "the noise agrees below the threshold: {noise}"
+    );
+
+    assert!(
+        matched["matched"].as_u64().expect("the match count") >= 7,
+        "seven copies of the performance are found: {matched}"
+    );
+}
+
+#[test]
+fn match_gates_by_threshold_and_duration() {
+    let fixtures = Fixtures::build("gates");
+    let data = &fixtures.data;
+    scan(data, &fixtures.index, &[&fixtures.root], false);
+
+    let request = |extra: Value| {
+        let mut request = json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            request[key] = value.clone();
+        }
+        request
+    };
+
+    // With the default gates the trimmed copy matches.
+    let normal = fingerprint_ok(data, &request(json!({})));
+    let trimmed = find_match(&normal, "performance-trimmed.wav");
+    assert_eq!(trimmed["matched"], json!(true), "the trimmed copy matches: {trimmed}");
+
+    // The duration gate alone refuses it, even though the agreement still
+    // clears the threshold.
+    let gated = fingerprint_ok(data, &request(json!({"min_match_seconds": 999.0})));
+    let trimmed_gated = find_match(&gated, "performance-trimmed.wav");
+    assert_eq!(
+        trimmed_gated["matched"],
+        json!(false),
+        "the duration gate refuses the short overlap: {trimmed_gated}"
+    );
+    assert!(
+        confidence_of(trimmed_gated) >= 40.0,
+        "the agreement still clears the threshold: {trimmed_gated}"
+    );
+    let gained_gated = find_match(&gated, "performance-gain.wav");
+    assert_eq!(
+        gained_gated["matched"],
+        json!(false),
+        "the duration gate refuses every short overlap: {gained_gated}"
+    );
+
+    // The threshold gate keeps the unrelated control out.
+    let noise = find_match(&gated, "unrelated-noise.wav");
+    assert_eq!(noise["matched"], json!(false), "the noise stays out: {noise}");
+    assert!(confidence_of(noise) < 40.0);
+}
+
+#[test]
+fn match_runs_against_explicit_sources_without_an_index() {
+    let fixtures = Fixtures::build("explicit");
+    let data = &fixtures.data;
+
+    // The explicit sources replace the index, and the query excludes itself
+    // even when it is named among them.
+    let unused = fixtures.root.join("unused-index.jsonl");
+    let matched = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "sources": [
+                fixtures.original.display().to_string(),
+                fixtures.gained.display().to_string(),
+                fixtures.trimmed.display().to_string(),
+            ],
+            "index_path": unused.display().to_string(),
+        }),
+    );
+    assert_eq!(matched["action"], json!("match"));
+    assert_eq!(matched["candidates"], json!(2), "the query excludes itself: {matched}");
+    assert!(
+        !unused.exists(),
+        "the explicit match writes no index file"
+    );
+    let gained = find_match(&matched, "performance-gain.wav");
+    assert_eq!(gained["matched"], json!(true), "the gain copy matches: {gained}");
+    let trimmed = find_match(&matched, "performance-trimmed.wav");
+    assert_eq!(trimmed["matched"], json!(true), "the trimmed copy matches: {trimmed}");
+    assert!(between(offset_of(trimmed), 1.85, 2.15));
+
+    // A folder source works too, and the noise control stays out of the match.
+    let matched = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.gained.display().to_string(),
+            "sources": [fixtures.root.display().to_string()],
+            "recursive": false,
+        }),
+    );
+    assert_eq!(matched["candidates"], json!(7), "the folder's eight files minus the query: {matched}");
+    let noise = find_match(&matched, "unrelated-noise.wav");
+    assert_eq!(noise["matched"], json!(false), "the noise stays out: {noise}");
+    let original = find_match(&matched, "performance.wav");
+    assert_eq!(original["matched"], json!(true), "the original matches its gain copy: {original}");
+}
+
+// ---------------------------------------------------------------------------
+// The index housekeeping.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn index_prunes_missing_records() {
+    let fixtures = Fixtures::build("prune");
+    let data = &fixtures.data;
+    scan(data, &fixtures.index, &[&fixtures.root], false);
+
+    // Pruning without the switch keeps everything.
+    let kept = list_index(data, &fixtures.index);
+    assert_eq!(kept["removed"], json!(0));
+    assert_eq!(kept["records"].as_array().expect("the records").len(), 8);
+
+    // Deleting a file and pruning drops its record.
+    fs::remove_file(&fixtures.gained).expect("the gain copy is removed");
+    let pruned = fingerprint_ok(
+        data,
+        &json!({"action": "index", "index_path": fixtures.index.display().to_string(), "prune": true}),
+    );
+    assert_eq!(pruned["removed"], json!(1), "the missing record is dropped: {pruned}");
+    assert_eq!(pruned["records"].as_array().expect("the records").len(), 7);
+    assert!(
+        pruned["records"]
+            .as_array()
+            .expect("the records")
+            .iter()
+            .all(|record| !record["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("performance-gain.wav"))),
+        "the pruned record is gone: {pruned}"
+    );
+
+    // A second prune finds nothing left to drop.
+    let again = fingerprint_ok(
+        data,
+        &json!({"action": "index", "index_path": fixtures.index.display().to_string(), "prune": true}),
+    );
+    assert_eq!(again["removed"], json!(0));
+
+    // The pruned record is gone from matching too.
+    let matched = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(matched["candidates"], json!(6), "the pruned record leaves the match: {matched}");
+    let gain = matched["matches"]
+        .as_array()
+        .expect("the matches")
+        .iter()
+        .find(|entry| {
+            entry["record"]
+                .as_str()
+                .is_some_and(|record| record.ends_with("performance-gain.wav"))
+        });
+    assert!(gain.is_none(), "the pruned record is not a candidate: {matched}");
+}
+
+// ---------------------------------------------------------------------------
+// The settings surfaces.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn settings_round_trip_and_refusals() {
+    let fixtures = Fixtures::build("settings");
+    let data = &fixtures.data;
+
+    // A whole saved document replaces the built-in defaults.
+    let saved = settings_set(
+        data,
+        r#"audio_fingerprint={"min_match_seconds":5.0,"workers":2}"#,
+    );
+    assert_eq!(saved["key"], json!("audio_fingerprint"));
+    let status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(status["min_match_seconds"], json!(5.0));
+    assert_eq!(status["workers"], json!(2));
+
+    // A dotted key beats the saved document for the same field and keeps the
+    // document's other fields.
+    settings_set(data, "audio_fingerprint.threshold_percent=72.5");
+    let row = settings_get(data, "audio_fingerprint.threshold_percent");
+    assert_eq!(row["key"], json!("audio_fingerprint.threshold_percent"));
+    assert_eq!(row["value"], json!(72.5));
+    let status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(status["threshold_percent"], json!(72.5));
+    assert_eq!(status["min_match_seconds"], json!(5.0));
+    assert_eq!(status["workers"], json!(2));
+
+    // An explicit request field beats both.
+    let explicit = fingerprint_ok(data, &json!({"action": "status", "threshold_percent": 80.0}));
+    assert_eq!(explicit["threshold_percent"], json!(80.0));
+
+    // The settings surface refuses what the operation would refuse, and the
+    // refusals leave the settings file untouched.
+    let studio = data.join("studio.json");
+    let before = fs::read_to_string(&studio).expect("the settings file exists");
+    for rejected in [
+        "audio_fingerprint.threshold_percent=140",
+        "audio_fingerprint.fft_size=3000",
+        "audio_fingerprint.bogus=1",
+        r#"audio_fingerprint={"hop_samples":0}"#,
+    ] {
+        let error = cli_fails(data, &["--settings-set", rejected]);
+        assert!(
+            !error.trim().is_empty(),
+            "--settings-set must explain {rejected}: {error}"
+        );
+        let after = fs::read_to_string(&studio).expect("the settings file is readable");
+        assert_eq!(after, before, "the refused {rejected} does not poison the file");
+    }
+    let power_of_two = cli_fails(data, &["--settings-set", "audio_fingerprint.fft_size=3000"]);
+    assert!(
+        power_of_two.contains("power of two"),
+        "the non-power-of-two refusal names the rule: {power_of_two}"
+    );
+    let unknown = cli_fails(data, &["--settings-set", "audio_fingerprint.bogus=1"]);
+    assert!(
+        unknown.contains("bogus"),
+        "the unknown field refusal names it: {unknown}"
+    );
+
+    // The saved values still stand after the refusals.
+    let status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(status["threshold_percent"], json!(72.5));
+    assert_eq!(status["min_match_seconds"], json!(5.0));
+}
+
+// ---------------------------------------------------------------------------
+// The request-layer refusals.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_refuses_malformed_requests() {
+    let fixtures = Fixtures::build("refusals");
+    let data = &fixtures.data;
+
+    // An unknown action is refused by name.
+    let bad_action = fingerprint_fails(data, &json!({"action": "wobble"}));
+    assert!(bad_action.contains("wobble"), "the action refusal names it: {bad_action}");
+
+    // An unknown field is refused by name.
+    let bad_field = fingerprint_fails(data, &json!({"action": "status", "bogus": 1}));
+    assert!(bad_field.contains("bogus"), "the field refusal names it: {bad_field}");
+
+    // A match needs one source.
+    let no_source = fingerprint_fails(data, &json!({"action": "match"}));
+    assert!(no_source.contains("source"), "the missing source is named: {no_source}");
+
+    // A fingerprint of a missing file is refused.
+    let missing = fixtures.root.join("absent.wav");
+    let fault = fingerprint_fails(
+        data,
+        &json!({"action": "fingerprint", "source": missing.display().to_string()}),
+    );
+    assert!(fault.contains("absent.wav"), "the refusal names the file: {fault}");
+
+    // Out-of-range values are refused with the rule named.
+    let threshold = fingerprint_fails(data, &json!({"action": "status", "threshold_percent": 140.0}));
+    assert!(
+        threshold.contains("between 0 and 100"),
+        "the threshold refusal names the range: {threshold}"
+    );
+    let negative = fingerprint_fails(data, &json!({"action": "status", "min_match_seconds": -1.0}));
+    assert!(
+        negative.contains("minimum match duration"),
+        "the duration refusal names the field: {negative}"
+    );
+    let fft = fingerprint_fails(data, &json!({"action": "status", "fft_size": 3000}));
+    assert!(fft.contains("power of two"), "the window refusal names the rule: {fft}");
+    let workers = fingerprint_fails(data, &json!({"action": "status", "workers": -2}));
+    assert!(
+        workers.contains("worker"),
+        "the worker refusal names the field: {workers}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The served MCP surface.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn served_mcp_carries_the_operation() {
+    let fixtures = Fixtures::build("serve");
+    let data = &fixtures.data;
+    let server = Server::start(data);
+
+    // The operation is in the served catalog with a strict closed schema.
+    let tools = server.tools_list()["tools"]
+        .as_array()
+        .expect("the tool catalog")
+        .clone();
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("audio_fingerprint"))
+        .unwrap_or_else(|| panic!("the audio fingerprint is served: {}", tools.len()));
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], json!(false));
+    assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
+    assert_eq!(schema["oneOf"][1]["maxProperties"], 1);
+    let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    assert_eq!(direct["additionalProperties"], false);
+    for key in direct["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| *k != "input")
+    {
+        assert_eq!(
+            direct["properties"][key], schema["properties"][key],
+            "audio_fingerprint.{key}"
+        );
+    }
+    assert_eq!(
+        schema["properties"]["action"]["enum"],
+        json!(["status", "fingerprint", "scan", "match", "index"])
+    );
+    assert_eq!(schema["properties"]["input"]["type"], json!(["object", "string"]));
+    assert_eq!(schema["properties"]["threshold_percent"]["minimum"], json!(0));
+    assert_eq!(schema["properties"]["threshold_percent"]["maximum"], json!(100));
+    assert_eq!(schema["properties"]["min_match_seconds"]["minimum"], json!(0));
+    assert_eq!(schema["properties"]["fft_size"]["minimum"], json!(256));
+    assert_eq!(schema["properties"]["hop_samples"]["minimum"], json!(1));
+    assert_eq!(schema["properties"]["workers"]["minimum"], json!(0));
+    assert_eq!(schema["properties"]["recursive"]["type"], json!("boolean"));
+    assert_eq!(schema["properties"]["prune"]["type"], json!("boolean"));
+    assert_eq!(schema["properties"]["sources"]["type"], json!("array"));
+    assert_eq!(schema["properties"]["sources"]["minItems"], 1);
+
+    // A tools/call scans the real fixtures and matches them.
+    let scanned = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "scan",
+            "sources": [fixtures.root.display().to_string()],
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(scanned["isError"], json!(false), "{scanned}");
+    assert!(scanned["structuredContent"]["indexed"].as_u64().expect("indexed") >= 8);
+
+    let matched = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(matched["isError"], json!(false), "{matched}");
+    let payload = matched["structuredContent"].clone();
+    assert_eq!(payload["action"], json!("match"));
+    assert!(payload["matched"].as_u64().expect("the match count") >= 6);
+    let gained = find_match(&payload, "performance-gain.wav");
+    assert_eq!(gained["matched"], json!(true), "the gain copy matches: {gained}");
+    let trimmed = find_match(&payload, "performance-trimmed.wav");
+    assert_eq!(trimmed["matched"], json!(true), "the trimmed copy matches: {trimmed}");
+    assert!(between(offset_of(trimmed), 1.85, 2.15));
+
+    // The wrapped input form works too.
+    let wrapped = server.call("audio_fingerprint", json!({"input": {"action": "status"}}));
+    assert_eq!(wrapped["isError"], json!(false), "{wrapped}");
+    assert_eq!(wrapped["structuredContent"]["action"], json!("status"));
+
+    // The direct RPC method works alongside tools/call.
+    let direct = server.rpc("audio_fingerprint", json!({"action": "status"}));
+    assert_eq!(direct["action"], json!("status"));
+
+    // A failure is reported through content with no structured payload.
+    let failed = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "fingerprint",
+            "source": fixtures.root.join("absent.wav").display().to_string(),
+        }),
+    );
+    assert_eq!(failed["isError"], json!(true));
+    assert!(failed.get("structuredContent").is_none());
+    assert!(
+        !failed["content"][0]["text"]
+            .as_str()
+            .expect("the error text")
+            .trim()
+            .is_empty(),
+        "the error names what failed"
+    );
+
+    // The strict contract holds over MCP: an unknown field is refused by name.
+    let bad = server.call("audio_fingerprint", json!({"action": "status", "bogus": 1}));
+    assert_eq!(bad["isError"], json!(true), "{bad}");
+    let message = bad["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        message.contains("bogus"),
+        "the unknown field is refused by name: {message}"
+    );
+}
