@@ -763,12 +763,7 @@ pub fn scene_source_request(
             let Ok((value, _)) = registry.get_with_origin(key) else {
                 continue;
             };
-            let value = match value {
-                crate::settings_registry::SettingValue::Bool(flag) => json!(flag),
-                crate::settings_registry::SettingValue::Int(number) => json!(number),
-                crate::settings_registry::SettingValue::Float(number) => json!(number),
-                crate::settings_registry::SettingValue::Text(text) => json!(text),
-            };
+            let value = value.to_json();
             object.insert(field.into(), value);
         }
     }
