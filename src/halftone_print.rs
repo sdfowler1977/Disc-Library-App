@@ -1,0 +1,1345 @@
+//! Halftone and print-style picture effects.
+//!
+//! The engine reproduces a printed screen. A picture is separated into inks,
+//! every ink is screened through a rotated halftone cell whose dot shape
+//! decides where the ink lands, and the inks are laid down on the paper
+//! subtractively, so the result reads as ink on stock rather than as pixels.
+//!
+//! The screen is a threshold screen: every pixel of a cell carries a shape
+//! value that ranks it against the rest of the cell, and the ink lands where
+//! the local tone beats that rank. The shape value of each dot is scaled by
+//! the share of the cell its inked area covers, so a flat tone comes back as
+//! the same share of ink.
+
+use serde_json::{json, Value};
+use std::time::Instant;
+
+type R<T> = Result<T, String>;
+
+/// The name the operation surface uses.
+pub const OPERATION: &str = "halftone_print";
+
+/// The dot shapes a screen can carry.
+pub const DOT_SHAPES: &[&str] = &["circle", "square", "diamond", "line", "cross"];
+
+/// The colour modes a screen can separate a picture into.
+pub const COLOR_MODES: &[&str] = &["monochrome", "cmyk"];
+
+/// The dithering a screen can carry.
+pub const DITHER_MODES: &[&str] = &["none", "ordered", "error_diffusion"];
+
+/// The fields one halftone request carries.
+pub const REQUEST_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "cell_size",
+    "angle",
+    "angle_step",
+    "shape",
+    "mode",
+    "dither",
+    "dither_strength",
+    "intensity",
+    "ink",
+    "paper",
+    "black_generation",
+    "workers",
+    "bitrate_kbps",
+];
+
+/// The angle the colour separations sit at, as the offset from the base
+/// angle of the screen. The classic separations put yellow on the base
+/// angle, cyan fifteen degrees away, black forty-five and magenta
+/// seventy-five, so that no two screens line up with one another.
+const SEPARATION_OFFSETS: [f64; 4] = [0.0, 15.0, 75.0, 45.0];
+
+/// The dot shape a screen carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotShape {
+    /// A round dot that grows with the square root of the tone.
+    Circle,
+    /// A square dot that grows with the square root of the tone.
+    Square,
+    /// A diamond dot that grows with the square root of the tone.
+    Diamond,
+    /// A line screen whose band grows with the tone.
+    Line,
+    /// A cross screen whose arms grow with the tone.
+    Cross,
+}
+
+impl DotShape {
+    /// The name the operation surface uses.
+    pub fn key(&self) -> &'static str {
+        match self {
+            DotShape::Circle => "circle",
+            DotShape::Square => "square",
+            DotShape::Diamond => "diamond",
+            DotShape::Line => "line",
+            DotShape::Cross => "cross",
+        }
+    }
+
+    /// Read a shape from the name the operation surface uses.
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "circle" => Ok(DotShape::Circle),
+            "square" => Ok(DotShape::Square),
+            "diamond" => Ok(DotShape::Diamond),
+            "line" => Ok(DotShape::Line),
+            "cross" => Ok(DotShape::Cross),
+            other => Err(format!("Unknown dot shape {other}")),
+        }
+    }
+
+    /// The rank of a pixel against the rest of its cell. The rank grows with
+    /// the distance from the centre of the cell, so the ink lands in the
+    /// middle of the cell first.
+    fn rank(&self, du: f64, dv: f64) -> f64 {
+        match self {
+            DotShape::Circle => du.hypot(dv),
+            DotShape::Square => du.abs().max(dv.abs()),
+            DotShape::Diamond => du.abs() + dv.abs(),
+            DotShape::Line => dv.abs(),
+            DotShape::Cross => du.abs().min(dv.abs()),
+        }
+    }
+
+    /// The share of a cell the inked shape covers at the given rank. Every
+    /// shape rises from nothing to the whole cell, so a tone of one always
+    /// inks every cell and a tone of nothing never inks one.
+    fn area(&self, rank: f64) -> f64 {
+        match self {
+            DotShape::Circle => circle_area(rank),
+            DotShape::Square => (4.0 * rank * rank).min(1.0),
+            DotShape::Diamond => diamond_area(rank),
+            DotShape::Line => (2.0 * rank).min(1.0),
+            DotShape::Cross => cross_area(rank),
+        }
+    }
+}
+
+/// The share of a cell a circle of the given radius covers. The circle
+/// reaches past the edge of the cell once it grows, and the corners of the
+/// cell are the part it does not cover.
+fn circle_area(rank: f64) -> f64 {
+    if rank <= 0.5 {
+        return std::f64::consts::PI * rank * rank;
+    }
+    if rank >= std::f64::consts::FRAC_1_SQRT_2 {
+        return 1.0;
+    }
+    let segment = rank * rank * (0.5 / rank).acos() - 0.5 * (rank * rank - 0.25).sqrt();
+    (std::f64::consts::PI * rank * rank - 4.0 * segment).clamp(0.0, 1.0)
+}
+
+/// The share of a cell a diamond of the given radius covers. The diamond
+/// reaches past the edge of the cell once it grows, and the corners of the
+/// cell are the part it does not cover.
+fn diamond_area(rank: f64) -> f64 {
+    if rank <= 0.5 {
+        return 2.0 * rank * rank;
+    }
+    (1.0 - 2.0 * (1.0 - rank) * (1.0 - rank)).clamp(0.0, 1.0)
+}
+
+/// The share of a cell a cross of the given half width covers. The cross is
+/// the union of two bands, so it covers the whole cell once its half width
+/// reaches half a cell.
+fn cross_area(rank: f64) -> f64 {
+    if rank >= 0.5 {
+        return 1.0;
+    }
+    (4.0 * rank - 4.0 * rank * rank).clamp(0.0, 1.0)
+}
+
+/// The colour mode a screen separates a picture into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorMode {
+    /// One ink, laid down in the colour the request names.
+    Monochrome,
+    /// The four process inks, separated from the picture.
+    Cmyk,
+}
+
+impl ColorMode {
+    /// The name the operation surface uses.
+    pub fn key(&self) -> &'static str {
+        match self {
+            ColorMode::Monochrome => "monochrome",
+            ColorMode::Cmyk => "cmyk",
+        }
+    }
+
+    /// Read a mode from the name the operation surface uses.
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "monochrome" => Ok(ColorMode::Monochrome),
+            "cmyk" => Ok(ColorMode::Cmyk),
+            other => Err(format!("Unknown colour mode {other}")),
+        }
+    }
+
+    /// The inks the mode lays down, in the order the report lists them.
+    fn inks(&self) -> &'static [&'static str] {
+        match self {
+            ColorMode::Monochrome => &["ink"],
+            ColorMode::Cmyk => &["cyan", "magenta", "yellow", "black"],
+        }
+    }
+}
+
+/// The dithering a screen carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DitherMode {
+    /// The screen alone decides where the ink lands.
+    None,
+    /// An ordered threshold is laid over the tone before the screen reads it.
+    Ordered,
+    /// The tone the screen misses is spread over the pixels around it.
+    ErrorDiffusion,
+}
+
+impl DitherMode {
+    /// The name the operation surface uses.
+    pub fn key(&self) -> &'static str {
+        match self {
+            DitherMode::None => "none",
+            DitherMode::Ordered => "ordered",
+            DitherMode::ErrorDiffusion => "error_diffusion",
+        }
+    }
+
+    /// Read a dither from the name the operation surface uses.
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(DitherMode::None),
+            "ordered" => Ok(DitherMode::Ordered),
+            "error_diffusion" => Ok(DitherMode::ErrorDiffusion),
+            other => Err(format!("Unknown dither mode {other}")),
+        }
+    }
+}
+
+/// The control set one halftone request carries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// The width of one halftone cell, in pixels. The screen frequency is
+    /// the reciprocal of this width.
+    pub cell_size: u32,
+    /// The angle the screen sits at, in degrees.
+    pub angle: f64,
+    /// The angle the screen turns by on every frame, in degrees. A screen
+    /// that stands still keeps this at zero.
+    pub angle_step: f64,
+    /// The dot shape the screen carries.
+    pub shape: DotShape,
+    /// The colour mode the picture is separated into.
+    pub mode: ColorMode,
+    /// The dithering the screen carries.
+    pub dither: DitherMode,
+    /// The share of the ordered threshold the screen lays over the tone.
+    pub dither_strength: f64,
+    /// The gain the tone takes before the screen reads it.
+    pub intensity: f64,
+    /// The colour the monochrome ink lays down.
+    pub ink: [u8; 3],
+    /// The colour the paper takes.
+    pub paper: [u8; 3],
+    /// The share of the darkest separation that is laid down as black ink.
+    pub black_generation: f64,
+    /// The workers the screen runs on. Zero lets the active resource policy
+    /// choose the count.
+    pub workers: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            cell_size: 6,
+            angle: 45.0,
+            angle_step: 0.0,
+            shape: DotShape::Circle,
+            mode: ColorMode::Monochrome,
+            dither: DitherMode::None,
+            dither_strength: 1.0,
+            intensity: 1.0,
+            ink: [0, 0, 0],
+            paper: [255, 255, 255],
+            black_generation: 1.0,
+            workers: 0,
+        }
+    }
+}
+
+impl Settings {
+    /// Read the whole control set from one operation request. A field the
+    /// request leaves out keeps the product default for it.
+    pub fn from_json(request: &Value) -> R<Self> {
+        if !request.is_object() {
+            return Err("The halftone request must be a JSON object".into());
+        }
+        let mut settings = Settings::default();
+        if let Some(value) = request.get("cell_size") {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("cell_size must be a whole number, got {value}"))?;
+            settings.cell_size = u32::try_from(number)
+                .map_err(|_| format!("cell_size carries {number}, which is out of range"))?;
+        }
+        settings.angle = number_field(request, "angle", settings.angle)?;
+        settings.angle_step = number_field(request, "angle_step", settings.angle_step)?;
+        if let Some(value) = request.get("shape") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("shape must be text, got {value}"))?;
+            settings.shape = DotShape::parse(text)?;
+        }
+        if let Some(value) = request.get("mode") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("mode must be text, got {value}"))?;
+            settings.mode = ColorMode::parse(text)?;
+        }
+        if let Some(value) = request.get("dither") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("dither must be text, got {value}"))?;
+            settings.dither = DitherMode::parse(text)?;
+        }
+        settings.dither_strength = number_field(request, "dither_strength", settings.dither_strength)?;
+        settings.intensity = number_field(request, "intensity", settings.intensity)?;
+        settings.black_generation = number_field(request, "black_generation", settings.black_generation)?;
+        if let Some(value) = request.get("workers") {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("workers must be a whole number, got {value}"))?;
+            settings.workers = usize::try_from(number)
+                .map_err(|_| format!("workers carries {number}, which is out of range"))?;
+        }
+        if let Some(value) = request.get("ink") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("ink must be text, got {value}"))?;
+            settings.ink = parse_colour(text)?;
+        }
+        if let Some(value) = request.get("paper") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("paper must be text, got {value}"))?;
+            settings.paper = parse_colour(text)?;
+        }
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Whether the control set is within the range the screen can work with.
+    pub fn validate(&self) -> R<()> {
+        if !(1..=64).contains(&self.cell_size) {
+            return Err(format!(
+                "cell_size carries {}, which is outside the cell widths of 1 to 64 pixels",
+                self.cell_size
+            ));
+        }
+        if !(0.0..=180.0).contains(&self.angle) {
+            return Err(format!(
+                "angle carries {}, which is outside the angles of 0 to 180 degrees",
+                self.angle
+            ));
+        }
+        if !(-180.0..=180.0).contains(&self.angle_step) {
+            return Err(format!(
+                "angle_step carries {}, which is outside the steps of -180 to 180 degrees",
+                self.angle_step
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.dither_strength) {
+            return Err(format!(
+                "dither_strength carries {}, which is outside the share of 0 to 1",
+                self.dither_strength
+            ));
+        }
+        if !(0.0..=4.0).contains(&self.intensity) {
+            return Err(format!(
+                "intensity carries {}, which is outside the gain of 0 to 4",
+                self.intensity
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.black_generation) {
+            return Err(format!(
+                "black_generation carries {}, which is outside the share of 0 to 1",
+                self.black_generation
+            ));
+        }
+        Ok(())
+    }
+
+    /// The inks the screen lays down for the frame, with the colour each ink
+    /// removes from the paper and the angle its screen sits at.
+    fn inks(&self, frame: u64) -> Vec<Ink> {
+        let base = self.angle + self.angle_step * frame as f64;
+        match self.mode {
+            ColorMode::Monochrome => vec![Ink {
+                name: "ink",
+                reflectance: [
+                    f64::from(self.ink[0]) / 255.0,
+                    f64::from(self.ink[1]) / 255.0,
+                    f64::from(self.ink[2]) / 255.0,
+                ],
+                angle: base,
+            }],
+            ColorMode::Cmyk => vec![
+                Ink {
+                    name: "cyan",
+                    reflectance: [0.0, 1.0, 1.0],
+                    angle: base + SEPARATION_OFFSETS[1],
+                },
+                Ink {
+                    name: "magenta",
+                    reflectance: [1.0, 0.0, 1.0],
+                    angle: base + SEPARATION_OFFSETS[2],
+                },
+                Ink {
+                    name: "yellow",
+                    reflectance: [1.0, 1.0, 0.0],
+                    angle: base + SEPARATION_OFFSETS[0],
+                },
+                Ink {
+                    name: "black",
+                    reflectance: [0.0, 0.0, 0.0],
+                    angle: base + SEPARATION_OFFSETS[3],
+                },
+            ],
+        }
+    }
+}
+
+/// One ink the screen lays down.
+struct Ink {
+    /// The name the report lists the ink under.
+    name: &'static str,
+    /// The share of each channel the ink leaves on the paper.
+    reflectance: [f64; 3],
+    /// The angle the screen of this ink sits at.
+    angle: f64,
+}
+
+/// The rotated position of the pixels inside the halftone lattice.
+struct Lattice {
+    /// The cosine of the screen angle.
+    cosine: f64,
+    /// The sine of the screen angle.
+    sine: f64,
+    /// The width of one cell, in pixels.
+    cell: f64,
+}
+
+impl Lattice {
+    /// The lattice of a screen that sits at the given angle and cell width.
+    fn new(angle: f64, cell_size: u32) -> Self {
+        let (sine, cosine) = angle.to_radians().sin_cos();
+        Lattice {
+            cosine,
+            sine,
+            cell: f64::from(cell_size),
+        }
+    }
+
+    /// The position of a pixel against the centre of its cell, in cells.
+    fn local(&self, x: usize, y: usize) -> (f64, f64) {
+        let px = x as f64;
+        let py = y as f64;
+        let u = px * self.cosine + py * self.sine;
+        let v = -px * self.sine + py * self.cosine;
+        let cu = u / self.cell;
+        let cv = v / self.cell;
+        (cu - cu.floor() - 0.5, cv - cv.floor() - 0.5)
+    }
+}
+
+/// The ordered threshold a screen lays over the tone.
+const BAYER_8: [[f64; 8]; 8] = [
+    [0.0, 32.0, 8.0, 40.0, 2.0, 34.0, 10.0, 42.0],
+    [48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0],
+    [12.0, 44.0, 4.0, 36.0, 14.0, 46.0, 6.0, 38.0],
+    [60.0, 28.0, 52.0, 20.0, 62.0, 30.0, 54.0, 22.0],
+    [3.0, 35.0, 11.0, 43.0, 1.0, 33.0, 9.0, 41.0],
+    [51.0, 19.0, 59.0, 27.0, 49.0, 17.0, 57.0, 25.0],
+    [15.0, 47.0, 7.0, 39.0, 13.0, 45.0, 5.0, 37.0],
+    [63.0, 31.0, 55.0, 23.0, 61.0, 29.0, 53.0, 21.0],
+];
+
+/// The ordered threshold at a pixel, as a share of one.
+fn bayer(x: usize, y: usize) -> f64 {
+    BAYER_8[y & 7][x & 7] / 64.0
+}
+
+/// A picture the screen can read and write.
+pub trait ScreenPlane: Sized + Send {
+    /// The width of the picture, in pixels.
+    fn width(&self) -> usize;
+    /// The height of the picture, in pixels.
+    fn height(&self) -> usize;
+    /// The row of the whole picture the band starts at. A band read on a
+    /// worker of its own carries the row so the screen runs on over the
+    /// whole picture instead of starting again at the top of the band.
+    fn row_offset(&self) -> usize {
+        0
+    }
+    /// The colour of the pixel at the index, with the alpha beside it.
+    fn read(&self, index: usize) -> ([f64; 3], f64);
+    /// Write the colour and alpha of the pixel at the index.
+    fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64);
+}
+
+/// What one screen run measured.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Report {
+    /// The pixels the screen covered.
+    pub pixels: u64,
+    /// The pixels that carry ink.
+    pub ink_pixels: u64,
+    /// The ink each ink laid down, summed over the pixels it covered.
+    pub coverage: [f64; 4],
+    /// The number of inks the mode separated the picture into.
+    pub inks: usize,
+    /// The workers the screen ran on.
+    pub workers: usize,
+    /// How long the screen took, in milliseconds.
+    pub elapsed_ms: u128,
+}
+
+impl Report {
+    /// Fold the measurement of one band of the picture into the whole.
+    pub fn merge(&mut self, other: &Report) {
+        self.pixels += other.pixels;
+        self.ink_pixels += other.ink_pixels;
+        for (into, from) in self.coverage.iter_mut().zip(other.coverage.iter()) {
+            *into += from;
+        }
+        self.inks = self.inks.max(other.inks);
+        self.workers = self.workers.max(other.workers);
+    }
+
+    /// The measurement as the operation receipt carries it.
+    pub fn to_json(&self, settings: &Settings) -> Value {
+        let names = settings.mode.inks();
+        let pixels = self.pixels.max(1) as f64;
+        let inks: Vec<Value> = (0..self.inks)
+            .map(|index| {
+                json!({
+                    "name": names[index],
+                    "coverage": self.coverage[index] / pixels,
+                })
+            })
+            .collect();
+        json!({
+            "mode": settings.mode.key(),
+            "shape": settings.shape.key(),
+            "dither": settings.dither.key(),
+            "cell_size": settings.cell_size,
+            "frequency": 1.0 / f64::from(settings.cell_size),
+            "angle": settings.angle,
+            "angle_step": settings.angle_step,
+            "intensity": settings.intensity,
+            "black_generation": settings.black_generation,
+            "ink": colour_text(settings.ink),
+            "paper": colour_text(settings.paper),
+            "pixels": self.pixels,
+            "ink_pixels": self.ink_pixels,
+            "coverage": self.ink_pixels as f64 / pixels,
+            "inks": inks,
+            "workers": self.workers,
+            "elapsed_ms": self.elapsed_ms,
+        })
+    }
+}
+
+/// The colour a request names, written the way the receipt carries it.
+fn colour_text(colour: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", colour[0], colour[1], colour[2])
+}
+
+/// Read a colour from the six hexadecimal digits a request names.
+fn parse_colour(text: &str) -> R<[u8; 3]> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{text:?} is not a colour written as six hexadecimal digits"
+        ));
+    }
+    let packed = u32::from_str_radix(digits, 16).map_err(|e| e.to_string())?;
+    Ok([
+        ((packed >> 16) & 0xff) as u8,
+        ((packed >> 8) & 0xff) as u8,
+        (packed & 0xff) as u8,
+    ])
+}
+
+/// Read a number a request carries, keeping the current value when the
+/// request leaves the field out.
+fn number_field(request: &Value, key: &str, current: f64) -> R<f64> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(current),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("{key} must be a number, got {value}")),
+    }
+}
+
+/// Refuse a request that carries a field the engine does not read.
+pub fn validate_request_object(fields: &serde_json::Map<String, Value>) -> R<()> {
+    for key in fields.keys() {
+        if !REQUEST_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown halftone_print field '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate persisted `halftone_print` saved defaults before writing to or
+/// reading from `studio.json`. Every control is checked so turning the
+/// screen back on never uncovers invalid saved defaults.
+pub fn validate_defaults(input: &Value) -> R<()> {
+    let fields = input
+        .as_object()
+        .ok_or("The halftone defaults must be a JSON object")?;
+    for field in ["source", "output"] {
+        if fields.contains_key(field) {
+            return Err(format!(
+                "Provide {field} with the operation, not as a saved default"
+            ));
+        }
+    }
+    validate_request_object(fields)?;
+    let settings = Settings::from_json(input)?;
+    settings.validate()
+}
+
+/// The picture a live preview carries, as eight bit red, green, blue and
+/// alpha bytes.
+pub struct Preview {
+    /// The width of the picture, in pixels.
+    pub width: usize,
+    /// The height of the picture, in pixels.
+    pub height: usize,
+    /// The pixels of the picture, red, green, blue and alpha each.
+    pub rgba: Vec<u8>,
+}
+
+/// Screen the first frame of a source and return the picture the screen
+/// carries, for the live preview of the operation panel.
+pub fn preview(request: &Value) -> R<Preview> {
+    let settings = Settings::from_json(request)?;
+    let source = request
+        .get("source")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or("The halftone preview needs a source picture")?;
+    let decoded = crate::color_scopes::read_source(
+        std::path::Path::new(source),
+        crate::color_scopes::VideoSelection::Default,
+        false,
+    )?;
+    let frame = decoded.frame;
+    let count = frame
+        .width
+        .checked_mul(frame.height)
+        .ok_or("Picture dimensions overflow")?;
+    let mut samples = Vec::with_capacity(count);
+    for index in 0..count {
+        samples.push(crate::video_filters::Sample16 {
+            r: frame.red[index],
+            g: frame.green[index],
+            b: frame.blue[index],
+            a: frame.alpha.as_ref().map_or(65535, |plane| plane[index]),
+        });
+    }
+    screen_samples(
+        &mut samples,
+        frame.width,
+        frame.height,
+        &settings,
+        0,
+        &crate::memory_budget::shared_system_policy(),
+    );
+    let mut rgba = Vec::with_capacity(count * 4);
+    for sample in &samples {
+        rgba.extend_from_slice(&sample.to_rgba8());
+    }
+    Ok(Preview {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+    })
+}
+
+/// The tone every ink of a pixel carries, from 0 to 1.
+fn tones(settings: &Settings, rgb: [f64; 3]) -> [f64; 4] {
+    match settings.mode {
+        ColorMode::Monochrome => {
+            let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            [luma, 0.0, 0.0, 0.0]
+        }
+        ColorMode::Cmyk => {
+            let mut cyan = 1.0 - rgb[0];
+            let mut magenta = 1.0 - rgb[1];
+            let mut yellow = 1.0 - rgb[2];
+            let black = cyan.min(magenta).min(yellow) * settings.black_generation;
+            cyan -= black;
+            magenta -= black;
+            yellow -= black;
+            [cyan, magenta, yellow, black]
+        }
+    }
+}
+
+/// The dither state one screen run carries.
+struct Dither {
+    /// The dithering the screen carries.
+    mode: DitherMode,
+    /// The share of the ordered threshold the screen lays over the tone.
+    strength: f64,
+    /// The width of the picture, in pixels.
+    width: usize,
+    /// The error the row below the one being read carries, per ink.
+    errors: Vec<Vec<f64>>,
+    /// The error the next pixel of the row being read carries, per ink.
+    carries: Vec<f64>,
+    /// The error the row being read carries, per ink.
+    row: Vec<Vec<f64>>,
+}
+
+impl Dither {
+    /// The dither state of a screen over a picture of the given width.
+    fn new(mode: DitherMode, strength: f64, inks: usize, width: usize) -> Self {
+        Dither {
+            mode,
+            strength,
+            width,
+            errors: vec![vec![0.0; width]; inks],
+            carries: vec![0.0; inks],
+            row: vec![vec![0.0; width]; inks],
+        }
+    }
+
+    /// Take the error the row below carries as the error this row carries.
+    fn begin_row(&mut self) {
+        for index in 0..self.row.len() {
+            std::mem::swap(&mut self.row[index], &mut self.errors[index]);
+            self.errors[index].iter_mut().for_each(|value| *value = 0.0);
+            self.carries[index] = 0.0;
+        }
+    }
+
+    /// The tone the screen reads at a pixel, with the dithering laid over it.
+    fn value(&self, index: usize, x: usize, y: usize, tone: f64) -> f64 {
+        match self.mode {
+            DitherMode::None => tone,
+            DitherMode::Ordered => tone + self.strength * (bayer(x, y) - 0.5),
+            // The error the screen carries stays inside the share of a cell,
+            // so a tone the screen cannot reach does not run away with it.
+            DitherMode::ErrorDiffusion => {
+                (tone + self.row[index][x] + self.carries[index]).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    /// The tone the screen missed at a pixel, spread over the pixels around.
+    fn residual(&mut self, index: usize, x: usize, value: f64, coverage: f64) {
+        if self.mode != DitherMode::ErrorDiffusion {
+            return;
+        }
+        let residual = value - coverage;
+        self.carries[index] = residual * (7.0 / 16.0);
+        if x > 0 {
+            self.errors[index][x - 1] += residual * (3.0 / 16.0);
+        }
+        self.errors[index][x] += residual * (5.0 / 16.0);
+        if x + 1 < self.width {
+            self.errors[index][x + 1] += residual * (1.0 / 16.0);
+        }
+    }
+}
+
+/// The paper and the ink of one pixel, laid down one over the other.
+fn compose(settings: &Settings, inks: &[Ink], coverages: &[f64; 4]) -> [f64; 3] {
+    let mut out = [0.0f64; 3];
+    for channel in 0..3 {
+        let mut value = f64::from(settings.paper[channel]) / 255.0;
+        for (index, ink) in inks.iter().enumerate() {
+            value *= 1.0 - coverages[index] * (1.0 - ink.reflectance[channel]);
+        }
+        out[channel] = value;
+    }
+    out
+}
+
+/// How many bands a picture of `height` rows is screened in.
+///
+/// Zero lets the active resource policy choose; an explicit worker count is
+/// bounded by the active Standard/Performance policy and left uncapped in YOLO
+/// mode (up to the picture's row count, since a band holds at least one row).
+pub fn effective_workers(
+    height: usize,
+    requested: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> usize {
+    let max_bands = height.max(1);
+    let cores = policy.runtime_limits().cpu_cores.max(1);
+    match crate::chroma_key::policy_worker_limit(policy) {
+        Some(limit) if requested == 0 => limit.min(cores).clamp(1, max_bands),
+        Some(limit) => requested.clamp(1, limit.min(max_bands)),
+        None if requested == 0 => cores.clamp(1, max_bands),
+        None => requested.clamp(1, max_bands),
+    }
+}
+
+/// Screen one band of a picture and report what the band measured.
+fn screen_band<P: ScreenPlane>(
+    plane: &mut P,
+    settings: &Settings,
+    inks: &[Ink],
+    lattices: &[Lattice],
+    report: &mut Report,
+) {
+    let width = plane.width();
+    let height = plane.height();
+    let top = plane.row_offset();
+    let mut dither = Dither::new(settings.dither, settings.dither_strength, inks.len(), width);
+    for y in 0..height {
+        let row = top + y;
+        dither.begin_row();
+        for x in 0..width {
+            let index = y * width + x;
+            let (rgb, alpha) = plane.read(index);
+            let tones = tones(settings, rgb);
+            let mut coverages = [0.0f64; 4];
+            for ink in 0..inks.len() {
+                let (du, dv) = lattices[ink].local(x, row);
+                let area = settings.shape.area(settings.shape.rank(du, dv));
+                let value = dither.value(ink, x, row, tones[ink] * settings.intensity);
+                // The shape covers the share of the cell the area names, and
+                // the ink lands once the tone reaches that share. The tone
+                // the screen lays down over a cell is therefore the tone of
+                // the picture it read.
+                let inked = value > 0.0 && area <= value;
+                if inked {
+                    coverages[ink] = alpha;
+                }
+                dither.residual(ink, x, value, if inked { 1.0 } else { 0.0 });
+            }
+            plane.write(index, compose(settings, inks, &coverages), alpha);
+            report.pixels += 1;
+            if coverages.iter().any(|coverage| *coverage > 0.0) {
+                report.ink_pixels += 1;
+            }
+            for (slot, coverage) in report.coverage.iter_mut().zip(coverages.iter()) {
+                *slot += coverage;
+            }
+        }
+    }
+}
+
+/// Screen a picture in place and report what the screen measured.
+///
+/// The frame number turns the screen angle, so a screen that stands still
+/// on one frame turns on the next.
+///
+/// One picture is read in one run here. A picture that can be split into
+/// bands is read band by band on several workers instead.
+pub fn screen<P: ScreenPlane>(plane: &mut P, settings: &Settings, frame: u64) -> Report {
+    let started = Instant::now();
+    let (inks, lattices) = screen_setup(settings, frame);
+    let mut report = Report {
+        inks: inks.len(),
+        ..Report::default()
+    };
+    if plane.width() == 0 || plane.height() == 0 {
+        report.elapsed_ms = started.elapsed().as_millis();
+        return report;
+    }
+    report.workers = 1;
+    screen_band(plane, settings, &inks, &lattices, &mut report);
+    report.elapsed_ms = started.elapsed().as_millis();
+    report
+}
+
+/// The inks and the screens they are laid down through, for one frame.
+fn screen_setup(settings: &Settings, frame: u64) -> (Vec<Ink>, Vec<Lattice>) {
+    let inks = settings.inks(frame);
+    let lattices: Vec<Lattice> = inks
+        .iter()
+        .map(|ink| Lattice::new(ink.angle, settings.cell_size))
+        .collect();
+    (inks, lattices)
+}
+
+/// Screen a set of band planes at once and report what the screen measured.
+///
+/// Every band is read by a worker of its own, so a picture that is wide
+/// enough is screened on several cores at the same time.
+fn screen_planes<P: ScreenPlane>(
+    planes: Vec<P>,
+    settings: &Settings,
+    inks: &[Ink],
+    lattices: &[Lattice],
+) -> Report {
+    let mut report = Report {
+        inks: inks.len(),
+        ..Report::default()
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = planes
+            .into_iter()
+            .map(|mut plane| {
+                scope.spawn(move || {
+                    let mut band_report = Report {
+                        inks: inks.len(),
+                        ..Report::default()
+                    };
+                    screen_band(&mut plane, settings, inks, lattices, &mut band_report);
+                    band_report
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(band_report) = handle.join() {
+                report.merge(&band_report);
+            }
+        }
+    });
+    report
+}
+
+/// The rows of every band a picture is read in.
+fn band_plan(
+    height: usize,
+    workers: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> Vec<usize> {
+    let rows = height.div_ceil(effective_workers(height, workers, policy));
+    let mut out = Vec::new();
+    let mut left = height;
+    while left > 0 {
+        let take = rows.min(left);
+        out.push(take);
+        left -= take;
+    }
+    out
+}
+
+/// A picture of eight bit pixels, held as red, green, blue and alpha bytes.
+struct Bytes<'a> {
+    /// The pixels of the picture.
+    data: &'a mut [u8],
+    /// The width of the picture, in pixels.
+    width: usize,
+    /// The height of the picture, in pixels.
+    height: usize,
+    /// The row of the whole picture the band starts at.
+    top: usize,
+}
+
+impl ScreenPlane for Bytes<'_> {
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn height(&self) -> usize {
+        self.height
+    }
+
+    fn row_offset(&self) -> usize {
+        self.top
+    }
+
+    fn read(&self, index: usize) -> ([f64; 3], f64) {
+        let pixel = &self.data[index * 4..index * 4 + 4];
+        (
+            [
+                f64::from(pixel[0]) / 255.0,
+                f64::from(pixel[1]) / 255.0,
+                f64::from(pixel[2]) / 255.0,
+            ],
+            f64::from(pixel[3]) / 255.0,
+        )
+    }
+
+    fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
+        let pixel = &mut self.data[index * 4..index * 4 + 4];
+        for (channel, value) in pixel[..3].iter_mut().zip(rgb.iter()) {
+            *channel = (value * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        pixel[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Screen a picture of eight bit pixels, held as red, green, blue and alpha
+/// bytes, and report what the screen measured.
+pub fn screen_bytes(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    frame: u64,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> Report {
+    let started = Instant::now();
+    let (inks, lattices) = screen_setup(settings, frame);
+    let mut report = Report {
+        inks: inks.len(),
+        ..Report::default()
+    };
+    if width == 0 || height == 0 {
+        report.elapsed_ms = started.elapsed().as_millis();
+        return report;
+    }
+    if settings.dither == DitherMode::ErrorDiffusion {
+        // The tone the screen misses travels along the row and into the row
+        // below it, so the picture is read in one run.
+        report.workers = 1;
+        let mut plane = Bytes {
+            data: rgba,
+            width,
+            height,
+            top: 0,
+        };
+        screen_band(&mut plane, settings, &inks, &lattices, &mut report);
+    } else {
+        let plan = band_plan(height, settings.workers, policy);
+        report.workers = plan.len();
+        if plan.len() == 1 {
+            let mut plane = Bytes {
+                data: rgba,
+                width,
+                height,
+                top: 0,
+            };
+            screen_band(&mut plane, settings, &inks, &lattices, &mut report);
+        } else {
+            let chunk = plan[0] * width * 4;
+            let mut top = 0;
+            let planes: Vec<Bytes<'_>> = rgba
+                .chunks_mut(chunk)
+                .map(|data| {
+                    let band = Bytes {
+                        width,
+                        height: data.len() / (width * 4),
+                        top,
+                        data,
+                    };
+                    top += band.height;
+                    band
+                })
+                .collect();
+            let band_report = screen_planes(planes, settings, &inks, &lattices);
+            report.merge(&band_report);
+        }
+    }
+    report.elapsed_ms = started.elapsed().as_millis();
+    report
+}
+
+/// A picture of sixteen bit pixels.
+struct Samples<'a> {
+    /// The pixels of the picture.
+    data: &'a mut [crate::video_filters::Sample16],
+    /// The width of the picture, in pixels.
+    width: usize,
+    /// The height of the picture, in pixels.
+    height: usize,
+    /// The row of the whole picture the band starts at.
+    top: usize,
+}
+
+impl ScreenPlane for Samples<'_> {
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn height(&self) -> usize {
+        self.height
+    }
+
+    fn row_offset(&self) -> usize {
+        self.top
+    }
+
+    fn read(&self, index: usize) -> ([f64; 3], f64) {
+        let pixel = self.data[index];
+        (
+            [
+                f64::from(pixel.r) / 65535.0,
+                f64::from(pixel.g) / 65535.0,
+                f64::from(pixel.b) / 65535.0,
+            ],
+            f64::from(pixel.a) / 65535.0,
+        )
+    }
+
+    fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
+        let pixel = &mut self.data[index];
+        pixel.r = (rgb[0] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        pixel.g = (rgb[1] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        pixel.b = (rgb[2] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        pixel.a = (alpha * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    }
+}
+
+/// Screen a picture of sixteen bit pixels and report what the screen
+/// measured.
+pub fn screen_samples(
+    samples: &mut [crate::video_filters::Sample16],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    frame: u64,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> Report {
+    let started = Instant::now();
+    let (inks, lattices) = screen_setup(settings, frame);
+    let mut report = Report {
+        inks: inks.len(),
+        ..Report::default()
+    };
+    if width == 0 || height == 0 {
+        report.elapsed_ms = started.elapsed().as_millis();
+        return report;
+    }
+    if settings.dither == DitherMode::ErrorDiffusion {
+        report.workers = 1;
+        let mut plane = Samples {
+            data: samples,
+            width,
+            height,
+            top: 0,
+        };
+        screen_band(&mut plane, settings, &inks, &lattices, &mut report);
+    } else {
+        let plan = band_plan(height, settings.workers, policy);
+        report.workers = plan.len();
+        if plan.len() == 1 {
+            let mut plane = Samples {
+                data: samples,
+                width,
+                height,
+                top: 0,
+            };
+            screen_band(&mut plane, settings, &inks, &lattices, &mut report);
+        } else {
+            let chunk = plan[0] * width;
+            let mut top = 0;
+            let planes: Vec<Samples<'_>> = samples
+                .chunks_mut(chunk)
+                .map(|data| {
+                    let band = Samples {
+                        width,
+                        height: data.len() / width,
+                        top,
+                        data,
+                    };
+                    top += band.height;
+                    band
+                })
+                .collect();
+            let band_report = screen_planes(planes, settings, &inks, &lattices);
+            report.merge(&band_report);
+        }
+    }
+    report.elapsed_ms = started.elapsed().as_millis();
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A picture of one flat grey, as red, green, blue and alpha bytes.
+    fn flat_picture(width: usize, height: usize, level: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width * height * 4);
+        for _ in 0..width * height {
+            out.extend_from_slice(&[level, level, level, 255]);
+        }
+        out
+    }
+
+    /// The share of the ink a screen laid down over the pixels it covered.
+    fn coverage(report: &Report, ink: usize) -> f64 {
+        report.coverage[ink] / report.pixels.max(1) as f64
+    }
+
+    /// The resource policy the screen reads its worker bound from.
+    fn policy() -> crate::memory_budget::BudgetPolicy {
+        crate::memory_budget::shared_system_policy()
+    }
+
+    #[test]
+    fn the_ink_share_follows_the_tone() {
+        for level in [0u8, 64, 128, 191, 255] {
+            let tone = f64::from(level) / 255.0;
+            let settings = Settings::from_json(&json!({"cell_size": 4})).expect("settings");
+            let mut picture = flat_picture(32, 32, level);
+            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy());
+            let share = coverage(&report, 0);
+            assert!(
+                (share - tone).abs() < 0.06,
+                "level {level} laid down {share} of ink for a tone of {tone}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_dot_shape_covers_its_share_of_the_cell() {
+        for shape in DOT_SHAPES {
+            let settings =
+                Settings::from_json(&json!({"cell_size": 8, "shape": shape})).expect("settings");
+            let mut picture = flat_picture(32, 32, 128);
+            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy());
+            let share = coverage(&report, 0);
+            assert!(
+                (share - 0.5).abs() < 0.08,
+                "the {shape} screen laid down {share} of ink for a tone of one half"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_tone_inks_the_whole_cell_and_an_empty_tone_inks_none() {
+        for shape in DOT_SHAPES {
+            let settings =
+                Settings::from_json(&json!({"cell_size": 6, "shape": shape})).expect("settings");
+            let mut full = flat_picture(24, 24, 255);
+            let report = screen_bytes(&mut full, 24, 24, &settings, 0, &policy());
+            assert_eq!(report.ink_pixels, report.pixels, "the {shape} screen left paper");
+            let mut empty = flat_picture(24, 24, 0);
+            let report = screen_bytes(&mut empty, 24, 24, &settings, 0, &policy());
+            assert_eq!(report.ink_pixels, 0, "the {shape} screen laid ink on black");
+        }
+    }
+
+    #[test]
+    fn the_colour_mode_separates_the_picture() {
+        let settings = Settings::from_json(&json!({"mode": "monochrome"})).expect("settings");
+        let mut picture = flat_picture(16, 16, 128);
+        let report = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy());
+        assert_eq!(report.inks, 1);
+        assert_eq!(settings.mode.inks(), &["ink"]);
+
+        let settings = Settings::from_json(&json!({"mode": "cmyk"})).expect("settings");
+        let mut picture = flat_picture(16, 16, 128);
+        let report = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy());
+        assert_eq!(report.inks, 4);
+        assert_eq!(settings.mode.inks(), &["cyan", "magenta", "yellow", "black"]);
+    }
+
+    #[test]
+    fn the_process_inks_sit_at_their_own_angles() {
+        let settings = Settings::from_json(&json!({"mode": "cmyk", "angle": 0.0})).expect("settings");
+        let inks = settings.inks(0);
+        let angles: Vec<f64> = inks.iter().map(|ink| ink.angle).collect();
+        assert_eq!(angles, vec![15.0, 75.0, 0.0, 45.0]);
+    }
+
+    #[test]
+    fn every_dither_mode_inks_the_picture() {
+        for dither in DITHER_MODES {
+            let settings =
+                Settings::from_json(&json!({"cell_size": 4, "dither": dither})).expect("settings");
+            let mut picture = flat_picture(32, 32, 128);
+            let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy());
+            assert!(report.ink_pixels > 0, "the {dither} screen laid no ink");
+            let share = coverage(&report, 0);
+            assert!(
+                (share - 0.5).abs() < 0.12,
+                "the {dither} screen laid down {share} of ink for a tone of one half"
+            );
+        }
+    }
+
+    #[test]
+    fn the_error_diffusion_screen_reads_the_picture_in_one_run() {
+        let settings = Settings::from_json(&json!({
+            "cell_size": 4,
+            "dither": "error_diffusion",
+            "workers": 8,
+        }))
+        .expect("settings");
+        let mut picture = flat_picture(32, 32, 128);
+        let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy());
+        assert_eq!(report.workers, 1);
+    }
+
+    #[test]
+    fn the_screen_turns_with_the_frame() {
+        let settings =
+            Settings::from_json(&json!({"cell_size": 6, "angle_step": 5.0})).expect("settings");
+        let mut first = flat_picture(24, 24, 128);
+        let mut second = flat_picture(24, 24, 128);
+        screen_bytes(&mut first, 24, 24, &settings, 0, &policy());
+        screen_bytes(&mut second, 24, 24, &settings, 1, &policy());
+        assert_ne!(first, second, "the screen stood still on the second frame");
+    }
+
+    #[test]
+    fn a_still_screen_keeps_the_picture_the_same() {
+        let settings = Settings::from_json(&json!({"cell_size": 6})).expect("settings");
+        let mut first = flat_picture(24, 24, 128);
+        let mut second = flat_picture(24, 24, 128);
+        screen_bytes(&mut first, 24, 24, &settings, 3, &policy());
+        screen_bytes(&mut second, 24, 24, &settings, 3, &policy());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_workers_do_not_change_the_picture() {
+        let one = Settings::from_json(&json!({"cell_size": 5, "workers": 1})).expect("settings");
+        let many = Settings::from_json(&json!({"cell_size": 5, "workers": 4})).expect("settings");
+        let mut first = flat_picture(37, 29, 128);
+        let mut second = flat_picture(37, 29, 128);
+        let one_report = screen_bytes(&mut first, 37, 29, &one, 0, &policy());
+        let many_report = screen_bytes(&mut second, 37, 29, &many, 0, &policy());
+        assert_eq!(first, second, "the bands did not read the picture the same way");
+        assert_eq!(one_report.ink_pixels, many_report.ink_pixels);
+        assert!(many_report.workers > 1, "the picture was not read on several workers");
+    }
+
+    #[test]
+    fn an_unknown_field_is_refused() {
+        let fields = json!({"cell_size_typo": 4});
+        let error = validate_request_object(fields.as_object().expect("object"))
+            .expect_err("the unknown field was accepted");
+        assert!(error.contains("cell_size_typo"), "{error}");
+    }
+
+    #[test]
+    fn a_control_outside_its_range_is_refused() {
+        let error =
+            Settings::from_json(&json!({"cell_size": 0})).expect_err("the cell width was accepted");
+        assert!(error.contains("cell_size"), "{error}");
+        let error =
+            Settings::from_json(&json!({"angle": 200.0})).expect_err("the angle was accepted");
+        assert!(error.contains("angle"), "{error}");
+        let error = Settings::from_json(&json!({"shape": "hexagon"})).expect_err("the shape was accepted");
+        assert!(error.contains("hexagon"), "{error}");
+        let error = Settings::from_json(&json!({"mode": "duotone"})).expect_err("the mode was accepted");
+        assert!(error.contains("duotone"), "{error}");
+        let error = Settings::from_json(&json!({"dither": "noise"})).expect_err("the dither was accepted");
+        assert!(error.contains("noise"), "{error}");
+    }
+
+    #[test]
+    fn the_saved_defaults_refuse_a_source_and_an_output() {
+        let error = validate_defaults(&json!({"source": "/tmp/picture.png"}))
+            .expect_err("the saved source was accepted");
+        assert!(error.contains("source"), "{error}");
+        let error =
+            validate_defaults(&json!({"output": "/tmp/out.png"})).expect_err("the saved output was accepted");
+        assert!(error.contains("output"), "{error}");
+        validate_defaults(&json!({"cell_size": 8, "shape": "square"})).expect("the defaults");
+    }
+}

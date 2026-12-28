@@ -103,6 +103,19 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
+        "halftone_print" => {
+            props["cell_size"] = json!({"type":"integer","minimum":1,"maximum":64});
+            props["angle"] = json!({"type":"number","minimum":0,"maximum":180});
+            props["angle_step"] = json!({"type":"number","minimum":-180,"maximum":180});
+            props["dither_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["intensity"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["black_generation"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0,"maximum":64});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            for key in ["ink", "paper"] {
+                props[key] = json!({"type":"string","minLength":0,"maxLength":7});
+            }
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));

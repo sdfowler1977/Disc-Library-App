@@ -67,6 +67,7 @@ pub mod iso_archive;
 pub mod hevc_av1;
 pub mod hdr_color;
 pub mod color_scopes;
+pub mod halftone_print;
 pub mod overrides;
 pub mod render_delay_filter;
 pub mod pgs_subtitles;

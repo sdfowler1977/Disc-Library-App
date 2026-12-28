@@ -1039,25 +1039,58 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         .as_ref()
         .is_some_and(|tracks| !tracks.is_empty())
         || !rgba_clip.audio.is_empty();
-    let (codec, alpha) = match container {
+    let (codec, alpha) = write_rgba_clip(
+        output,
+        container,
+        rgba_clip,
+        bitrate_kbps,
+        compressed_audio.as_deref(),
+    )?;
+    let mut result = json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": count,
+        "format": "video",
+        "container": container,
+        "codec": codec,
+        "alpha": alpha,
+        "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
+    });
+    if let Some(report) = &key_report {
+        result["key"] = report.to_json();
+    }
+    Ok(result)
+}
+/// Write a decoded RGBA clip to a video container and report the codec and
+/// the alpha the container holds.
+fn write_rgba_clip(
+    output: &Path,
+    container: &str,
+    rgba_clip: crate::footage::RgbaClip,
+    bitrate_kbps: u32,
+    compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<(&'static str, bool)> {
+    match container {
         "mov" => {
             crate::footage::write_rgba_mov_with_audio(
                 output,
                 &rgba_clip,
                 bitrate_kbps,
                 &crate::media_pipeline::types::MediaTags::default(),
-                compressed_audio.as_deref(),
+                compressed_audio,
             )?;
-            ("png", true)
+            Ok(("png", true))
         }
         "mkv" => {
             crate::footage::write_rgba_mkv_with_audio(
                 output,
                 &rgba_clip,
                 bitrate_kbps,
-                compressed_audio.as_deref(),
+                compressed_audio,
             )?;
-            ("ffv1", true)
+            Ok(("ffv1", true))
         }
         _ => {
             let pixel_count = rgba_clip.width * rgba_clip.height;
@@ -1094,12 +1127,253 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                 &clip,
                 bitrate_kbps,
                 &crate::media_pipeline::types::MediaTags::default(),
-                compressed_audio.as_deref(),
+                compressed_audio,
                 None,
             )?;
-            ("h264", false)
+            Ok(("h264", false))
         }
+    }
+}
+
+/// Screen a picture through a halftone screen and write the result.
+fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
+    let fields = x
+        .as_object()
+        .ok_or("The halftone request must be a JSON object")?;
+    crate::halftone_print::validate_request_object(fields)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
+    let settings = crate::halftone_print::Settings::from_json(x)?;
+    refuse_key_destination(output)?;
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if is_still_source(source) {
+        let format = match out_ext.as_deref() {
+            Some("png") => "png",
+            Some("ppm") => "ppm",
+            other => {
+                return Err(format!(
+                    "Halftone picture output must be a PNG or PPM file, not {}",
+                    other.unwrap_or("a file without an extension")
+                ))
+            }
+        };
+        let is_ppm_source = source
+            .extension()
+            .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
+        if is_ppm_source {
+            use std::io::Read;
+            let (w, h, mut reader) = open_ppm_stream(source)?;
+            let width = w as usize;
+            let height = h as usize;
+            let count = width
+                .checked_mul(height)
+                .ok_or("Picture dimensions overflow")?;
+            let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+            let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
+            let total_bytes = u64::try_from(
+                rgba_bytes
+                    .checked_add(row_bytes)
+                    .ok_or("Picture buffer byte count overflows")?,
+            )
+            .map_err(|_| "Picture buffer byte count overflows")?;
+            let _frame_lease =
+                reserve_key_memory(&policy, total_bytes, "decoded RGBA picture buffer")?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Halftone could not allocate RGBA picture: {e}"))?;
+            rgba.resize(rgba_bytes, 0);
+            let mut row_rgb = Vec::new();
+            row_rgb
+                .try_reserve_exact(row_bytes)
+                .map_err(|e| format!("Halftone could not allocate PPM row buffer: {e}"))?;
+            row_rgb.resize(row_bytes, 0);
+            for y in 0..height {
+                reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+            let report = crate::halftone_print::screen_bytes(
+                &mut rgba,
+                width,
+                height,
+                &settings,
+                0,
+                &policy,
+            );
+            if format == "png" {
+                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "frames": 1,
+                    "alpha": true,
+                    "halftone": report.to_json(&settings),
+                }));
+            }
+            write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
+            let mut result = ppm_result(output, w, h);
+            result["alpha"] = json!(false);
+            result["halftone"] = report.to_json(&settings);
+            return Ok(result);
+        }
+
+        // Non-PPM still (PNG, BMP, JPEG): reserve the raw file bytes before
+        // the read, convert to 16-bit samples under a reserved lease, and drop
+        // the source bytes and the decoded planes as soon as they are read.
+        let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
+        let (w, h, mut samples, samples_lease) = {
+            let _file_lease = reserve_key_memory(&policy, file_len, "source picture file")?;
+            let bytes = fs::read(source).map_err(|e| e.to_string())?;
+            let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
+            drop(bytes);
+            drop(_file_lease);
+            let w = u32::try_from(frame.width)
+                .map_err(|_| "Picture width exceeds renderer range")?;
+            let h = u32::try_from(frame.height)
+                .map_err(|_| "Picture height exceeds renderer range")?;
+            let count = frame
+                .width
+                .checked_mul(frame.height)
+                .ok_or("Picture dimensions overflow")?;
+            let samples_bytes = u64::try_from(
+                count
+                    .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+                    .ok_or("16-bit picture byte count overflows")?,
+            )
+            .map_err(|_| "16-bit picture byte count overflows")?;
+            let samples_lease =
+                reserve_key_memory(&policy, samples_bytes, "16-bit still picture buffer")?;
+            let mut samples = Vec::new();
+            samples
+                .try_reserve_exact(count)
+                .map_err(|e| format!("Halftone could not allocate 16-bit picture: {e}"))?;
+            for i in 0..count {
+                samples.push(crate::video_filters::Sample16 {
+                    r: frame.red[i],
+                    g: frame.green[i],
+                    b: frame.blue[i],
+                    a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
+                });
+            }
+            (w, h, samples, samples_lease)
+        };
+        let report = crate::halftone_print::screen_samples(
+            &mut samples,
+            w as usize,
+            h as usize,
+            &settings,
+            0,
+            &policy,
+        );
+        if format == "png" {
+            let count = (w as usize) * (h as usize);
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA8 output byte count overflows")?;
+            let _rgba_lease =
+                reserve_key_memory(&policy, rgba_bytes as u64, "RGBA8 PNG conversion buffer")?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Halftone could not allocate RGBA8 buffer: {e}"))?;
+            for sample in &samples {
+                rgba.extend_from_slice(&sample.to_rgba8());
+            }
+            drop(samples);
+            drop(samples_lease);
+            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+            write_new(output, &png_bytes)?;
+            return Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": "png",
+                "frames": 1,
+                "alpha": true,
+                "halftone": report.to_json(&settings),
+            }));
+        }
+        write_samples_as_ppm_streaming(output, w, h, &samples, &policy)?;
+        drop(samples);
+        drop(samples_lease);
+        let mut result = ppm_result(output, w, h);
+        result["alpha"] = json!(false);
+        result["halftone"] = report.to_json(&settings);
+        return Ok(result);
+    }
+
+    let container = match out_ext.as_deref() {
+        Some("mov") => "mov",
+        Some("mkv") => "mkv",
+        Some("mp4") => "mp4",
+        _ => return Err("Halftone video output must be an MOV, MKV, or MP4 file".into()),
     };
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let compressed_audio = match detect(source) {
+        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+        _ => None,
+    };
+    let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
+    if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
+        return Err("Source has no video frames".into());
+    }
+    let width =
+        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let height =
+        u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
+    let count = rgba_clip.frames.len();
+    let clip_bytes = u64::try_from(
+        rgba_clip
+            .width
+            .checked_mul(rgba_clip.height)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(count))
+            .ok_or("Video RGBA clip size overflows")?,
+    )
+    .map_err(|_| "Video RGBA clip size overflows")?;
+    let _clip_lease = reserve_key_memory(&policy, clip_bytes, "decoded RGBA video clip")?;
+
+    let mut halftone_report: Option<crate::halftone_print::Report> = None;
+    for (frame, rgba_frame) in rgba_clip.frames.iter_mut().enumerate() {
+        let measured = crate::halftone_print::screen_bytes(
+            rgba_frame,
+            rgba_clip.width,
+            rgba_clip.height,
+            &settings,
+            frame as u64,
+            &policy,
+        );
+        halftone_report = Some(match halftone_report {
+            Some(mut into) => {
+                into.merge(&measured);
+                into
+            }
+            None => measured,
+        });
+    }
+
+    let audio_preserved = compressed_audio
+        .as_ref()
+        .is_some_and(|tracks| !tracks.is_empty())
+        || !rgba_clip.audio.is_empty();
+    let (codec, alpha) = write_rgba_clip(
+        output,
+        container,
+        rgba_clip,
+        bitrate_kbps,
+        compressed_audio.as_deref(),
+    )?;
     let mut result = json!({
         "output": output,
         "width": width,
@@ -1112,11 +1386,12 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         "audio_preserved": audio_preserved,
         "bitrate_kbps": bitrate_kbps,
     });
-    if let Some(report) = &key_report {
-        result["key"] = report.to_json();
+    if let Some(report) = &halftone_report {
+        result["halftone"] = report.to_json(&settings);
     }
     Ok(result)
 }
+
 fn filter_color(x: &Value, key: &str, default: &str) -> R<crate::video_filters::Rgb16> {
     let value = x
         .get(key)
@@ -1310,6 +1585,9 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     }
     if name == "chroma_key" {
         return chroma_key_operation(source, output, x);
+    }
+    if name == "halftone_print" {
+        return halftone_print_operation(source, output, x);
     }
     let source_is_ppm = source.extension().is_none_or(|e| e == "ppm");
     if name != "interchange_atoms" && !source_is_ppm {

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:198ff0001d75fa532de8c89d4a622d2989b2c4291427399696491702dc36ec67",
+  "content_digest": "sha256:f0ad2f5289584392ecdcdc673222809f3d9d9f343b0ef20bbdd6e2a319d24843",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -104,6 +104,26 @@
         "preview:choice:keyed|matte",
         "enabled:bool",
         "invert:bool",
+        "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "halftone_print": {
+      "label": "Halftone print",
+      "fields": [
+        "source:path",
+        "output:path",
+        "cell_size:uint",
+        "angle:float",
+        "angle_step:float",
+        "shape:choice:circle|square|diamond|line|cross",
+        "mode:choice:monochrome|cmyk",
+        "dither:choice:none|ordered|error_diffusion",
+        "dither_strength:float",
+        "intensity:float",
+        "ink:text",
+        "paper:text",
+        "black_generation:float",
         "workers:uint",
         "bitrate_kbps:uint"
       ]
