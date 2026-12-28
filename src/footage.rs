@@ -3570,14 +3570,14 @@ mod tests {
         let tracks = mp4::read_tracks(&path).unwrap();
         let sound: Vec<_> = tracks.iter().filter(|track| &track.handler == b"soun").collect();
         assert_eq!(sound.len(), 4);
-        // The first declared track is the selected main track on disk.
-        // Language preference applies when reopening for editing.
-        assert_eq!(sound[0].language, *b"fra");
-        assert_eq!(sound[0].name, "French");
+        // The clip writer selects the preferred main mix before declaring
+        // the tracks. The muxer preserves that order and the paired samples.
+        assert_eq!(sound[0].language, *b"eng");
+        assert_eq!(sound[0].name, "English");
         assert!(sound[0].enabled);
         assert!(!sound[1].enabled);
         assert_eq!(sound.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),
-            ["French", "English commentary", "Spanish", "English"]);
+            ["English", "English commentary", "French", "Spanish"]);
         assert!(sound.iter().all(|track| track.alternate_group == 1));
         assert!(sound.iter().skip(1).all(|track| !track.enabled));
         // A label-only reorder would pair the default track with French PCM.
@@ -3596,7 +3596,7 @@ mod tests {
         let reopened = read(&path).unwrap();
         assert_eq!(reopened.audio.len(), 4);
         assert_eq!(reopened.audio.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),
-            ["English commentary", "English", "French", "Spanish"]);
+            ["English", "English commentary", "French", "Spanish"]);
         assert_eq!(reopened.audio[2].language, *b"fra");
         assert_eq!(reopened.audio[2].name, "French");
         std::fs::remove_file(path).unwrap();
