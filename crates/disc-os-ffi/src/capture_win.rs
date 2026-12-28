@@ -652,7 +652,7 @@ unsafe extern "system" fn enum_win_cb(hwnd: H, lparam: isize) -> i32 {
 /// Decode a source hwnd into a display index: 0 means the default (primary) display,
 /// a negative hwnd `-i` means display `i` in enumerate_displays() order. Positive hwnds
 /// are window handles and map to no display.
-fn display_index_for_hwnd(hwnd: H) -> Option<usize> {
+pub fn display_index_for_hwnd(hwnd: isize) -> Option<usize> {
     if hwnd == 0 {
         Some(0)
     } else if hwnd < 0 {
@@ -1214,6 +1214,30 @@ fn create_winrt_d3d_device(dev: &Com) -> R<Com> {
     Ok(winrt_dev)
 }
 
+/// Apply `IGraphicsCaptureSession2::put_IsCursorCaptureEnabled` and read back
+/// `get_IsCursorCaptureEnabled` to confirm the OS honored the requested state.
+fn try_apply_wgc_cursor_capture(session: &Com, capture_cursor: bool) -> bool {
+    let mut session2 = Com::default();
+    if vcall!(
+        session,
+        0,
+        *const G => &IID_GRAPHICS_CAPTURE_SESSION2,
+        *mut P => &mut session2.0
+    ) < 0 || session2.0.is_null()
+    {
+        return false;
+    }
+    if vcall!(session2, 7, u8 => u8::from(capture_cursor)) < 0 {
+        return false;
+    }
+    let mut actual = 0u8;
+    if vcall!(session2, 6, *mut u8 => &mut actual) >= 0 {
+        (actual != 0) == capture_cursor
+    } else {
+        true
+    }
+}
+
 /// True when the OS supports Windows Graphics Capture.
 impl WgcSession {
     pub fn is_supported() -> bool {
@@ -1327,18 +1351,15 @@ impl WgcSession {
         // Set cursor capture BEFORE StartCapture so frame 0 already honors the runtime option.
         // IGraphicsCaptureSession2 inherits IInspectable (6 slots): get_IsCursorCaptureEnabled=6,
         // put_IsCursorCaptureEnabled=7 on its own QI'd vtable.
-        let mut session2 = Com::default();
-        let cursor_control_supported = if vcall!(
-            session,
-            0,
-            *const G => &IID_GRAPHICS_CAPTURE_SESSION2,
-            *mut P => &mut session2.0
-        ) >= 0 && !session2.0.is_null()
-        {
-            vcall!(session2, 7, bool => capture_cursor) >= 0
-        } else {
-            false
-        };
+        let cursor_control_supported = try_apply_wgc_cursor_capture(&session, capture_cursor);
+        // Never start WGC when the caller asked for cursor-off and IGraphicsCaptureSession2
+        // cursor control is unavailable: Windows 10 < 2004 WGC always bakes the cursor into
+        // frames, so refusing here forces fallback to a cursor-excluding backend instead of
+        // reporting cursor-off while capturing the pointer.
+        crate::capture_devices::validate_wgc_cursor_capability(
+            capture_cursor,
+            cursor_control_supported,
+        )?;
         // GraphicsCaptureSession inherits IInspectable (6 slots), so StartCapture is slot 6.
         ck(vcall!(session, 6), "GraphicsCaptureSession::StartCapture")?;
         Ok(Self {
@@ -1373,21 +1394,13 @@ impl WgcSession {
         self.cursor_control_supported
     }
     /// Dynamically toggle cursor capture on an active WGC session.
+    /// Returns an error if `enabled == false` cannot be enforced by the OS so callers
+    /// never leave the pointer visible while reporting cursor-off.
     pub fn set_cursor_capture(&mut self, enabled: bool) -> R<bool> {
-        let mut session2 = Com::default();
-        let hr = vcall!(
-            self.session,
-            0,
-            *const G => &IID_GRAPHICS_CAPTURE_SESSION2,
-            *mut P => &mut session2.0
-        );
-        if hr < 0 || session2.0.is_null() {
+        if !try_apply_wgc_cursor_capture(&self.session, enabled) {
+            crate::capture_devices::validate_wgc_cursor_capability(enabled, false)?;
             return Ok(false);
         }
-        ck(
-            vcall!(session2, 7, bool => enabled),
-            "IGraphicsCaptureSession2::put_IsCursorCaptureEnabled",
-        )?;
         self.cursor_capture_enabled = enabled;
         self.cursor_control_supported = true;
         Ok(true)
@@ -2675,6 +2688,12 @@ fn capture_gdi_window_or_display(
     use_print_window: bool,
     capture_cursor: bool,
 ) -> R<()> {
+    if use_print_window && hwnd <= 0 {
+        return Err(
+            "PrintWindow requires a window handle (HWND > 0) and cannot capture a display handle"
+                .into(),
+        );
+    }
     let _ = crate::capture_devices::set_dpi_awareness();
     let (dc_target, sx, sy, origin_x, origin_y, use_window_dc) = match display_index_for_hwnd(hwnd) {
         Some(idx) => {
@@ -2713,15 +2732,12 @@ fn capture_gdi_window_or_display(
             return Err("GDI bitmap creation failed".into());
         }
         let old = SelectObject(mem_dc, bmp);
-        let ok = if hwnd > 0 && use_print_window {
-            let p2 = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
-            if p2 != 0 {
-                true
-            } else if PrintWindow(hwnd, mem_dc, 0) != 0 {
-                true
-            } else {
-                BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY) != 0
-            }
+        let ok = if use_print_window {
+            // Never silently fall back to BitBlt inside PrintWindow: if PrintWindow
+            // fails, return Err so the dispatcher runs a fallback backend and records
+            // the truthful method_used and fallback_reason.
+            PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0
+                || PrintWindow(hwnd, mem_dc, 0) != 0
         } else if hwnd > 0 {
             BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY | CAPTUREBLT) != 0
                 || BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY) != 0
@@ -2761,7 +2777,11 @@ fn capture_gdi_window_or_display(
         DeleteDC(mem_dc);
         ReleaseDC(dc_target, src_dc);
         if !ok {
-            return Err("GDI capture failed".into());
+            return Err(if use_print_window {
+                "PrintWindow failed for target window".into()
+            } else {
+                "GDI capture failed".into()
+            });
         }
     }
     for px in out_bgra.chunks_exact_mut(4) {
@@ -2867,65 +2887,33 @@ pub fn capture_window_bgra_with_options(
     if out_bgra.len() < uw * uh * 4 {
         return Err("Output BGRA buffer too small".into());
     }
-    let mut try_one = |m: M| -> R<()> {
-        match m {
-            M::Wgc => capture_wgc_into(hwnd, uw, uh, out_bgra, options.capture_cursor),
-            M::DxgiDwm => capture_dxgi_dwm_into(hwnd, uw, uh, out_bgra, options.capture_cursor),
-            M::PrintWindow => {
-                if hwnd <= 0 {
-                    capture_gdi_window_or_display(hwnd, w, h, out_bgra, false, options.capture_cursor)
-                } else {
-                    capture_gdi_window_or_display(hwnd, w, h, out_bgra, true, options.capture_cursor)
-                }
-            }
-            M::BitBlt => capture_gdi_window_or_display(hwnd, w, h, out_bgra, false, options.capture_cursor),
-            M::Auto | M::X11XImage | M::X11Composite | M::WaylandPipeWire => {
-                Err(format!("Method '{}' is not a native Windows capture backend", m.as_str()))
-            }
-        }
-    };
-
-    let default_chain: &[M] = if hwnd > 0 {
+    let is_window = hwnd > 0;
+    let default_chain: &[M] = if is_window {
         &[M::Wgc, M::DxgiDwm, M::PrintWindow, M::BitBlt]
     } else {
         &[M::Wgc, M::DxgiDwm, M::BitBlt]
     };
 
-    if options.method == M::Auto {
-        let mut last_err = String::new();
-        for &candidate in default_chain {
-            match try_one(candidate) {
-                Ok(()) => return Ok((candidate, None)),
-                Err(e) => last_err = e,
-            }
-        }
-        return Err(format!("All automatic window capture methods failed: {last_err}"));
-    }
-
-    match try_one(options.method) {
-        Ok(()) => Ok((options.method, None)),
-        Err(primary_err) => {
-            for &candidate in default_chain {
-                if candidate == options.method {
-                    continue;
+    let ((), method_used, fallback_reason) =
+        crate::capture_devices::dispatch_capture_with_fallbacks(
+            options.method,
+            is_window,
+            default_chain,
+            |m| match m {
+                M::Wgc => capture_wgc_into(hwnd, uw, uh, out_bgra, options.capture_cursor),
+                M::DxgiDwm => capture_dxgi_dwm_into(hwnd, uw, uh, out_bgra, options.capture_cursor),
+                M::PrintWindow => {
+                    capture_gdi_window_or_display(hwnd, w, h, out_bgra, true, options.capture_cursor)
                 }
-                if try_one(candidate).is_ok() {
-                    return Ok((
-                        candidate,
-                        Some(format!(
-                            "requested '{}' unavailable ({primary_err}); fell back to '{}'",
-                            options.method.as_str(),
-                            candidate.as_str()
-                        )),
-                    ));
+                M::BitBlt => {
+                    capture_gdi_window_or_display(hwnd, w, h, out_bgra, false, options.capture_cursor)
                 }
-            }
-            Err(format!(
-                "Window capture method '{}' failed ({primary_err}) and all fallbacks failed",
-                options.method.as_str()
-            ))
-        }
-    }
+                M::Auto | M::X11XImage | M::X11Composite | M::WaylandPipeWire => {
+                    Err(format!("Method '{}' is not a native Windows capture backend", m.as_str()))
+                }
+            },
+        )?;
+    Ok((method_used, fallback_reason))
 }
 
 /// Grab one virtual-screen region using the requested `WindowCaptureMethod` and
@@ -2941,7 +2929,7 @@ pub fn capture_region_bgra_with_options(
         return Err(format!("Capture region {}x{} is too small", rect.width, rect.height));
     }
 
-    let try_wgc_region = || -> R<WindowCaptureFrame> {
+    let try_wgc_region = || -> R<(usize, usize, Vec<u8>)> {
         let (idx, d) = find_display_for_rect(rect)
             .ok_or_else(|| "Region does not intersect any DXGI display".to_string())?;
         let d_rect = crate::capture_devices::CaptureRect::new(
@@ -2969,16 +2957,10 @@ pub fn capture_region_bgra_with_options(
         if options.capture_cursor && !session.cursor_control_supported() {
             let _ = composite_cursor_on_bgra(&mut bgra, w, h, rect.x, rect.y);
         }
-        Ok(WindowCaptureFrame {
-            width: w,
-            height: h,
-            bgra,
-            method_used: M::Wgc,
-            fallback_reason: None,
-        })
+        Ok((w, h, bgra))
     };
 
-    let try_dxgi_region = || -> R<WindowCaptureFrame> {
+    let try_dxgi_region = || -> R<(usize, usize, Vec<u8>)> {
         let (idx, d) = find_display_for_rect(rect)
             .ok_or_else(|| "Region does not intersect any DXGI display".to_string())?;
         let d_rect = crate::capture_devices::CaptureRect::new(
@@ -3011,62 +2993,43 @@ pub fn capture_region_bgra_with_options(
         if options.capture_cursor {
             let _ = composite_cursor_on_bgra(&mut bgra, w, h, rect.x, rect.y);
         }
-        Ok(WindowCaptureFrame {
-            width: w,
-            height: h,
-            bgra,
-            method_used: M::DxgiDwm,
-            fallback_reason: None,
-        })
+        Ok((w, h, bgra))
     };
 
-    let try_bitblt_region = || -> R<WindowCaptureFrame> {
+    let try_bitblt_region = || -> R<(usize, usize, Vec<u8>)> {
         let (gw, gh, mut bgra) = crate::capture_devices::capture_region_bgra(rect)?;
         if options.capture_cursor {
             let _ = composite_cursor_on_bgra(&mut bgra, gw, gh, rect.x, rect.y);
         }
-        Ok(WindowCaptureFrame {
-            width: gw,
-            height: gh,
-            bgra,
-            method_used: M::BitBlt,
-            fallback_reason: None,
-        })
+        Ok((gw, gh, bgra))
     };
 
-    match options.method {
-        M::BitBlt | M::PrintWindow => try_bitblt_region(),
-        M::Wgc => match try_wgc_region() {
-            Ok(f) => Ok(f),
-            Err(e) => {
-                let mut f = try_bitblt_region()?;
-                f.fallback_reason = Some(format!("requested 'wgc' unavailable ({e}); fell back to 'bitblt'"));
-                Ok(f)
-            }
-        },
-        M::DxgiDwm => match try_dxgi_region() {
-            Ok(f) => Ok(f),
-            Err(e) => {
-                let mut f = try_bitblt_region()?;
-                f.fallback_reason = Some(format!("requested 'dxgi_dwm' unavailable ({e}); fell back to 'bitblt'"));
-                Ok(f)
-            }
-        },
-        M::Auto => try_wgc_region()
-            .or_else(|_| try_dxgi_region())
-            .or_else(|_| try_bitblt_region()),
-        other => {
-            let mut f = try_wgc_region()
-                .or_else(|_| try_dxgi_region())
-                .or_else(|_| try_bitblt_region())?;
-            f.fallback_reason = Some(format!(
-                "requested '{}' is not native on Windows; fell back to '{}'",
-                other.as_str(),
-                f.method_used.as_str()
-            ));
-            Ok(f)
-        }
-    }
+    let ((width, height, bgra), method_used, fallback_reason) =
+        crate::capture_devices::dispatch_capture_with_fallbacks(
+            options.method,
+            false,
+            &[M::Wgc, M::DxgiDwm, M::BitBlt],
+            |m| match m {
+                M::Wgc => try_wgc_region(),
+                M::DxgiDwm => try_dxgi_region(),
+                M::BitBlt => try_bitblt_region(),
+                M::PrintWindow => Err(
+                    "PrintWindow requires a window handle and cannot capture a display region"
+                        .into(),
+                ),
+                other => Err(format!(
+                    "Method '{}' is not a native Windows capture backend",
+                    other.as_str()
+                )),
+            },
+        )?;
+    Ok(WindowCaptureFrame {
+        width,
+        height,
+        bgra,
+        method_used,
+        fallback_reason,
+    })
 }
 
 /// Grab `w` x `h` BGRA pixels for a source using automatic method selection and

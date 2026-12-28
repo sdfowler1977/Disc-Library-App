@@ -2503,10 +2503,21 @@ impl App {
                 self.cap_window_method = avail[(pos + 1) % avail.len()];
                 match self.try_apply_cap_selection() {
                     Ok(()) => {
-                        self.status = format!(
-                            "Window capture method: {}.",
-                            self.cap_window_method.label()
-                        );
+                        let (effective, fallback) = self
+                            .cap_window_method
+                            .resolve_for_target(self.cap_selection().is_window());
+                        self.status = match fallback {
+                            Some(reason) => format!(
+                                "Window capture method: {} (uses {} for display target: {}).",
+                                self.cap_window_method.label(),
+                                effective.label(),
+                                reason
+                            ),
+                            None => format!(
+                                "Window capture method: {}.",
+                                self.cap_window_method.label()
+                            ),
+                        };
                     }
                     Err(e) => {
                         self.cap_window_method = prev;
@@ -2523,10 +2534,21 @@ impl App {
                         self.cap_window_method = method;
                         match self.try_apply_cap_selection() {
                             Ok(()) => {
-                                self.status = format!(
-                                    "Window capture method: {}.",
-                                    self.cap_window_method.label()
-                                );
+                                let (effective, fallback) = self
+                                    .cap_window_method
+                                    .resolve_for_target(self.cap_selection().is_window());
+                                self.status = match fallback {
+                                    Some(reason) => format!(
+                                        "Window capture method: {} (uses {} for display target: {}).",
+                                        self.cap_window_method.label(),
+                                        effective.label(),
+                                        reason
+                                    ),
+                                    None => format!(
+                                        "Window capture method: {}.",
+                                        self.cap_window_method.label()
+                                    ),
+                                };
                             }
                             Err(e) => {
                                 self.cap_window_method = prev;

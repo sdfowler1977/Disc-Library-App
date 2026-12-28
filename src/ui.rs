@@ -5338,6 +5338,30 @@ mod ui_tests {
         );
         assert!(a.cap_capture_cursor);
 
+        // Selecting a window-only method while a display source is active must surface
+        // the truthful effective backend + fallback metadata in UI status and readout.
+        let window_only_method = if cfg!(windows) {
+            disc_os_ffi::capture_devices::WindowCaptureMethod::PrintWindow
+        } else {
+            disc_os_ffi::capture_devices::WindowCaptureMethod::X11Composite
+        };
+        let (expected_effective, expected_fallback) = window_only_method.resolve_for_target(false);
+        assert!(expected_fallback.is_some());
+        a.action(&format!("cap_window_method:{}", window_only_method.as_str()))
+            .unwrap();
+        assert!(
+            a.cap_crop_line()
+                .contains(&format!("{} -> {}", window_only_method.label(), expected_effective.label())),
+            "UI crop line must report display fallback backend: {}",
+            a.cap_crop_line()
+        );
+        assert!(
+            a.status.contains(expected_effective.label()),
+            "UI status must report fallback backend for display target: {}",
+            a.status
+        );
+        a.action("cap_window_method:auto").unwrap();
+
         // Live region mode switch and declared assist-toggle / assist-share controls
         // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist
         // and persist to studio.json.

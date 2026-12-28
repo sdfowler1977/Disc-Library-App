@@ -1856,6 +1856,9 @@ impl CaptureSettings {
             .iter()
             .map(|m| m.as_str())
             .collect();
+        let (effective_method, method_fallback) = self
+            .window_method
+            .resolve_for_target(self.source.is_window());
         json!({
             "source": self.source.serialize(),
             "source_is_window": self.source.is_window(),
@@ -1867,6 +1870,8 @@ impl CaptureSettings {
             "dpi_framing": self.dpi_framing,
             "dpi_framing_origin": self.origins[3].1,
             "window_method": self.window_method.as_str(),
+            "effective_window_method": effective_method.as_str(),
+            "window_method_fallback_reason": method_fallback,
             "window_method_origin": self.origins[4].1,
             "capture_cursor": self.capture_cursor,
             "capture_cursor_origin": self.origins[5].1,
@@ -2565,6 +2570,9 @@ pub fn cli_capture(a: &[String]) -> R<String> {
         if outcome.capture_cursor { "on" } else { "off" },
         outcome.out.display()
     );
+    if let Some(reason) = &outcome.fallback_reason {
+        summary.push_str(&format!(" (fallback: {reason})"));
+    }
     if let Some(detection) = &outcome.detection {
         summary.push_str(&format!(
             " (AI region: {}, proposed {})",

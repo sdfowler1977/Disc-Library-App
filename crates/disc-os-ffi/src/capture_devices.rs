@@ -120,6 +120,111 @@ impl WindowCaptureMethod {
     pub fn is_supported_on_platform(self) -> bool {
         Self::available_for_platform().contains(&self)
     }
+
+    /// Resolve whether this capture method can execute directly for the target
+    /// kind (`is_window`: `true` for a window handle/ID, `false` for a display
+    /// or virtual-screen region).
+    ///
+    /// Returns `(effective_method, fallback_reason)` where `fallback_reason` is
+    /// `Some(...)` whenever the requested method is inapplicable to that target
+    /// kind and falls back to the truthful backend that actually executes.
+    pub fn resolve_for_target(self, is_window: bool) -> (Self, Option<String>) {
+        match (self, is_window) {
+            (Self::PrintWindow, false) => (
+                Self::BitBlt,
+                Some(
+                    "requested 'print_window' requires a window handle and cannot capture a display or region; fell back to 'bitblt'"
+                        .to_owned(),
+                ),
+            ),
+            (Self::X11Composite, false) => (
+                Self::X11XImage,
+                Some(
+                    "requested 'x11_composite' requires a window target and cannot capture a display or region; fell back to 'x11_ximage'"
+                        .to_owned(),
+                ),
+            ),
+            _ => (self, None),
+        }
+    }
+}
+
+/// Verify that Windows Graphics Capture can honor the requested cursor state.
+///
+/// Windows 10 1803–1909 supports WGC without `IGraphicsCaptureSession2`, in
+/// which case WGC unconditionally captures the mouse pointer. When the caller
+/// requests `capture_cursor == false` and cursor control is unavailable, WGC
+/// must refuse to start so capture falls back to a cursor-excluding backend
+/// rather than reporting cursor-off while the pointer is captured.
+pub fn validate_wgc_cursor_capability(
+    capture_cursor: bool,
+    cursor_control_supported: bool,
+) -> R<()> {
+    if !capture_cursor && !cursor_control_supported {
+        return Err(
+            "Windows Graphics Capture cannot disable cursor capture without IGraphicsCaptureSession2 (Windows 10 2004+); use a cursor-excluding backend"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Dispatch a capture backend according to `requested`, target kind
+/// (`is_window`), and `default_chain`, enforcing target applicability and
+/// returning the exact backend that produced the frame together with any
+/// truthful fallback reason.
+pub fn dispatch_capture_with_fallbacks<T, F>(
+    requested: WindowCaptureMethod,
+    is_window: bool,
+    default_chain: &[WindowCaptureMethod],
+    mut try_backend: F,
+) -> R<(T, WindowCaptureMethod, Option<String>)>
+where
+    F: FnMut(WindowCaptureMethod) -> R<T>,
+{
+    if requested == WindowCaptureMethod::Auto {
+        let mut last_err = String::new();
+        for &candidate in default_chain {
+            match try_backend(candidate) {
+                Ok(val) => return Ok((val, candidate, None)),
+                Err(err) => last_err = err,
+            }
+        }
+        return Err(format!("All automatic window capture methods failed: {last_err}"));
+    }
+
+    let (effective, target_fallback) = requested.resolve_for_target(is_window);
+    match try_backend(effective) {
+        Ok(val) => Ok((val, effective, target_fallback)),
+        Err(primary_err) => {
+            let reason_prefix = match target_fallback {
+                Some(ref tf) => format!(
+                    "{tf}; '{}' also failed ({primary_err})",
+                    effective.as_str()
+                ),
+                None => format!("requested '{}' unavailable ({primary_err})", requested.as_str()),
+            };
+            for &candidate in default_chain {
+                if candidate == requested || candidate == effective {
+                    continue;
+                }
+                if let Ok(val) = try_backend(candidate) {
+                    return Ok((
+                        val,
+                        candidate,
+                        Some(format!(
+                            "{reason_prefix}; fell back to '{}'",
+                            candidate.as_str()
+                        )),
+                    ));
+                }
+            }
+            Err(format!(
+                "Window capture method '{}' failed ({primary_err}) and all fallbacks failed",
+                requested.as_str()
+            ))
+        }
+    }
 }
 
 /// Runtime options governing window/display capture method and cursor inclusion.
@@ -2941,23 +3046,12 @@ pub fn capture_region_bgra_with_options(
     {
         let mut session = LinuxDisplaySession::open_with_options(options)?;
         let (width, height, bgra) = session.capture_region_bgra(rect)?;
-        let (method_used, fallback_reason) = if session.method_used() == WindowCaptureMethod::X11Composite {
-            (
-                WindowCaptureMethod::X11XImage,
-                Some("requested 'x11_composite' requires a window target; fell back to 'x11_ximage'".to_owned()),
-            )
-        } else {
-            (
-                session.method_used(),
-                session.fallback_reason().map(str::to_owned),
-            )
-        };
         Ok(WindowCaptureFrame {
             width,
             height,
             bgra,
-            method_used,
-            fallback_reason,
+            method_used: session.method_used(),
+            fallback_reason: session.fallback_reason().map(str::to_owned),
         })
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -3109,11 +3203,16 @@ impl LinuxDisplaySession {
             ));
         }
         let session = platform::X11CaptureSession::open_with_options(options)?;
-        let method_used = if options.method == WindowCaptureMethod::X11Composite {
-            WindowCaptureMethod::X11Composite
-        } else {
-            WindowCaptureMethod::X11XImage
+        // Display/region capture on X11 always reads the root drawable via
+        // XGetImage (`X11XImage`); `X11Composite` only applies to window
+        // targets (handled by `capture_window_bgra`). Never claim `X11Composite`
+        // for a display-region session.
+        let (resolved_method, target_fallback) = options.method.resolve_for_target(false);
+        let method_used = match resolved_method {
+            WindowCaptureMethod::X11XImage => WindowCaptureMethod::X11XImage,
+            _ => WindowCaptureMethod::X11XImage,
         };
+        let fallback_reason = fallback_reason.or(target_fallback);
         Ok(Self::X11 {
             session,
             method_used,
@@ -3138,10 +3237,7 @@ impl LinuxDisplaySession {
     pub fn backend_label(&self) -> &'static str {
         match self {
             Self::WaylandPipeWire { .. } => "Wayland PipeWire ScreenCast",
-            Self::X11 { method_used, .. } => match method_used {
-                WindowCaptureMethod::X11Composite => "X11 Composite",
-                _ => "X11",
-            },
+            Self::X11 { .. } => "X11",
         }
     }
 
@@ -3158,7 +3254,7 @@ impl LinuxDisplaySession {
         rect_override: Option<CaptureRect>,
     ) -> R<WindowCaptureFrame> {
         match self {
-            Self::WaylandPipeWire { session, .. } => {
+            Self::WaylandPipeWire { session, fallback_reason } => {
                 let rect = rect_override.unwrap_or_else(|| session.bounds()).even();
                 let (width, height, bgra) = session.capture_region_bgra(rect)?;
                 Ok(WindowCaptureFrame {
@@ -3166,7 +3262,7 @@ impl LinuxDisplaySession {
                     height,
                     bgra,
                     method_used: WindowCaptureMethod::WaylandPipeWire,
-                    fallback_reason: None,
+                    fallback_reason: fallback_reason.clone(),
                 })
             }
             Self::X11 { session, .. } => session.capture_window_bgra(window_id, rect_override),

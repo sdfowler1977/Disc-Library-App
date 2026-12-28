@@ -840,7 +840,18 @@ impl App {
         } else {
             (resolved.width, resolved.height, resolved.grab.x, resolved.grab.y)
         };
-        format!("Crop {w}x{h} at {x},{y} · {scale}% · {mode_label}")
+        let (effective_method, method_fallback) = self
+            .cap_window_method
+            .resolve_for_target(selection.is_window());
+        if method_fallback.is_some() {
+            format!(
+                "Crop {w}x{h} at {x},{y} · {scale}% · {mode_label} · {} -> {}",
+                self.cap_window_method.label(),
+                effective_method.label()
+            )
+        } else {
+            format!("Crop {w}x{h} at {x},{y} · {scale}% · {mode_label}")
+        }
     }
 
     fn draw_capture_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {

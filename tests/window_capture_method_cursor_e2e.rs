@@ -2,7 +2,10 @@
 //! capture on/off across core FFI, settings registry, CLI, and live RPC/MCP.
 
 use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
-use disc_os_ffi::capture_devices::{alpha_blend_argb_cursor_onto_bgra, WindowCaptureMethod};
+use disc_os_ffi::capture_devices::{
+    alpha_blend_argb_cursor_onto_bgra, dispatch_capture_with_fallbacks,
+    validate_wgc_cursor_capability, WindowCaptureMethod,
+};
 use disc_os_ffi::wayland_pipewire::{
     portal_cursor_mode, PORTAL_CURSOR_MODE_EMBEDDED, PORTAL_CURSOR_MODE_HIDDEN,
 };
@@ -209,6 +212,175 @@ fn settings_registry_validates_audits_and_persists_method_and_cursor() {
     reg.clear_layer(Origin::UserOverride, "capture.window_method");
     assert_eq!(reg.get_text("capture.window_method").unwrap(), "bitblt");
     assert!(reg.audit().is_empty());
+}
+
+#[test]
+fn inapplicable_method_target_resolution_and_dispatch_metadata_are_truthful() {
+    // PrintWindow is inapplicable to displays/regions and must report BitBlt + fallback.
+    let (win_eff, win_reason) = WindowCaptureMethod::PrintWindow.resolve_for_target(true);
+    assert_eq!(win_eff, WindowCaptureMethod::PrintWindow);
+    assert_eq!(win_reason, None);
+
+    let (disp_eff, disp_reason) = WindowCaptureMethod::PrintWindow.resolve_for_target(false);
+    assert_eq!(disp_eff, WindowCaptureMethod::BitBlt);
+    let disp_reason = disp_reason.expect("PrintWindow on display must produce fallback_reason");
+    assert!(disp_reason.contains("print_window") && disp_reason.contains("bitblt"));
+
+    // X11Composite is inapplicable to displays/regions and must report X11XImage + fallback.
+    let (xwin_eff, xwin_reason) = WindowCaptureMethod::X11Composite.resolve_for_target(true);
+    assert_eq!(xwin_eff, WindowCaptureMethod::X11Composite);
+    assert_eq!(xwin_reason, None);
+
+    let (xdisp_eff, xdisp_reason) = WindowCaptureMethod::X11Composite.resolve_for_target(false);
+    assert_eq!(xdisp_eff, WindowCaptureMethod::X11XImage);
+    let xdisp_reason = xdisp_reason.expect("X11Composite on display must produce fallback_reason");
+    assert!(xdisp_reason.contains("x11_composite") && xdisp_reason.contains("x11_ximage"));
+
+    // Dispatch on Windows display handle with PrintWindow must execute BitBlt (never PrintWindow)
+    // and report BitBlt with a non-empty fallback_reason.
+    let mut ran = Vec::new();
+    let (_, used, reason) = dispatch_capture_with_fallbacks(
+        WindowCaptureMethod::PrintWindow,
+        false,
+        &[
+            WindowCaptureMethod::Wgc,
+            WindowCaptureMethod::DxgiDwm,
+            WindowCaptureMethod::BitBlt,
+        ],
+        |m| {
+            ran.push(m);
+            Ok(())
+        },
+    )
+    .expect("PrintWindow on display dispatches via BitBlt fallback");
+    assert_eq!(ran, vec![WindowCaptureMethod::BitBlt]);
+    assert_eq!(used, WindowCaptureMethod::BitBlt);
+    assert!(reason.as_deref().unwrap_or("").contains("print_window"));
+
+    // Dispatch on Windows window handle when PrintWindow itself returns an error must NOT claim
+    // PrintWindow; it must fall back and report the actual backend + fallback_reason.
+    let mut win_ran = Vec::new();
+    let (_, win_used, win_fb) = dispatch_capture_with_fallbacks(
+        WindowCaptureMethod::PrintWindow,
+        true,
+        &[
+            WindowCaptureMethod::Wgc,
+            WindowCaptureMethod::DxgiDwm,
+            WindowCaptureMethod::PrintWindow,
+            WindowCaptureMethod::BitBlt,
+        ],
+        |m| {
+            win_ran.push(m);
+            match m {
+                WindowCaptureMethod::PrintWindow => Err("PrintWindow returned 0".into()),
+                WindowCaptureMethod::Wgc | WindowCaptureMethod::DxgiDwm => {
+                    Err("unavailable in test".into())
+                }
+                WindowCaptureMethod::BitBlt => Ok(()),
+                _ => Err("unsupported".into()),
+            }
+        },
+    )
+    .expect("failing PrintWindow on window falls back to BitBlt");
+    assert_eq!(win_used, WindowCaptureMethod::BitBlt);
+    assert!(win_ran.contains(&WindowCaptureMethod::PrintWindow));
+    assert!(win_ran.contains(&WindowCaptureMethod::BitBlt));
+    let win_fb = win_fb.expect("PrintWindow failure must report fallback_reason");
+    assert!(win_fb.contains("print_window") && win_fb.contains("bitblt"));
+
+    // Dispatch on Linux display region with X11Composite must execute X11XImage and report fallback.
+    let mut linux_ran = Vec::new();
+    let (_, linux_used, linux_fb) = dispatch_capture_with_fallbacks(
+        WindowCaptureMethod::X11Composite,
+        false,
+        &[WindowCaptureMethod::WaylandPipeWire, WindowCaptureMethod::X11XImage],
+        |m| {
+            linux_ran.push(m);
+            Ok(())
+        },
+    )
+    .expect("X11Composite on display dispatches via X11XImage fallback");
+    assert_eq!(linux_ran, vec![WindowCaptureMethod::X11XImage]);
+    assert_eq!(linux_used, WindowCaptureMethod::X11XImage);
+    assert!(linux_fb.as_deref().unwrap_or("").contains("x11_composite"));
+}
+
+#[test]
+fn wgc_cursor_off_without_session2_refuses_wgc_and_falls_back_to_cursor_excluding_backend() {
+    // Cursor-off without IGraphicsCaptureSession2 must be refused so WGC never leaks the pointer.
+    let err = validate_wgc_cursor_capability(false, false)
+        .expect_err("WGC must refuse cursor-off when IGraphicsCaptureSession2 is unavailable");
+    assert!(err.contains("IGraphicsCaptureSession2"));
+
+    // Cursor-off WITH IGraphicsCaptureSession2, and cursor-on in either case, are permitted.
+    validate_wgc_cursor_capability(false, true).unwrap();
+    validate_wgc_cursor_capability(true, false).unwrap();
+    validate_wgc_cursor_capability(true, true).unwrap();
+
+    // When WGC refuses cursor-off due to missing IGraphicsCaptureSession2, explicit WGC falls back
+    // to a cursor-excluding backend and reports the truthful backend + fallback_reason.
+    let mut attempted = Vec::new();
+    let (cursor_in_frame, used, fallback_reason) = dispatch_capture_with_fallbacks(
+        WindowCaptureMethod::Wgc,
+        true,
+        &[
+            WindowCaptureMethod::Wgc,
+            WindowCaptureMethod::DxgiDwm,
+            WindowCaptureMethod::PrintWindow,
+            WindowCaptureMethod::BitBlt,
+        ],
+        |m| {
+            attempted.push(m);
+            match m {
+                WindowCaptureMethod::Wgc => {
+                    validate_wgc_cursor_capability(false, false)?;
+                    Ok(true)
+                }
+                WindowCaptureMethod::DxgiDwm => Err("DXGI unavailable".into()),
+                WindowCaptureMethod::PrintWindow => Ok(false),
+                WindowCaptureMethod::BitBlt => Ok(false),
+                _ => Err("unsupported".into()),
+            }
+        },
+    )
+    .expect("WGC cursor-off refusal must fall back cleanly to PrintWindow");
+    assert!(!cursor_in_frame, "fallback backend must exclude the cursor");
+    assert_eq!(used, WindowCaptureMethod::PrintWindow);
+    assert_eq!(
+        attempted,
+        vec![
+            WindowCaptureMethod::Wgc,
+            WindowCaptureMethod::DxgiDwm,
+            WindowCaptureMethod::PrintWindow,
+        ]
+    );
+    let fb = fallback_reason.expect("fallback from WGC must carry fallback_reason");
+    assert!(fb.contains("wgc") && fb.contains("IGraphicsCaptureSession2") && fb.contains("print_window"));
+
+    // Under Auto with cursor-off and missing IGraphicsCaptureSession2, WGC is skipped and the
+    // cursor-excluding backend executes directly with no misleading WGC claim.
+    let (auto_cursor, auto_used, auto_fb) = dispatch_capture_with_fallbacks(
+        WindowCaptureMethod::Auto,
+        false,
+        &[
+            WindowCaptureMethod::Wgc,
+            WindowCaptureMethod::DxgiDwm,
+            WindowCaptureMethod::BitBlt,
+        ],
+        |m| match m {
+            WindowCaptureMethod::Wgc => {
+                validate_wgc_cursor_capability(false, false)?;
+                Ok(true)
+            }
+            WindowCaptureMethod::DxgiDwm => Err("DXGI unavailable".into()),
+            WindowCaptureMethod::BitBlt => Ok(false),
+            _ => Err("unsupported".into()),
+        },
+    )
+    .expect("Auto cursor-off skips WGC without session2 and runs BitBlt");
+    assert!(!auto_cursor);
+    assert_eq!(auto_used, WindowCaptureMethod::BitBlt);
+    assert_eq!(auto_fb, None);
 }
 
 #[cfg(windows)]
@@ -835,4 +1007,269 @@ mod real_window_windows {
         drop(server);
         let _ = fs::remove_dir_all(&data);
     }
+
+    #[test]
+    fn display_and_region_print_window_report_bitblt_fallback_in_ffi_cli_and_mcp() {
+        use disc_os_ffi::capture_devices::capture_region_bgra_with_options;
+        use disc_os_ffi::capture_win::capture_window_bgra_with_options as win_capture_raw;
+
+        let data = scratch("disp-region-fb");
+        let wnd = RealTestWindow::create("dispfb");
+        wnd.place_cursor_inside_center();
+
+        // 1. Direct FFI display handle (hwnd = 0) with PrintWindow must execute BitBlt
+        //    and report method_used = BitBlt + fallback_reason (never PrintWindow).
+        let mut disp_buf = vec![0u8; 64 * 64 * 4];
+        let (disp_used, disp_fb) = win_capture_raw(
+            0,
+            64,
+            64,
+            &mut disp_buf,
+            WindowCaptureOptions {
+                method: WindowCaptureMethod::PrintWindow,
+                capture_cursor: false,
+            },
+        )
+        .expect("PrintWindow on display handle must fall back to BitBlt");
+        assert_eq!(disp_used, WindowCaptureMethod::BitBlt);
+        let disp_fb = disp_fb.expect("PrintWindow on display handle must report fallback_reason");
+        assert!(
+            disp_fb.contains("print_window") && disp_fb.contains("bitblt"),
+            "unexpected display fallback_reason: {disp_fb}"
+        );
+
+        // 2. Direct FFI region capture over the real test window with PrintWindow must
+        //    report BitBlt + fallback_reason AND visibly toggle cursor on vs off.
+        let region_rect = wnd.bounds.even();
+        wnd.place_cursor_inside_center();
+        let reg_on = capture_region_bgra_with_options(
+            region_rect,
+            WindowCaptureOptions {
+                method: WindowCaptureMethod::PrintWindow,
+                capture_cursor: true,
+            },
+        )
+        .expect("region capture (PrintWindow, cursor=true) succeeds via BitBlt");
+        assert_eq!(reg_on.method_used, WindowCaptureMethod::BitBlt);
+        assert!(
+            reg_on
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("print_window"),
+            "region PrintWindow must report fallback_reason: {:?}",
+            reg_on.fallback_reason
+        );
+
+        wnd.place_cursor_inside_center();
+        let reg_off = capture_region_bgra_with_options(
+            region_rect,
+            WindowCaptureOptions {
+                method: WindowCaptureMethod::PrintWindow,
+                capture_cursor: false,
+            },
+        )
+        .expect("region capture (PrintWindow, cursor=false) succeeds via BitBlt");
+        assert_eq!(reg_off.method_used, WindowCaptureMethod::BitBlt);
+        assert!(reg_off.fallback_reason.is_some());
+        let reg_diff = count_differing_pixels(&reg_on.bgra, &reg_off.bgra, 25);
+        assert!(
+            reg_diff >= 20,
+            "region BitBlt fallback must visibly change pixels for cursor on vs off (diff={reg_diff})"
+        );
+
+        // 3. CLI display/region capture with PrintWindow reports method_requested=print_window,
+        //    method_used=bitblt, and non-null fallback_reason in both JSON and text output.
+        let region_arg = format!(
+            "{},{},{},{}",
+            region_rect.x.max(0),
+            region_rect.y.max(0),
+            region_rect.width,
+            region_rect.height
+        );
+        let cli_json_bmp = data.join("disp_printwin_json.bmp");
+        let cli_json_out = cli(
+            &data,
+            &[
+                "--capture-display",
+                "primary",
+                "--region",
+                &region_arg,
+                "--window-method",
+                "print_window",
+                "--capture-cursor",
+                "false",
+                "--out",
+                cli_json_bmp.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            cli_json_out.status.success(),
+            "CLI display PrintWindow JSON failed: {}",
+            String::from_utf8_lossy(&cli_json_out.stderr)
+        );
+        let cli_json: Value = serde_json::from_slice(&cli_json_out.stdout).unwrap();
+        assert_eq!(cli_json["method_requested"], "print_window");
+        assert_eq!(cli_json["method_used"], "bitblt");
+        assert_eq!(cli_json["capture_cursor"], false);
+        assert!(
+            cli_json["fallback_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("print_window"),
+            "CLI JSON must include fallback_reason: {cli_json}"
+        );
+
+        let cli_txt_bmp = data.join("disp_printwin_txt.bmp");
+        let cli_txt_out = cli(
+            &data,
+            &[
+                "--capture-display",
+                "primary",
+                "--region",
+                &region_arg,
+                "--window-method",
+                "print_window",
+                "--capture-cursor",
+                "false",
+                "--out",
+                cli_txt_bmp.to_str().unwrap(),
+            ],
+        );
+        assert!(cli_txt_out.status.success());
+        let cli_txt = String::from_utf8_lossy(&cli_txt_out.stdout);
+        assert!(
+            cli_txt.contains("method=bitblt") && cli_txt.contains("fallback:"),
+            "CLI plain text must report actual backend and fallback: {cli_txt}"
+        );
+
+        // 4. MCP capture_select_source + capture_display on display target with PrintWindow
+        //    must report effective_window_method=bitblt, method_used=bitblt, and fallback_reason,
+        //    and a scoped capture_display failure must not break subsequent captures.
+        let server = McpServer::start(&data);
+        let sel = server
+            .tool_json(
+                "capture_select_source",
+                json!({
+                    "source": "primary",
+                    "window_method": "print_window",
+                    "capture_cursor": false
+                }),
+            )
+            .expect("MCP capture_select_source(primary, print_window) succeeds");
+        assert_eq!(sel["window_method"], "print_window");
+        assert_eq!(sel["effective_window_method"], "bitblt");
+        assert!(sel["window_method_fallback_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("print_window"));
+
+        let mcp_bmp = data.join("mcp_disp_printwin.bmp");
+        let mcp_res = server
+            .tool_json(
+                "capture_display",
+                json!({
+                    "out": mcp_bmp.to_str().unwrap(),
+                    "source": "primary",
+                    "region": region_arg,
+                    "window_method": "print_window",
+                    "capture_cursor": false
+                }),
+            )
+            .expect("MCP capture_display(primary, print_window) succeeds via BitBlt");
+        assert_eq!(mcp_res["method_requested"], "print_window");
+        assert_eq!(mcp_res["method_used"], "bitblt");
+        assert_eq!(mcp_res["capture_cursor"], false);
+        assert!(mcp_res["fallback_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("print_window"));
+
+        // Scoped capture_display failure (invalid window_method) stays local; next capture works.
+        let bad_bmp = data.join("mcp_bad.bmp");
+        assert!(server
+            .tool_json(
+                "capture_display",
+                json!({
+                    "out": bad_bmp.to_str().unwrap(),
+                    "source": "primary",
+                    "window_method": "nonexistent_backend"
+                }),
+            )
+            .is_err());
+        assert!(!bad_bmp.exists());
+
+        let after_bmp = data.join("mcp_after_scoped_err.bmp");
+        let after_res = server
+            .tool_json(
+                "capture_display",
+                json!({
+                    "out": after_bmp.to_str().unwrap(),
+                    "source": "primary",
+                    "region": region_arg,
+                    "window_method": "bitblt",
+                    "capture_cursor": true
+                }),
+            )
+            .expect("MCP capture_display recovers immediately after scoped failure");
+        assert_eq!(after_res["method_used"], "bitblt");
+        assert!(after_bmp.exists());
+
+        drop(server);
+        let _ = fs::remove_dir_all(&data);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_display_and_region_x11_composite_reports_x11_ximage_fallback() {
+    use disc_os_ffi::capture_devices::{
+        capture_region_bgra_with_options, CaptureRect, LinuxDisplaySession, WindowCaptureOptions,
+    };
+
+    let options = WindowCaptureOptions {
+        method: WindowCaptureMethod::X11Composite,
+        capture_cursor: false,
+    };
+    let Ok(session) = LinuxDisplaySession::open_with_options(options) else {
+        // Headless CI without X11/Xvfb: dispatch/resolution logic is already covered by
+        // `inapplicable_method_target_resolution_and_dispatch_metadata_are_truthful`.
+        return;
+    };
+    assert_eq!(
+        session.method_used(),
+        WindowCaptureMethod::X11XImage,
+        "LinuxDisplaySession must never claim X11Composite for display-region capture"
+    );
+    assert_eq!(session.backend_label(), "X11");
+    assert!(
+        session
+            .fallback_reason()
+            .unwrap_or("")
+            .contains("x11_composite"),
+        "LinuxDisplaySession must explain fallback from x11_composite: {:?}",
+        session.fallback_reason()
+    );
+
+    let bounds = session.bounds();
+    let rect = CaptureRect::new(
+        bounds.x,
+        bounds.y,
+        bounds.width.min(64).max(2),
+        bounds.height.min(64).max(2),
+    )
+    .even();
+    let frame = capture_region_bgra_with_options(rect, options)
+        .expect("Linux region capture with X11Composite falls back to X11XImage");
+    assert_eq!(frame.method_used, WindowCaptureMethod::X11XImage);
+    assert!(
+        frame
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("x11_composite"),
+        "region capture must report x11_composite fallback: {:?}",
+        frame.fallback_reason
+    );
 }

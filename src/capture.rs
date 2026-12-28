@@ -1497,7 +1497,10 @@ pub fn start_capture_with_framing_and_container(
                 cd::WindowCaptureMethod::Wgc
             } else {
                 capture_method
+                    .resolve_for_target(custom_grab.is_none() && hwnd > 0)
+                    .0
             };
+            let mut active_fallback: Option<String> = None;
             let mut have_wgc_frame = false;
             let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
             let mut bgra = vec![0u8; w * h * 4];
@@ -1515,6 +1518,9 @@ pub fn start_capture_with_framing_and_container(
                     if let Some(grab) = custom_grab {
                         let captured = cd::capture_region_bgra_with_options(grab, capture_options)?;
                         active_method = captured.method_used;
+                        if captured.fallback_reason.is_some() {
+                            active_fallback = captured.fallback_reason;
+                        }
                         let copy_w = tw.min(captured.width);
                         let copy_h = th.min(captured.height);
                         for row in 0..copy_h {
@@ -1543,7 +1549,7 @@ pub fn start_capture_with_framing_and_container(
                             }
                             Ok(false) => {
                                 if !have_wgc_frame {
-                                    let (used, _) = ffi::capture_window_bgra_with_options(
+                                    let (used, reason) = ffi::capture_window_bgra_with_options(
                                         hwnd,
                                         tw as i32,
                                         th as i32,
@@ -1551,11 +1557,14 @@ pub fn start_capture_with_framing_and_container(
                                         capture_options,
                                     )?;
                                     active_method = used;
+                                    if reason.is_some() {
+                                        active_fallback = reason;
+                                    }
                                 }
                             }
                             Err(_) => {
                                 wgc_cpu = None;
-                                let (used, _) = ffi::capture_window_bgra_with_options(
+                                let (used, reason) = ffi::capture_window_bgra_with_options(
                                     hwnd,
                                     tw as i32,
                                     th as i32,
@@ -1563,10 +1572,13 @@ pub fn start_capture_with_framing_and_container(
                                     capture_options,
                                 )?;
                                 active_method = used;
+                                if reason.is_some() {
+                                    active_fallback = reason;
+                                }
                             }
                         }
                     } else {
-                        let (used, _) = ffi::capture_window_bgra_with_options(
+                        let (used, reason) = ffi::capture_window_bgra_with_options(
                             hwnd,
                             tw as i32,
                             th as i32,
@@ -1574,6 +1586,9 @@ pub fn start_capture_with_framing_and_container(
                             capture_options,
                         )?;
                         active_method = used;
+                        if reason.is_some() {
+                            active_fallback = reason;
+                        }
                     }
                 }
                 if let Some(ref mut vsr) = live_vsr {
@@ -1748,14 +1763,19 @@ pub fn start_capture_with_framing_and_container(
                 .lock()
                 .map(|controller| controller.recorded_duration().as_millis() as u64)
                 .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
+            let fallback_suffix = active_fallback
+                .as_deref()
+                .map(|r| format!(" [fallback: {r}]"))
+                .unwrap_or_default();
             Ok(CaptureSummary {
                 output: out_c,
                 frames: v_idx,
                 duration_ms,
                 backend: format!(
-                    "Win32 {} (cursor {}) + WASAPI + Owned Rust {}",
+                    "Win32 {} (cursor {}){} + WASAPI + Owned Rust {}",
                     active_method.label(),
                     if capture_cursor { "on" } else { "off" },
+                    fallback_suffix,
                     container.label()
                 ),
             })
@@ -1845,23 +1865,17 @@ pub fn start_capture_with_framing_and_container(
             None
         };
         let cursor_tag = if capture_cursor { "cursor on" } else { "cursor off" };
-        let backend = if wgc_zerocopy.is_some() {
-            format!("WGC Zero-Copy D3D11 GPU VideoProcessor ({cursor_tag}) -> Hardware Media Foundation")
-        } else if wgc_cpu.is_some() {
-            format!("WGC ({cursor_tag}) + WASAPI Loopback + Media Foundation H.264/AAC")
-        } else if custom_grab.is_some() {
-            format!(
-                "Win32 Region {} ({cursor_tag}) + WASAPI Loopback + Media Foundation H.264/AAC",
-                capture_method.label()
-            )
+        let mut used_wgc_zerocopy = false;
+        let mut active_method = if wgc_zerocopy.is_some() || wgc_cpu.is_some() {
+            cd::WindowCaptureMethod::Wgc
         } else if dxgi.is_some() {
-            format!("DXGI Desktop Duplication ({cursor_tag}) + WASAPI Loopback + Media Foundation H.264/AAC")
+            cd::WindowCaptureMethod::DxgiDwm
         } else {
-            format!(
-                "Win32 {} ({cursor_tag}) + WASAPI Loopback + Media Foundation H.264/AAC",
-                capture_method.label()
-            )
+            capture_method
+                .resolve_for_target(custom_grab.is_none() && hwnd > 0)
+                .0
         };
+        let mut active_fallback: Option<String> = None;
 
         let wasapi = ffi::WasapiLoopback::open();
 
@@ -1933,6 +1947,8 @@ pub fn start_capture_with_framing_and_container(
                     match zc.write_next_to_sink_writer(&sink, v_ts, v_dur) {
                         Ok(true) => {
                             wrote_gpu = true;
+                            used_wgc_zerocopy = true;
+                            active_method = cd::WindowCaptureMethod::Wgc;
                             have_frame = true;
                         }
                         Ok(false) => {}
@@ -1949,6 +1965,10 @@ pub fn start_capture_with_framing_and_container(
 
                     if let Some(grab) = custom_grab {
                         let captured = cd::capture_region_bgra_with_options(grab, capture_options)?;
+                        active_method = captured.method_used;
+                        if captured.fallback_reason.is_some() {
+                            active_fallback = captured.fallback_reason;
+                        }
                         let copy_w = tw.min(captured.width);
                         let copy_h = th.min(captured.height);
                         for row in 0..copy_h {
@@ -1972,29 +1992,40 @@ pub fn start_capture_with_framing_and_container(
                                     };
                                     let _ = ffi::composite_cursor_on_bgra(grab_dst, tw, th, ox, oy);
                                 }
+                                active_method = cd::WindowCaptureMethod::Wgc;
                                 have_frame = true;
                             }
                             Ok(false) => {
                                 if !have_frame {
-                                    let _ = ffi::capture_window_bgra_with_options(
+                                    if let Ok((used, reason)) = ffi::capture_window_bgra_with_options(
                                         hwnd,
                                         tw as i32,
                                         th as i32,
                                         grab_dst,
                                         capture_options,
-                                    );
+                                    ) {
+                                        active_method = used;
+                                        if reason.is_some() {
+                                            active_fallback = reason;
+                                        }
+                                    }
                                     have_frame = true;
                                 }
                             }
                             Err(_) => {
                                 wgc_cpu = None;
-                                let _ = ffi::capture_window_bgra_with_options(
+                                if let Ok((used, reason)) = ffi::capture_window_bgra_with_options(
                                     hwnd,
                                     tw as i32,
                                     th as i32,
                                     grab_dst,
                                     capture_options,
-                                );
+                                ) {
+                                    active_method = used;
+                                    if reason.is_some() {
+                                        active_fallback = reason;
+                                    }
+                                }
                             }
                         }
                     } else if let Some(ref mut d) = dxgi {
@@ -2007,17 +2038,23 @@ pub fn start_capture_with_framing_and_container(
                                         .unwrap_or((0, 0));
                                     let _ = ffi::composite_cursor_on_bgra(grab_dst, tw, th, ox, oy);
                                 }
+                                active_method = cd::WindowCaptureMethod::DxgiDwm;
                                 have_frame = true;
                             }
                             Ok(false) => {
                                 if !have_frame {
-                                    let _ = ffi::capture_window_bgra_with_options(
+                                    if let Ok((used, reason)) = ffi::capture_window_bgra_with_options(
                                         hwnd,
                                         tw as i32,
                                         th as i32,
                                         grab_dst,
                                         capture_options,
-                                    );
+                                    ) {
+                                        active_method = used;
+                                        if reason.is_some() {
+                                            active_fallback = reason;
+                                        }
+                                    }
                                     have_frame = true;
                                 }
                             }
@@ -2031,13 +2068,17 @@ pub fn start_capture_with_framing_and_container(
                             Err(_) => {}
                         }
                     } else {
-                        ffi::capture_window_bgra_with_options(
+                        let (used, reason) = ffi::capture_window_bgra_with_options(
                             hwnd,
                             tw as i32,
                             th as i32,
                             grab_dst,
                             capture_options,
                         )?;
+                        active_method = used;
+                        if reason.is_some() {
+                            active_fallback = reason;
+                        }
                     }
 
                     if let Some(ref mut vsr) = live_vsr {
@@ -2101,11 +2142,37 @@ pub fn start_capture_with_framing_and_container(
             .lock()
             .map(|controller| controller.recorded_duration().as_millis() as u64)
             .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
+        let fallback_suffix = active_fallback
+            .as_deref()
+            .map(|r| format!(" [fallback: {r}]"))
+            .unwrap_or_default();
+        let backend = if used_wgc_zerocopy && active_method == cd::WindowCaptureMethod::Wgc {
+            format!("WGC Zero-Copy D3D11 GPU VideoProcessor ({cursor_tag}) -> Hardware Media Foundation")
+        } else if custom_grab.is_some() {
+            format!(
+                "Win32 Region {} ({cursor_tag}){} + WASAPI Loopback + Media Foundation H.264/AAC",
+                active_method.label(),
+                fallback_suffix
+            )
+        } else if active_method == cd::WindowCaptureMethod::Wgc {
+            format!("WGC ({cursor_tag}){} + WASAPI Loopback + Media Foundation H.264/AAC", fallback_suffix)
+        } else if active_method == cd::WindowCaptureMethod::DxgiDwm {
+            format!(
+                "DXGI Desktop Duplication ({cursor_tag}){} + WASAPI Loopback + Media Foundation H.264/AAC",
+                fallback_suffix
+            )
+        } else {
+            format!(
+                "Win32 {} ({cursor_tag}){} + WASAPI Loopback + Media Foundation H.264/AAC",
+                active_method.label(),
+                fallback_suffix
+            )
+        };
         Ok(ffi::CaptureSummary {
             output: out_c,
             frames: v_idx,
             duration_ms,
-            backend: backend.into(),
+            backend,
         })
     });
     let worker = thread::spawn(move || -> R<CaptureSummary> {

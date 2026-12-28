@@ -648,6 +648,8 @@ pub struct DisplaySource {
     wgc: Option<disc_os_ffi::capture_win::WgcSession>,
     #[cfg(windows)]
     wgc_primed: bool,
+    #[cfg(windows)]
+    wgc_unavailable: bool,
     #[cfg(target_os = "linux")]
     session: Option<devices::LinuxDisplaySession>,
 }
@@ -672,6 +674,8 @@ impl DisplaySource {
             wgc: None,
             #[cfg(windows)]
             wgc_primed: false,
+            #[cfg(windows)]
+            wgc_unavailable: false,
             #[cfg(target_os = "linux")]
             session: None,
         }
@@ -873,12 +877,14 @@ impl FrameSource for DisplaySource {
             );
             let mut got_wgc = false;
             if allow_wgc {
-                if self.wgc.is_none() {
-                    self.wgc = disc_os_ffi::capture_win::WgcSession::open_with_cursor(
+                if self.wgc.is_none() && !self.wgc_unavailable {
+                    match disc_os_ffi::capture_win::WgcSession::open_with_cursor(
                         hwnd,
                         self.options.capture_cursor,
-                    )
-                    .ok();
+                    ) {
+                        Ok(session) => self.wgc = Some(session),
+                        Err(_) => self.wgc_unavailable = true,
+                    }
                 }
                 if let Some(ref mut wgc) = self.wgc {
                     let wait_ms = if self.wgc_primed { 16 } else { 400 };
