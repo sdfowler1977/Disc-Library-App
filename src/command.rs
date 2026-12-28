@@ -143,6 +143,9 @@ pub fn cli(a: &[String]) -> R<String> {
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
                 .is_ok_and(|value| value["action"] == "watch_start");
+        let dlna_start = name == "dlna"
+            && serde_json::from_str::<serde_json::Value>(&input)
+                .is_ok_and(|value| value["action"] == "start");
         let watch_folder_stream = name == "watch_folder_auto_convert"
             && serde_json::from_str::<serde_json::Value>(&input).is_ok_and(|value| {
                 value["action"] == "watch" && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
@@ -190,6 +193,20 @@ pub fn cli(a: &[String]) -> R<String> {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
             return crate::render::watch_console();
+        }
+        if dlna_start && matches!(result["status"].as_str(), Some("running" | "degraded")) {
+            // A one-shot CLI process holds the media server alive until a stop
+            // reaches it, without blocking GUI or MCP in-process operations.
+            // Emit the start report immediately so callers observe readiness
+            // and any scoped SSDP failure while the server is running.
+            println!("{result}");
+            std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+            if let Some(error) = result["ssdp_error"].as_str() {
+                eprintln!("{error}");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            }
+            crate::dlna::wait_for_stop();
+            return Ok(String::new());
         }
         return Ok(result.to_string());
     }
