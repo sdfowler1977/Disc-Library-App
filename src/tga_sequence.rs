@@ -834,7 +834,7 @@ fn timeline_spans(
             &disc_library::preview_media_io::FrameSelector::default(),
             0,
         )
-        .map_err(|error| format!("reel {name}: {error}"))?;
+        .map_err(|error| format!("{OPERATION_NAME}: reel {name}: {error}"))?;
         reel_info.insert(
             name.clone(),
             (
@@ -988,7 +988,8 @@ fn plan_frames(
                     source,
                     &disc_library::preview_media_io::FrameSelector::default(),
                     0,
-                )?;
+                )
+                .map_err(|error| format!("{OPERATION_NAME}: {}: {error}", source.display()))?;
                 let rate = source_frame_rate(&frame);
                 let spans = vec![TimelineSpan {
                     source: source.to_path_buf(),
@@ -1364,7 +1365,7 @@ fn stage_frame(
         },
         0,
     )
-    .map_err(|error| format!("{}: {error}", frame.source.display()))?;
+    .map_err(|error| format!("{OPERATION_NAME}: {}: {error}", frame.source.display()))?;
     check_cancelled(cancel)?;
     if decoded.width as usize != width || decoded.height as usize != height {
         return Err(format!(
@@ -1458,6 +1459,38 @@ fn commit_staged(staged: Vec<StagedFrame>) -> Result<Vec<WrittenFile>, String> {
     Ok(files)
 }
 
+/// Lifts the shared R16 budget policy to YOLO for the lifetime of a
+/// per-operation YOLO export, so the source probe and every worker run
+/// uncapped, and restores the previous configuration on drop. A global YOLO
+/// mode is already lifted and needs no change.
+struct YoloLift(Option<disc_library::memory_budget::BudgetConfig>);
+
+impl YoloLift {
+    fn new(yolo: bool) -> Self {
+        if !yolo {
+            return Self(None);
+        }
+        let previous = disc_library::memory_budget::shared_config();
+        if previous.mode.is_yolo() {
+            return Self(None);
+        }
+        let lifted = disc_library::memory_budget::BudgetConfig {
+            mode: disc_library::memory_budget::ResourceMode::Yolo,
+            ..previous
+        };
+        let _ = disc_library::memory_budget::apply_shared_config(lifted);
+        Self(Some(previous))
+    }
+}
+
+impl Drop for YoloLift {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            let _ = disc_library::memory_budget::apply_shared_config(previous);
+        }
+    }
+}
+
 /// Reserves the export's R16 memory working set and fits the worker count to
 /// the active budget.
 ///
@@ -1526,6 +1559,7 @@ pub fn export_with_cancel(
     cancel: Option<&AtomicBool>,
 ) -> Result<Report, String> {
     check_cancelled(cancel)?;
+    let _yolo_lift = YoloLift::new(settings.yolo);
     let (planned, frame_rate, source_frame_rate, width, height) = plan_frames(settings)?;
     check_cancelled(cancel)?;
     let width = width as usize;
