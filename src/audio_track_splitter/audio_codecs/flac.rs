@@ -1366,6 +1366,89 @@ pub fn decode_flac(bytes: &[u8]) -> Result<PcmTrack, String> {
     Ok(track)
 }
 
+/// Stateful per-packet FLAC decoder that validates and decodes one Matroska
+/// `A_FLAC` frame at a time under the R16 memory budget without retaining PCM.
+pub struct FlacStreamDecoder {
+    info: StreamInfo,
+    max_block_size: u16,
+}
+
+impl FlacStreamDecoder {
+    pub fn from_codec_private(header: &[u8]) -> Result<Self, String> {
+        let (info, max_block_size) = if header.len() >= 42 && &header[..4] == b"fLaC" {
+            let mut pos = 4usize;
+            let mut found = None;
+            while pos + 4 <= header.len() {
+                let h = header[pos];
+                let last = (h & 0x80) != 0;
+                let btype = h & 0x7F;
+                let len = (usize::from(header[pos + 1]) << 16)
+                    | (usize::from(header[pos + 2]) << 8)
+                    | usize::from(header[pos + 3]);
+                pos += 4;
+                if pos + len > header.len() {
+                    break;
+                }
+                if btype == 0 {
+                    let si = &header[pos..pos + len];
+                    let parsed = parse_streaminfo(si)?;
+                    let max_bs = u16::from_be_bytes([si[2], si[3]]);
+                    found = Some((parsed, max_bs));
+                }
+                pos += len;
+                if last {
+                    break;
+                }
+            }
+            found.ok_or("FLAC codec header missing STREAMINFO")?
+        } else if header.len() >= 34 {
+            let parsed = parse_streaminfo(&header[..34])?;
+            let max_bs = u16::from_be_bytes([header[2], header[3]]);
+            (parsed, max_bs)
+        } else {
+            return Err("FLAC codec private data is truncated".into());
+        };
+        Ok(Self {
+            info,
+            max_block_size,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.info.sample_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.info.channels
+    }
+
+    pub fn total_samples(&self) -> u64 {
+        self.info.total_samples
+    }
+
+    /// Decode and verify one FLAC packet under the active R16 memory budget,
+    /// returning the number of decoded PCM sample frames and releasing the
+    /// decoded channel buffers immediately.
+    pub fn decode_packet_frame_count(&self, packet: &[u8]) -> Result<u64, String> {
+        if packet.is_empty() {
+            return Ok(0);
+        }
+        let block_est = u64::from(self.max_block_size.max(4096));
+        let scratch_bytes = block_est
+            .checked_mul(self.info.channels as u64)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
+            .ok_or("FLAC frame buffer byte count overflow")?;
+        let _lease = crate::memory_budget::BudgetLease::reserve(
+            "mkv-audio-flac-frame",
+            scratch_bytes,
+            false,
+        )?;
+        let (_, ch_data, _) = decode_one_frame(packet, 0, self.info)?;
+        let frames = ch_data.first().map_or(0, Vec::len);
+        Ok(frames as u64)
+    }
+}
+
 /// Decode standalone FLAC frames given a `fLaC` + `STREAMINFO` (or raw 34-byte
 /// `STREAMINFO`) codec-private block, as stored in Matroska `A_FLAC` or Ogg FLAC.
 pub fn decode_flac_packets(header: &[u8], packets: &[Vec<u8>]) -> Result<PcmTrack, String> {

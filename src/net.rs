@@ -375,11 +375,15 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "recording_pause"
                 | "color_scopes"
                 | "streaming_outputs"
+                | "transport_rist"
                 | "stream_health"
                 | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
+                | "radio_recorder"
+                | "podcast_manager"
+                | "recording_recovery_prompt"
                 | "disc_mastering"
                 | "whep_studio"
                 | "broadcast_capture"
@@ -510,6 +514,27 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["media"] = json!({"type":"boolean"});
                 props["format"] = json!({"type":"string"});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+            }
+            "spherical_video" => {
+                props["source_path"] = json!({"type":"string"});
+                props["source_projection"] = json!({"type":"string","enum":["auto","equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["projection"] = json!({"type":"string","enum":["equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["view_keyframes"] = json!({"type":"array","items":{
+                    "type":"object",
+                    "additionalProperties":false,
+                    "properties":{
+                        "millis":{"type":"number","minimum":0},
+                        "yaw":{"type":"number"},
+                        "pitch":{"type":"number"},
+                        "roll":{"type":"number"},
+                        "fov":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":180},
+                        "easing":{"type":"string","enum":["smooth","hold","linear","bezier"]},
+                        "bezier_x1":{"type":"number"},
+                        "bezier_y1":{"type":"number"},
+                        "bezier_x2":{"type":"number"},
+                        "bezier_y2":{"type":"number"}
+                    }
+                }});
             }
             "studio_audio_mixer" | "mixer_widgets" => {
                 props["source_path"] = json!({"type":"string"});

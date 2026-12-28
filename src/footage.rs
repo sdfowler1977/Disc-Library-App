@@ -671,6 +671,13 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
         }
     });
     for track in sound_tracks {
+        // A recovered movie can declare sound before the first packet was
+        // written. Keep that declaration in the source, but do not ask a
+        // codec to decode an empty sample table or invent silence. Packets
+        // that are present still go through the normal decoder checks.
+        if !frames.is_empty() && track.sizes.is_empty() && track.sample_durations.is_empty() {
+            continue;
+        }
         let mut sound = if track.is_ac3 {
             let mut bytes = Vec::new();
             for index in 0..track.sizes.len() {
@@ -2506,6 +2513,10 @@ pub(crate) fn mp4_compressed_audio(path: &Path) -> Result<Option<Vec<CompressedA
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut result = Vec::new();
     for track in sounds {
+        // An unstarted track must not force a lossy re-encode of its peers.
+        if track.sizes.is_empty() && track.sample_durations.is_empty() {
+            continue;
+        }
         if track.codec != "mp4a" { return Ok(None); }
         let (rate, channels) =
             crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
@@ -2983,7 +2994,8 @@ fn looks_like_hevc_annexb(path: &Path) -> Result<bool, String> {
 }
 
 pub fn write(path: &Path, clip: &Clip, bitrate_kbps: u32) -> Result<(), String> {
-    write_with_tags(path, clip, bitrate_kbps, &MediaTags::default())
+    // A clip assembled by the caller already has its main track first.
+    write_movie(path, clip, bitrate_kbps, &MediaTags::default(), None, None, false)
 }
 
 pub fn write_with_tags(
@@ -2992,7 +3004,7 @@ pub fn write_with_tags(
     bitrate_kbps: u32,
     tags: &MediaTags,
 ) -> Result<(), String> {
-    write_with_audio(path, clip, bitrate_kbps, tags, None)
+    write_with_audio(path, clip, bitrate_kbps, tags, None, None)
 }
 
 // The muxer preserves declaration order. Choose the main decoded soundtrack
@@ -3020,6 +3032,16 @@ fn order_soundtracks(tracks: &mut [&Soundtrack], languages: &[[u8; 3]]) {
 pub(crate) fn write_with_audio(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
+    xmp: Option<&[u8]>,
+) -> Result<(), String> {
+    write_movie(path, clip, bitrate_kbps, tags, compressed, xmp, true)
+}
+
+fn write_movie(
+    path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
+    compressed: Option<&[CompressedAudioTrack]>,
+    xmp: Option<&[u8]>,
+    select_main: bool,
 ) -> Result<(), String> {
     if path.exists() {
         return Err("The output already exists".into());
@@ -3086,8 +3108,13 @@ pub(crate) fn write_with_audio(
         Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
+    if let Some(xmp) = xmp {
+        if !xmp.is_empty() {
+            writer.set_xmp(xmp.to_vec());
+        }
+    }
     let mut audio_encoders = Vec::new();
-    if decoded.len() > 1 {
+    if select_main && decoded.len() > 1 {
         let preferred: Vec<[u8; 3]> = crate::playback::preferred_languages().iter()
             .filter_map(|code| {
                 let short: [u8; 2] = code.as_bytes().try_into().ok()?;
@@ -3461,6 +3488,29 @@ mod tests {
     }
 
     #[test]
+    fn recording_recovery_decodes_pictures_before_the_first_audio_packet() {
+        let dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("first-picture-{}.mp4", std::process::id()));
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut encoder = RealH264Encoder::new(16, 16, 25, 400);
+        let mut writer = Mp4Writer::create(&path, 16, 16, 25, &MediaTags::default(), &[]).unwrap();
+        writer.set_video_config(encoder.avcc_record());
+        let audio = AacEncoder::new(48_000, 2, 128);
+        writer.add_audio(AudioTrackSpec::aac("Sound", *b"eng", 48_000, 2, audio.audio_specific_config()));
+        let (picture, _) = encoder.encode_yuv420p(&topology, &[64; 256], &[128; 64], &[128; 64], 0, true);
+        writer.write_video_sample(&picture.avcc_sample, picture.keyframe).unwrap();
+        writer.finish().unwrap();
+        let clip = read(&path).unwrap();
+        assert_eq!(clip.frames.len(), 1);
+        assert!(clip.audio.is_empty());
+        assert!(mp4_compressed_audio(&path).unwrap().unwrap().is_empty());
+        assert!(mp4::read_tracks(&path).unwrap().iter()
+            .any(|t| t.handler == *b"soun" && t.sizes.is_empty()));
+    }
+
+    #[test]
     fn decoded_track_preference_keeps_main_sound_and_stem_identity() {
         let track = |language, name: &str, sample| {
             let mut s = Soundtrack::new(48_000, 2, vec![sample; 2]);
@@ -3520,6 +3570,30 @@ mod tests {
             ["French", "English commentary", "Spanish", "English"]);
         assert!(sound.iter().all(|track| track.alternate_group == 1));
         assert!(sound.iter().skip(1).all(|track| !track.enabled));
+        // Compare each label with its actual encoded PCM, both when keeping
+        // the declared order and when selecting the preferred main mix.
+        let check_audio = |file_path: &Path, tracks: &[&mp4::Mp4Track], order: [usize; 4]| {
+            let mut file = std::fs::File::open(file_path).unwrap();
+            assert_eq!(tracks.len(), order.len());
+            for (track, source) in tracks.iter().zip(order) {
+                assert_eq!(track.name, clip.audio[source].name);
+                let pcm: Vec<_> = clip.audio[source].samples.iter()
+                    .map(|value| (value * 32767.0).round() as i16).collect();
+                let packets = AacEncoder::new(48_000, 2, 500 / 8).encode_pcm(&pcm, 0);
+                assert_eq!(track.sizes.len(), packets.len());
+                for (index, packet) in packets.iter().enumerate() {
+                    let actual = mp4::read_sample(&mut file, track, index).unwrap();
+                    assert!(actual == packet.data, "audio mismatch for {} at {index}", track.name);
+                }
+            }
+        };
+        check_audio(&path, &sound, [0, 1, 2, 3]);
+        let preferred = dir.join(format!("preferred-{stamp}.mp4"));
+        write_with_tags(&preferred, &clip, 500, &MediaTags::default()).unwrap();
+        let preferred_tracks = mp4::read_tracks(&preferred).unwrap();
+        let mixes: Vec<_> = preferred_tracks.iter().filter(|t| t.is_audio()).collect();
+        check_audio(&preferred, &mixes, [3, 1, 0, 2]);
+        std::fs::remove_file(preferred).unwrap();
         let reopened = read(&path).unwrap();
         assert_eq!(reopened.audio.len(), 4);
         assert_eq!(reopened.audio.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),

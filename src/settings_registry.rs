@@ -316,6 +316,8 @@ pub enum Unit {
     Nits,
     /// A dimensionless ratio.
     Ratio,
+    /// An angle in degrees.
+    Degrees,
 }
 
 impl Unit {
@@ -341,6 +343,7 @@ impl Unit {
             Unit::Megabytes => "megabytes",
             Unit::Nits => "nits",
             Unit::Ratio => "ratio",
+            Unit::Degrees => "degrees",
         }
     }
 }
@@ -915,6 +918,8 @@ pub enum Rule {
     Boolean,
     /// Any whole number, positive, negative or zero.
     AnyInt,
+    /// Any finite number, positive, negative or zero.
+    AnyFloat,
     /// A number larger than zero.
     Positive,
     /// A positive count that fits in an unsigned 32-bit integer.
@@ -1007,6 +1012,12 @@ impl Rule {
         }
         match self {
             Rule::Boolean | Rule::AnyInt => Ok(()),
+            Rule::AnyFloat => match value {
+                SettingValue::Float(v) if !v.is_finite() => {
+                    Err("the value must be a finite number".to_owned())
+                }
+                _ => Ok(()),
+            },
             Rule::Positive => match value {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the value must be larger than zero".to_owned())
@@ -1491,6 +1502,10 @@ impl std::error::Error for RegistryError {}
 
 /// The key the running mode is stored under.
 pub const MODE_KEY: &str = "capture.mode";
+
+/// Defaults for durable boundaries during fragmented and hybrid capture.
+pub const CAPTURE_FRAGMENT_FRAMES: i64 = 6;
+pub const CAPTURE_FRAGMENT_BYTES: i64 = 256 * 1024;
 
 /// The key the assistant switch is stored under.
 pub const ASSISTANT_KEY: &str = "cap.ai";
@@ -2814,6 +2829,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
         ),
     ];
     studio_entries(&mut entries);
+    midi_entries(&mut entries);
     entries
 }
 
@@ -4347,6 +4363,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
+        "transport_rist",
+        "RIST transport (Simple TR-06-1 and Main TR-06-2 with RTP, RTCP NACK retransmission, jitter buffer, GRE tunneling and AES-128/256 encryption)",
+        "{}",
+    ),
+    (
         "multicam_sync",
         "Angle synchronization (second, max_lag, window, min_overlap)",
         "{}",
@@ -4504,11 +4525,6 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
-        "radio_recorder",
-        "Scheduled Internet radio recorder with Icecast/SHOUTcast ICY song splitting, playback tagging, wishlist auto-capture, parallel multi-station recording, and unattended scheduler",
-        r#"{"output_format":"flac","split_songs":true,"write_tags":true,"bitrate_kbps":192}"#,
-    ),
-    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
@@ -4532,6 +4548,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "crash_safe_recover",
         "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
+    ),
+    (
+        "recording_recovery_prompt",
+        "Crash recovery prompt and unfinished-recording list (action list, recover, keep_partial, discard or restore; path)",
+        "{}",
     ),
     (
         "hw_encoder_tuning",
@@ -4619,9 +4640,29 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "radio_recorder",
+        "Internet radio station recording, multi-station capture, ICY track splitting, wishlist matching, history, and scheduled radio recordings (status, stations_list, station_add, station_remove, record_station, record_multi, wishlist_list, wishlist_add, wishlist_remove, schedule_list, schedule_add, schedule_remove, schedule_run_due, history)",
+        "{}",
+    ),
+    (
+        "podcast_manager",
+        "Podcast feed subscriptions, RSS/Atom episode discovery, episode download/transcoding, and scheduled polling (status, list_subscriptions, subscribe, unsubscribe, refresh, episodes, download_episode, schedule_set, schedule_run_due)",
+        "{}",
+    ),
+    (
         "color_scopes",
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
+    ),
+    (
+        "spherical_video",
+        "Spherical video: inspect, preview, still, stabilize, reframe or convert 360/180 footage (source or source_path, output, source_projection, projection, stereo, stereo_half_size, swapped_eyes, view_yaw, view_pitch, view_roll, view_fov, start_seconds, duration_seconds, width, height, fps, bitrate_kbps, workers, horizon_strength, horizon_smoothing, horizon_max_roll, keyframe_interpolation, bezier_x1, bezier_y1, bezier_x2, bezier_y2, view_keyframes, overlay_text, overlay_color, overlay_yaw, overlay_pitch, overlay_scale, overlay_opacity, overlay_image, write_metadata)",
+        "{}",
+    ),
+    (
+        "midi_control",
+        "MIDI control-surface mapping for studio and library actions (devices, state, profiles, actions, profile_save, profile_delete, profile_activate, profile_export, profile_import, bind, unbind, learn_start, learn_cancel, feedback, run, listen)",
+        "{}",
     ),
     (
         "timecode_slate",
@@ -4815,6 +4856,142 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "spherical_video.source_projection", "Untagged source projection (auto follows projection)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "equirectangular", "half_equirectangular", "cubemap", "mesh"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.projection", "Output projection and fallback for untagged footage", ValueType::Text, Unit::Choice,
+        SettingValue::Text("equirectangular".into()),
+        Rule::Choice(&["equirectangular", "half_equirectangular", "cubemap", "mesh"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.stereo", "Packing of the two eyes in one frame", ValueType::Text, Unit::Choice,
+        SettingValue::Text("monoscopic".into()),
+        Rule::Choice(&["monoscopic", "side_by_side", "top_bottom"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.stereo_half_size", "Each eye occupies half of its slot, centred", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.swapped_eyes", "The left and right eyes are exchanged in the source", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.view_yaw", "Starting heading of the rendered view in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.view_pitch", "Starting tilt of the rendered view in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.view_roll", "Starting roll of the rendered view in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.view_fov", "Field of view of the rendered view in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(90.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.start_seconds", "First source second the operation reads", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(0.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.duration_seconds", "Seconds read from the source (zero to the end)", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(0.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.width", "Output width in pixels (zero keeps the source)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::PictureSizeOrKeep, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.height", "Output height in pixels (zero keeps the source)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::PictureSizeOrKeep, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.fps", "Output frame rate (zero keeps the source)", ValueType::Float, Unit::FramesPerSecond,
+        SettingValue::Float(0.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bitrate_kbps", "Video bitrate in kbps (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.workers", "Render workers (automatic when zero)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.horizon_strength", "Share of the measured horizon correction applied", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.horizon_smoothing", "Low-pass share carried between frames of the roll track", ValueType::Float, Unit::None,
+        SettingValue::Float(0.9), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.horizon_max_roll", "Largest roll correction held in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(30.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.keyframe_interpolation", "Easing applied between saved view keyframes", ValueType::Text, Unit::Choice,
+        SettingValue::Text("smooth".into()),
+        Rule::Choice(&["smooth", "hold", "linear", "bezier"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bezier_x1", "First bezier control point of the keyframe easing, horizontal", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0 / 3.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bezier_y1", "First bezier control point of the keyframe easing, vertical", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0 / 3.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bezier_x2", "Second bezier control point of the keyframe easing, horizontal", ValueType::Float, Unit::None,
+        SettingValue::Float(2.0 / 3.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bezier_y2", "Second bezier control point of the keyframe easing, vertical", ValueType::Float, Unit::None,
+        SettingValue::Float(2.0 / 3.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_text", "Title drawn over the spherical picture", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_color", "Title colour as a hexadecimal RGB value", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_yaw", "Heading the title is anchored at in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_pitch", "Tilt the title is anchored at in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_scale", "Size of the title and image overlays", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_opacity", "Opacity of the overlays from nothing to all", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_image", "Image file drawn over the spherical picture", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.write_metadata", "Write the projection and stereo tags into the output", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "alpha_channel_export.format", "Alpha channel export format", ValueType::Text, Unit::Choice,
         SettingValue::Text("prores_4444".into()),
         Rule::Choice(&["prores_4444", "prores_4444_xq", "uncompressed_rgba"]),
@@ -4891,6 +5068,120 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             30000,
             Rule::Positive,
         ),
+        (
+            "rist.buffer_ms",
+            "RIST jitter and retransmission buffer in milliseconds",
+            200,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.mtu",
+            "RIST RTP payload MTU in bytes",
+            1316,
+            Rule::Positive,
+        ),
+        (
+            "rist.reorder_window_packets",
+            "RIST reorder window size in packets",
+            1024,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.nack_interval_ms",
+            "RIST RTCP NACK retransmission interval in milliseconds",
+            20,
+            Rule::Positive,
+        ),
+        (
+            "rist.max_retransmits",
+            "RIST maximum retransmissions per packet (zero for unlimited)",
+            10,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.rtcp_interval_ms",
+            "RIST RTCP sender/receiver report interval in milliseconds (VSF TR-06-1: 1..=100, default 50)",
+            50,
+            Rule::BoundedInt { min: 1, max: 100 },
+        ),
+        (
+            "rist.keepalive_ms",
+            "RIST Main profile GRE keepalive interval in milliseconds (VSF TR-06-2: 1000..=10000, default 1000)",
+            1000,
+            Rule::BoundedInt { min: 1000, max: 10000 },
+        ),
+        (
+            "rist.keepalive_startup_burst",
+            "RIST Main profile startup keepalive burst count (VSF TR-06-2: 3..=10, default 3)",
+            3,
+            Rule::BoundedInt { min: 3, max: 10 },
+        ),
+        (
+            "rist.keepalive_startup_interval_ms",
+            "RIST Main profile startup keepalive burst spacing in milliseconds",
+            100,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.peer_idle_timeout_ms",
+            "RIST idle peer tunnel timeout in milliseconds (TR-06-2 default 60000; zero disables)",
+            60000,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.reassembly_max_bytes",
+            "RIST maximum buffered fragment bytes across incomplete messages (zero uncapped)",
+            16777216,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.reassembly_timeout_ms",
+            "RIST incomplete message reassembly expiration timeout in milliseconds (zero disables)",
+            5000,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.drain_ms",
+            "RIST post-send recovery drain duration in milliseconds (zero derives from buffer and retry horizon)",
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.timeout_ms",
+            "RIST transfer timeout in milliseconds",
+            15000,
+            Rule::Positive,
+        ),
+        (
+            "rist.virt_src_port",
+            "RIST Main profile GRE virtual source port",
+            1968,
+            Rule::Positive,
+        ),
+        (
+            "rist.virt_dst_port",
+            "RIST Main profile GRE virtual destination port",
+            1968,
+            Rule::Positive,
+        ),
+        (
+            "rist.bandwidth_kbps",
+            "RIST transmit pacing bandwidth in kbps (zero for uncapped)",
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.pbkdf2_iterations",
+            "RIST Main profile PBKDF2-HMAC-SHA256 iterations (VSF TR-06-2 default 1024)",
+            1024,
+            Rule::Positive,
+        ),
+        (
+            "rist.key_rotation_packets",
+            "RIST Main profile PSK nonce rotation interval in packets (zero for sequence-wrap rotation)",
+            0,
+            Rule::NonNegative,
+        ),
     ] {
         entries.push(descriptor(
             key,
@@ -4903,14 +5194,71 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
-    for (key, label, rule) in [
-        ("srt.passphrase_file", "Stream passphrase file", Rule::Text),
-        ("srt.bind", "Local socket address", Rule::Text),
-        ("srt.peer", "Remote socket address", Rule::Text),
+    for (key, label, default_val, rule) in [
+        ("srt.passphrase_file", "Stream passphrase file", "", Rule::Text),
+        ("srt.bind", "Local socket address", "", Rule::Text),
+        ("srt.peer", "Remote socket address", "", Rule::Text),
         (
             "srt.role",
             "Connection role",
+            "",
             Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+        (
+            "rist.profile",
+            "RIST profile (Simple TR-06-1 or Main TR-06-2)",
+            "main",
+            Rule::Choice(&["simple", "main"]),
+        ),
+        (
+            "rist.role",
+            "RIST connection role",
+            "",
+            Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+        ("rist.bind", "RIST local socket address", "", Rule::Text),
+        ("rist.peer", "RIST remote socket address", "", Rule::Text),
+        (
+            "rist.encryption",
+            "RIST Main profile PSK encryption cipher",
+            "none",
+            Rule::Choice(&["none", "aes128", "aes256"]),
+        ),
+        (
+            "rist.passphrase_file",
+            "RIST Main profile passphrase file",
+            "",
+            Rule::Text,
+        ),
+        (
+            "rist.tunnel_mode",
+            "RIST Main profile GRE tunnel encapsulation",
+            "reduced_overhead",
+            Rule::Choice(&["reduced_overhead", "ipv4_udp"]),
+        ),
+        (
+            "rist.tunnel_src_ip",
+            "RIST Full Datagram inner IPv4 source address",
+            "10.255.0.1",
+            Rule::Text,
+        ),
+        (
+            "rist.tunnel_dst_ip",
+            "RIST Full Datagram inner IPv4 destination address",
+            "10.255.0.2",
+            Rule::Text,
+        ),
+        (
+            "rist.nack_mode",
+            "RIST RTCP NACK encoding mode",
+            "range",
+            Rule::Choice(&["range", "bitmask", "both"]),
+        ),
+        (
+            "rist.cname",
+            "RIST RTCP SDES CNAME identifier",
+            "disc-library",
+            Rule::Text,
         ),
     ] {
         entries.push(descriptor(
@@ -4918,7 +5266,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             label,
             ValueType::Text,
             Unit::None,
-            SettingValue::Text(String::new()),
+            SettingValue::Text(default_val.to_string()),
             rule,
             BOTH_MODES,
             1,
@@ -5610,16 +5958,37 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
-    // First-class Internet Radio, Podcast, and Audiobook hub defaults.
+    // Internet radio recording, scheduled capture, and media hub defaults.
+    const RADIO_PODCAST_OUTPUT_FORMATS: &[&str] = &crate::radio_podcast::AUDIO_OUTPUT_FORMATS;
+    entries.push(descriptor(
+        "radio.output_dir",
+        "Default radio recording folder (empty uses data directory)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
     entries.push(descriptor(
         "radio.output_format",
-        "Radio recording output format",
+        "Radio recording output audio format",
         ValueType::Text,
         Unit::Choice,
         SettingValue::Text("source".into()),
-        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        Rule::Choice(RADIO_PODCAST_OUTPUT_FORMATS),
         BOTH_MODES,
-        1,
+        3,
+    ));
+    entries.push(descriptor(
+        "radio.split_on_metadata",
+        "Split radio streams automatically on ICY track metadata changes",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
     ));
     entries.push(descriptor(
         "radio.split_songs",
@@ -5652,24 +6021,75 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
-        "podcast.output_format",
-        "Podcast download output format",
-        ValueType::Text,
-        Unit::Choice,
-        SettingValue::Text("source".into()),
-        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        "radio.max_parallel_stations",
+        "Maximum simultaneous radio stations recorded in parallel",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(100),
+        Rule::Positive,
         BOTH_MODES,
-        1,
+        2,
     ));
     entries.push(descriptor(
-        "podcast.auto_download",
-        "Automatically download new subscribed podcast episodes on schedule",
+        "radio.write_tags",
+        "Embed artist, title, and station tags in recorded radio tracks",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
         BOTH_MODES,
+        2,
+    ));
+    // Podcast subscription, polling, and episode download defaults.
+    entries.push(descriptor(
+        "podcast.output_dir",
+        "Default podcast episode folder (empty uses data directory)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "podcast.output_format",
+        "Podcast episode output audio format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(RADIO_PODCAST_OUTPUT_FORMATS),
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "podcast.poll_interval_minutes",
+        "Default podcast feed polling interval in minutes",
+        ValueType::Int,
+        Unit::Minutes,
+        SettingValue::Int(60),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "podcast.refresh_interval_minutes",
+        "Podcast feed scheduled refresh interval in minutes",
+        ValueType::Int,
+        Unit::Minutes,
+        SettingValue::Int(60),
+        Rule::Positive,
+        BOTH_MODES,
         1,
+    ));
+    entries.push(descriptor(
+        "podcast.auto_download",
+        "Automatically download new podcast episodes during scheduled polls",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
     ));
     entries.push(descriptor(
         "podcast.keep_latest",
@@ -5682,14 +6102,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
-        "podcast.refresh_interval_minutes",
-        "Podcast feed scheduled refresh interval in minutes",
+        "podcast.max_episodes_retained",
+        "Maximum episodes tracked per podcast subscription",
         ValueType::Int,
-        Unit::Minutes,
-        SettingValue::Int(60),
+        Unit::Count,
+        SettingValue::Int(20),
         Rule::Positive,
         BOTH_MODES,
-        1,
+        2,
     ));
     entries.push(descriptor(
         "audiobook.output_format",
@@ -6277,6 +6697,39 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The crash recovery prompt: whether the unfinished-recording prompt
+    // offers its decisions, which folders the scan looks in beyond the
+    // journal, and where discarded recordings are reviewed.
+    entries.push(descriptor(
+        "recording.recovery_prompt_enabled",
+        "Offer unfinished recordings for recovery",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "recording.recovery_scan_dirs",
+        "Folders the recovery scan looks in, ';' separated (empty scans the product recordings folder)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "recording.recovery_review_dir",
+        "Review area discarded recordings move into (empty uses the product state folder)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value) in [
         (
             "studio.audio_tracks",
@@ -6443,7 +6896,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "stream.protocol",
             "Stream transport protocol",
             "rtmps",
-            &["rtmp", "rtmps", "srt", "custom"],
+            &["rtmp", "rtmps", "srt", "rist", "custom"],
         ),
         (
             "stream.video_encoder",
@@ -6467,7 +6920,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.container",
             "Recording container format",
             "mp4",
-            &["hybrid_mp4", "mp4", "mkv", "mov", "ts", "flv", "fmp4"],
+            &["hybrid_mp4", "mp4", "mkv", "webm", "mov", "ts", "flv", "fmp4"],
         ),
         (
             "output.video_encoder",
@@ -6480,6 +6933,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "avc_intra",
                 "hevc",
                 "av1",
+                "vp8",
                 "prores",
                 "prores_proxy",
                 "prores_lt",
@@ -7056,6 +7510,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.lookahead_frames", "Encoder lookahead frames", 4, Unit::Count, Rule::NonNegative),
         ("output.split_minutes", "Split recording interval", 0, Unit::Minutes, Rule::NonNegative),
         ("output.split_megabytes", "Split recording file size", 0, Unit::Megabytes, Rule::NonNegative),
+        ("output.fragment_frames", "Capture fragment flush interval", CAPTURE_FRAGMENT_FRAMES, Unit::Count, Rule::Positive),
+        ("output.fragment_bytes", "Capture fragment flush size", CAPTURE_FRAGMENT_BYTES, Unit::Bytes, Rule::Positive),
         ("output.audio_bitrate_kbps", "Recording audio bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
         ("audio.sample_rate_hz", "Audio sample rate", 48000, Unit::Hertz, Rule::Positive),
         ("audio.bit_depth", "Audio sample bit depth", 24, Unit::Count, Rule::Positive),
@@ -7092,7 +7548,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
-        ("radio.max_parallel_stations", "Concurrent radio station streams", 100, Unit::Count, Rule::Positive),
         ("jpeg2000.decomposition_levels", "JPEG 2000 wavelet decomposition levels", 5, Unit::Count, Rule::NonNegative),
         ("jpeg2000.codeblock_width", "JPEG 2000 code-block width in samples", 64, Unit::Pixels, Rule::Positive),
         ("jpeg2000.codeblock_height", "JPEG 2000 code-block height in samples", 64, Unit::Pixels, Rule::Positive),
@@ -7406,6 +7861,73 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
 }
 
+/// The settings the MIDI control-surface mapping carries.
+///
+/// The port names are free text because the host publishes whatever ports it
+/// publishes; no ceiling is placed on either of them.
+fn midi_entries(entries: &mut Vec<SettingDescriptor>) {
+    entries.push(descriptor(
+        "midi.input_device",
+        "MIDI port the control surface sends from",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.output_device",
+        "MIDI port the control surface receives on",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.feedback_enabled",
+        "Tell the control surface what happened",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.active_profile",
+        "Control-surface profile the surface drives",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.learn_timeout_ms",
+        "Time in milliseconds MIDI learn listens for an incoming control",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(30_000),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.note_hold_ms",
+        "Duration in milliseconds a note echo stays lit before sending Note Off",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(120),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+}
+
 /// Group any registered setting key into its Settings tab category.
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
@@ -7420,6 +7942,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("recording.")
         || key.starts_with("hotkeys.")
         || key.starts_with("playbooks.")
+        || key.starts_with("midi.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("capture.")
