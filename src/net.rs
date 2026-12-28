@@ -564,6 +564,14 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["output"] = json!({"type":"string"});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
             }
+            "sgi_rgb_sequence" => {
+                props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+                props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+                props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
             "cineon_sequence_export" => {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});

@@ -1410,6 +1410,7 @@ impl App {
                     | crate::settings_registry::Rule::SourceFiltersJson
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
                     | crate::settings_registry::Rule::CineonSourcesJson
+                    | crate::settings_registry::Rule::SgiSourcesJson
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);

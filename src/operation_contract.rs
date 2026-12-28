@@ -92,6 +92,13 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
+        "sgi_rgb_sequence" => {
+            props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+            props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+            props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));

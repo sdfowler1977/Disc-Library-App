@@ -2073,6 +2073,85 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn an SGI RGB sequence report into the lines the operations page shows.
+fn format_sgi_rgb_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let plural = |count: u64| if count == 1 { "" } else { "s" };
+    let mut lines = Vec::new();
+    if response["action"].as_str() == Some("probe") {
+        let width = response["width"].as_u64().unwrap_or(0);
+        let height = response["height"].as_u64().unwrap_or(0);
+        let depth = response["bit_depth"].as_u64().unwrap_or(0);
+        let channels = response["channel_count"].as_u64().unwrap_or(0);
+        let storage = response["storage"].as_str().unwrap_or("verbatim");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{storage} SGI  ·  {width} × {height}  ·  {channels} channel{}  ·  {depth} bit",
+                plural(channels)
+            ),
+        );
+        if let Some(orientation) = response["orientation"].as_str() {
+            push_wrapped(&mut lines, format!("Order {orientation}"));
+        }
+        if let Some(path) = response["path"].as_str() {
+            push_wrapped(&mut lines, format!("File {path}"));
+        }
+        if let Some(size) = response["file_size"].as_u64() {
+            push_wrapped(&mut lines, format!("Size {}", format_byte_count(size)));
+        }
+        if let Some(image_name) = response["image_name"].as_str() {
+            if !image_name.is_empty() {
+                push_wrapped(&mut lines, format!("Image name {image_name}"));
+            }
+        }
+        let omitted = response["samples_omitted"].as_u64().unwrap_or(0);
+        if omitted > 0 {
+            push_wrapped(
+                &mut lines,
+                format!("{omitted} further sample{} omitted", plural(omitted)),
+            );
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let channels = response["channels"].as_u64().unwrap_or(0);
+    let compression = response["compression"].as_str().unwrap_or("verbatim");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{} written  ·  {width} × {height}  ·  {channels} channel{}  ·  {depth} bit  ·  {compression}",
+            plural(frames),
+            plural(channels)
+        ),
+    );
+    if let Some(orientation) = response["orientation"].as_str() {
+        push_wrapped(&mut lines, format!("Order {orientation}"));
+    }
+    if let Some(files) = response["files"].as_array() {
+        if let Some(first) = files.first().and_then(|file| file["path"].as_str()) {
+            let last = files
+                .last()
+                .and_then(|file| file["path"].as_str())
+                .unwrap_or(first);
+            if first == last {
+                push_wrapped(&mut lines, format!("File {first}"));
+            } else {
+                push_wrapped(&mut lines, format!("Files {first} to {last}"));
+            }
+        }
+    }
+    if let Some(output) = response["output_dir"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -7918,6 +7997,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "sgi_rgb_sequence" {
+            let lines = format_sgi_rgb_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "cineon_sequence_export" {
             let lines = format_cineon_sequence_export_lines(resp);
             if !lines.is_empty() {
@@ -9664,6 +9749,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "sgi_rgb_sequence" {
+            if let Ok(allowed) = crate::sgi_rgb_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -9806,6 +9899,7 @@ impl OperationPanel {
                 | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
+                | "sgi_rgb_sequence"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -9904,7 +9998,8 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if self.kind == "bmp_sequence" && key == "sources" {
+                    if matches!(self.kind, "bmp_sequence" | "sgi_rgb_sequence") && key == "sources"
+                    {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
                         // reel of a timeline draws from.
@@ -11449,6 +11544,8 @@ impl App {
             } else if value == "render_delay" {
                 "set"
             } else if value == "bmp_sequence" {
+                "export"
+            } else if value == "sgi_rgb_sequence" {
                 "export"
             } else if value == "legacy_intake" {
                 "probe"
@@ -13229,6 +13326,8 @@ impl App {
                             format_jpeg2000_lines(&v).join("\n")
                         } else if self.operation.kind == "bmp_sequence" {
                             format_bmp_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "sgi_rgb_sequence" {
+                            format_sgi_rgb_sequence_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -13986,6 +14085,9 @@ impl App {
                 ("captions", "report") => "Report",
                 ("bmp_sequence", "export") => "Export frames",
                 ("bmp_sequence", "export_timeline") => "Export timeline",
+                ("sgi_rgb_sequence", "export") => "Export frames",
+                ("sgi_rgb_sequence", "export_timeline") => "Export timeline",
+                ("sgi_rgb_sequence", "probe") => "Probe",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",

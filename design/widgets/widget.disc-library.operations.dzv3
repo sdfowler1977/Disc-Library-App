@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2a46da9330ac69d63c8ca8ae520de2b871ff81885a050935c707bf38efabbe8b",
+  "content_digest": "sha256:99a4c4d31aeda2951324c25ab68dd0cc5fc5d56f46e4787664a966af90ebfaee",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -331,6 +331,40 @@
         "overwrite:bool",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "sgi_rgb_sequence": {
+      "label": "SGI RGB sequence export",
+      "actions": [
+        "export",
+        "export_timeline",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "timeline:path",
+        "timeline_text:text",
+        "sources:list:reel.text|path.path",
+        "bit_depth:choice:8|16",
+        "channels:choice:1|2|3|4",
+        "compression:choice:verbatim|rle",
+        "orientation:choice:left_to_right_top_to_bottom|right_to_left_top_to_bottom|left_to_right_bottom_to_top|right_to_left_bottom_to_top|left_to_right_top_to_bottom_column_plane_interleave|right_to_left_top_to_bottom_column_plane_interleave|left_to_right_bottom_to_top_column_plane_interleave|right_to_left_bottom_to_top_column_plane_interleave",
+        "name_pattern:text",
+        "frame_digits:uint",
+        "start_number:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "frame_step:uint",
+        "fps:uint",
+        "denominator:uint",
+        "image_name:text",
+        "overwrite:bool",
+        "workers:uint",
+        "yolo:bool",
+        "width:uint",
+        "height:uint",
+        "sample_limit:uint"
       ]
     },
     "keyframe_motion": {
