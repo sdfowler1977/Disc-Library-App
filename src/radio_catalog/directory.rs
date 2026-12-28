@@ -1,4 +1,4 @@
-//! Directory, feed, and playlist parsers (RSS, Atom, OPML, XSPF, Icecast/Shoutcast XML, JSON, HLS, PLS, M3U).
+//! Directory, feed, and playlist parsers (RSS, Atom, OPML, XSPF, XML station directories, JSON, HLS, PLS, M3U).
 use super::*;
 use crate::stream_ingest::{parse_attr_list, parse_hls_with, HlsKeyMethod, HlsPlaylist};
 use transport::{join, Span};

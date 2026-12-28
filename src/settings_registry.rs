@@ -6378,7 +6378,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "radio_hub",
-        "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
+        "Internet radio catalog, ICY live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
     ),
     (
@@ -10793,6 +10793,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Seconds,
         SettingValue::Int(3600),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.transport_timeout_ms",
+        "Radio and podcast network transport timeout in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(15_000),
         Rule::Positive,
         BOTH_MODES,
         2,

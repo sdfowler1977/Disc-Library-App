@@ -8,6 +8,8 @@ struct RadioPanel {
     delay: String,
     duration: String,
     repeat: String,
+    timeout_ms: String,
+    timeout_edited: bool,
     page: DiscPlan,
     offset: usize,
     selected: Option<usize>,
@@ -86,6 +88,129 @@ fn radio_catalog_ui_import_favorite_and_scheduled_output() {
     }
     click(&mut app, "lib:radio-back");
     assert!(app.lib.stream_view && !app.lib.radio.visible);
+}
+
+#[test]
+fn radio_catalog_ui_honors_configured_transport_timeout_and_itunes_rss() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let _guard = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("radio-panel-timeout");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/ui-slow.rss", listener.local_addr().unwrap());
+    let feed_body = concat!(
+        r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">"#,
+        r#"<channel><title>UI Podcast</title>"#,
+        r#"<item><guid>ui-it-1</guid><title>Morning Brief</title>"#,
+        r#"<itunes:duration>04:20</itunes:duration>"#,
+        r#"<enclosure url="http://127.0.0.1:18142/brief.mp3" type="audio/mpeg"/></item>"#,
+        r#"</channel></rss>"#
+    );
+    let server = thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept() else {
+                break;
+            };
+            workers.push(thread::spawn(move || {
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = [0u8; 1024];
+                let _ = socket.read(&mut req);
+                thread::sleep(Duration::from_millis(1500));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\n\r\n{}",
+                    feed_body.len(),
+                    feed_body
+                );
+                let _ = socket.write_all(resp.as_bytes());
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let mut app = App::new(0);
+    let mut canvas = Canvas::new(1200, 750);
+    let click = |app: &mut App, canvas: &mut Canvas, key: &str| {
+        app.draw(canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == key),
+            "Missing {key} {}",
+            app.lib.note
+        );
+        for (i, a) in app.hits.iter().enumerate() {
+            for b in &app.hits[..i] {
+                assert!(
+                    a.x >= b.x + b.w || b.x >= a.x + a.w || a.y >= b.y + b.h || b.y >= a.y + a.h,
+                    "{} overlaps {}",
+                    a.action,
+                    b.action
+                );
+            }
+        }
+        app.action(key).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.lib.radio.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_radio();
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    click(&mut app, &mut canvas, "open_stream_capture");
+    click(&mut app, &mut canvas, "lib:radio-open");
+    assert_eq!(app.lib.radio.timeout_ms, "15000");
+
+    // Configure a short 200 ms transport timeout in the GUI and confirm prompt timeout failure.
+    click(&mut app, &mut canvas, "lib:edit:radio-source");
+    app.input(&url);
+    click(&mut app, &mut canvas, "lib:edit:radio-timeout");
+    app.input("200");
+    assert_eq!(app.lib.radio.timeout_ms, "200");
+
+    let start = Instant::now();
+    click(&mut app, &mut canvas, "lib:radio-import");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "expected GUI 200 ms timeout to fail promptly, took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        !app.lib.note.is_empty() && !app.lib.note.contains("entries loaded"),
+        "expected timeout error note, got: {}",
+        app.lib.note
+    );
+    assert_eq!(app.lib.radio.page["total"], 0);
+
+    // Raise transport timeout in the GUI to 5000 ms and confirm feed + itunes:duration parse cleanly.
+    click(&mut app, &mut canvas, "lib:edit:radio-timeout");
+    app.input("5000");
+    click(&mut app, &mut canvas, "lib:radio-import");
+    assert!(
+        app.lib.note.contains("2 directory entries loaded"),
+        "expected successful import note, got: {}",
+        app.lib.note
+    );
+    click(&mut app, &mut canvas, "lib:radio-kind:episode");
+    assert_eq!(app.lib.radio.page["entries"][0]["title"], "Morning Brief");
+    assert_eq!(app.lib.radio.page["entries"][0]["duration"], "04:20");
+
+    // Verify a custom radio.transport_timeout_ms setting populates the GUI field on open.
+    let mut app_from_settings = App::new(0);
+    app_from_settings
+        .studio_settings
+        .set_user(
+            "radio.transport_timeout_ms",
+            crate::settings_registry::SettingValue::Int(750),
+        )
+        .unwrap();
+    click(&mut app_from_settings, &mut canvas, "open_stream_capture");
+    click(&mut app_from_settings, &mut canvas, "lib:radio-open");
+    assert_eq!(app_from_settings.lib.radio.timeout_ms, "750");
+
+    server.join().unwrap();
 }
 
 impl RadioPanel {
@@ -215,6 +340,19 @@ impl App {
         }
         let row = radio.row().clone();
         let id = row["id"].as_u64();
+        let parse_timeout_ms = |raw: &str| -> R<Option<u64>> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let ms = trimmed
+                .parse::<u64>()
+                .map_err(|_| "Enter a positive number of milliseconds for transport timeout")?;
+            if ms == 0 {
+                return Err("Transport timeout must be greater than zero milliseconds".into());
+            }
+            Ok(Some(ms))
+        };
         let mut change = None;
         self.lib.note.clear();
         match action {
@@ -232,6 +370,13 @@ impl App {
                         .map_err(|e| e.to_string())?;
                     radio.delay = "0".into();
                     radio.repeat = "0".into();
+                }
+                if !radio.timeout_edited || radio.timeout_ms.is_empty() {
+                    radio.timeout_ms = self
+                        .studio_settings
+                        .get_int("radio.transport_timeout_ms")
+                        .map_err(|e| e.to_string())?
+                        .to_string();
                 }
             }
             "file" | "folder" => {
@@ -260,9 +405,11 @@ impl App {
                 } else {
                     action
                 };
-                change = Some(
-                    json!({"action":if action=="import"{"import"}else{"discover"},"source":source,"limit":0}),
-                );
+                let mut input = json!({"action":if action=="import"{"import"}else{"discover"},"source":source,"limit":0});
+                if let Some(ms) = parse_timeout_ms(&radio.timeout_ms)? {
+                    input["timeout_ms"] = json!(ms);
+                }
+                change = Some(input);
                 radio.kind = match action {
                     "stations" => "station",
                     "podcasts" => "feed",
@@ -302,7 +449,11 @@ impl App {
                 } else {
                     None
                 };
-                change = Some(json!({"action":"refresh","id":feed}));
+                let mut input = json!({"action":"refresh","id":feed});
+                if let Some(ms) = parse_timeout_ms(&radio.timeout_ms)? {
+                    input["timeout_ms"] = json!(ms);
+                }
+                change = Some(input);
                 radio.kind = "episode".into();
                 radio.feed = feed;
                 radio.query.clear();
@@ -315,6 +466,9 @@ impl App {
                 } else {
                     json!({"action":action,"source":radio.source.trim()})
                 };
+                if let Some(ms) = parse_timeout_ms(&radio.timeout_ms)? {
+                    input["timeout_ms"] = json!(ms);
+                }
                 if action == "schedule" {
                     let seconds = |s: &str| {
                         s.trim()
@@ -693,22 +847,31 @@ impl App {
                 "Recording folder from Settings",
             );
             button(self, c, right - 124, t + 479, 124, "folder", "Folder", 0);
-            let field = (span - 185) / 3;
-            for (i, (key, label, value)) in [
+            let field = (span - 185) / 4;
+            for (i, (key, label, value, placeholder)) in [
                 (
                     "radio-delay",
-                    "Start in seconds",
+                    "Start delay (s)",
                     self.lib.radio.delay.clone(),
+                    "0",
                 ),
                 (
                     "radio-duration",
-                    "Duration in seconds",
+                    "Duration (s)",
                     self.lib.radio.duration.clone(),
+                    "3600",
                 ),
                 (
                     "radio-repeat",
-                    "Repeat every (s) · 0 once",
+                    "Repeat (s) · 0 once",
                     self.lib.radio.repeat.clone(),
+                    "0",
+                ),
+                (
+                    "radio-timeout",
+                    "Timeout (ms)",
+                    self.lib.radio.timeout_ms.clone(),
+                    "15000",
                 ),
             ]
             .into_iter()
@@ -716,7 +879,7 @@ impl App {
             {
                 let left = x + i as i32 * field;
                 c.txt(left, t + 527, field - 8, label, 13, true, SOFT);
-                self.disc_field(c, left, t + 550, field - 8, key, &value, "0");
+                self.disc_field(c, left, t + 550, field - 8, key, &value, placeholder);
             }
             button(
                 self,

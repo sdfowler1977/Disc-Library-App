@@ -311,7 +311,7 @@ impl StreamProtocol {
             Self::MpegTsHttp => "MPEG-TS over HTTP(S)",
             Self::MpegTsUdp => "MPEG-TS over UDP",
             Self::Rist => "RIST (VSF TR-06-1/TR-06-2)",
-            Self::IcecastRadio => "Icecast/SHOUTcast Live Radio (ICY)",
+            Self::IcecastRadio => "Internet Radio Stream (ICY)",
             Self::PodcastFeed => "Podcast RSS/Atom Feed",
         }
     }
@@ -2402,7 +2402,7 @@ pub fn capture_stream(
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust Icecast / SHOUTcast Live Radio Capture + Automatic Song Splitting
+// Pure-Rust Live Radio Capture (ICY) + Automatic Song Splitting
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2488,7 +2488,7 @@ fn radio_extension_from_content_type(ct: &str) -> &'static str {
     }
 }
 
-/// Capture a live Icecast / SHOUTcast internet radio stream, demuxing inline
+/// Capture a live internet radio stream, demuxing inline
 /// ICY metadata (`icy-metaint`) and automatically splitting each song into its
 /// own organized file under `<library_root>/Radio/<Station>/`.
 #[allow(clippy::too_many_arguments)]
@@ -4791,7 +4791,7 @@ fn sanitize_radio_segment(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Extract `StreamTitle='...'` from an Icecast/Shoutcast ICY inline metadata block.
+/// Extract `StreamTitle='...'` from an ICY inline metadata block.
 pub fn parse_icy_stream_title_value(meta_bytes: &[u8]) -> Option<String> {
     let trimmed = meta_bytes
         .iter()
@@ -4995,7 +4995,7 @@ fn write_and_tag_radio_track(
     })
 }
 
-/// Capture one live internet radio / HTTP audio stream with Icecast/Shoutcast
+/// Capture one live internet radio / HTTP audio stream with ICY
 /// `Icy-MetaData: 1` inline song-boundary detection, automatic track tagging,
 /// optional acoustic silence/fade segmentation fallback via `audio_track_splitter`,
 /// and canonical `<output_root>/Radio/<Station>/<Artist>/<NN - Title>.<ext>` layout.
@@ -6262,7 +6262,7 @@ pub struct RadioCatalogQuery {
 }
 
 /// High-scale pure-Rust radio & podcast directory supporting 100,000+ stations,
-/// M3U/PLS/XSPF/Icecast-XML/OPML/RSS/Atom/JSON/HLS import, favorites, subscriptions,
+/// M3U/PLS/XSPF/XML-directory/OPML/RSS/Atom/JSON/HLS import, favorites, subscriptions,
 /// inverted-index search, and durable scheduled recording jobs.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct RadioStationCatalog {
@@ -6555,7 +6555,7 @@ impl RadioStationCatalog {
     }
 
     /// Import stations, feeds, and episodes from OPML, RSS, Atom, HLS, M3U/M3U8,
-    /// PLS, XSPF, Icecast YP XML, or JSON/NDJSON directory text using the unified
+    /// PLS, XSPF, XML station directory, or JSON/NDJSON directory text using the unified
     /// format-aware parser and merge path.
     pub fn import_text(&mut self, text: &str) -> R<usize> {
         crate::radio_catalog::import_text_with_base(self, text, None)
@@ -7268,6 +7268,7 @@ pub fn load_radio_podcast_settings() -> crate::settings_registry::SettingsRegist
                 "radio.max_parallel_stations",
                 "radio.recording_folder",
                 "radio.duration_seconds",
+                "radio.transport_timeout_ms",
                 "radio.scheduler_enabled",
                 "radio.station_directory_url",
                 "radio.podcast_directory_url",
@@ -7294,6 +7295,7 @@ pub fn load_radio_podcast_settings() -> crate::settings_registry::SettingsRegist
         "radio.max_parallel_stations",
         "radio.recording_folder",
         "radio.duration_seconds",
+        "radio.transport_timeout_ms",
         "radio.scheduler_enabled",
         "radio.station_directory_url",
         "radio.podcast_directory_url",
@@ -8842,17 +8844,17 @@ seg0.ts
     #[test]
     fn radio_catalog_supports_100k_stations_multi_format_import_and_fast_search() {
         let mut catalog = RadioStationCatalog::default();
-        // Verify M3U, PLS, XSPF, Icecast XML, and JSON import parsers.
+        // Verify M3U, PLS, XSPF, XML station directory, and JSON import parsers.
         let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"Jazz\" tvg-country=\"USA\" tvg-language=\"English\",Blue Note Jazz\nhttp://127.0.0.1/jazz.mp3\n";
         let pls = "[playlist]\nNumberOfEntries=1\nFile1=http://127.0.0.1/rock.aac\nTitle1=Classic Rock PLS\n";
         let xspf = "<playlist><trackList><track><location>http://127.0.0.1/classical.ogg</location><title>Vienna Symphony</title><annotation>Classical</annotation></track></trackList></playlist>";
-        let icecast = "<directory><entry><server_name>Tokyo Synth FM</server_name><listen_url>http://127.0.0.1/synth.mp3</listen_url><genre>Synthwave</genre><bitrate>320</bitrate><server_type>audio/mpeg</server_type></entry></directory>";
+        let station_xml = "<directory><entry><server_name>Tokyo Synth FM</server_name><listen_url>http://127.0.0.1/synth.mp3</listen_url><genre>Synthwave</genre><bitrate>320</bitrate><server_type>audio/mpeg</server_type></entry></directory>";
         let json = r#"[{"name":"Berlin Techno Live","url":"http://127.0.0.1/techno.flac","genre":"Techno","country":"Germany","language":"German","codec":"flac","bitrate":900}]"#;
 
         assert_eq!(catalog.import_text(m3u).unwrap(), 1);
         assert_eq!(catalog.import_text(pls).unwrap(), 1);
         assert_eq!(catalog.import_text(xspf).unwrap(), 1);
-        assert_eq!(catalog.import_text(icecast).unwrap(), 1);
+        assert_eq!(catalog.import_text(station_xml).unwrap(), 1);
         assert_eq!(catalog.import_text(json).unwrap(), 1);
 
         // Scale to 100,005 stations and verify fast indexed search.

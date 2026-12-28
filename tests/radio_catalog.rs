@@ -710,7 +710,7 @@ fn inline_text_import_handles_all_supported_catalog_formats() {
     assert_eq!(hls_media_imp["imported"], 1);
     assert_eq!(hls_media_imp["entries"][0]["codec"], "HLS");
 
-    // 5. Inline M3U, PLS, XSPF, Icecast XML, and JSON (including country/language).
+    // 5. Inline M3U, PLS, XSPF, XML station directory, and JSON (including country/language).
     let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"Jazz\" tvg-country=\"Japan\" tvg-language=\"Japanese\",Tokyo Quartet FM\nhttp://127.0.0.1:18106/tokyo-jazz.mp3\n";
     let m3u_imp = app.call(json!({"action": "import", "text": m3u}));
     assert_eq!(m3u_imp["format"], "m3u");
@@ -726,10 +726,10 @@ fn inline_text_import_handles_all_supported_catalog_formats() {
     assert_eq!(xspf_imp["format"], "xspf");
     assert_eq!(xspf_imp["imported"], 1);
 
-    let icecast = "<directory><entry><server_name>Nordic Ambient</server_name><listen_url>http://127.0.0.1:18109/ambient.mp3</listen_url><genre>Ambient</genre><bitrate>256</bitrate><server_type>audio/mpeg</server_type></entry></directory>";
-    let ice_imp = app.call(json!({"action": "import", "text": icecast}));
-    assert_eq!(ice_imp["format"], "directory");
-    assert_eq!(ice_imp["imported"], 1);
+    let station_xml = "<directory><entry><server_name>Nordic Ambient</server_name><listen_url>http://127.0.0.1:18109/ambient.mp3</listen_url><genre>Ambient</genre><bitrate>256</bitrate><server_type>audio/mpeg</server_type></entry></directory>";
+    let dir_imp = app.call(json!({"action": "import", "text": station_xml}));
+    assert_eq!(dir_imp["format"], "directory");
+    assert_eq!(dir_imp["imported"], 1);
 
     let json_dir = r#"[{"name":"Berlin Synth JSON","url":"http://127.0.0.1:18110/synth.flac","genre":"Electronic","country":"Germany","language":"German","codec":"flac","bitrate":512,"tags":["modular","live"]}]"#;
     let json_imp = app.call(json!({"action": "import", "text": json_dir}));
@@ -869,4 +869,140 @@ fn search_aligns_entries_and_results_scope_and_matches_urls_and_dates() {
         .contains("No catalog entry"));
     let still_ok = app.call(json!({"action": "search", "kind": "station", "query": "Signal"}));
     assert_aligned(&still_ok, 1);
+}
+
+#[test]
+fn configured_transport_timeout_honored_via_settings_and_cli() {
+    let app = Library::new();
+
+    // Default setting is 15000 ms, positive values succeed, zero is refused.
+    let initial = parse(
+        app.command()
+            .args(["--settings-get", "radio.transport_timeout_ms"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(initial["value"], 15000);
+    let bad_setting = app
+        .command()
+        .args(["--settings-set", "radio.transport_timeout_ms=0"])
+        .output()
+        .unwrap();
+    assert!(!bad_setting.status.success());
+
+    // Local HTTP server that stalls 1500 ms before returning an itunes-namespaced RSS feed.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/slow.rss", listener.local_addr().unwrap());
+    let feed_body = concat!(
+        r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">"#,
+        r#"<channel><title>Timeout Desk</title>"#,
+        r#"<item><guid>td-1</guid><title>Late Edition</title>"#,
+        r#"<itunes:duration>09:15</itunes:duration>"#,
+        r#"<enclosure url="http://127.0.0.1:18140/late.mp3" type="audio/mpeg"/></item>"#,
+        r#"</channel></rss>"#
+    );
+    let server = thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept() else {
+                break;
+            };
+            workers.push(thread::spawn(move || {
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = [0u8; 1024];
+                let _ = socket.read(&mut req);
+                thread::sleep(Duration::from_millis(1500));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\n\r\n{}",
+                    feed_body.len(),
+                    feed_body
+                );
+                let _ = socket.write_all(resp.as_bytes());
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    // 1. Settings surface: lower timeout to 200 ms -> import must time out well before 15 s.
+    let set_low = parse(
+        app.command()
+            .args(["--settings-set", "radio.transport_timeout_ms=200"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(set_low["value"], 200);
+
+    let start = Instant::now();
+    let failed_via_setting = app.failure(json!({"action": "import", "source": url}));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "expected configured 200 ms setting to time out promptly, took {:?}: {failed_via_setting}",
+        start.elapsed()
+    );
+    // Scoped failure isolation: catalog remains operational.
+    assert_eq!(app.call(json!({"action": "list"}))["total"], 0);
+
+    // 2. CLI --timeout-ms flag overrides the short setting -> succeeds and parses itunes:duration.
+    let cli_ok = parse(
+        app.command()
+            .args([
+                "--radio-catalog",
+                "import",
+                "--source",
+                &url,
+                "--timeout-ms",
+                "5000",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(cli_ok["format"], "rss");
+    assert_eq!(cli_ok["entries"][1]["title"], "Late Edition");
+    assert_eq!(cli_ok["entries"][1]["duration"], "09:15");
+
+    // 3. CLI JSON timeout_ms overrides a long setting -> times out promptly.
+    parse(
+        app.command()
+            .args(["--settings-set", "radio.transport_timeout_ms=5000"])
+            .output()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    let failed_via_json = app.failure(json!({
+        "action": "resolve",
+        "source": url,
+        "timeout_ms": 200
+    }));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "expected JSON timeout_ms=200 to time out promptly, took {:?}: {failed_via_json}",
+        start.elapsed()
+    );
+
+    // 4. Scheduled job carries its configured timeout_ms into run_due.
+    let scheduled = app.call(json!({
+        "action": "schedule",
+        "source": url,
+        "duration": 30,
+        "timeout_ms": 200
+    }));
+    assert_eq!(scheduled["job"]["timeout_ms"], 200);
+    let start = Instant::now();
+    let ran = app.call(json!({"action": "run_due"}));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "expected scheduled job timeout_ms=200 to time out promptly, took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(ran["failed"], 1);
+    assert_eq!(ran["jobs"][0]["state"], "failed");
+
+    // Zero timeout_ms on CLI is rejected cleanly.
+    assert!(app
+        .failure(json!({"action": "list", "timeout_ms": 0}))
+        .contains("greater than zero"));
+
+    server.join().unwrap();
 }

@@ -18,6 +18,8 @@ pub(crate) struct Job {
     pub duration: u64,
     pub folder: PathBuf,
     pub repeat_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     pub state: String,
     pub attempt: String,
     pub error: String,
@@ -152,12 +154,12 @@ fn claim(store: &Store, id: u64) -> R<Option<Claim>> {
 impl Claim {
     /// The publisher's first playable enclosure is the current episode. Keep
     /// the feed as the recurring source and pin the selected episode per run.
-    fn recording_source(&self) -> R<Option<Job>> {
+    fn recording_source(&self, timeout: Duration) -> R<Option<Job>> {
         let job = &self.job;
         if job.entry.kind != "feed" {
             return Ok(Some(job.clone()));
         }
-        let rows = feed_rows(&job.entry)?;
+        let rows = feed_rows(&job.entry, timeout)?;
         let first = rows
             .iter()
             .find(|e| e.kind == "episode")
@@ -247,7 +249,7 @@ impl Claim {
         Ok(result)
     }
 
-    fn execute(self, shutdown: &AtomicBool) -> R<Job> {
+    fn execute(self, shutdown: &AtomicBool, timeout: Duration) -> R<Job> {
         let job = &self.job;
         if job.state == "publishing" {
             return self.publish(job);
@@ -257,11 +259,11 @@ impl Claim {
         }
         let mut last_check = Instant::now();
         let mut modified = None;
-        let result = self.recording_source().and_then(|source| {
+        let result = self.recording_source(timeout).and_then(|source| {
             let Some(source) = source else {
                 return Ok(None);
             };
-            recording::record(&source, || {
+            recording::record(&source, timeout, || {
                 if shutdown.load(Ordering::Relaxed) {
                     return Err("Scheduler stopped".into());
                 }
@@ -347,10 +349,12 @@ pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) ->
                 .skip(req.offset)
                 .take(req.limit.unwrap_or(100))
                 .collect::<Vec<_>>();
+            let timeout_ms = resolve_timeout(req.timeout_ms, reg)?.as_millis() as u64;
             Ok(json!({
                 "total": count,
                 "jobs": rows,
                 "scheduler_enabled": reg.get_bool("radio.scheduler_enabled").unwrap_or(true),
+                "transport_timeout_ms": timeout_ms,
                 "catalog_path": store.path().display().to_string(),
             }))
         }
@@ -387,8 +391,11 @@ pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) ->
                     let mut handles = Vec::new();
                     for &id in batch {
                         if let Some(task) = claim(store, id)? {
-                            handles
-                                .push(scope.spawn(move || task.execute(&AtomicBool::new(false))));
+                            let task_timeout =
+                                resolve_timeout(req.timeout_ms.or(task.job.timeout_ms), reg)?;
+                            handles.push(scope.spawn(move || {
+                                task.execute(&AtomicBool::new(false), task_timeout)
+                            }));
                         }
                     }
                     for h in handles {
@@ -459,6 +466,7 @@ pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) ->
                     duration,
                     folder,
                     repeat_seconds,
+                    timeout_ms: req.timeout_ms,
                     state: "scheduled".into(),
                     attempt: String::new(),
                     error: String::new(),
@@ -481,7 +489,8 @@ pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) ->
                 Ok((job, immediate))
             })?;
             if let Some(task) = immediate {
-                let result = task.execute(&AtomicBool::new(false))?;
+                let timeout = resolve_timeout(req.timeout_ms, reg)?;
+                let result = task.execute(&AtomicBool::new(false), timeout)?;
                 if !matches!(result.state.as_str(), "completed" | "unchanged") {
                     return Err(format!(
                         "Recording {} {}: {}",
@@ -552,10 +561,12 @@ pub(crate) fn poll_due_jobs(
         }
         if let Some(task) = claim(&store, id)? {
             let signal = shutdown.clone();
+            let task_timeout = resolve_timeout(task.job.timeout_ms, &reg)
+                .unwrap_or_else(|_| Duration::from_millis(transport::DEFAULT_TIMEOUT_MS));
             pending.push(
                 thread::Builder::new()
                     .name("radio-catalog-rec".into())
-                    .spawn(move || task.execute(&signal))
+                    .spawn(move || task.execute(&signal, task_timeout))
                     .map_err(err)?,
             );
         }

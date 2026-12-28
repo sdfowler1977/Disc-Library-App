@@ -111,21 +111,26 @@ impl<R: BufRead> Read for Body<R> {
     }
 }
 
-pub(super) fn open(url: RadioUrl) -> R<Response> {
-    request(url, None)
+pub(super) const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+
+pub(super) fn open(url: RadioUrl, timeout: Duration) -> R<Response> {
+    request(url, None, timeout)
 }
 
 pub(super) type Span = std::ops::Range<u64>;
 
-pub(super) fn resource(url: RadioUrl, range: Option<&Span>) -> R<Vec<u8>> {
-    let result = request(url, range)?.bytes()?;
+pub(super) fn resource(url: RadioUrl, range: Option<&Span>, timeout: Duration) -> R<Vec<u8>> {
+    let result = request(url, range, timeout)?.bytes()?;
     if range.is_some_and(|r| r.end - r.start != result.len() as u64) {
         return Err("Incomplete HLS byte range".into());
     }
     Ok(result)
 }
 
-fn request(mut url: RadioUrl, range: Option<&Span>) -> R<Response> {
+fn request(mut url: RadioUrl, range: Option<&Span>, timeout: Duration) -> R<Response> {
+    if timeout.is_zero() {
+        return Err("Transport timeout must be greater than zero".into());
+    }
     if url.scheme() == "file" {
         let path = url.to_file_path()?;
         if !path.is_file() {
@@ -154,7 +159,6 @@ fn request(mut url: RadioUrl, range: Option<&Span>) -> R<Response> {
         if !seen.insert(url.clone()) {
             return Err("HTTP redirect loop".into());
         }
-        let timeout = Duration::from_secs(15);
         let host = url
             .host_str()
             .ok_or("Missing host")?

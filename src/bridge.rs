@@ -8064,7 +8064,7 @@ impl Desktop {
  tool("studio_camera","Configure the virtual camera enabled state, source feed (program, preview, scene), pinned scene, preview scene, or read device status.","enabled?:b source?:s scene?:s preview_scene?:s"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("radio_capture","Capture dozens or 100+ internet radio streams simultaneously with automatic ICY/acoustic song segmentation, wanted-song wishlist matching, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n max_parallel_stations?:n write_tags?:b write_track_sheet?:b wishlist_only?:b wishlist_path?"),
- tool("radio_catalog","Search, add, import (M3U, PLS, XSPF, Icecast XML, JSON, OPML, RSS, Atom, HLS), discover, resolve, favorite, subscribe, refresh, and schedule/record stations, feeds, and episodes in the unified radio and podcast catalog.","action?:search|add|import|discover|list|resolve|favorite|subscribe|refresh|schedule|record|jobs|run_due|cancel|retry source? query? kind?:station|feed|episode|favorite|subscription|recent genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b title? name? file? url? text? id? favorite?:b enabled?:b bitrate_kbps?:n homepage? start?:n duration?:n repeat_seconds?:n folder? offset?:n limit?:n online?:b catalog_path?"),
+ tool("radio_catalog","Search, add, import (M3U, PLS, XSPF, directory XML, JSON, OPML, RSS, Atom, HLS), discover, resolve, favorite, subscribe, refresh, and schedule/record stations, feeds, and episodes in the unified radio and podcast catalog.","action?:search|add|import|discover|list|resolve|favorite|subscribe|refresh|schedule|record|jobs|run_due|cancel|retry source? query? kind?:station|feed|episode|favorite|subscription|recent genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b title? name? file? url? text? id? favorite?:b enabled?:b bitrate_kbps?:n homepage? start?:n duration?:n repeat_seconds?:n timeout_ms?:n folder? offset?:n limit?:n online?:b catalog_path?"),
  tool("radio_wishlist","List, add, or remove wanted-song radio wishlist rules with cross-station deduplication.","action?:list|add|remove id? artist? title? genre? query? match_mode?:contains|exact|prefix max_captures?:n wishlist_path?"),
  tool("podcast_subscriptions","Subscribe to RSS/Atom podcast feeds, refresh new episodes, download and tag episodes, and search across subscribed shows.","action?:list|subscribe|unsubscribe|refresh|download|search url? id? feed? output_dir? query? show? max_episodes?:n write_tags?:b auto_download?:b limit?:n store_path?"),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
@@ -8127,6 +8127,8 @@ impl Desktop {
             if entry["name"] == "radio_catalog" {
                 entry["inputSchema"]["properties"]["id"] =
                     json!({"type":["integer","string"]});
+                entry["inputSchema"]["properties"]["timeout_ms"] =
+                    json!({"type":"integer","minimum":1});
             }
             if entry["name"] == "hotkey_profile_load" {
                 entry["inputSchema"]["properties"]["profile"] = json!({"type":["object","string"]});
@@ -8176,6 +8178,8 @@ impl Desktop {
             if entry["name"] == "radio_catalog" {
                 entry["inputSchema"]["properties"]["id"] =
                     json!({"type":["integer","string"]});
+                entry["inputSchema"]["properties"]["timeout_ms"] =
+                    json!({"type":"integer","minimum":1});
             }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 if !home().join("worker.peer").is_file() {
@@ -14647,6 +14651,122 @@ mod tests {
         let output_path = Path::new(result["job"]["output"]["path"].as_str().unwrap());
         assert_eq!(fs::read(output_path).unwrap(), bytes);
         assert!(client.rpc("tools/list", json!({})).is_ok());
+    }
+
+    #[test]
+    fn radio_catalog_rpc_honors_configured_timeout_and_parses_itunes_rss() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radio-rpc-timeout");
+        let desktop = Arc::new(Desktop::default());
+        let mut config = Config::load();
+        config.mcp = true;
+        *desktop.cfg.lock().unwrap() = Some(config);
+        let key = net::random();
+        let server = net::listen(desktop, &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+
+        // Confirm tool metadata exposes timeout_ms and avoids third-party streaming brand labels.
+        let tools = client.rpc("tools/list", json!({})).unwrap();
+        let radio_tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "radio_catalog")
+            .expect("radio_catalog tool registered");
+        let desc = radio_tool["description"].as_str().unwrap().to_ascii_lowercase();
+        assert!(!desc.contains("icecast"), "tool description must stay brand-neutral: {desc}");
+        assert!(!desc.contains("shoutcast"), "tool description must stay brand-neutral: {desc}");
+        assert!(
+            radio_tool["inputSchema"]["properties"].get("timeout_ms").is_some(),
+            "radio_catalog RPC schema must expose timeout_ms"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/rpc-slow.rss", listener.local_addr().unwrap());
+        let feed_body = concat!(
+            r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">"#,
+            r#"<channel><title>RPC Podcast</title>"#,
+            r#"<item><guid>rpc-it-1</guid><title>Signal Lab</title>"#,
+            r#"<itunes:duration>12:34</itunes:duration>"#,
+            r#"<enclosure url="http://127.0.0.1:18141/signal-lab.mp3" type="audio/mpeg"/></item>"#,
+            r#"</channel></rss>"#
+        );
+        let http = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    break;
+                };
+                workers.push(std::thread::spawn(move || {
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req = [0u8; 1024];
+                    let _ = socket.read(&mut req);
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\n\r\n{}",
+                        feed_body.len(),
+                        feed_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes());
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        // 1. Short RPC timeout_ms times out promptly instead of waiting 15 s.
+        let start = Instant::now();
+        let err = client.call(
+            "radio_catalog",
+            json!({"action": "import", "source": url, "timeout_ms": 200}),
+        );
+        assert!(err.is_err(), "expected 200 ms RPC request to time out");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected RPC timeout_ms=200 to fail promptly, took {:?}",
+            start.elapsed()
+        );
+
+        // 2. Longer RPC timeout_ms succeeds and parses standard itunes:duration.
+        let ok = client
+            .call(
+                "radio_catalog",
+                json!({"action": "import", "source": url, "timeout_ms": 5000}),
+            )
+            .unwrap();
+        assert_eq!(ok["format"], "rss");
+        assert_eq!(ok["entries"][1]["title"], "Signal Lab");
+        assert_eq!(ok["entries"][1]["duration"], "12:34");
+
+        // 3. RPC respects radio.transport_timeout_ms from settings when timeout_ms is omitted.
+        client
+            .call(
+                "settings_set",
+                json!({"key": "radio.transport_timeout_ms", "value": 200}),
+            )
+            .unwrap();
+        let start = Instant::now();
+        let err_from_settings = client.call(
+            "radio_catalog",
+            json!({"action": "resolve", "source": url}),
+        );
+        assert!(err_from_settings.is_err(), "expected settings timeout to apply on RPC");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected settings 200 ms timeout on RPC, took {:?}",
+            start.elapsed()
+        );
+
+        // Connection remains healthy after scoped failures.
+        assert!(client.rpc("tools/list", json!({})).is_ok());
+        http.join().unwrap();
     }
 
     #[test]

@@ -404,6 +404,7 @@ pub(super) struct Request {
     pub start: Option<u64>,
     pub duration: Option<u64>,
     pub repeat_seconds: Option<u64>,
+    pub timeout_ms: Option<u64>,
     pub folder: Option<PathBuf>,
     pub offset: usize,
     pub limit: Option<usize>,
@@ -436,6 +437,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "start",
     "duration",
     "repeat_seconds",
+    "timeout_ms",
     "folder",
     "offset",
     "limit",
@@ -508,6 +510,10 @@ impl Request {
             (None, Some(v)) => Some(v),
             (None, None) => None,
         };
+        let timeout_ms = opt_u64("timeout_ms")?;
+        if timeout_ms == Some(0) {
+            return Err("Field `timeout_ms` must be greater than zero".into());
+        }
         Ok(Self {
             action,
             source: opt_str("source")?.unwrap_or_default(),
@@ -520,6 +526,7 @@ impl Request {
             start: opt_u64("start")?,
             duration: opt_u64("duration")?,
             repeat_seconds: opt_u64("repeat_seconds")?,
+            timeout_ms,
             folder: opt_str("folder")?
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
@@ -644,15 +651,34 @@ impl Request {
     }
 }
 
-pub(super) fn feed_rows(entry: &Entry) -> R<Vec<Entry>> {
-    let doc = recording::listing(&location(&entry.url)?)?;
+pub(super) fn resolve_timeout(
+    request_timeout_ms: Option<u64>,
+    reg: &SettingsRegistry,
+) -> R<Duration> {
+    if let Some(ms) = request_timeout_ms {
+        if ms == 0 {
+            return Err("Field `timeout_ms` must be greater than zero".into());
+        }
+        return Ok(Duration::from_millis(ms));
+    }
+    let ms = reg
+        .get_int("radio.transport_timeout_ms")
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(transport::DEFAULT_TIMEOUT_MS);
+    Ok(Duration::from_millis(ms))
+}
+
+pub(super) fn feed_rows(entry: &Entry, timeout: Duration) -> R<Vec<Entry>> {
+    let doc = recording::listing(&location(&entry.url)?, timeout)?;
     if !matches!(doc.format, "atom" | "rss") {
         return Err("Expected a podcast feed".into());
     }
     Ok(doc.rows)
 }
 
-fn refresh(store: &Store, request: &Request) -> R<Value> {
+fn refresh(store: &Store, request: &Request, timeout: Duration) -> R<Value> {
     let data = store.read()?;
     let target_feed_id = request.find_entry(&data)?.map(|e| e.catalog_id);
     let feeds = data
@@ -670,7 +696,7 @@ fn refresh(store: &Store, request: &Request) -> R<Value> {
         let fetched = thread::scope(|scope| {
             let handles = batch
                 .iter()
-                .map(|entry| scope.spawn(move || feed_rows(entry)))
+                .map(|entry| scope.spawn(move || feed_rows(entry, timeout)))
                 .collect::<Vec<_>>();
             handles
                 .into_iter()
@@ -733,6 +759,7 @@ fn resolve_directory_source(raw: &str, reg: &SettingsRegistry) -> R<String> {
 
 pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> R<Value> {
     let request = Request::from_value(input)?;
+    let timeout = resolve_timeout(request.timeout_ms, reg)?;
     let store = Store::from_request(request.catalog_path.as_deref());
     let req = &request;
     match req.action.as_str() {
@@ -875,7 +902,7 @@ pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> 
                 };
                 let resolved_source = resolve_directory_source(raw_source, reg)?;
                 let url = location(&resolved_source)?;
-                recording::listing(&url)?
+                recording::listing(&url, timeout)?
             };
             let subscribe = req.action == "import" && listing.format == "opml";
             store.update(|data| {
@@ -895,7 +922,7 @@ pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> 
         "resolve" => {
             let entry = req.target(&store)?;
             let offline = !req.online.unwrap_or(!entry.url.starts_with("file:"));
-            recording::resolve(entry, offline)
+            recording::resolve(entry, offline, timeout)
         }
         "favorite" => {
             let value = req.enabled.unwrap_or(true);
@@ -961,7 +988,7 @@ pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> 
                 Ok(json!({"entry": view}))
             })
         }
-        "refresh" => refresh(&store, req),
+        "refresh" => refresh(&store, req, timeout),
         "schedule" | "record" | "jobs" | "run_due" | "cancel" | "retry" => {
             scheduler::operation(&store, req, reg)
         }
@@ -1053,6 +1080,13 @@ pub(crate) fn cli_dispatch(args: &[String], reg: &SettingsRegistry) -> R<String>
                             .parse::<u64>()
                             .map_err(|_| "Invalid --repeat-seconds")?;
                         obj.insert("repeat_seconds".into(), json!(n));
+                        i += 2;
+                    }
+                    "--timeout-ms" if i + 1 < rest.len() => {
+                        let n = rest[i + 1]
+                            .parse::<u64>()
+                            .map_err(|_| "Invalid --timeout-ms")?;
+                        obj.insert("timeout_ms".into(), json!(n));
                         i += 2;
                     }
                     other => {

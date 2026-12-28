@@ -79,8 +79,8 @@ fn media_format(r: &mut Response) -> R<Option<String>> {
     Ok(Some(kind.into()))
 }
 
-pub(super) fn listing(source: &RadioUrl) -> R<directory::Listing> {
-    let mut response = open(source.clone())?;
+pub(super) fn listing(source: &RadioUrl, timeout: Duration) -> R<directory::Listing> {
+    let mut response = open(source.clone(), timeout)?;
     if let Some(format) = media_format(&mut response)? {
         let mut row = Entry::new("station", &response.station, source);
         row.codec = format;
@@ -99,6 +99,7 @@ pub(super) fn listing(source: &RadioUrl) -> R<directory::Listing> {
 fn follow(
     mut entry: Entry,
     offline: bool,
+    timeout: Duration,
     chain: &mut Vec<String>,
     remaining: &mut usize,
     stop: &mut impl FnMut() -> R<bool>,
@@ -121,7 +122,7 @@ fn follow(
         });
     }
     *remaining -= 1;
-    let mut r = open(url.clone())?;
+    let mut r = open(url.clone(), timeout)?;
     entry.url = r.url.to_string();
     if let Some(format) = media_format(&mut r)? {
         if !r.station.is_empty() {
@@ -161,7 +162,7 @@ fn follow(
         if row.title == row.url {
             row.title = entry.title.clone();
         }
-        match follow(row, offline, chain, remaining, stop) {
+        match follow(row, offline, timeout, chain, remaining, stop) {
             Ok(found) => return Ok(found),
             Err(e) => failure = e,
         }
@@ -173,8 +174,15 @@ fn follow(
     Err(failure)
 }
 
-pub(super) fn resolve(entry: Entry, offline: bool) -> R<Value> {
-    let resolved = follow(entry, offline, &mut Vec::new(), &mut 64, &mut || Ok(false))?;
+pub(super) fn resolve(entry: Entry, offline: bool, timeout: Duration) -> R<Value> {
+    let resolved = follow(
+        entry,
+        offline,
+        timeout,
+        &mut Vec::new(),
+        &mut 64,
+        &mut || Ok(false),
+    )?;
     let details = match &resolved.input {
         Input::Reference => json!({"opened":false}),
         Input::Direct(r) => json!({"opened":true,"content_type":r.mime,"icy_metaint":r.interval}),
@@ -286,6 +294,7 @@ fn segments(
     file: &mut File,
     output: &mut Output,
     duration: u64,
+    timeout: Duration,
     stop: &mut impl FnMut() -> R<bool>,
 ) -> R<String> {
     let mut next = None;
@@ -317,14 +326,15 @@ fn segments(
                     if !matches!(seg.key, HlsKeyMethod::None) {
                         return Err("Encrypted HLS initialization maps are unsupported".into());
                     }
-                    let bytes = transport::resource(location(map)?, part.init_range.as_ref())?;
+                    let bytes =
+                        transport::resource(location(map)?, part.init_range.as_ref(), timeout)?;
                     file.write_all(&bytes).map_err(err)?;
                     output.bytes += bytes.len() as u64;
                     init = Some(identity);
                 }
             }
             let uri = location(&seg.uri)?;
-            let raw = transport::resource(uri.clone(), part.range.as_ref())?;
+            let raw = transport::resource(uri.clone(), part.range.as_ref(), timeout)?;
             let bytes = match seg.key {
                 HlsKeyMethod::None => raw,
                 HlsKeyMethod::DrmUnsupported(reason) => return Err(reason),
@@ -332,7 +342,7 @@ fn segments(
                     let key = match &cached_key {
                         Some((path, key)) if *path == uri => *key,
                         _ => {
-                            let key: [u8; 16] = open(location(&uri)?)?
+                            let key: [u8; 16] = open(location(&uri)?, timeout)?
                                 .bytes()?
                                 .try_into()
                                 .map_err(|_| "Invalid HLS key length")?;
@@ -392,7 +402,7 @@ fn segments(
             }
             thread::sleep(Duration::from_millis(100));
         }
-        media = listing(&location(url)?)?
+        media = listing(&location(url)?, timeout)?
             .media
             .ok_or("Lost HLS media playlist")?;
     }
@@ -432,10 +442,11 @@ pub(super) fn build_recording_stem(job: &Job) -> String {
     )
 }
 
-pub(super) fn record(job: &Job, mut stop: impl FnMut() -> R<bool>) -> R<Output> {
+pub(super) fn record(job: &Job, timeout: Duration, mut stop: impl FnMut() -> R<bool>) -> R<Output> {
     let resolved = follow(
         job.entry.clone(),
         false,
+        timeout,
         &mut Vec::new(),
         &mut 64,
         &mut stop,
@@ -463,6 +474,7 @@ pub(super) fn record(job: &Job, mut stop: impl FnMut() -> R<bool>) -> R<Output> 
             &mut file,
             &mut output,
             job.duration,
+            timeout,
             &mut stop,
         )?,
         Input::Reference => return Err("Unopened recording source".into()),
