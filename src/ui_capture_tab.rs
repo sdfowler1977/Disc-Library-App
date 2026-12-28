@@ -1239,25 +1239,59 @@ impl App {
         );
 
         if self.capture_details {
-            // Rate / Bitrate / CFR / Multi-audio row
+            // Rate / Bitrate / CFR / Multi-audio / Web page source row
             let fy = cs_body + 38;
             let mut fx = cs_ix;
             for field in crate::capture_studio_widgets::CAPTURE_STUDIO_FIELDS.iter().copied() {
+                if field == "web_page_url" {
+                    continue;
+                }
                 let buf: String = match field {
                     "frame_rate" => self.cs_frame_rate_buf.clone(),
                     "bitrate" => self.cs_bitrate_buf.clone(),
                     _ => String::new(),
                 };
                 let (placeholder, fw) = match field {
-                    "frame_rate" => ("30 fps", 64),
-                    "bitrate" => ("8000 kbps", 82),
-                    _ => ("", 64),
+                    "frame_rate" => ("30 fps", 60),
+                    "bitrate" => ("8000 kbps", 76),
+                    _ => ("", 60),
                 };
                 self.cap_field(c, fx, fy, fw, 26, &format!("capedit:cs_{field}"), &buf, placeholder);
                 fx += fw + 6;
             }
-            self.btn(c, fx, fy, 48, 26, "cs_cfr", "CFR", if cs_cfr { 2 } else { 0 });
-            self.btn(c, fx + 54, fy, 88, 26, "cs_multi", "Multi audio", if cs_multi { 2 } else { 0 });
+            self.btn(c, fx, fy, 44, 26, "cs_cfr", "CFR", if cs_cfr { 2 } else { 0 });
+            fx += 50;
+            self.btn(c, fx, fy, 80, 26, "cs_multi", "Multi audio", if cs_multi { 2 } else { 0 });
+            fx += 86;
+            let set_w = 40;
+            let url_w = (cs_ix + cs_iw - fx - set_w - 4).max(76);
+            let web_buf = self.cs_web_page_url_buf.clone();
+            self.cap_field(
+                c,
+                fx,
+                fy,
+                url_w,
+                26,
+                "capedit:cs_web_page_url",
+                &web_buf,
+                "Web page URL / path",
+            );
+            self.btn(
+                c,
+                fx + url_w + 4,
+                fy,
+                set_w,
+                26,
+                "cs_web_page_apply",
+                "Set",
+                if self.capture_studio.selected_source().kind
+                    == crate::capture_studio_widgets::SourceKind::WebPage
+                {
+                    2
+                } else {
+                    0
+                },
+            );
 
             // Codec & Transition segmented tracks
             let ey = cs_body + 72;
@@ -1290,6 +1324,42 @@ impl App {
                 ],
             );
 
+        } else if self.capture_studio.selected_source().kind
+            == crate::capture_studio_widgets::SourceKind::WebPage
+        {
+            let fy = cs_body + 38;
+            let set_w = 56;
+            let url_w = (cs_iw - set_w - 6).max(80);
+            let web_buf = self.cs_web_page_url_buf.clone();
+            self.cap_field(
+                c,
+                cs_ix,
+                fy,
+                url_w,
+                26,
+                "capedit:cs_web_page_url",
+                &web_buf,
+                "Web page URL / path",
+            );
+            self.btn(
+                c,
+                cs_ix + url_w + 6,
+                fy,
+                set_w,
+                26,
+                "cs_web_page_apply",
+                "Set",
+                2,
+            );
+            c.txt(
+                cs_ix,
+                cs_body + 74,
+                cs_iw,
+                "Enter a local HTML document, image, or http(s) URL, then press Set.",
+                11,
+                false,
+                SOFT,
+            );
         } else {
             self.draw_automation(c, cs_ix, cs_body + 38, cs_iw, 3);
         }

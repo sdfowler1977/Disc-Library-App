@@ -117,6 +117,8 @@ pub fn cli(a: &[String]) -> R<String> {
             .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         crate::scaling_widgets::validate_shipped_scaling_declarations()
             .map_err(|e| format!("display scale declaration: {e}"))?;
+        disc_library::sdi_widgets::diagnose_shipped_declaration()
+            .map_err(|e| format!("the shipped SDI input widget declaration drifted: {e}"))?;
         return Ok("Widget declarations verified".to_owned());
     }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
@@ -150,6 +152,9 @@ pub fn cli(a: &[String]) -> R<String> {
             let resolved = crate::engine_cli::operation_input(name, &input, false)?;
             let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
             return Ok(summary.to_string());
+        }
+        if name == "tiff_sequence_export" {
+            disc_os_ffi::fs::install_shutdown_handler();
         }
         let run = || crate::engine_cli::operation(name, &input);
         // The GNU startup thread on x86 Windows uses extended x87 precision.
@@ -214,7 +219,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "preview_viewport" | "autopilot"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles") {
+            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;

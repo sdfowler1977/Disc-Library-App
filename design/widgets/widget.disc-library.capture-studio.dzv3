@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:e35ce7476cce0f55332cc5cc5d9eadfeb4a96235c8054c05eff03152a21a1b10",
+  "content_digest": "sha256:29c6a20b7592468141a49cc56502f652dcbeb85b21a963217fa3a752e953c2bd",
   "data_contracts": [
     "capture.studio",
     "capture.studio.status",
@@ -397,6 +397,20 @@
               "data_contract": "capture.studio",
               "empty_state": "No source is attached.",
               "label": "Source",
+              "source_kinds": [
+                "screen",
+                "window",
+                "game_capture",
+                "camera",
+                "microphone",
+                "media",
+                "image",
+                "text",
+                "browser",
+                "sdi",
+                "color",
+                "web_page"
+              ],
               "title": "Source"
             },
             "semantics": {
@@ -648,6 +662,46 @@
             "stable_id": "2627fdf4-60b0-5942-af7c-5d0904da9a13",
             "type": "component.v3.control.choice_list",
             "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.capture-studio.content.web-page-url",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 8,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "configure_web_page",
+              "control": "text_field",
+              "data_contract": "capture.studio",
+              "enabled": true,
+              "field": "web_page_url",
+              "label": "Web Page Source",
+              "summary": "Document path, file URL, web address, or JSON configuration for a live web page scene source.",
+              "title": "Web Page Source",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Configures a live web page scene source in the capture studio.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Web Page Source",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "8c3f1d7b-9a4e-5f20-b6d1-4a7e92c5f801",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
           }
         ],
         "id": "widget.disc-library.capture-studio.content",

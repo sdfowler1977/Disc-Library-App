@@ -646,8 +646,10 @@ pub(super) fn scene_audio_inputs(scene: Option<&super::scene::Scene>) -> Vec<Str
                     layer.source.kind,
                     SourceKind::MediaFile
                         | SourceKind::Srt
+                        | SourceKind::Sdi
                         | SourceKind::AudioOutput
                         | SourceKind::ApplicationAudio
+                        | SourceKind::WebPage
                 )
         })
         .filter(|layer| seen.insert(&layer.source.id))
@@ -1390,9 +1392,16 @@ fn run(
             labels.as_deref(),
             &audio_dsp,
         )?;
+        let rec_enc_cfg = *session.encoder_config();
+        let caption_recording_sink = crate::caption_burn_in::CaptionBurnInPacketSink::live(
+            recording.sink,
+            rec_enc_cfg.width,
+            rec_enc_cfg.height,
+            Some(recording.output.clone()),
+        );
         session.add_sink(Box::new(AdGateSink {
             inner: Box::new(PausingSink {
-                inner: recording.sink,
+                inner: Box::new(caption_recording_sink),
                 pause: pause.clone(),
             }),
             paused: ad_skip_gate.clone(),
@@ -5472,6 +5481,31 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     session.registry_mut().register(&id, Box::new(src));
                 }
             }
+            SourceKind::Sdi => {
+                let reg = crate::engine_cli::runtime_settings().ok();
+                if let Ok(mut cfg) = super::sdi::SdiSourceConfig::from_settings_and_registry(
+                    &settings.studio,
+                    reg.as_ref(),
+                ) {
+                    if cfg.apply_source_id(&id).is_ok() {
+                        if let Ok(tel) = session.registry_mut().register_sdi(&id, &cfg) {
+                            session.track_sdi_telemetry(tel);
+                        }
+                    }
+                }
+            }
+            SourceKind::WebPage => {
+                let registry = crate::engine_cli::runtime_settings().ok();
+                if let Ok(request) =
+                    crate::web_page::scene_source_request(&id, w, h, registry.as_ref())
+                {
+                    if let Ok(src) =
+                        super::sources::WebPageFrameSource::open(request, clock.clone())
+                    {
+                        session.registry_mut().register(&id, Box::new(src));
+                    }
+                }
+            }
             SourceKind::Image | SourceKind::ImageSlideshow => {
                 let _ = session.registry_mut().register_image(&id, &id);
             }
@@ -5730,6 +5764,44 @@ pub(crate) fn register_scene_sources(
                             .register_whep_url(&id, &url, None, Arc::default())?;
                     }
                 }
+            }
+            SourceKind::Sdi if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let reg = crate::engine_cli::runtime_settings().ok();
+                let mut cfg = super::sdi::SdiSourceConfig::from_settings_and_registry(
+                    &settings.studio,
+                    reg.as_ref(),
+                )?;
+                cfg.apply_source_id(&id)?;
+                let tel = session.registry_mut().register_sdi(&id, &cfg)?;
+                session.track_sdi_telemetry(tel);
+            }
+            SourceKind::WebPage if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let registry = crate::engine_cli::runtime_settings().ok();
+                let request =
+                    crate::web_page::scene_source_request(&id, width, height, registry.as_ref())?;
+                session.registry_mut().register(
+                    &id,
+                    Box::new(super::sources::WebPageFrameSource::open(request, clock.clone())?),
+                );
+            }
+            SourceKind::Camera if is_active => {
+                // A scene refresh can name the device a running source already
+                // holds, and the guided tape deck registers its own camera
+                // source before the scene sources are resolved.
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                // A host with no capture device leaves the layer unserved: the
+                // compositor skips it and every other source keeps recording.
+                // The video_capture_device operation is what reports the
+                // missing device, so one absent camera never fails a session.
+                let _ = crate::video_capture_device::register(session.registry_mut(), &id);
             }
             SourceKind::AudioOutput | SourceKind::ApplicationAudio if is_active => {
                 if session.registry_mut().contains(&id) {

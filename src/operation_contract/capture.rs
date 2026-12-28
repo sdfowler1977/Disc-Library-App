@@ -97,6 +97,40 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
             json!({}),
             &[],
         ));
+        result.push(command(
+            widget,
+            "set_web_page_url",
+            Some(json!({"type":"string","minLength":0})),
+            json!({"url":{"type":"string","minLength":0}}),
+            &[],
+        ));
+        result.push(command(
+            widget,
+            "configure_web_page",
+            Some(text.clone()),
+            json!({
+                "name":text.clone(),
+                "url":text.clone(),
+                "width":count.clone(),
+                "height":count.clone(),
+                "fps":count.clone(),
+                "css":{"type":"string","minLength":0},
+                "refresh_ms":count.clone(),
+                "transparent":{"type":"boolean"},
+                "max_http_bytes":count.clone(),
+                "fetch_timeout_ms":count.clone(),
+                "max_input_bytes":count.clone(),
+                "max_refreshes":count.clone(),
+                "max_workers":count.clone(),
+                "javascript":{"type":"boolean"},
+                "max_js_ops":count.clone(),
+                "js_timeout_ms":count.clone(),
+                "js_time_advance_ms":count.clone(),
+                "max_js_string_bytes":count.clone(),
+                "max_js_iterable_items":count.clone()
+            }),
+            &[],
+        ));
     } else {
         // The pad forwards all studio commands it can bind to a key.
         for mut forwarded in variants(None) {
@@ -177,14 +211,15 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
 /// snapshot only; the server derives authoritative values from its runtime.
 pub(super) fn properties(props: &mut Value) {
     let source = closed(
-        json!({"kind":{"type":"string","enum":["screen","window","game_capture","camera","microphone","media","image","text","browser","sdi","color"]},"name":{"type":"string"}}),
+        json!({"kind":{"type":"string","enum":["screen","window","game_capture","camera","microphone","media","image","text","browser","sdi","color","web_page"]},"name":{"type":"string"}}),
         &["kind", "name"],
     );
     let studio = closed(
         json!({
             "mode":product_mode(),
             "sources":{"type":"array","items":source},
-            "source":{"type":"string"}, "frame_rate":{"type":"integer"},
+            "source":{"type":"string"}, "web_page_url":{"type":"string","minLength":0},
+            "frame_rate":{"type":"integer"},
             "bitrate_kbps":{"type":"integer"},
             "codec":{"type":"string","enum":["h264","hevc","av1"]},
             "constant_frame_rate":{"type":"boolean"}, "multi_track_audio":{"type":"boolean"},

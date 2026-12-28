@@ -4169,18 +4169,35 @@ impl Studio {
         layer_name: Option<&str>,
         scene: Option<&str>,
     ) -> R<V> {
+        self.source_switch_with_options(kind, id, layer_name, scene, false)
+    }
+
+    fn source_switch_with_options(
+        &self,
+        kind: &str,
+        id: Option<&str>,
+        layer_name: Option<&str>,
+        scene: Option<&str>,
+        hide_existing_layers: bool,
+    ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, audio_output, app_audio, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, audio_output, app_audio, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi, color or web_page"
             )
         })?;
         let (result, event) = {
             let mut st = self.lock();
-            let scenes = st.scene_set_mut()?;
-            let index = match scene {
-                Some(target) => find_scene(scenes, target)
-                    .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
-                None => scenes.active,
+            let (index, canvas, scene_name, is_active) = {
+                let scenes = st.scene_set_mut()?;
+                let index = match scene {
+                    Some(target) => find_scene(scenes, target)
+                        .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+                    None => scenes.active,
+                };
+                let canvas = (scenes.scenes[index].width, scenes.scenes[index].height);
+                let scene_name = scenes.scenes[index].name.clone();
+                let is_active = index == scenes.active;
+                (index, canvas, scene_name, is_active)
             };
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
@@ -4225,6 +4242,47 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::WebPage, Some(spec)) => {
+                    let trimmed = spec.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("web_page") {
+                        let fallback = st.limits.get_text("web_page.url").unwrap_or_default();
+                        if fallback.trim().is_empty() {
+                            return Err(
+                                "Web page source requires a URL or local document path".into(),
+                            );
+                        }
+                        crate::web_page::scene_source_request(
+                            fallback.trim(),
+                            canvas.0,
+                            canvas.1,
+                            Some(&st.limits),
+                        )?;
+                        fallback.trim().to_string()
+                    } else {
+                        crate::web_page::scene_source_request(
+                            trimmed,
+                            canvas.0,
+                            canvas.1,
+                            Some(&st.limits),
+                        )?;
+                        trimmed.to_string()
+                    }
+                }
+                (SourceKind::WebPage, None) => {
+                    let fallback = st.limits.get_text("web_page.url").unwrap_or_default();
+                    if fallback.trim().is_empty() {
+                        return Err(
+                            "Web page source requires a URL or local document path".into(),
+                        );
+                    }
+                    crate::web_page::scene_source_request(
+                        fallback.trim(),
+                        canvas.0,
+                        canvas.1,
+                        Some(&st.limits),
+                    )?;
+                    fallback.trim().to_string()
+                }
                 (SourceKind::ApplicationAudio, None) => {
                     return Err("Application audio needs a process identifier or application name".into());
                 }
@@ -4252,21 +4310,32 @@ impl Studio {
                 Some(name) => sanitize_name(name)?,
                 None => kind.name().to_string(),
             };
-            let canvas = (scenes.scenes[index].width, scenes.scenes[index].height);
-            let scene_name = scenes.scenes[index].name.clone();
-            scenes.scenes[index].layers.push(Layer::full_canvas(
-                &layer_name,
-                SourceSpec {
-                    kind,
-                    id: id.clone(),
-                },
-                canvas.0,
-                canvas.1,
-            ));
-            scenes.save()?;
+            let published_scenes = {
+                let scenes = st.scene_set_mut()?;
+                if hide_existing_layers {
+                    for layer in &mut scenes.scenes[index].layers {
+                        layer.visible = false;
+                    }
+                }
+                scenes.scenes[index].layers.push(Layer::full_canvas(
+                    &layer_name,
+                    SourceSpec {
+                        kind,
+                        id: id.clone(),
+                    },
+                    canvas.0,
+                    canvas.1,
+                ));
+                scenes.save()?;
+                if is_active {
+                    Some(scenes.clone())
+                } else {
+                    None
+                }
+            };
             crate::output_projector::notify_live_refresh();
             // Preview and pinned camera feeds can use a non-program scene.
-            let published = scenes.clone();
+            let published = st.scene_set()?.clone();
             st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
             let event = self.log(
                 &mut st,
@@ -6058,7 +6127,12 @@ impl Studio {
         Ok(json!({"count": sources.len(), "sources": sources}))
     }
 
-    fn select_widget_source(&self, kind: &str, name: &str) -> R<V> {
+    fn select_widget_source_with_target(
+        &self,
+        kind: &str,
+        name: &str,
+        target: Option<&str>,
+    ) -> R<V> {
         let id_arg = if kind == "media" {
             if Path::new(name).is_file() {
                 Some(name.to_owned())
@@ -6067,22 +6141,19 @@ impl Studio {
             }
         } else if kind == "srt" || kind == "rist" {
             Some(name.to_owned())
+        } else if kind == "web_page" {
+            let chosen = target
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            chosen.or_else(|| Some(safe_source_token(name, kind)))
         } else {
             Some(safe_source_token(name, kind))
         };
         let layer_arg = Some(safe_source_token(name, kind));
-        {
-            // Hide previously active layers on the scene so cycling through
-            // widget sources (e.g. Screen -> Media -> Color) leaves only the
-            // newly selected source active for the studio capture session.
-            let mut st = self.lock();
-            if let Some(scene) = st.scene_set_mut()?.active_scene_mut() {
-                for layer in &mut scene.layers {
-                    layer.visible = false;
-                }
-            }
-        }
-        self.source_switch(kind, id_arg.as_deref(), layer_arg.as_deref(), None)
+        // Hide previously active layers only after source validation succeeds so a
+        // scoped failure (such as web_page without a URL) never mutates the scene.
+        self.source_switch_with_options(kind, id_arg.as_deref(), layer_arg.as_deref(), None, true)
     }
 
     fn select_playbook(&self, name: &str) -> R<V> {
@@ -6239,7 +6310,30 @@ impl Studio {
                 let (kind, id) = widget_source(state, source).ok_or_else(|| {
                     format!("the widget carries no source named {source:?}")
                 })?;
-                self.select_widget_source(&kind, &id)
+                let target = (kind == "web_page")
+                    .then(|| state.get("web_page_url").and_then(|v| v.as_str()))
+                    .flatten();
+                self.select_widget_source_with_target(&kind, &id, target)
+            }
+            "web_page_url_set" => {
+                let url = outcome["url"].as_str().unwrap_or_default();
+                if !url.trim().is_empty() {
+                    let source = state
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Web Page");
+                    if widget_source(state, source)
+                        .is_some_and(|(kind, _)| kind == "web_page")
+                    {
+                        return self.select_widget_source_with_target("web_page", source, Some(url));
+                    }
+                }
+                Ok(json!({"web_page_url": url}))
+            }
+            "web_page_configured" => {
+                let source = outcome["source"].as_str().unwrap_or("Web Page");
+                let url = outcome["url"].as_str().unwrap_or_default();
+                self.select_widget_source_with_target("web_page", source, Some(url))
             }
             "sources_rescanned" => self.rescan_sources(),
             "codec_selected" => {
@@ -6287,7 +6381,10 @@ impl Studio {
                         let (kind, id) = widget_source(state, source).ok_or_else(|| {
                             format!("the widget carries no source named {source:?}")
                         })?;
-                        self.select_widget_source(&kind, &id)
+                        let target = (kind == "web_page")
+                            .then(|| state.get("web_page_url").and_then(|v| v.as_str()))
+                            .flatten();
+                        self.select_widget_source_with_target(&kind, &id, target)
                     }
                     "rescan_sources" => self.rescan_sources(),
                     "select_codec" => {
@@ -6634,8 +6731,17 @@ pub struct State {
     bound_configured_port: Option<u16>,
     /// Whether the running listener announces itself over mDNS.
     bound_advertise: bool,
+    /// Local runtime connection file (`runtime_server.connection`) written while
+    /// the MCP listener is running so one-shot CLI live commands can route here.
+    runtime_connection: Option<(PathBuf, String)>,
     /// Unattended background radio/podcast recording scheduler running with the server.
     radio_scheduler: Option<crate::radio_podcast::SchedulerGuard>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.clear_runtime_connection();
+    }
 }
 struct Desktop {
     remote_port: std::sync::atomic::AtomicU16,
@@ -6975,9 +7081,16 @@ impl State {
     ) -> R<()> {
         self.shared.studio.apply_widget_settings(studio)
     }
-    pub(crate) fn studio_select_widget_source(&self, kind: &str, name: &str) -> R<V> {
+    pub(crate) fn studio_select_widget_source_with_target(
+        &self,
+        kind: &str,
+        name: &str,
+        target: Option<&str>,
+    ) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        self.shared.studio.select_widget_source(kind, name)
+        self.shared
+            .studio
+            .select_widget_source_with_target(kind, name, target)
     }
     pub(crate) fn studio_scenes_snapshot(
         &self,
@@ -7355,6 +7468,65 @@ pub(crate) fn configured_broadcast_schedule_poll_ms() -> u64 {
         .unwrap_or(1_000)
 }
 
+/// Neutral local runtime connection file published while the MCP listener
+/// is running so one-shot CLI live commands route directly to this process.
+pub const RUNTIME_CONNECTION_FILE: &str = "runtime_server.connection";
+
+impl State {
+    fn publish_runtime_connection(&mut self, host: std::net::Ipv4Addr, port: u16, mcp_enabled: bool) {
+        if !mcp_enabled || self.key.is_empty() {
+            self.clear_runtime_connection();
+            return;
+        }
+        let dir = home();
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = dir.join(RUNTIME_CONNECTION_FILE);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        let url = format!("http://{host}:{port}/mcp");
+        let body = format!("{url}\n{}\n", self.key);
+        let part = path.with_file_name(format!(
+            ".runtime-server-conn-{}-{}.part",
+            std::process::id(),
+            port
+        ));
+        let mut opts = fs::File::options();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&part) {
+            if std::io::Write::write_all(&mut file, body.as_bytes()).is_ok()
+                && file.sync_all().is_ok()
+                && fs::rename(&part, &path).is_ok()
+            {
+                self.runtime_connection = Some((path, url));
+                return;
+            }
+            let _ = fs::remove_file(&part);
+        }
+    }
+
+    fn clear_runtime_connection(&mut self) {
+        let Some((path, expected_url)) = self.runtime_connection.take() else {
+            return;
+        };
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            if text.lines().next().map(str::trim) == Some(expected_url.as_str()) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Neutral server pairing key filename under the application data folder.
 pub const SERVER_KEY_FILE: &str = "server.key";
 /// Bounded legacy migration filename read only when `server.key` is absent.
@@ -7540,6 +7712,7 @@ impl State {
             .unwrap_or_else(Config::load);
         if !any {
             self.endpoints.store(0, Ordering::Relaxed);
+            self.clear_runtime_connection();
             self.server = None;
             self.bind.clear();
             self.key.clear();
@@ -7553,6 +7726,7 @@ impl State {
                 Some(i) => Some(i),
                 None => {
                     self.endpoints.store(0, Ordering::Relaxed);
+                    self.clear_runtime_connection();
                     self.server = None;
                     self.bind.clear();
                     self.key.clear();
@@ -7590,6 +7764,7 @@ impl State {
                 && port_matches
             {
                 self.endpoints.store(mask, Ordering::Relaxed);
+                self.publish_runtime_connection(host, port, on[0]);
                 let urls = enabled_endpoint_urls(host, port, on);
                 let address = urls
                     .first()
@@ -7599,6 +7774,7 @@ impl State {
                 return address;
             }
         }
+        self.clear_runtime_connection();
         self.server = None;
         self.bind.clear();
         self.bound_host = None;
@@ -7620,16 +7796,18 @@ impl State {
             )
         }) {
             Ok(s) => {
-                let urls = enabled_endpoint_urls(host, s.port(), on);
+                let bound_port = s.port();
+                let urls = enabled_endpoint_urls(host, bound_port, on);
                 let address = urls
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| format!("http://{host}:{}{primary_path}", s.port()));
+                    .unwrap_or_else(|| format!("http://{host}:{bound_port}{primary_path}"));
                 self.server = Some(s);
                 self.bind = format!("{address} {}", cfg.advertise);
                 self.bound_host = Some(host);
                 self.bound_configured_port = configured_port;
                 self.bound_advertise = cfg.advertise;
+                self.publish_runtime_connection(host, bound_port, on[0]);
                 address
             }
             Err(e) => format!("Serve unavailable. {e}"),
@@ -7749,6 +7927,102 @@ fn drive(x: &V) -> R<disc::Drive> {
 fn record(j: &Job) -> V {
     json!({"job_id":j.id,"name":j.title(),"phase":j.phase,"paused":j.paused.load(Ordering::Relaxed),"progress":j.pct,"message":j.note,"feature_count":j.options.len(),"feature":j.pick+1,"exchange_job":j.remote_id,"output_available":j.phase=="Saved","recovery_preview":j.recovery_preview().is_some()})
 }
+
+/// The fields the music video rip tool accepts on the wire.
+///
+/// The list is written one field at a time, so the tool may grow a field
+/// without the shape of the schema changing around it.
+fn music_video_rip_properties() -> V {
+    let mut properties = serde_json::Map::new();
+    for (name, schema) in [
+        (
+            "action",
+            json!({
+                "type": "string",
+                "enum": ["status", "detect", "rip", "identify", "lyrics"]
+            }),
+        ),
+        ("input", json!({"type": ["string", "object"], "minLength": 1})),
+        ("output_dir", json!({"type": "string", "minLength": 1})),
+        ("output", json!({"type": "string", "minLength": 1})),
+        ("catalog_dir", json!({"type": "string", "minLength": 1})),
+        ("cover_path", json!({"type": "string", "minLength": 1})),
+        (
+            "container",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::CONTAINERS
+            }),
+        ),
+        (
+            "cut_mode",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::CUT_MODES
+            }),
+        ),
+        (
+            "lyrics_source",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::LYRICS_SOURCES
+            }),
+        ),
+        ("name_template", json!({"type": "string", "minLength": 1})),
+        ("write_tags", json!({"type": "boolean"})),
+        ("write_cover", json!({"type": "boolean"})),
+        ("write_lyrics_sidecar", json!({"type": "boolean"})),
+        ("overwrite", json!({"type": "boolean"})),
+        ("video_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+        ("audio_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+        ("workers", json!({"type": "integer", "minimum": 0})),
+        ("sensitivity", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("min_clip_ms", json!({"type": "integer", "minimum": 0})),
+        ("max_clip_ms", json!({"type": "integer", "minimum": 0})),
+        (
+            "silence_db",
+            json!({"type": "number", "minimum": -120.0, "maximum": 0.0}),
+        ),
+        ("min_silence_ms", json!({"type": "integer", "minimum": 0})),
+        ("boundary_window_ms", json!({"type": "integer", "minimum": 0})),
+        (
+            "confidence_floor",
+            json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
+        ),
+        (
+            "confidence_span",
+            json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
+        ),
+        ("level_window_ms", json!({"type": "integer", "minimum": 1})),
+        ("level_hop_ms", json!({"type": "integer", "minimum": 1})),
+        ("fft_size", json!({"type": "integer", "minimum": 16})),
+        ("frame_hop_ms", json!({"type": "integer", "minimum": 1})),
+        ("peak_floor_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("peaks_per_frame", json!({"type": "integer", "minimum": 1})),
+        ("peak_tolerance", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("spectral_change_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("onset_match_ms", json!({"type": "integer", "minimum": 0})),
+        ("tempo_min_bpm", json!({"type": "number", "exclusiveMinimum": 0.0})),
+        ("tempo_max_bpm", json!({"type": "number", "exclusiveMinimum": 0.0})),
+        ("grid_size", json!({"type": "integer", "minimum": 2})),
+        ("black_luma", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("shot_change_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("still_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("title_card_frames", json!({"type": "integer", "minimum": 1})),
+        ("title_card_extreme_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("overlay_change_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("silence_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("spectral_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("onset_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("shot_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("title_card_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("letterbox_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("overlay_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+    ] {
+        properties.insert(name.to_owned(), schema);
+    }
+    V::Object(properties)
+}
 impl Desktop {
     fn start(&self, mut job: Job, c: Config, approved: bool) -> R<V> {
         c.validate()?;
@@ -7823,7 +8097,7 @@ impl Desktop {
  tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
  tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture or audio source. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|audio_output|app_audio|media|image|slideshow|text|browser|srt|rist|network_stream|whep_stream|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture or audio source. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|audio_output|app_audio|media|image|slideshow|text|browser|srt|rist|network_stream|whep_stream|sdi|color|web_page id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -8694,6 +8968,60 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
             ) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "auto_reframe" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert("source".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("output".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("aspect".into(), json!({"type": "string", "enum": crate::auto_reframe::ASPECT_CHOICES}));
+                props.insert("fill".into(), json!({"type": "string", "enum": crate::auto_reframe::FILL_CHOICES}));
+                props.insert("container".into(), json!({"type": "string", "enum": crate::auto_reframe::CONTAINER_CHOICES}));
+                props.insert("tracking_speed".into(), json!({"type": "number", "minimum": 0.0, "maximum": 1.0}));
+                props.insert("smoothing".into(), json!({"type": "number", "minimum": 0.0, "maximum": 1.0}));
+                props.insert("safe_margin".into(), json!({"type": "number", "minimum": 0.0, "maximum": 0.45}));
+                props.insert("output_width".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("output_height".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("blur_radius".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("tightest_share".into(), json!({"type": "number", "minimum": 0.05, "maximum": 1.0}));
+                props.insert("subject_share".into(), json!({"type": "number", "minimum": 0.05, "maximum": 1.0}));
+                props.insert("grid_columns".into(), json!({"type": "integer", "minimum": 2}));
+                props.insert("grid_cell_min".into(), json!({"type": "integer", "minimum": 2}));
+                props.insert("grid_cell_max".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("skin_cb_min".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert("skin_cb_max".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert("skin_cr_min".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert("skin_cr_max".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert("histogram_bins".into(), json!({"type": "integer", "minimum": 2, "maximum": 256}));
+                props.insert("histogram_sample_limit".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("motion_weight".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert("saliency_weight".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert("person_weight".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert("center_prior".into(), json!({"type": "number", "minimum": 0.0, "maximum": 1.0}));
+                props.insert("cut_distance_percent".into(), json!({"type": "integer", "minimum": 0, "maximum": 100}));
+                props.insert("cut_change_percent".into(), json!({"type": "integer", "minimum": 0, "maximum": 100}));
+                props.insert("cut_block_level".into(), json!({"type": "integer", "minimum": 0, "maximum": 255}));
+                props.insert(
+                    "keyframes".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["time_ms", "center_x", "center_y", "width", "height"],
+                            "properties": {
+                                "time_ms": {"type": "integer", "minimum": 0},
+                                "center_x": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                                "center_y": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                                "width": {"type": "number", "minimum": 0.01, "maximum": 1.0},
+                                "height": {"type": "number", "minimum": 0.01, "maximum": 1.0}
+                            }
+                        }
+                    }),
+                );
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
             } else if name == "recording_pause" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -8899,6 +9227,146 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "alpha".into(),
                     json!({"type": "string", "enum": ["preserve", "discard", "black"]}),
                 );
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "caption_burn_in" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({
+                        "type": "string",
+                        "enum": [
+                            "report", "preview", "burn", "inject", "decode_cea",
+                            "live_start", "live_ingest", "live_status", "live_stop"
+                        ]
+                    }),
+                );
+                for path_key in [
+                    "source",
+                    "video",
+                    "output",
+                    "embedded_output",
+                    "burned_output",
+                    "sidecar_dir",
+                    "connection",
+                ] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "cea_channel".into(),
+                    json!({"type": "string", "enum": ["cc1", "cc2", "cc3", "cc4", "708"]}),
+                );
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": ["srt", "vtt", "ass", "ttml", "mp4"]}),
+                );
+                props.insert(
+                    "sidecars".into(),
+                    json!({
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "array",
+                                "items": {"type": "string", "enum": ["srt", "vtt", "ass", "ttml"]}
+                            }
+                        ]
+                    }),
+                );
+                for text_key in ["packet_hex", "sei_hex", "text"] {
+                    props.insert(text_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "packets".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "timestamp_ms": {"type": "integer", "minimum": 0},
+                                "duration_ms": {"type": "integer", "minimum": 1},
+                                "cea_channel": {"type": "string", "enum": ["cc1", "cc2", "cc3", "cc4", "708"]},
+                                "service": {"type": "integer", "minimum": 1, "maximum": 63},
+                                "packet_hex": {"type": "string", "minLength": 1},
+                                "sei_hex": {"type": "string", "minLength": 1},
+                                "text": {"type": "string", "minLength": 1}
+                            }
+                        }
+                    }),
+                );
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("duration_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("service".into(), json!({"type": "integer", "minimum": 1, "maximum": 63}));
+                props.insert(
+                    "output_depth".into(),
+                    json!({
+                        "oneOf": [
+                            {"type": "string", "enum": ["source", "8", "10", "12", "16"]},
+                            {"type": "integer", "enum": [8, 10, 12, 16]}
+                        ]
+                    }),
+                );
+                props.insert(
+                    "codec".into(),
+                    json!({"type": "string", "enum": crate::caption_burn_in::VIDEO_CODECS}),
+                );
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "rate_control".into(),
+                    json!({"type": "string", "enum": crate::caption_burn_in::RATE_CONTROLS}),
+                );
+                props.insert("quality".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
+                props.insert("gop".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                for unsigned_key in [
+                    "width",
+                    "height",
+                    "font_size",
+                    "line_spacing",
+                    "margin_x",
+                    "margin_y",
+                    "wrap_chars",
+                    "edge_width",
+                    "box_padding_x",
+                    "box_padding_y",
+                ] {
+                    props.insert(unsigned_key.into(), json!({"type": "integer", "minimum": 0}));
+                }
+                for signed_key in ["offset_x", "offset_y"] {
+                    props.insert(signed_key.into(), json!({"type": "integer"}));
+                }
+                for opacity_key in ["fill_opacity", "edge_opacity", "background_opacity"] {
+                    props.insert(
+                        opacity_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 1}),
+                    );
+                }
+                for color_key in ["fill_color", "edge_color", "background_color", "canvas_color"] {
+                    props.insert(
+                        color_key.into(),
+                        json!({"type": "string", "pattern": "^#?[0-9A-Fa-f]{6}$"}),
+                    );
+                }
+                props.insert(
+                    "position".into(),
+                    json!({"type": "string", "enum": ["top", "middle", "bottom"]}),
+                );
+                props.insert(
+                    "anchor".into(),
+                    json!({"type": "string", "enum": ["left", "center", "right"]}),
+                );
+                for bool_key in [
+                    "background_box",
+                    "strip_metadata",
+                    "overwrite",
+                    "yolo",
+                    "embed_subtitle",
+                    "burn_in",
+                ] {
+                    props.insert(bool_key.into(), json!({"type": "boolean"}));
+                }
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "loudness_normalizer" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -9185,6 +9653,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
+            } else if name == "music_video_rip" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = music_video_rip_properties();
             } else if name == "spectral_audio_editor" {
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -9751,6 +10222,63 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == "sdi_input" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["probe", "status", "configure", "capture_frame", "record", "create_fixture", "register_scene"]
+                    },
+                    "device": {"type": "string", "minLength": 0},
+                    "key_device": {"type": "string", "minLength": 0},
+                    "input_format": {"type": "string"},
+                    "key_fill_mode": {
+                        "type": "string",
+                        "enum": ["off", "internal_key", "external_key_fill", "external_key_inverted", "premultiplied_key_fill"]
+                    },
+                    "audio_channels": {"type": "string"},
+                    "timecode_source": {
+                        "type": "string",
+                        "enum": ["auto", "rp188_vitc", "rp188_ltc", "ltc", "free_run", "record_run", "off"]
+                    },
+                    "timecode_drop_frame": {
+                        "type": "string",
+                        "enum": ["auto", "drop_frame", "non_drop_frame"]
+                    },
+                    "start_timecode": {"type": "string"},
+                    "fixture_path": {"type": "string", "minLength": 0},
+                    "key_fixture_path": {"type": "string", "minLength": 0},
+                    "loop_fixture": {"type": "boolean"},
+                    "backdrop_color": {"type": "string"},
+                    "output": {"type": "string"},
+                    "key_output": {"type": "string"},
+                    "audio_output": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 2},
+                    "height": {"type": "integer", "minimum": 2},
+                    "fps_num": {"type": "integer", "minimum": 1},
+                    "fps_den": {"type": "integer", "minimum": 1},
+                    "frames": {"type": "integer", "minimum": 1},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "pixel_format": {
+                        "type": "string",
+                        "enum": ["bgra8", "uyvy8", "v210", "r210", "y210", "y212", "bgra16"]
+                    },
+                    "include_key": {"type": "boolean"},
+                    "embedded_audio_channels": {"type": "integer", "minimum": 1, "maximum": 16},
+                    "scene": {"type": "string"},
+                    "layer": {"type": "string"},
+                    "source_id": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"},
+                    "key_fill_max_skew_ms": {"type": "integer", "minimum": 0},
+                    "key_fill_sync_policy": {
+                        "type": "string",
+                        "enum": ["align", "strict", "nearest"]
+                    },
+                    "key_pts_offset_ms": {"type": "integer"},
+                    "key_pts_drift_ms_per_frame": {"type": "integer"}
+                });
             } else if name == crate::chroma_key::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -10148,6 +10676,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
         }
+        if k == "tiff_sequence_export" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::tiff_sequence::operation_with_cancel(&merged, Some(cancel));
+        }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
@@ -10295,6 +10828,9 @@ impl App for Desktop {
                     }
                 }
                 return Ok(result);
+            }
+            if k == "caption_burn_in" {
+                return crate::engine_cli::run_operation_in_server(k, merged, x, None);
             }
             let out = crate::engine_cli::run_operation(k, merged, x, None)?;
             if k == "memory_budget" {

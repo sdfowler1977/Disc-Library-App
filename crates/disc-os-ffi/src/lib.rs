@@ -22,6 +22,8 @@ pub mod simd;
 pub mod simd_kernels;
 pub mod stop_signal;
 pub mod tls_http;
+#[cfg(target_os = "linux")]
+pub(crate) mod tls_rust;
 pub mod tray_win;
 pub mod umask;
 #[cfg(windows)]
@@ -42,6 +44,7 @@ pub mod vcam_com;
 pub mod vcam_win;
 #[cfg(target_os = "linux")]
 pub mod camera_output;
+pub mod v4l2_sdi;
 pub mod wayland_pipewire;
 #[cfg(windows)]
 pub mod media_mf;

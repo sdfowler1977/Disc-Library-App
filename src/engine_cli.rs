@@ -933,14 +933,16 @@ fn target_report_json(report: &crate::network_delivery::TargetReport) -> Value {
 }
 
 /// Strip global memory-budget CLI flags (`--memory-budget-mode MODE`,
-/// `--memory-budget-mode=MODE`, and the `--yolo` shorthand) from `args`,
-/// validate them strictly, and record the chosen mode as a CLI override.
+/// `--memory-budget-mode=MODE`, `--yolo`, and `--parallel-encodes N` /
+/// `--parallel-encodes=N`) from `args`, validate them strictly, and record the
+/// chosen values as CLI overrides.
 pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> {
     let mut clean = Vec::with_capacity(args.len());
     if let Some(first) = args.first() {
         clean.push(first.clone());
     }
     let mut chosen: Option<(String, crate::memory_budget::ResourceMode)> = None;
+    let mut chosen_parallel: Option<u32> = None;
     let mut record = |flag: &str, mode: crate::memory_budget::ResourceMode| -> R<()> {
         if let Some((prev_flag, prev_mode)) = &chosen {
             if *prev_mode != mode {
@@ -952,6 +954,15 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         }
         chosen = Some((flag.to_owned(), mode));
         Ok(())
+    };
+    let parse_parallel = |raw: &str| -> R<u32> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Missing --parallel-encodes value (expected a non-negative integer)".into());
+        }
+        trimmed.parse::<u32>().map_err(|_| {
+            format!("Invalid --parallel-encodes value {raw:?} (expected a non-negative integer)")
+        })
     };
     let mut i = 1usize;
     while i < args.len() {
@@ -976,13 +987,32 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         } else if token == "--yolo" {
             record("--yolo", crate::memory_budget::ResourceMode::Yolo)?;
             i += 1;
+        } else if token == "--parallel-encodes" {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --parallel-encodes value (expected a non-negative integer)")?;
+            chosen_parallel = Some(parse_parallel(value)?);
+            i += 2;
+        } else if let Some(value) = token.strip_prefix("--parallel-encodes=") {
+            chosen_parallel = Some(parse_parallel(value)?);
+            i += 1;
         } else {
             clean.push(token.clone());
             i += 1;
         }
     }
-    if let Some((flag, mode)) = chosen {
-        crate::overrides::set_cli_override("memory_budget_mode", &flag, mode.key());
+    if let Some((ref flag, mode)) = chosen {
+        crate::overrides::set_cli_override("memory_budget_mode", flag, mode.key());
+    }
+    if let Some(count) = chosen_parallel {
+        crate::overrides::set_cli_override(
+            "parallel_encodes",
+            "--parallel-encodes",
+            &count.to_string(),
+        );
+    }
+    if chosen.is_some() || chosen_parallel.is_some() {
         let _ = sync_memory_budget_settings();
     }
     Ok(clean)
@@ -2207,6 +2237,118 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "music_video_rip" => {
+            let action = match fields.get("action") {
+                None => "rip",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The music video rip action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "status" => &["action"],
+                "detect" => &[
+                    "action",
+                    "input",
+                    "workers",
+                    "sensitivity",
+                    "min_clip_ms",
+                    "max_clip_ms",
+                    "silence_db",
+                    "min_silence_ms",
+                    "boundary_window_ms",
+                    "confidence_floor",
+                    "confidence_span",
+                    "level_window_ms",
+                    "level_hop_ms",
+                    "fft_size",
+                    "frame_hop_ms",
+                    "peak_floor_percent",
+                    "peaks_per_frame",
+                    "peak_tolerance",
+                    "spectral_change_percent",
+                    "onset_match_ms",
+                    "tempo_min_bpm",
+                    "tempo_max_bpm",
+                    "grid_size",
+                    "black_luma",
+                    "shot_change_level",
+                    "still_level",
+                    "title_card_frames",
+                    "title_card_extreme_percent",
+                    "overlay_change_level",
+                    "silence_weight",
+                    "spectral_weight",
+                    "onset_weight",
+                    "shot_weight",
+                    "title_card_weight",
+                    "letterbox_weight",
+                    "overlay_weight",
+                ],
+                "rip" => &[
+                    "action",
+                    "input",
+                    "output_dir",
+                    "container",
+                    "cut_mode",
+                    "name_template",
+                    "lyrics_source",
+                    "catalog_dir",
+                    "cover_path",
+                    "write_tags",
+                    "write_cover",
+                    "write_lyrics_sidecar",
+                    "overwrite",
+                    "video_bitrate_kbps",
+                    "audio_bitrate_kbps",
+                    "workers",
+                    "sensitivity",
+                    "min_clip_ms",
+                    "max_clip_ms",
+                    "silence_db",
+                    "min_silence_ms",
+                    "boundary_window_ms",
+                    "confidence_floor",
+                    "confidence_span",
+                    "level_window_ms",
+                    "level_hop_ms",
+                    "fft_size",
+                    "frame_hop_ms",
+                    "peak_floor_percent",
+                    "peaks_per_frame",
+                    "peak_tolerance",
+                    "spectral_change_percent",
+                    "onset_match_ms",
+                    "tempo_min_bpm",
+                    "tempo_max_bpm",
+                    "grid_size",
+                    "black_luma",
+                    "shot_change_level",
+                    "still_level",
+                    "title_card_frames",
+                    "title_card_extreme_percent",
+                    "overlay_change_level",
+                    "silence_weight",
+                    "spectral_weight",
+                    "onset_weight",
+                    "shot_weight",
+                    "title_card_weight",
+                    "letterbox_weight",
+                    "overlay_weight",
+                ],
+                "identify" => &["action", "input", "catalog_dir"],
+                "lyrics" => &["action", "input", "output", "lyrics_source", "overwrite"],
+                other => {
+                    return Err(format!(
+                        "Unknown music video rip action {other}; expected status, detect, rip, identify or lyrics"
+                    ))
+                }
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown music_video_rip field {key:?}"));
+                }
+            }
+        }
         "premiere_ingest" => crate::premiere_ingest::IngestRequest::validate_fields(fields)?,
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
@@ -2470,6 +2612,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "motion_tracking_masks" => {
             crate::motion_tracking_masks::validate_request(fields)?;
         }
+        "caption_burn_in" => {
+            crate::caption_burn_in::validate_request(&Value::Object(fields.clone()))?;
+        }
         "clip_color_match" => {
             crate::clip_color_match::validate_request(&Value::Object(fields.clone()))?;
         }
@@ -2646,6 +2791,181 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "sdi_input" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The SDI input action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "probe" | "status" => &["action", "device"],
+                "configure" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
+                ],
+                "capture_frame" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "start_timecode",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "backdrop_color",
+                    "output",
+                    "audio_output",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
+                ],
+                "record" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "start_timecode",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "loop_fixture",
+                    "backdrop_color",
+                    "output",
+                    "audio_output",
+                    "frames",
+                    "bitrate_kbps",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
+                ],
+                "create_fixture" => &[
+                    "action",
+                    "output",
+                    "key_output",
+                    "width",
+                    "height",
+                    "fps_num",
+                    "fps_den",
+                    "frames",
+                    "pixel_format",
+                    "include_key",
+                    "embedded_audio_channels",
+                    "start_timecode",
+                    "key_pts_offset_ms",
+                    "key_pts_drift_ms_per_frame",
+                ],
+                "register_scene" => &[
+                    "action",
+                    "scene",
+                    "layer",
+                    "source_id",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
+                ],
+                _ => {
+                    return Err(format!(
+                        "The SDI input operation has no {action} action: probe, status, configure, capture_frame, record, create_fixture or register_scene."
+                    ))
+                }
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "sdi_input", allowed)?;
+            if let Some(v) = fields.get("input_format").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiInputFormat::parse(v)?;
+            }
+            if let Some(v) = fields.get("key_fill_mode").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiKeyFillMode::parse(v)?;
+            }
+            if let Some(v) = fields.get("key_fill_sync_policy").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiKeyFillSyncPolicy::parse(v)?;
+            }
+            if let Some(v) = fields.get("audio_channels").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiAudioChannelSelection::parse(v)?;
+            }
+            if let Some(v) = fields.get("timecode_source").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiTimecodeSource::parse(v)?;
+            }
+            if let Some(v) = fields.get("timecode_drop_frame").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiDropFrameMode::parse(v)?;
+            }
+            if let Some(v) = fields.get("pixel_format").and_then(Value::as_str) {
+                crate::screen_capture::studio::sdi::SdiPixelFormat::parse(v)?;
+            }
+            if let Some(v) = fields.get("start_timecode").and_then(Value::as_str) {
+                if !v.trim().is_empty() {
+                    crate::screen_capture::studio::sdi::Timecode::parse(v)?;
+                }
+            }
+            if let Some(v) = fields.get("backdrop_color").and_then(Value::as_str) {
+                if !v.trim().is_empty() {
+                    crate::screen_capture::studio::sdi::parse_backdrop_bgra(Some(v))?;
+                }
+            }
+            for dim_key in ["width", "height"] {
+                if let Some(v) = fields.get(dim_key) {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("SDI {dim_key} must be an even integer >= 2"))?;
+                    if n < 2 || n % 2 != 0 {
+                        return Err(format!("SDI {dim_key} must be an even integer >= 2, got {n}"));
+                    }
+                }
+            }
+            for pos_key in ["fps_num", "fps_den", "frames", "bitrate_kbps"] {
+                if let Some(v) = fields.get(pos_key) {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("SDI {pos_key} must be a positive integer"))?;
+                    if n == 0 {
+                        return Err(format!("SDI {pos_key} must be at least 1"));
+                    }
+                }
+            }
+            if let Some(v) = fields.get("embedded_audio_channels") {
+                let n = v
+                    .as_u64()
+                    .ok_or("SDI embedded_audio_channels must be an integer between 1 and 16")?;
+                if !(1..=16).contains(&n) {
+                    return Err(format!(
+                        "SDI embedded_audio_channels must be between 1 and 16, got {n}"
+                    ));
+                }
+            }
+        }
         "audio_loudness" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -2782,6 +3102,51 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                         }
                     }
                 }
+            }
+        }
+        "web_page" => {
+            const ALL_FIELDS: &[&str] = &[
+                "action",
+                "schema",
+                "accepted_schemas",
+                "required_capabilities",
+                "source_descriptor",
+                "url",
+                "width",
+                "height",
+                "fps",
+                "css",
+                "refresh_ms",
+                "transparent",
+                "refreshes",
+                "max_http_bytes",
+                "fetch_timeout_ms",
+                "max_input_bytes",
+                "max_refreshes",
+                "max_workers",
+                "javascript",
+                "max_js_ops",
+                "js_timeout_ms",
+                "js_time_advance_ms",
+                "max_js_string_bytes",
+                "max_js_iterable_items",
+                "output",
+            ];
+            for key in fields.keys() {
+                if !ALL_FIELDS.contains(&key.as_str()) {
+                    return Err(format!("Unknown web_page field {key:?}"));
+                }
+            }
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status",
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The web page action must be text")?,
+            };
+            if !matches!(action, "status" | "negotiate" | "migrate" | "inspect" | "render") {
+                return Err(format!("Unknown web_page action {action}"));
             }
         }
         "spectral_audio_editor" => {
@@ -3413,12 +3778,60 @@ fn sync_preview_decode_chunk_setting() {
     );
 }
 
+/// Sync runtime `compute.parallel_encodes` from CLI, environment, studio.json
+/// registry, or legacy settings file into [`crate::memory_budget`].
+fn sync_parallel_encodes_setting() {
+    let parse_positive = |raw: &str| -> Option<Option<usize>> {
+        raw.trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| (n > 0).then_some(n))
+    };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("parallel_encodes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_parallel_encodes(parsed);
+            return;
+        }
+    }
+    if let Ok(raw) = std::env::var("DISC_PARALLEL_ENCODES") {
+        if !raw.trim().is_empty() {
+            if let Some(parsed) = parse_positive(&raw) {
+                crate::memory_budget::set_shared_parallel_encodes(parsed);
+                return;
+            }
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment("compute.parallel_encodes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_parallel_encodes(parsed);
+            return;
+        }
+    }
+    if let Ok(settings) = runtime_settings() {
+        if let Ok((val, origin)) = settings.get_with_origin("compute.parallel_encodes") {
+            if origin != crate::settings_registry::Origin::BuiltInDefault {
+                if let Some(n) = val.as_int() {
+                    let parsed = (n > 0).then_some(n as usize);
+                    crate::memory_budget::set_shared_parallel_encodes(parsed);
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(n) = crate::overrides::load_extra_settings().parallel_encodes {
+        crate::memory_budget::set_shared_parallel_encodes((n > 0).then_some(n as usize));
+        return;
+    }
+    crate::memory_budget::set_shared_parallel_encodes(None);
+}
+
 /// Applies the saved and environment memory budget preferences to the
 /// running budget when they changed since the last apply. Unchanged
 /// preferences are not re-applied, so a mode configured through the served
 /// operation stays in force until the saved settings themselves change.
 pub(crate) fn sync_memory_budget_settings() -> R<()> {
     sync_preview_decode_chunk_setting();
+    sync_parallel_encodes_setting();
     let parsed = read_memory_budget_settings()?;
     let mut last = LAST_MEMORY_BUDGET_SYNC
         .lock()
@@ -6354,6 +6767,7 @@ mod tests {
             cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
             target: None,
             neural: None,
+            reframe: None,
             deinterlace: None,
             resampler: crate::media_pipeline::scale::Resampler::Bicubic,
             frame_rate: None,
@@ -6523,6 +6937,9 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
 --captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
+--auto-reframe '{"source":"movie.mp4","output":"vertical.mp4","aspect":"9:16"}'
+--auto-reframe '{"source":"movie.mp4","output":"square.mkv","aspect":"1:1"}'
+--auto-reframe '{"source":"movie.mp4","output":"filled.mp4","aspect":"4:5","fill":"blur"}'
 --dvd-remote inspect    '{"source":"disc"}'
 --dvd-remote press      '{"source":"disc","button":"next"}'
 --dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
@@ -6603,6 +7020,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "preview_viewport"
             | "output_projector"
             | "audio_track_splitter"
+            | "music_video_rip"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -6615,6 +7033,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_recovery_prompt"
             | "podcast_manager"
             | "color_scopes"
+            | "caption_burn_in"
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
@@ -6630,6 +7049,8 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_cut"
             | "disc_mastering"
             | "whep_studio"
+            | "sdi_input"
+            | "web_page"
             | "iso_archive"
             | "midi_control"
             | "premiere_ingest"
@@ -7135,6 +7556,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "music_video_rip" {
+        crate::music_video_rip::validate_defaults(&values)?;
+    }
     if name == "motion_tracking_masks" {
         crate::motion_tracking_masks::validate_defaults(&values)?;
     }
@@ -7235,6 +7659,9 @@ fn operation_defaults_inner(
     if name == "vhs_restore" {
         crate::vhs_restore::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "auto_reframe" {
+        crate::auto_reframe::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "legacy_intake" {
         crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -7253,6 +7680,9 @@ fn operation_defaults_inner(
     }
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "caption_burn_in" {
+        crate::caption_burn_in::validate_saved_defaults(&values)?;
     }
     if name == "clip_color_match" {
         crate::clip_color_match::validate_defaults(&Value::Object(values.clone()))?;
@@ -7307,6 +7737,12 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("caption_burn_in.") {
+        crate::caption_burn_in::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("music_video_rip.") {
+        crate::music_video_rip::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("scene_cut.") {
         crate::scene_cut::validate_default_field(field, value.to_json())?;
@@ -7524,6 +7960,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
         }
+        "tiff_sequence_export" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::tiff_sequence::operation_with_cancel(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
@@ -7739,6 +8180,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "per_app_audio"
             | "output_projector"
             | "audio_track_splitter"
+            | "music_video_rip"
             | "radio_recorder"
             | "radio_hub"
             | "audials_autotag"
@@ -7748,6 +8190,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "recording_pause"
             | "ab_compare"
             | "color_scopes"
+            | "caption_burn_in"
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
@@ -7761,12 +8204,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "scene_collections"
             | "scene_cut"
             | "whep_studio"
+            | "sdi_input"
             | "radio_podcast"
             | "chroma_key"
             | "broadcast_capture"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "web_page"
             | "motion_tracking_masks"
             | "game_capture"
             | "loudness_normalizer"
@@ -7836,6 +8281,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("scan");
         let allowed = crate::library_export::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The caption burn-in action is optional, so the request without one
+    // takes the report action's field list; the request itself is validated
+    // against the same list before it reaches the operation.
+    let caption_burn_in_allowed = if name == "caption_burn_in" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("report");
+        let allowed = crate::caption_burn_in::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -7929,6 +8388,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
                 | "disc_mastering"
@@ -7959,6 +8419,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "scene_collections"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
                 | "radio_recorder"
@@ -8002,6 +8463,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "spectral_audio_editor"
@@ -8025,6 +8487,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
@@ -8040,6 +8503,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "music_video_rip" {
+                crate::music_video_rip::validate_defaults(&saved_map)?;
             }
             if name == "motion_tracking_masks" {
                 crate::motion_tracking_masks::validate_defaults(&saved_map)?;
@@ -8067,6 +8533,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = scene_cut_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
+        if let Some(allowed) = caption_burn_in_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(ref allowed) = timecode_slate_allowed {
@@ -8126,12 +8595,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "music_video_rip" => Some("music_video_rip."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -8144,6 +8615,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "dvd_remote" => Some("dvd_remote."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
+        "caption_burn_in" => Some("caption_burn_in."),
         "timecode_slate" => Some("timecode_slate."),
         "animated_gif" => Some("animated_gif."),
         "restore_presets" => Some("restore_presets."),
@@ -8154,11 +8626,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // surface starts on.
         "midi_control" => Some("midi."),
         "broadcast_capture" => Some("broadcast_capture."),
+        "video_capture_device" => Some("video_capture_device."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "web_page" => Some("web_page."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         "iso_archive" => Some("iso_archive."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
@@ -8839,7 +9313,12 @@ fn execute_operation(
 ) -> R<Value> {
     let request = request_value(name, input)?;
     let x = operation_fields(name, &request, gui)?;
-    run_operation(name, x, &request, movie)
+    let caption_runtime = if gui {
+        crate::caption_burn_in::LiveRuntimeMode::InProcess
+    } else {
+        crate::caption_burn_in::LiveRuntimeMode::PersistedCli
+    };
+    run_operation_inner(name, x, &request, movie, caption_runtime)
 }
 
 pub(crate) fn run_operation(
@@ -8847,6 +9326,109 @@ pub(crate) fn run_operation(
     x: Value,
     input: &Value,
     movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
+    run_operation_inner(
+        name,
+        x,
+        input,
+        movie,
+        crate::caption_burn_in::LiveRuntimeMode::InProcess,
+    )
+}
+
+pub(crate) fn run_operation_in_server(
+    name: &str,
+    x: Value,
+    input: &Value,
+    movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
+    run_operation_inner(
+        name,
+        x,
+        input,
+        movie,
+        crate::caption_burn_in::LiveRuntimeMode::PersistentServer,
+    )
+}
+
+fn try_route_caption_burn_in_to_local_runtime(request: &Value) -> R<Option<Value>> {
+    let conn_path = crate::queue::home().join(crate::bridge::RUNTIME_CONNECTION_FILE);
+    if std::fs::symlink_metadata(&conn_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Ok(None);
+    }
+    if !conn_path.is_file() {
+        return Ok(None);
+    }
+    let Ok(client) = crate::net::Client::load(&conn_path) else {
+        return Ok(None);
+    };
+    if std::net::TcpStream::connect_timeout(
+        &client.addr,
+        std::time::Duration::from_millis(250),
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}),
+    )?;
+    client.rpc("notifications/initialized", json!({}))?;
+    let mut response = client.call("caption_burn_in", request.clone())?;
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert("routed".into(), json!(true));
+        if let Some(live) = obj.get_mut("live").and_then(Value::as_object_mut) {
+            live.insert("routed".into(), json!(true));
+        }
+    }
+    Ok(Some(response))
+}
+
+fn caption_burn_in_operation(
+    x: &Value,
+    runtime: crate::caption_burn_in::LiveRuntimeMode,
+) -> R<Value> {
+    let action = crate::caption_burn_in::validate_request(x)?;
+    if matches!(
+        action.as_str(),
+        "live_start" | "live_ingest" | "live_status" | "live_stop"
+    ) {
+        if let Some(connection) = x
+            .get("connection")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut forwarded = x.clone();
+            if let Some(map) = forwarded.as_object_mut() {
+                map.remove("connection");
+            }
+            let mut response = call_studio_connection(connection, "caption_burn_in", forwarded)?;
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert("routed".into(), json!(true));
+                obj.insert("connection".into(), json!(connection));
+                if let Some(live) = obj.get_mut("live").and_then(Value::as_object_mut) {
+                    live.insert("routed".into(), json!(true));
+                }
+            }
+            return Ok(response);
+        }
+        if runtime == crate::caption_burn_in::LiveRuntimeMode::PersistedCli {
+            if let Some(routed) = try_route_caption_burn_in_to_local_runtime(x)? {
+                return Ok(routed);
+            }
+        }
+    }
+    crate::caption_burn_in::operation_with_runtime(x, runtime)
+}
+
+fn run_operation_inner(
+    name: &str,
+    x: Value,
+    input: &Value,
+    movie: Option<&crate::photo_slideshow::Progress>,
+    caption_runtime: crate::caption_burn_in::LiveRuntimeMode,
 ) -> R<Value> {
     use crate::*;
     sync_memory_budget_settings()?;
@@ -8878,6 +9460,7 @@ pub(crate) fn run_operation(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
@@ -8922,6 +9505,10 @@ pub(crate) fn run_operation(
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "music_video_rip" => {
+            sync_memory_budget_settings()?;
+            crate::music_video_rip::operation(&x)
         }
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
@@ -9011,6 +9598,11 @@ pub(crate) fn run_operation(
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "sdi_input" => crate::screen_capture::studio::sdi::operation(&x),
+        "web_page" => {
+            sync_memory_budget_settings()?;
+            crate::web_page::operation(&x)
+        }
         "radio_podcast" => crate::radio_subscriptions::dispatch(&x),
         "broadcast_capture" => {
             sync_memory_budget_settings()?;
@@ -9044,12 +9636,17 @@ pub(crate) fn run_operation(
         }
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
+        "auto_reframe" => {
+            sync_memory_budget_settings()?;
+            crate::auto_reframe::operation(&x)
+        }
         "legacy_intake" => {
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
         }
         "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "video_capture_device" => crate::video_capture_device::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();
@@ -9059,6 +9656,11 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             crate::motion_tracking_masks::operation(&x)
+        }
+        "caption_burn_in" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            caption_burn_in_operation(&x, caption_runtime)
         }
         "spherical_video" => {
             sync_memory_budget_settings()?;
@@ -10616,11 +11218,25 @@ fn push_collection_item_layers(
     let effective_pos = [offset[0] + item.position[0], offset[1] + item.position[1]];
     let layer_width = if item.size[0] > 0.5 {
         item.size[0].round().max(1.0) as u32
+    } else if matches!(item.kind.as_str(), "browser" | "web_page") {
+        item.settings
+            .get("width")
+            .and_then(Value::as_f64)
+            .filter(|w| *w > 0.5)
+            .map(|w| (w * item.scale[0]).round().max(1.0) as u32)
+            .unwrap_or_else(|| (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32)
     } else {
         (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32
     };
     let layer_height = if item.size[1] > 0.5 {
         item.size[1].round().max(1.0) as u32
+    } else if matches!(item.kind.as_str(), "browser" | "web_page") {
+        item.settings
+            .get("height")
+            .and_then(Value::as_f64)
+            .filter(|h| *h > 0.5)
+            .map(|h| (h * item.scale[1]).round().max(1.0) as u32)
+            .unwrap_or_else(|| (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32)
     } else {
         (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32
     };
@@ -10715,6 +11331,8 @@ fn push_collection_item_layers(
         "color" => "color",
         "srt" => "srt",
         "network_stream" => "network_stream",
+        "browser" => "browser",
+        "web_page" => "web_page",
         _ => return Ok(()),
     };
     let setting_str = |keys: &[&str]| -> Option<String> {
@@ -10750,6 +11368,76 @@ fn push_collection_item_layers(
                     })
             })
             .unwrap_or_else(|| "network_stream:0".to_owned())
+    } else if matches!(kind, "browser" | "web_page") {
+        let is_local = item
+            .settings
+            .get("is_local_file")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target = if is_local {
+            setting_str(&["local_file", "file", "path", "url"])
+        } else {
+            setting_str(&["url", "local_file", "file", "path"])
+        }
+        .or_else(|| {
+            item.source_id.clone().filter(|id| {
+                let t = id.trim();
+                !t.is_empty()
+                    && !matches!(
+                        t,
+                        "browser_source" | "linuxbrowser-source" | "browser" | "web_page" | "web-page"
+                    )
+            })
+        })
+        .unwrap_or_else(|| format!("{kind}:0"));
+        let mut descriptor = serde_json::Map::new();
+        descriptor.insert("url".to_owned(), Value::String(target.clone()));
+        let mut has_extra = false;
+        if let Some(w) = item.settings.get("width").and_then(Value::as_u64).filter(|v| *v > 0) {
+            descriptor.insert("width".to_owned(), serde_json::json!(w));
+            has_extra = true;
+        }
+        if let Some(h) = item.settings.get("height").and_then(Value::as_u64).filter(|v| *v > 0) {
+            descriptor.insert("height".to_owned(), serde_json::json!(h));
+            has_extra = true;
+        }
+        if let Some(css) = setting_str(&["css", "custom_css", "stylesheet"]) {
+            descriptor.insert("css".to_owned(), Value::String(css));
+            has_extra = true;
+        }
+        if let Some(fps) = item
+            .settings
+            .get("fps")
+            .or_else(|| item.settings.get("frame_rate"))
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0)
+        {
+            descriptor.insert("fps".to_owned(), serde_json::json!(fps));
+            has_extra = true;
+        }
+        if let Some(refresh_ms) = item
+            .settings
+            .get("refresh_ms")
+            .or_else(|| item.settings.get("refresh_interval_ms"))
+            .and_then(Value::as_u64)
+        {
+            descriptor.insert("refresh_ms".to_owned(), serde_json::json!(refresh_ms));
+            has_extra = true;
+        }
+        if let Some(transparent) = item
+            .settings
+            .get("transparent")
+            .or_else(|| item.settings.get("transparent_background"))
+            .and_then(Value::as_bool)
+        {
+            descriptor.insert("transparent".to_owned(), Value::Bool(transparent));
+            has_extra = true;
+        }
+        if has_extra {
+            Value::Object(descriptor).to_string()
+        } else {
+            target
+        }
     } else {
         item.source_id
             .clone()

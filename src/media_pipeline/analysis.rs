@@ -115,12 +115,12 @@ pub fn gray_plane(y: &[u8], width: usize, height: usize, out_width: usize, out_h
             let last_column = ((column + 1) * width / out_width)
                 .max(first_column + 1)
                 .min(width);
+            let samples = ((last - first) * (last_column - first_column)) as u64;
             let mut total = 0u64;
-            let mut samples = 0u64;
             for line in first..last {
-                for value in &y[line * width + first_column..line * width + last_column] {
-                    total += u64::from(*value);
-                    samples += 1;
+                let row_off = line * width;
+                for &value in &y[row_off + first_column..row_off + last_column] {
+                    total += u64::from(value);
                 }
             }
             out[row * out_width + column] = if samples == 0 {
@@ -170,6 +170,94 @@ pub fn stream_ordered_video_frames(
         return stream_ordered_avc_frames_from(file, video, 0, on_frame);
     }
     Err("The file does not hold H.264 or AV1 video".into())
+}
+
+/// Decode the H.264 samples of an MP4 track and deliver only their cropped
+/// 8-bit luma planes in display order, skipping chroma reconstruction and
+/// chroma deblocking on the CPU path.
+pub fn stream_ordered_avc_luma(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    mut on_frame: impl FnMut(usize, &[u8], usize, usize) -> R<bool>,
+) -> R<()> {
+    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
+        return Err("The file does not hold H.264 video".into());
+    }
+    let has_reorder = {
+        let mut decode_tick = 0i128;
+        let mut prev_display = i128::MIN;
+        let mut reordered = false;
+        for index in 0..video.sizes.len() {
+            let display = decode_tick
+                + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+            if display < prev_display {
+                reordered = true;
+                break;
+            }
+            prev_display = display;
+            let dur = video
+                .sample_durations
+                .get(index)
+                .copied()
+                .unwrap_or(video.sample_delta.max(1));
+            decode_tick += i128::from(dur.max(1));
+        }
+        reordered
+    };
+    let mut decoder = super::hardware_decode::VideoDecoder::from_avcc(&video.avcc_record)?;
+    let mut sample = Vec::new();
+    if !has_reorder {
+        for index in 0..video.sizes.len() {
+            mp4::read_sample_into(file, video, index, &mut sample)?;
+            let (y, width, height) = decoder.decode_avcc_sample_luma(&sample)?;
+            if !on_frame(index, &y, width, height)? {
+                return Ok(());
+            }
+        }
+        return Ok(());
+    }
+
+    const REORDER_WINDOW: usize = 32;
+    let mut window: Vec<(i128, usize, Vec<u8>, usize, usize)> =
+        Vec::with_capacity(REORDER_WINDOW + 1);
+    let mut decode_tick = 0i128;
+    let mut emitted = 0usize;
+    for index in 0..video.sizes.len() {
+        mp4::read_sample_into(file, video, index, &mut sample)?;
+        let (y, width, height) = decoder.decode_avcc_sample_luma(&sample)?;
+        let display =
+            decode_tick + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+        let dur = video
+            .sample_durations
+            .get(index)
+            .copied()
+            .unwrap_or(video.sample_delta.max(1));
+        decode_tick += i128::from(dur.max(1));
+        window.push((display, index, y, width, height));
+        if window.len() > REORDER_WINDOW {
+            let min_pos = window
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (tick, idx, _, _, _))| (*tick, *idx))
+                .map(|(pos, _)| pos)
+                .unwrap_or(0);
+            let (_, _, y, width, height) = window.swap_remove(min_pos);
+            let out_idx = emitted;
+            emitted += 1;
+            if !on_frame(out_idx, &y, width, height)? {
+                return Ok(());
+            }
+        }
+    }
+    window.sort_by_key(|(tick, idx, _, _, _)| (*tick, *idx));
+    for (_, _, y, width, height) in window {
+        let out_idx = emitted;
+        emitted += 1;
+        if !on_frame(out_idx, &y, width, height)? {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// Decode the H.264 samples of an MP4 track and deliver them in display order.

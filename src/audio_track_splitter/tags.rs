@@ -6,9 +6,41 @@
 //! byte-identical to the same audio written without tags. The parse side
 //! reads the tags back out of an input file so a split can carry them over.
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::cover_art::CoverArt;
+
+/// A picture that belongs with a track: the cover art a player shows.
+///
+/// The picture is held as the bytes of the file it came from, with the
+/// name that file carries, so the writer can offer it to a player that
+/// needs to know what kind of picture it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverImage {
+    /// The kind of the picture, such as `image/jpeg` or `image/png`.
+    pub mime: String,
+    /// The bytes of the picture.
+    #[serde(with = "base64_bytes")]
+    pub data: Vec<u8>,
+}
+
+/// Read and write bytes as text, so a tag record can be carried in JSON.
+mod base64_bytes {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&B64.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        B64.decode(text.as_bytes()).map_err(serde::de::Error::custom)
+    }
+}
 
 /// The playback metadata of one track. These are the only facts the tag
 /// writers carry: nothing here records how a file was made, so an output can
@@ -49,6 +81,12 @@ pub struct TrackTags {
     /// A short comment about the track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// The words of the track, when the track carries any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lyrics: Option<String>,
+    /// The cover art of the track, when the track carries any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<CoverImage>,
 }
 
 impl TrackTags {
@@ -88,6 +126,15 @@ impl TrackTags {
         }
         push(&mut fields, "GENRE", self.genre.as_deref());
         push(&mut fields, "COMMENT", self.comment.as_deref());
+        push(&mut fields, "LYRICS", self.lyrics.as_deref());
+        if let Some(cover) = &self.cover {
+            if !cover.data.is_empty() {
+                fields.push((
+                    "METADATA_BLOCK_PICTURE".to_owned(),
+                    crate::audio_track_splitter::tags::picture_block(cover),
+                ));
+            }
+        }
         fields
     }
 
@@ -105,6 +152,10 @@ impl TrackTags {
         take(&mut self.album, &source.album);
         take(&mut self.genre, &source.genre);
         take(&mut self.comment, &source.comment);
+        take(&mut self.lyrics, &source.lyrics);
+        if self.cover.is_none() {
+            self.cover = source.cover.clone();
+        }
         let take_u16 = |slot: &mut Option<u16>, value: &Option<u16>| {
             if slot.is_none() {
                 *slot = *value;
@@ -197,6 +248,68 @@ fn text_payload(text: Option<&str>) -> Option<Vec<u8>> {
     Some(payload)
 }
 
+/// Append one unsynchronised lyrics frame in UTF-8.
+fn push_lyrics_frame(out: &mut Vec<([u8; 4], Vec<u8>)>, lyrics: Option<&str>) {
+    let Some(lyrics) = lyrics.map(str::trim).filter(|text| !text.is_empty()) else {
+        return;
+    };
+    let mut payload = Vec::with_capacity(5 + lyrics.len());
+    payload.push(0x03);
+    payload.extend_from_slice(b"eng");
+    payload.push(0x00);
+    payload.extend_from_slice(lyrics.as_bytes());
+    out.push((*b"USLT", payload));
+}
+
+/// Append one attached-picture frame.
+///
+/// The frame names the kind of picture, marks it as the front cover and
+/// carries the bytes of the picture itself.
+fn push_picture_frame(out: &mut Vec<([u8; 4], Vec<u8>)>, cover: Option<&CoverImage>) {
+    let Some(cover) = cover else { return };
+    if cover.data.is_empty() {
+        return;
+    }
+    let mime = if cover.mime.trim().is_empty() {
+        "image/jpeg"
+    } else {
+        cover.mime.trim()
+    };
+    let mut payload = Vec::with_capacity(16 + cover.data.len());
+    payload.push(0x03);
+    payload.extend_from_slice(mime.as_bytes());
+    payload.push(0x00);
+    payload.push(0x03);
+    payload.push(0x00);
+    payload.extend_from_slice(&cover.data);
+    out.push((*b"APIC", payload));
+}
+
+/// The picture block a Vorbis comment carries, as the text of the field.
+///
+/// The block is the one the FLAC picture block uses: the kind of the
+/// picture, the kind of file it is in, a description, the size of the
+/// picture and then the picture itself.
+fn picture_block(cover: &CoverImage) -> String {
+    let mime = if cover.mime.trim().is_empty() {
+        "image/jpeg"
+    } else {
+        cover.mime.trim()
+    };
+    let mut block = Vec::with_capacity(32 + cover.data.len());
+    block.extend_from_slice(&3u32.to_be_bytes());
+    block.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+    block.extend_from_slice(mime.as_bytes());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&(cover.data.len() as u32).to_be_bytes());
+    block.extend_from_slice(&cover.data);
+    base64::engine::general_purpose::STANDARD.encode(&block)
+}
+
 /// Build an ID3v2.4 tag block carrying the record's fields, or `None` when
 /// every field is unset.
 pub fn build_id3v2(tags: &TrackTags) -> Option<Vec<u8>> {
@@ -250,8 +363,11 @@ pub fn build_id3v2_with_cover(tags: &TrackTags, cover: Option<&CoverArt>) -> Opt
             frames.push((*b"COMM", payload));
         }
     }
+    push_lyrics_frame(&mut frames, tags.lyrics.as_deref());
     if let Some(art) = cover {
         frames.push((*b"APIC", crate::cover_art::id3_apic_payload(art)));
+    } else {
+        push_picture_frame(&mut frames, tags.cover.as_ref());
     }
     if frames.is_empty() {
         return None;
@@ -436,7 +552,7 @@ fn map_text_id(major: u8, id: &str) -> Option<String> {
     };
     match normalized {
         "TIT2" | "TPE1" | "TPE2" | "TALB" | "TRCK" | "TPOS" | "TDRC" | "TYER" | "TCON"
-        | "COMM" => Some(normalized.to_owned()),
+        | "COMM" | "USLT" => Some(normalized.to_owned()),
         _ => None,
     }
 }
@@ -448,7 +564,7 @@ fn decode_text_frame(id: &str, payload: &[u8]) -> Option<String> {
     }
     let encoding = payload[0];
     let mut body = &payload[1..];
-    let decoded = if id == "COMM" && body.len() >= 4 {
+    let decoded = if (id == "COMM" || id == "USLT") && body.len() >= 4 {
         body = &body[3..];
         let wide = encoding == 0x01 || encoding == 0x02;
         if wide {
@@ -552,6 +668,7 @@ fn apply_text_field(tags: &mut TrackTags, key: &str, value: &str) {
         }
         "TCON" => tags.genre = Some(value.to_owned()),
         "COMM" => tags.comment = Some(value.to_owned()),
+        "USLT" => tags.lyrics = Some(value.to_owned()),
         _ => {}
     }
 }
@@ -638,14 +755,17 @@ pub fn parse_ogg_tags(bytes: &[u8]) -> Option<TrackTags> {
     if packets.len() < 2 {
         return None;
     }
-    let comment_pkt = &packets[1];
+    ogg_comment_tags(&packets[1], packets[0].starts_with(b"\x7fFLAC"))
+}
+
+pub(crate) fn ogg_comment_tags(comment_pkt: &[u8], flac: bool) -> Option<TrackTags> {
     if comment_pkt.len() >= 7 && comment_pkt[0] == 0x03 && &comment_pkt[1..7] == b"vorbis" {
         return parse_vorbis_comment(&comment_pkt[7..]);
     }
     if comment_pkt.len() >= 8 && &comment_pkt[0..8] == b"OpusTags" {
         return parse_vorbis_comment(&comment_pkt[8..]);
     }
-    if packets[0].len() >= 5 && &packets[0][0..5] == b"\x7fFLAC" && comment_pkt.len() >= 4 {
+    if flac && comment_pkt.len() >= 4 {
         let kind = comment_pkt[0] & 0x7f;
         if kind == 4 {
             return parse_vorbis_comment(&comment_pkt[4..]);
@@ -779,8 +899,56 @@ fn apply_vorbis_field(tags: &mut TrackTags, key: &str, value: &str) {
                 tags.comment = Some(value.to_owned());
             }
         }
+        "LYRICS" | "UNSYNCEDLYRICS" => tags.lyrics = Some(value.to_owned()),
+        "METADATA_BLOCK_PICTURE" => {
+            if tags.cover.is_none() {
+                tags.cover = read_picture_block(value);
+            }
+        }
         _ => {}
     }
+}
+
+/// Read the picture a Vorbis comment carries back into a picture record.
+fn read_picture_block(value: &str) -> Option<CoverImage> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let block = B64.decode(value.trim().as_bytes()).ok()?;
+    if block.len() < 32 {
+        return None;
+    }
+    let mime_len = u32::from_be_bytes([block[4], block[5], block[6], block[7]]) as usize;
+    let mime_end = 8 + mime_len;
+    if mime_end + 4 > block.len() {
+        return None;
+    }
+    let mime = String::from_utf8_lossy(&block[8..mime_end]).into_owned();
+    let mut cursor = mime_end + 4;
+    // The description, then the size of the picture, then the picture.
+    let description_len = u32::from_be_bytes([
+        block[cursor],
+        block[cursor + 1],
+        block[cursor + 2],
+        block[cursor + 3],
+    ]) as usize;
+    cursor += 4 + description_len;
+    cursor += 16; // width, height, depth and colours
+    if cursor + 4 > block.len() {
+        return None;
+    }
+    let data_len = u32::from_be_bytes([
+        block[cursor],
+        block[cursor + 1],
+        block[cursor + 2],
+        block[cursor + 3],
+    ]) as usize;
+    cursor += 4;
+    if cursor + data_len > block.len() {
+        return None;
+    }
+    Some(CoverImage {
+        mime,
+        data: block[cursor..cursor + data_len].to_vec(),
+    })
 }
 
 /// Read the tags one input file carries, in the container's own tag form.
