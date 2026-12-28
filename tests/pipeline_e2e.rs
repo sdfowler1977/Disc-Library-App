@@ -56,7 +56,7 @@ mod media_pipeline {
 //! Pure-Rust media pipeline: probe, decode, encode, mux.
 //!
 //! Everything the rip, convert, mux and probe stages need runs inside this
-//! process. No stage spawns `ffmpeg` or `ffprobe`; the codecs below are owned
+//! process. No stage spawns external media or probe executables; the codecs below are owned
 //! Rust implementations and the only operating-system calls live in
 //! `disc-os-ffi`, where the unsafe code is isolated.
 //!
@@ -80,8 +80,6 @@ mod media_pipeline {
     pub mod ac3;
     #[path = "../../src/media_pipeline/analysis.rs"]
     pub mod analysis;
-    #[path = "../../src/media_pipeline/av1.rs"]
-    pub mod av1;
     #[path = "../../src/media_pipeline/cleanup.rs"]
     pub mod cleanup;
     #[path = "../../src/media_pipeline/color.rs"]
@@ -3533,7 +3531,6 @@ mod capture;
 #[cfg(windows)]
 #[path = "../src/capture_select.rs"]
 mod capture_select;
-#[cfg(windows)]
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
 #[cfg(windows)]
@@ -3647,7 +3644,7 @@ mod queue_device;
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
+pub use disc_library::{monitor_picker, streaming_outputs, transport_rist, transport_srt};
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
@@ -3664,6 +3661,8 @@ mod hevc_av1;
 mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 mod container_recording;
+#[path = "../src/recording_recovery_prompt.rs"]
+mod recording_recovery_prompt;
 use disc_library::recording_pause;
 
 #[cfg(windows)]
@@ -3771,6 +3770,36 @@ mod engine_cli {
         input
             .read_to_string(&mut text)
             .map_err(|_| "Unable to read the stream passphrase")?;
+        Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn rist_passphrase() -> Result<Option<String>, String> {
+        use std::io::Read;
+        if let Some((_, value)) = crate::overrides::studio_environment("rist.passphrase")? {
+            return Ok(Some(value));
+        }
+        let file = match crate::overrides::studio_environment("rist.passphrase_file")? {
+            Some((_, value)) => value,
+            None => runtime_settings()?
+                .get_text("rist.passphrase_file")
+                .map_err(|e| e.to_string())?,
+        };
+        if file.is_empty() {
+            return Ok(None);
+        }
+        let mut input =
+            std::fs::File::open(file).map_err(|_| "Unable to open the RIST passphrase file")?;
+        let meta = input
+            .metadata()
+            .map_err(|_| "Unable to inspect the RIST passphrase file")?;
+        if !meta.is_file() {
+            return Err("Expected a regular RIST passphrase file".into());
+        }
+        let mut text = String::new();
+        input
+            .read_to_string(&mut text)
+            .map_err(|_| "Unable to read the RIST passphrase")?;
         Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
     }
 

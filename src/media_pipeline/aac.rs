@@ -207,7 +207,9 @@ impl AacEncoder {
                 .round()
                 .max(64.0) as usize;
             let data = if self.bitrate_kbps > 0 {
-                encode_aac_lc_frame_with_target_bits(chunk, &mut prev_pcm, ch, frame_budget)
+                encode_aac_lc_frame_with_target_bits(
+                    chunk, &mut prev_pcm, ch, self.sample_rate, frame_budget,
+                )
             } else {
                 encode_aac_lc_frame(
                     chunk,

@@ -127,9 +127,13 @@ fn export(
             "resident inputs with encoder",
         )?;
         let (guard, file) = reserve_temp_sibling(&output)?;
-        // Hybrid uses the same live fragment layout. Its final flat file is
-        // produced below in a second owned reservation, never via rename.
-        let live = if container == RecordingContainer::HybridMp4 {
+        // Standard and hybrid MP4 both record into the same crash-safe fragment
+        // layout. Their final flat MP4 is produced below in a second owned
+        // reservation, never by renaming over the staged handle.
+        let live = if matches!(
+            container,
+            RecordingContainer::Mp4 | RecordingContainer::HybridMp4
+        ) {
             RecordingContainer::FragmentedMp4
         } else {
             container
@@ -292,7 +296,10 @@ fn export(
         None
     };
     let staged_output = stage.ok_or("Comparison produced no picture")?;
-    let staged_output = if matches!(format, OutputFormat::Video(RecordingContainer::HybridMp4)) {
+    let staged_output = if matches!(
+        format,
+        OutputFormat::Video(RecordingContainer::Mp4 | RecordingContainer::HybridMp4)
+    ) {
         check_cancelled()?;
         let (flat, target) = reserve_temp_sibling(&output)?;
         crate::crash_safe_mp4::flatten_into(

@@ -28,9 +28,9 @@ use sha2::{Digest, Sha256};
 // The contracts the declarations are written against
 // ---------------------------------------------------------------------------
 
-/// Active neutral, versionless declaration format.
+/// Current widget declaration format.
 pub const WIDGET_FORMAT: &str = "dazzle.source.v3";
-/// Active neutral, versionless host contract format.
+/// Current host contract format.
 pub const HOST_FORMAT: &str = "dazzle.universal-host.v1";
 /// Active neutral universal host identifier.
 pub const HOST_ID: &str = "host.dazzle.universal";
@@ -81,18 +81,13 @@ pub const CAPTURE_STUDIO_SOURCE: &str = include_str!(concat!(
 /// The macro pad widget identity (neutral active identifier).
 pub const MACRO_PAD_WIDGET: &str = "widget.disc-library.macro-pad";
 /// Backwards-compatible constant alias for the macro pad widget identity.
-pub const STREAM_DECK_PAD_WIDGET: &str = "widget.disc-library.stream-deck-pad";
+pub const STREAM_DECK_PAD_WIDGET: &str = MACRO_PAD_WIDGET;
 /// The macro pad declaration's path in the work tree.
-pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str = concat!(
-    "design",
-    "/widgets/widget.disc-library.stream-deck-pad.dzv3"
-);
+pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str =
+    concat!("design", "/widgets/widget.disc-library.macro-pad.dzv3");
 /// The macro pad declaration, embedded at build time.
-pub const STREAM_DECK_PAD_SOURCE: &str = include_str!(concat!(
-    "../",
-    "design",
-    "/widgets/widget.disc-library.stream-deck-pad.dzv3"
-));
+pub const STREAM_DECK_PAD_SOURCE: &str =
+    include_str!(concat!("../", "design", "/widgets/widget.disc-library.macro-pad.dzv3"));
 
 /// The commands the capture studio binding answers.
 pub const CAPTURE_STUDIO_COMMANDS: [&str; 13] = [
@@ -600,14 +595,15 @@ fn sorted_str_array(value: Option<&Value>) -> Vec<String> {
 /// format, the host, the identity and the catalog claim.
 fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), BindingError> {
     let fmt = expect_str(document, "format")?;
-    let is_legacy = fmt == legacy_compat::LEGACY_WIDGET_FORMAT;
+    let is_v3 = fmt == WIDGET_FORMAT;
     if fmt != WIDGET_FORMAT && fmt != "widget.declaration" {
         return Err(BindingError::Field {
             field: "format".to_owned(),
             message: format!("expected {WIDGET_FORMAT:?}"),
         });
     }
-    if expect_str(document, "id")? != widget {
+    let id = expect_str(document, "id")?;
+    if id != widget && !(widget == MACRO_PAD_WIDGET && id == legacy_compat::LEGACY_MACRO_PAD_WIDGET) {
         return Err(BindingError::Field {
             field: "id".to_owned(),
             message: format!("expected {widget:?}"),
@@ -638,14 +634,14 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             field: "host_contract".to_owned(),
             message: "missing".to_owned(),
         })?;
-    let expected_host_id = if is_legacy { HOST_ID } else { "host.widget" };
+    let expected_host_id = if is_v3 { HOST_ID } else { "host.widget" };
     if expect_str(host, "host_id")? != expected_host_id {
         return Err(BindingError::Field {
             field: "host_contract.host_id".to_owned(),
             message: format!("expected {expected_host_id:?}"),
         });
     }
-    let expected_host_fmt = if is_legacy {
+    let expected_host_fmt = if is_v3 {
         HOST_FORMAT
     } else {
         "widget.host"
@@ -656,7 +652,7 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             message: format!("expected {expected_host_fmt:?}"),
         });
     }
-    if is_legacy {
+    if is_v3 {
         if expect_str(host, "host_version")? != legacy_compat::LEGACY_HOST_VERSION {
             return Err(BindingError::Field {
                 field: "host_contract.host_version".to_owned(),
@@ -681,7 +677,7 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             message: format!("expected {SLOT_CATALOG_ID:?}"),
         });
     }
-    if is_legacy {
+    if is_v3 {
         if catalog.get("schema_version").and_then(|v| v.as_u64())
             != Some(legacy_compat::LEGACY_SLOT_CATALOG_SCHEMA_VERSION)
         {
@@ -2676,7 +2672,7 @@ fn state_map<'a>(
             for key in map.keys() {
                 if key != CAPTURE_STUDIO_WIDGET
                     && key != STREAM_DECK_PAD_WIDGET
-                    && key != MACRO_PAD_WIDGET
+                    && key != legacy_compat::LEGACY_MACRO_PAD_WIDGET
                 {
                     return Err(format!(
                         "the saved widget state names unknown widget {key:?}"
@@ -2702,7 +2698,7 @@ pub fn states_from_document(
     let pad_doc = map
         .and_then(|m| {
             m.get(STREAM_DECK_PAD_WIDGET)
-                .or_else(|| m.get(MACRO_PAD_WIDGET))
+                .or_else(|| m.get(legacy_compat::LEGACY_MACRO_PAD_WIDGET))
         })
         .unwrap_or(&Value::Null);
     let studio = CaptureStudioState::from_state(studio_doc)?;
@@ -2985,7 +2981,7 @@ fn run_widget_command(
                     })?,
             }
         }
-        STREAM_DECK_PAD_WIDGET | MACRO_PAD_WIDGET => {
+        STREAM_DECK_PAD_WIDGET | legacy_compat::LEGACY_MACRO_PAD_WIDGET => {
             if !allow_live && is_live_only_command(name) {
                 return Err(live_only_cli_error(name));
             }

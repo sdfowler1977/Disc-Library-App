@@ -127,6 +127,22 @@ impl TlsStream {
         }
     }
 
+    /// Configure the per-read timeout on the underlying TCP socket.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.inner.set_read_timeout(timeout)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = timeout;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Native TLS stream is not available in this build",
+            ))
+        }
+    }
+
     /// Gracefully send a TLS close_notify and shut down the send half of the
     /// underlying TCP connection.
     pub fn shutdown(&mut self) {
@@ -1145,6 +1161,10 @@ mod win_schannel {
             Ok(chunk.len())
         }
 
+        pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.socket.set_read_timeout(timeout)
+        }
+
         pub(super) fn flush(&mut self) -> io::Result<()> {
             self.socket.flush()
         }
@@ -1642,6 +1662,13 @@ mod winhttp {
             if read == 0 {
                 break;
             }
+            body.try_reserve(read as usize).map_err(|e| {
+                format!(
+                    "HTTPS reply memory allocation failed while growing buffer from {} bytes by {} bytes: {e}",
+                    body.len(),
+                    read
+                )
+            })?;
             body.extend_from_slice(&block[..read as usize]);
         }
         Ok(Reply {
@@ -1674,6 +1701,13 @@ mod system_tls {
             Ok(Self {
                 inner: PureTlsStream::connect(host, port, timeout, low_latency)?,
             })
+        }
+
+        pub(super) fn set_read_timeout(
+            &self,
+            timeout: Option<std::time::Duration>,
+        ) -> std::io::Result<()> {
+            self.inner.set_read_timeout(timeout)
         }
 
         pub(super) fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {

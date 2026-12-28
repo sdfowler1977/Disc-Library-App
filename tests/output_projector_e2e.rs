@@ -1499,6 +1499,7 @@ fn the_server_draws_into_a_windows_projector_window() {
         .as_u64()
         .expect("the native window has an identifier");
     assert!(window > 0 && opened["window"]["native"] == true);
+    assert_eq!(opened["window"]["shown"], true, "{opened}");
 
     let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
     let drawn = tool_call(
@@ -1518,6 +1519,19 @@ fn the_server_draws_into_a_windows_projector_window() {
         pixel.iter().all(|channel| *channel > 230),
         "window pixel: {pixel:?}"
     );
+    // Check the surrounding image as well as the center pixel.
+    let mut bgra = vec![0; 320 * 240 * 4];
+    disc_os_ffi::capture_win::capture_window_bgra(window as isize, 320, 240, &mut bgra)
+        .expect("read the projector client area");
+    let sum: u64 = bgra
+        .chunks_exact(320 * 4)
+        .skip(88)
+        .take(64)
+        .flat_map(|row| row.chunks_exact(4).skip(128).take(64))
+        .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
+        .sum();
+    let mean = sum as f64 / (64.0 * 64.0 * 3.0 * 255.0);
+    assert!(mean > 0.9, "the projector window does not show the frame: mean {mean}");
 }
 
 #[cfg(windows)]

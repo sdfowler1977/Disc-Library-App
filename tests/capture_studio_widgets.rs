@@ -1358,7 +1358,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(CAPTURE_STUDIO_WIDGET, "widget.disc-library.capture-studio");
     assert_eq!(
         STREAM_DECK_PAD_WIDGET,
-        "widget.disc-library.stream-deck-pad"
+        "widget.disc-library.macro-pad"
     );
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
@@ -1366,7 +1366,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     );
     assert_eq!(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
+        "design/widgets/widget.disc-library.macro-pad.dzv3"
     );
     assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
     // The declared text fields bind the declared fields.
@@ -1493,6 +1493,7 @@ fn verify_mp4_playback(path: &std::path::Path) {
         video.height,
         path.display()
     );
+    assert_eq!(video.codec, "avc1");
     assert!(
         !video.sizes.is_empty() && !video.avcc_record.is_empty(),
         "video track carries no encoded samples or avcC config in {}",
@@ -1516,6 +1517,7 @@ fn verify_mp4_playback(path: &std::path::Path) {
             .expect("read saved clip sample");
         decoder.decode_avcc_sample_checked(&sample)
             .unwrap_or_else(|e| panic!("clip sample {index} failed to decode: {e}"));
+        assert_eq!((decoder.width(), decoder.height()), (video.width as usize, video.height as usize));
     }
 }
 
@@ -1648,7 +1650,7 @@ fn operations_and_pad_declarations_are_clean_and_uncapped() {
     let pad: Value = serde_json::from_str(STREAM_DECK_PAD_SOURCE).expect("pad parses");
     let clip_node = nodes_of(&pad["object_tree"])
         .into_iter()
-        .find(|n| n["id"] == "widget.disc-library.stream-deck-pad.content.clip-window")
+        .find(|n| n["id"] == "widget.disc-library.macro-pad.content.clip-window")
         .expect("clip-window node");
     assert!(
         clip_node["properties"].get("minimum").is_none(),
@@ -1769,7 +1771,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
 }
 
 #[test]
-fn serve_binds_all_outcomes_surfaces_errors_and_saves_verified_clip() {
+fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     let dir = scratch_dir("serve-e2e");
     enable_mcp_settings(&dir);
     let playbooks_dir = dir.join("capture-playbooks");
@@ -2121,7 +2123,7 @@ fn relocated_binary_uses_embedded_widgets_when_disk_copy_is_corrupt() {
     )
     .unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        widgets_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -2175,6 +2177,7 @@ fn relocated_binary_uses_embedded_widgets_when_disk_copy_is_corrupt() {
 
     let document = widgets_dir.join("widget.disc-library.capture-studio.dzv3");
     std::fs::write(&document, "{corrupt-widget-json").unwrap();
+    std::fs::write(widgets_dir.join("widget.disc-library.capture-monitor-picker.dzv3"), "{corrupt-picker-json").unwrap();
     assert!(validate_declaration(
         &std::fs::read_to_string(document).unwrap(),
         CAPTURE_STUDIO_WIDGET,
@@ -2348,7 +2351,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     );
     check_runtime(bin, &empty_cwd, "empty-cwd");
 
-    // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
+    // 2. Incomplete CWD design/widgets (only capture-studio present, macro-pad missing).
     let incomplete_pad = root.join("incomplete-pad");
     let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
@@ -2367,12 +2370,12 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     );
     check_runtime(bin, &incomplete_pad, "incomplete-pad");
 
-    // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
+    // 3. Incomplete CWD design/widgets (only macro-pad present, capture-studio missing).
     let incomplete_studio = root.join("incomplete-studio");
     let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
     std::fs::write(
-        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        incomplete_studio_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
