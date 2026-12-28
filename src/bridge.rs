@@ -198,11 +198,45 @@ struct EncodeProfile {
 
 /// A capture the studio is running.
 struct RunningCapture {
-    handle: capture_engine::CaptureHandle,
+    id: u64,
+    handle: crate::capture::ActiveCapture,
     name: String,
+    mode: String,
     /// Last valid active audio source count for this running session so an
     /// unreadable scene file mid-capture never undercounts final deliverables.
     audio_source_count: usize,
+}
+
+/// Snapshot of the active capture stored in the shared studio state.
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureSnapshot {
+    pub id: u64,
+    pub frames: u64,
+    pub elapsed: Duration,
+    pub finished: bool,
+    pub is_engine: bool,
+    pub pause: Option<crate::recording_pause::PauseStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureStopFilter {
+    /// Explicit user or RPC stop: stop whichever capture is currently stored.
+    Any,
+    /// Completion reconciliation: atomically take the capture under the
+    /// studio state lock only when it has finished, matches `expected_id`
+    /// when supplied, and is an engine capture when `engine_only` is true.
+    Finished {
+        expected_id: Option<u64>,
+        engine_only: bool,
+    },
+}
+
+enum CaptureStopOutcome {
+    NoCapture,
+    Stopped {
+        receipt: V,
+        summary: capture_engine::CaptureSummary,
+    },
 }
 
 /// The live state of the capture studio: scenes, the running capture, the
@@ -235,6 +269,7 @@ struct StudioState {
     hotkey_profile_path: Option<PathBuf>,
     events: std::collections::VecDeque<StudioEvent>,
     next_seq: u64,
+    next_capture_id: u64,
 }
 
 fn now_ms() -> u64 {
@@ -379,7 +414,7 @@ impl StudioState {
     /// Keep channel numbers and labels fixed until the active file closes.
     /// Refreshes of unrelated settings must not reset a live fader.
     fn sync_application_inputs(&mut self, limits: &crate::settings_registry::SettingsRegistry) -> R<()> {
-        if self.capture.is_some() || self.stream.is_some() {
+        if self.capture_running() || self.stream_running() {
             return Ok(());
         }
         let inputs = disc_library::studio_audio_mixer::application_inputs(
@@ -440,6 +475,15 @@ impl StudioState {
             crate::screen_capture::studio::recorder::audio_sources(set).len()
         })
     }
+
+    fn capture_running(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| !c.handle.finished())
+    }
+
+    fn stream_running(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| !s.handle.finished())
+    }
+
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
             Some(mode) => crate::memory_budget::system_policy_for(mode),
@@ -623,12 +667,18 @@ impl StudioState {
             hotkey_profile_path,
             events: std::collections::VecDeque::new(),
             next_seq: 1,
+            next_capture_id: 0,
         };
         state.sync_application_inputs(&state.limits.clone())?;
         if !state.application_inputs.is_empty() {
             state.track_count = state.track_count.max(1 + state.mixer_sources().len() as u64);
         }
         Ok(state)
+    }
+
+    fn alloc_capture_id(&mut self) -> u64 {
+        self.next_capture_id = self.next_capture_id.saturating_add(1);
+        self.next_capture_id
     }
 }
 
@@ -2654,14 +2704,14 @@ impl Studio {
         let st = self.lock();
         let (cap_running, cap_name, cap_frames, cap_elapsed_ms) = match &st.capture {
             Some(running) => (
-                true,
+                !running.handle.finished(),
                 running.name.clone(),
                 running.handle.frames(),
                 running.handle.elapsed().as_millis() as u64,
             ),
             None => (false, String::new(), 0, 0),
         };
-        let stream_running = st.stream.is_some();
+        let stream_running = st.stream_running();
         let track1 = st.audio.get(&1);
         let audio_muted = track1.is_some_and(|t| t.muted);
         let audio_gain_db = track1.map_or(0.0, |t| t.gain_db);
@@ -2889,7 +2939,7 @@ impl Studio {
                     json!({
                         "running": !finished,
                         "name": running.name,
-                        "mode": "Studio",
+                        "mode": running.mode,
                         "elapsed_ms": running.handle.elapsed().as_millis() as u64,
                         "frames": frames,
                         "state": if finished { "finished" }
@@ -2974,7 +3024,15 @@ impl Studio {
         }));
         Ok(json!({
             "capture": capture,
-            "stream": st.stream.as_ref().map(|running| json!({"running":true,"name":running.name,"frames":running.handle.frames()})).unwrap_or_else(||json!({"running":false})),
+            "stream": st.stream.as_ref().map(|running| {
+                let finished = running.handle.finished();
+                json!({
+                    "running": !finished,
+                    "name": running.name,
+                    "frames": running.handle.frames(),
+                    "state": if finished { "finished" } else { "running" },
+                })
+            }).unwrap_or_else(|| json!({"running": false})),
             "scene": {
                 "active": scenes.active,
                 "name": scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
@@ -3044,33 +3102,197 @@ impl Studio {
         if !plan.live() {
             return plan.archive();
         }
-        let mut st = self.lock();
-        // Reap a failed launch atomically. Dropping the state lock here
-        // could otherwise let a concurrent retry stop a different session.
+        self.start_guided_plan(&plan)
+    }
+
+    fn reap_finished_capture(&self, st: &mut StudioState) {
         if let Some(previous) = st.capture.take_if(|c| c.handle.finished()) {
             let detail = match previous.handle.stop() {
                 Ok(saved) => format!("Saved {}", saved.output.display()),
                 Err(error) => format!("Recording interrupted: {error}"),
             };
-            self.log(&mut st, "capture_stopped", &detail);
+            if let Some(drainer) = st.tray_drainer.take() {
+                drainer.stop();
+            }
+            st.tray_replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stop_feed();
+            self.log(st, "capture_stopped", &detail);
         }
-        if st.capture.is_some() {
-            return Err("A capture is already running".into());
-        }
-        let handle = plan.start()?;
-        let audio_source_count = st.source_count();
-        st.capture = Some(RunningCapture {
-            handle,
-            name: "Recording".into(),
-            audio_source_count,
-        });
-        self.log(&mut st, "capture_started", "Guided recording requested");
-        Ok(json!({"running":true,"state":"starting","output_directory":plan.directory}))
+    }
+
+    fn start_guided_plan(&self, plan: &crate::guided::Plan) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            // Reap a failed launch atomically. Dropping the state lock here
+            // could otherwise let a concurrent retry stop a different session.
+            self.reap_finished_capture(&mut st);
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            let handle = plan.start()?;
+            let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
+            st.capture = Some(RunningCapture {
+                id,
+                handle: crate::capture::ActiveCapture::Engine(handle),
+                name: "Recording".into(),
+                mode: "Studio".into(),
+                audio_source_count,
+            });
+            let event = self.log(&mut st, "capture_started", "Guided recording requested");
+            (
+                json!({"running":true,"state":"starting","output_directory":plan.directory}),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn start_engine_capture_custom(
+        &self,
+        engine_mode: EngineMode,
+        mode_label: &str,
+        settings: &EngineSettings,
+        out_dir: &Path,
+        base_name: &str,
+    ) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            self.reap_finished_capture(&mut st);
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            fs::create_dir_all(out_dir).s()?;
+            let scene_name = st
+                .scenes
+                .as_ref()
+                .ok()
+                .and_then(|s| s.active_scene())
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            st.settings.studio.fps = settings.studio.fps;
+            st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.transition_error = None;
+                ctrl.solo_tracks = st
+                    .audio
+                    .iter()
+                    .filter_map(|(&tid, s)| s.solo.then_some(tid))
+                    .collect();
+            }
+            let replay_enabled = st
+                .limits
+                .get_bool("output.replay_buffer_enabled")
+                .unwrap_or(true);
+            let replay_handle = replay_enabled.then(|| st.replay.clone());
+            let tap_budget = {
+                let mut tray = st.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+                tray.start_feed();
+                tray.status().window.budget_bytes
+            };
+            let (drainer, tap) = crate::capture_tray_replay::ReplayTapDrainer::start(
+                st.tray_replay.clone(),
+                tap_budget,
+            )?;
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.replay_taps.push(tap);
+            }
+            let handle = match capture_engine::start_capture_with_replay(
+                engine_mode,
+                settings,
+                out_dir,
+                base_name,
+                replay_handle,
+                Some(st.control.clone()),
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    drainer.stop();
+                    st.tray_replay
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .stop_feed();
+                    return Err(err);
+                }
+            };
+            st.tray_drainer = Some(drainer);
+            let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
+            st.capture = Some(RunningCapture {
+                id,
+                handle: crate::capture::ActiveCapture::Engine(handle),
+                name: base_name.to_owned(),
+                mode: mode_label.to_owned(),
+                audio_source_count,
+            });
+            let event = self.log(
+                &mut st,
+                "capture_started",
+                &format!("name={base_name} mode={mode_label} scene={scene_name}"),
+            );
+            (
+                json!({
+                    "running": true,
+                    "name": base_name,
+                    "mode": mode_label,
+                    "scene": scene_name,
+                    "output_directory": out_dir.display().to_string(),
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn start_window_capture_custom(
+        &self,
+        base_name: &str,
+        start: impl FnOnce() -> R<crate::capture::CaptureHandle>,
+    ) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            self.reap_finished_capture(&mut st);
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            let handle = start()?;
+            let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
+            st.capture = Some(RunningCapture {
+                id,
+                handle: crate::capture::ActiveCapture::Window(handle),
+                name: base_name.to_owned(),
+                mode: "Window".into(),
+                audio_source_count,
+            });
+            let event = self.log(
+                &mut st,
+                "capture_started",
+                &format!("name={base_name} mode=Window"),
+            );
+            (
+                json!({
+                    "running": true,
+                    "name": base_name,
+                    "mode": "Window",
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
+            self.reap_finished_capture(&mut st);
             if st.capture.is_some() {
                 return Err("A capture is already running".into());
             }
@@ -3170,9 +3392,12 @@ impl Studio {
             };
             st.tray_drainer = Some(drainer);
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.capture = Some(RunningCapture {
-                handle,
+                id,
+                handle: crate::capture::ActiveCapture::Engine(handle),
                 name: name.clone(),
+                mode: "Studio".into(),
                 audio_source_count,
             });
             let event = self.log(
@@ -3195,17 +3420,25 @@ impl Studio {
         Ok(result)
     }
 
-    fn capture_pause_control(&self, action: crate::recording_pause::PauseAction) -> R<V> {
+    fn capture_pause_action(
+        &self,
+        action: crate::recording_pause::PauseAction,
+    ) -> R<(crate::recording_pause::PauseStatus, V, u64)> {
         self.refresh_settings()?;
-        let (controller, enabled, name) = {
+        let (controller, enabled, name, frames) = {
             let st = self.lock();
-            let running = st.capture.as_ref().ok_or("No recording is active")?;
+            let running = st
+                .capture
+                .as_ref()
+                .filter(|c| !c.handle.finished())
+                .ok_or("No recording is active")?;
             (
                 running.handle.pause_controller(),
                 st.limits
                     .get_bool("recording.pause_enabled")
                     .unwrap_or(true),
                 running.name.clone(),
+                running.handle.frames(),
             )
         };
         let status = crate::recording_pause::perform_action(&controller, action, enabled)?;
@@ -3226,7 +3459,11 @@ impl Studio {
             self.log(&mut st, kind, &detail)
         };
         self.evaluate_event_playbooks(&event);
-        Ok(receipt)
+        Ok((status, receipt, frames))
+    }
+
+    fn capture_pause_control(&self, action: crate::recording_pause::PauseAction) -> R<V> {
+        self.capture_pause_action(action).map(|(_, receipt, _)| receipt)
     }
 
     fn capture_pause(&self) -> R<V> {
@@ -3269,11 +3506,38 @@ impl Studio {
         (receipt, detail)
     }
 
-    fn capture_stop(&self) -> R<V> {
+    fn stop_active_capture(&self) -> R<CaptureStopOutcome> {
+        self.stop_active_capture_if(CaptureStopFilter::Any)
+    }
+
+    fn stop_finished_capture(
+        &self,
+        expected_id: Option<u64>,
+        engine_only: bool,
+    ) -> R<CaptureStopOutcome> {
+        self.stop_active_capture_if(CaptureStopFilter::Finished {
+            expected_id,
+            engine_only,
+        })
+    }
+
+    fn stop_active_capture_if(&self, filter: CaptureStopFilter) -> R<CaptureStopOutcome> {
         self.sync_capture_switches();
         let outcome = {
             let mut st = self.lock();
-            let running = st.capture.take().ok_or("No capture is running")?;
+            let Some(running) = st.capture.take_if(|running| match filter {
+                CaptureStopFilter::Any => true,
+                CaptureStopFilter::Finished {
+                    expected_id,
+                    engine_only,
+                } => {
+                    running.handle.finished()
+                        && (!engine_only || running.handle.is_engine())
+                        && expected_id.is_none_or(|id| running.id == id)
+                }
+            }) else {
+                return Ok(CaptureStopOutcome::NoCapture);
+            };
             let stopped_res = running.handle.stop();
             if let Some(drainer) = st.tray_drainer.take() {
                 drainer.stop();
@@ -3337,7 +3601,7 @@ impl Studio {
                     if !post.split_tracks.is_empty() {
                         receipt["split_tracks"] = json!(post.split_tracks);
                     }
-                    Ok((receipt, event))
+                    Ok((receipt, summary, event))
                 }
                 Err(e) => {
                     let event = self.log(
@@ -3350,14 +3614,21 @@ impl Studio {
             }
         };
         match outcome {
-            Ok((value, event)) => {
+            Ok((receipt, summary, event)) => {
                 self.evaluate_event_playbooks(&event);
-                Ok(value)
+                Ok(CaptureStopOutcome::Stopped { receipt, summary })
             }
             Err((err, event)) => {
                 self.evaluate_event_playbooks(&event);
                 Err(err)
             }
+        }
+    }
+
+    fn capture_stop(&self) -> R<V> {
+        match self.stop_active_capture()? {
+            CaptureStopOutcome::NoCapture => Err("No capture is running".into()),
+            CaptureStopOutcome::Stopped { receipt, .. } => Ok(receipt),
         }
     }
 
@@ -3390,6 +3661,13 @@ impl Studio {
     fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
         let (mut result, event, auto_record) = {
             let mut st = self.lock();
+            if let Some(previous) = st.stream.take_if(|s| s.handle.finished()) {
+                let detail = match previous.handle.stop() {
+                    Ok(saved) => format!("Saved {}", saved.output.display()),
+                    Err(error) => format!("Stream interrupted: {error}"),
+                };
+                self.log(&mut st, "stream_stopped", &detail);
+            }
             if st.stream.is_some() {
                 return Err("A stream is already running".into());
             }
@@ -3427,16 +3705,19 @@ impl Studio {
                 Some(st.control.clone()),
             )?;
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.stream = Some(RunningCapture {
-                handle,
+                id,
+                handle: crate::capture::ActiveCapture::Engine(handle),
                 name: name.clone(),
+                mode: "Studio".into(),
                 audio_source_count,
             });
             let auto_record = st
                 .limits
                 .get_bool("studio.auto_record_when_streaming")
                 .unwrap_or(false)
-                && st.capture.is_none();
+                && !st.capture_running();
             let event = self.log(&mut st, "stream_started", &format!("name={name}"));
             (json!({"running": true, "name": name, "auto_record": auto_record}), event, auto_record)
         };
@@ -3458,7 +3739,7 @@ impl Studio {
                 .limits
                 .get_bool("studio.keep_recording_when_stream_stops")
                 .unwrap_or(true);
-            let stop_rec = !keep_rec && st.capture.is_some();
+            let stop_rec = !keep_rec && st.capture_running();
             let (mut receipt, detail) = Self::stop_receipt(&running.name, &summary);
             receipt["running"] = json!(false);
             let event = self.log(&mut st, "stream_stopped", &detail);
@@ -3474,7 +3755,7 @@ impl Studio {
     }
 
     fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
-        let running = self.lock().stream.is_some();
+        let running = self.lock().stream_running();
         if running {
             self.stream_stop()
         } else {
@@ -3677,7 +3958,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, audio_output, app_audio, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -3718,6 +3999,16 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::ApplicationAudio, None) => {
+                    return Err("Application audio needs a process identifier or application name".into());
+                }
+                (SourceKind::AudioOutput | SourceKind::ApplicationAudio, Some(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("Desktop or application audio source id must be a non-empty printable identifier".into());
+                    }
+                    trimmed.to_string()
+                }
                 (SourceKind::Rist, Some(endpoint)) => {
                     if !matches!(
                         crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?,
@@ -4679,8 +4970,8 @@ impl Studio {
                 track_count: st.track_count,
                 events_len: st.events.len(),
                 next_seq: st.next_seq,
-                was_capturing: st.capture.is_some(),
-                was_streaming: st.stream.is_some(),
+                was_capturing: st.capture_running(),
+                was_streaming: st.stream_running(),
                 ctrl_tracks: ctrl.tracks.clone(),
             }
         };
@@ -4713,11 +5004,22 @@ impl Studio {
                     .unwrap_or_else(|p| p.into_inner())
                     .truncate(deferred_start);
                 if !snapshot.was_capturing {
-                    let started = self.lock().capture.take();
+                    let (started, drainer, tray) = {
+                        let mut st = self.lock();
+                        (
+                            st.capture.take(),
+                            st.tray_drainer.take(),
+                            st.tray_replay.clone(),
+                        )
+                    };
                     if let Some(running) = started {
                         if let Ok(summary) = running.handle.stop() {
                             let _ = fs::remove_file(summary.output);
                         }
+                        if let Some(drainer) = drainer {
+                            drainer.stop();
+                        }
+                        tray.lock().unwrap_or_else(|p| p.into_inner()).stop_feed();
                     }
                 }
                 if !snapshot.was_streaming {
@@ -4787,7 +5089,7 @@ impl Studio {
                 )
             }
             Operation::ToggleRecording => {
-                if self.lock().capture.is_some() {
+                if self.lock().capture_running() {
                     self.capture_stop()
                 } else {
                     self.capture_start(context["name"].as_str(), context["scene"].as_str())
@@ -5348,8 +5650,8 @@ impl Studio {
         let st = self.lock();
         let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
         crate::capture_studio_widgets::LiveRuntimeState {
-            recording: st.capture.is_some(),
-            streaming: st.stream.is_some(),
+            recording: st.capture_running(),
+            streaming: st.stream_running(),
             retained_packets: window.packet_count as u64,
             retained_bytes: window.resident_bytes,
         }
@@ -5978,7 +6280,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         use crate::streaming_outputs::{DispatchPhase, HotkeyAction};
         match action {
             HotkeyAction::ToggleRecord => {
-                let active = self.lock().capture.is_some();
+                let active = self.lock().capture_running();
                 if active {
                     let res = self.capture_stop()?;
                     Ok(Some(("Live studio recording stopped".into(), res)))
@@ -6001,7 +6303,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                                 .ok()
                                 .filter(|s| !s.trim().is_empty())
                         });
-                    (st.stream.is_some(), ep.is_some())
+                    (st.stream_running(), ep.is_some())
                 };
                 if streaming {
                     let res = self.stream_stop()?;
@@ -6121,10 +6423,143 @@ struct Desktop {
     studio: Studio,
 }
 impl State {
-    pub(crate) fn capture_bindings(&self) -> R<(Arc<Mutex<ReplayBuffer>>, Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>)> {
+    pub(crate) fn studio_capture_snapshot(&self) -> Option<CaptureSnapshot> {
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let running = guard.as_ref()?.capture.as_ref()?;
+        Some(CaptureSnapshot {
+            id: running.id,
+            frames: running.handle.frames(),
+            elapsed: running.handle.elapsed(),
+            finished: running.handle.finished(),
+            is_engine: running.handle.is_engine(),
+            pause: running.handle.pause_status().ok(),
+        })
+    }
+    pub(crate) fn studio_finished_capture_id(&self) -> Option<u64> {
+        self.shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|st| st.capture.as_ref())
+            .filter(|c| c.handle.finished())
+            .map(|c| c.id)
+    }
+    pub(crate) fn studio_capture_finished(&self) -> bool {
+        self.studio_finished_capture_id().is_some()
+    }
+    pub(crate) fn studio_start_engine_capture(
+        &self,
+        engine_mode: EngineMode,
+        mode_label: &str,
+        settings: &EngineSettings,
+        out_dir: &Path,
+        base_name: &str,
+    ) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        let state = self.shared.studio.lock();
-        Ok((state.replay.clone(), state.control.clone()))
+        self.shared.studio.start_engine_capture_custom(
+            engine_mode,
+            mode_label,
+            settings,
+            out_dir,
+            base_name,
+        )
+    }
+    pub(crate) fn studio_start_window_capture(
+        &self,
+        base_name: &str,
+        start: impl FnOnce() -> R<crate::capture::CaptureHandle>,
+    ) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared
+            .studio
+            .start_window_capture_custom(base_name, start)
+    }
+    pub(crate) fn studio_start_guided_plan(&self, plan: &crate::guided::Plan) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.start_guided_plan(plan)
+    }
+    pub(crate) fn studio_capture_stop(&self) -> R<Option<capture_engine::CaptureSummary>> {
+        let _ = self.shared.studio.refresh_settings();
+        match self.shared.studio.stop_active_capture()? {
+            CaptureStopOutcome::NoCapture => Ok(None),
+            CaptureStopOutcome::Stopped { summary, .. } => Ok(Some(summary)),
+        }
+    }
+    pub(crate) fn studio_capture_stop_finished(
+        &self,
+        expected_id: Option<u64>,
+        engine_only: bool,
+    ) -> R<Option<capture_engine::CaptureSummary>> {
+        let matches = {
+            let guard = self
+                .shared
+                .studio
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .and_then(|st| st.capture.as_ref())
+                .is_some_and(|c| {
+                    c.handle.finished()
+                        && (!engine_only || c.handle.is_engine())
+                        && expected_id.is_none_or(|id| c.id == id)
+                })
+        };
+        if !matches {
+            return Ok(None);
+        }
+        let _ = self.shared.studio.refresh_settings();
+        match self
+            .shared
+            .studio
+            .stop_finished_capture(expected_id, engine_only)?
+        {
+            CaptureStopOutcome::NoCapture => Ok(None),
+            CaptureStopOutcome::Stopped { summary, .. } => Ok(Some(summary)),
+        }
+    }
+    pub(crate) fn studio_capture_pause_toggle(
+        &self,
+    ) -> R<(crate::recording_pause::PauseStatus, u64)> {
+        self.shared
+            .studio
+            .capture_pause_action(crate::recording_pause::PauseAction::Toggle)
+            .map(|(status, _, frames)| (status, frames))
+    }
+    pub(crate) fn studio_tray_replay(
+        &self,
+    ) -> Arc<Mutex<crate::capture_tray_replay::TrayReplayController>> {
+        self.shared.studio.lock().tray_replay.clone()
+    }
+    pub(crate) fn studio_tray_drain_now(&self) {
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(drainer) = guard.as_ref().and_then(|st| st.tray_drainer.as_ref()) {
+            drainer.drain_now();
+        }
+    }
+    pub(crate) fn studio_tray_set_budget_bytes(&self, bytes: u64) {
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(drainer) = guard.as_ref().and_then(|st| st.tray_drainer.as_ref()) {
+            drainer.set_budget_bytes(bytes);
+        }
     }
     pub(crate) fn replay_stats(&self) -> R<(u64, u64)> {
         self.shared.studio.refresh_settings()?;
@@ -6160,7 +6595,7 @@ impl State {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|st| st.stream.is_some())
+            .is_some_and(StudioState::stream_running)
     }
     pub(crate) fn studio_playbook_run(&self, name: &str) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -6945,6 +7380,7 @@ fn music_video_rip_properties() -> V {
         ("overwrite", json!({"type": "boolean"})),
         ("video_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
         ("audio_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+        ("workers", json!({"type": "integer", "minimum": 0})),
         ("sensitivity", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
         ("min_clip_ms", json!({"type": "integer", "minimum": 0})),
         ("max_clip_ms", json!({"type": "integer", "minimum": 0})),
@@ -7062,7 +7498,7 @@ impl Desktop {
  tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
  tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|media|image|text|browser|srt|rist|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture or audio source. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|audio_output|app_audio|media|image|text|browser|srt|rist|network_stream|whep_stream|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -8074,6 +8510,64 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("pivot".into(), json!({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}));
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "loudness_normalizer" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output", "output_directory", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "profile".into(),
+                    json!({"type": "string", "enum": crate::loudness_normalizer::PROFILES}),
+                );
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                for flag_key in ["downmix", "overwrite", "strip_metadata", "limit", "shape_range", "yolo"]
+                {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("target_lufs".into(), json!({"type": "number"}));
+                props.insert("ceiling_db".into(), json!({"type": "number"}));
+                props.insert("target_range_lu".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("tolerance_lu".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("max_passes".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("oversample".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("peak_kernel_half".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("peak_kernel_window".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("momentary_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("short_term_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("hop_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("absolute_gate_lu".into(), json!({"type": "number"}));
+                props.insert("relative_gate_lu".into(), json!({"type": "number", "minimum": 0}));
+                props.insert(
+                    "range_relative_gate_lu".into(),
+                    json!({"type": "number", "minimum": 0}),
+                );
+                for percentile_key in ["range_low_percentile", "range_high_percentile"] {
+                    props.insert(
+                        percentile_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 100}),
+                    );
+                }
+                for timing_key in ["attack_ms", "release_ms", "lookahead_ms"] {
+                    props.insert(timing_key.into(), json!({"type": "number", "minimum": 0}));
+                }
+                props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "clip_color_match" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -13243,5 +13737,185 @@ audio_mute track=1 mute=false
                 "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
             );
         }
+    }
+
+    #[test]
+    fn capture_start_and_studio_status_stay_consistent_across_placeholder_real_and_failed_media() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-start-status-consistency");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        studio
+            .encode_profile_select("hevc", Some("software"))
+            .unwrap();
+
+        // 1. Repro path from Stream Deck RPC harness: unbound `"media"` slot
+        // alongside a live `"color"` layer on the active scene must start
+        // cleanly, keep `studio_status.capture.running == true`, block a second
+        // `capture_start`, and produce a real playable MP4 on stop.
+        studio
+            .source_switch("media", None, None, Some("Untitled"))
+            .unwrap();
+        studio
+            .source_switch("color", Some("c1"), Some("backdrop"), Some("Untitled"))
+            .unwrap();
+
+        let started = studio.capture_start(Some("placeholder-cap"), None).unwrap();
+        assert_eq!(started["running"], json!(true));
+        assert_eq!(started["name"], "placeholder-cap");
+        assert!(
+            studio
+                .capture_start(None, None)
+                .unwrap_err()
+                .contains("already")
+        );
+        let status = studio.status(0).unwrap();
+        assert_eq!(status["capture"]["running"], json!(true), "{status}");
+        assert_eq!(status["capture"]["name"], "placeholder-cap");
+        assert!(studio.live_runtime_state().recording);
+
+        let stopped = studio.capture_stop().unwrap();
+        assert_eq!(stopped["stopped"], json!(true), "{stopped}");
+        assert_eq!(stopped["name"], "placeholder-cap");
+        let output = PathBuf::from(stopped["output"].as_str().unwrap());
+        assert!(output.is_file(), "capture output must exist: {}", output.display());
+        let probed = crate::mp4_mux::probe_mp4(&output).unwrap();
+        assert!(probed.has_moov && probed.has_mdat);
+        assert!(
+            probed.tracks.iter().any(|t| t.handler == *b"vide"),
+            "capture output must carry a video track"
+        );
+        let status_after = studio.status(0).unwrap();
+        assert_eq!(status_after["capture"]["running"], json!(false));
+        assert!(!studio.live_runtime_state().recording);
+
+        // 2. Scoped failure on a corrupted bound media file: `capture_start`
+        // must fail honestly instead of reporting `running == true` with a dead
+        // worker, `studio_status` must stay `running == false`, no spurious
+        // `capture_started` event may be logged, and an inactive broken scene
+        // must not prevent capturing a valid active scene.
+        let corrupt_media = data.path.join("corrupt.mp4");
+        fs::write(&corrupt_media, b"not a valid mp4 container").unwrap();
+        studio.scene_new("BrokenMedia", Some(160), Some(90)).unwrap();
+        studio
+            .source_switch(
+                "media",
+                Some(&corrupt_media.to_string_lossy()),
+                Some("broken-clip"),
+                Some("BrokenMedia"),
+            )
+            .unwrap();
+
+        let before_events = studio.lock().events.len();
+        let failed = studio.capture_start(Some("broken-cap"), Some("BrokenMedia"));
+        assert!(
+            failed.is_err(),
+            "corrupted active media source must refuse capture_start honestly: {failed:?}"
+        );
+        let failed_status = studio.status(0).unwrap();
+        assert_eq!(
+            failed_status["capture"]["running"],
+            json!(false),
+            "studio_status must agree with failed capture_start: {failed_status}"
+        );
+        assert!(!studio.live_runtime_state().recording);
+        assert!(
+            studio
+                .capture_stop()
+                .unwrap_err()
+                .contains("No capture")
+        );
+        assert!(
+            !studio
+                .lock()
+                .events
+                .iter()
+                .skip(before_events)
+                .any(|e| e.kind == "capture_started"),
+            "a failed capture_start must not log capture_started"
+        );
+
+        // 3. Recovery & inactive-scene isolation: with `BrokenMedia` still
+        // present as an inactive scene, starting capture on a valid real-media
+        // scene succeeds immediately without needing a server reset.
+        let real_media = crate::guided::tests::playback(&data.path, true);
+        studio.scene_new("ValidMedia", Some(160), Some(96)).unwrap();
+        studio
+            .source_switch(
+                "media",
+                Some(&real_media.to_string_lossy()),
+                Some("recorded-clip"),
+                Some("ValidMedia"),
+            )
+            .unwrap();
+        let recovered = studio
+            .capture_start(Some("recovered-cap"), Some("ValidMedia"))
+            .unwrap();
+        assert_eq!(recovered["running"], json!(true));
+        let live_status = studio.status(0).unwrap();
+        assert_eq!(live_status["capture"]["running"], json!(true), "{live_status}");
+        assert_eq!(live_status["capture"]["name"], "recovered-cap");
+        let rec_stop = studio.capture_stop().unwrap();
+        assert_eq!(rec_stop["stopped"], json!(true), "{rec_stop}");
+        assert_eq!(studio.status(0).unwrap()["capture"]["running"], json!(false));
+    }
+
+    #[test]
+    fn stop_finished_capture_respects_capture_generation_and_engine_filter() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("stop-finished-capture-generation");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        let corrupt = data.path.join("corrupt.mp4");
+        fs::write(&corrupt, b"invalid mp4").unwrap();
+        let reg = crate::engine_cli::runtime_settings().unwrap();
+        let guided_plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg)
+        .unwrap();
+
+        // Start a first guided capture and wait for its worker to finish.
+        studio.start_guided_plan(&guided_plan).unwrap();
+        let first_id = studio.lock().capture.as_ref().unwrap().id;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !studio
+            .lock()
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.handle.finished())
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Reap the first capture and start a second guided capture that also finishes.
+        studio.start_guided_plan(&guided_plan).unwrap();
+        let second_id = studio.lock().capture.as_ref().unwrap().id;
+        assert!(second_id > first_id, "capture ids must increase monotonically");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !studio
+            .lock()
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.handle.finished())
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Even when the newer capture is also finished, a stop targeting the stale
+        // first_id must leave the second capture untouched.
+        assert!(matches!(
+            studio.stop_finished_capture(Some(first_id), true).unwrap(),
+            CaptureStopOutcome::NoCapture
+        ));
+        assert_eq!(studio.lock().capture.as_ref().map(|c| c.id), Some(second_id));
+
+        // Targeting the matching second_id reaps it cleanly (returning the worker's error).
+        assert!(studio.stop_finished_capture(Some(second_id), true).is_err());
+        assert!(studio.lock().capture.is_none());
     }
 }

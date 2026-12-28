@@ -137,24 +137,89 @@ pub(crate) fn acquire_budget(policy: &BudgetPolicy, phase: &str, bytes: u64) -> 
     }
 }
 
-/// Worker concurrency under the active R16 resource policy:
-/// - Standard: conservative `RuntimeLimits::parallel_encodes`
-/// - Performance: scales toward half of usable host cores
-/// - YOLO: uncapped — uses all available CPU cores
-pub(crate) fn worker_count(policy: &BudgetPolicy, items: usize) -> usize {
+/// Resolve the configured worker count and its source for music video
+/// detection and ripping:
+/// 1. Explicit per-request / saved `music_video_rip.workers` (`> 0`)
+/// 2. Sequential override (`DISC_SEQUENTIAL` / `adv.sequential`)
+/// 3. Runtime `compute.parallel_encodes` (CLI `--parallel-encodes`, env
+///    `DISC_PARALLEL_ENCODES`, registered `compute.parallel_encodes` synced
+///    into `memory_budget`, or persisted `settings` `compute.parallel_encodes`)
+/// 4. Active R16 resource mode (`Standard` scales proportionally with usable
+///    CPU cores; `Performance` and `YOLO` use all usable CPU cores).
+///
+/// Explicitly requested worker counts are honored directly with no fixed cap,
+/// and YOLO mode remains uncapped.
+pub(crate) fn resolve_configured_workers(
+    policy: &BudgetPolicy,
+    requested_workers: Option<u32>,
+) -> (usize, &'static str) {
+    if let Some(w) = requested_workers.filter(|&w| w > 0) {
+        return (w as usize, "request");
+    }
+    let extra = crate::overrides::load_extra_settings();
+    if crate::overrides::resolve_sequential(&extra).value {
+        return (1, "sequential");
+    }
+    if let Some((_, raw)) = crate::overrides::get_cli_override("parallel_encodes") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n > 0 {
+                return (n, "cli");
+            }
+            let cores = crate::memory_budget::host_cpu_cores();
+            return (
+                crate::memory_budget::auto_parallel_encodes(policy.mode, cores),
+                "resource_mode",
+            );
+        }
+    }
+    if let Ok(raw) = std::env::var("DISC_PARALLEL_ENCODES") {
+        if !raw.trim().is_empty() {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return (n, "env");
+                }
+                let cores = crate::memory_budget::host_cpu_cores();
+                return (
+                    crate::memory_budget::auto_parallel_encodes(policy.mode, cores),
+                    "resource_mode",
+                );
+            }
+        }
+    }
+    if let Some(n) = crate::memory_budget::shared_parallel_encodes() {
+        if n > 0 {
+            return (n, "setting");
+        }
+    }
+    if let Some(n) = extra.parallel_encodes {
+        if n > 0 {
+            return (n as usize, "config");
+        }
+    }
+    let cores = crate::memory_budget::host_cpu_cores();
+    (
+        crate::memory_budget::auto_parallel_encodes(policy.mode, cores),
+        "resource_mode",
+    )
+}
+
+/// Worker concurrency for `items` independent work units under the active R16
+/// resource policy, `compute.parallel_encodes`, and optional explicit request
+/// `workers`.
+pub(crate) fn worker_count(
+    policy: &BudgetPolicy,
+    requested_workers: Option<u32>,
+    items: usize,
+) -> usize {
     if items <= 1 {
         return 1;
     }
-    let limits = policy.runtime_limits();
-    let max_workers = match policy.mode {
-        ResourceMode::Standard => limits.parallel_encodes,
-        ResourceMode::Performance => (limits.cpu_cores / 2).max(limits.parallel_encodes),
-        ResourceMode::Yolo => limits.cpu_cores,
-    };
-    max_workers.min(limits.cpu_cores).min(items).max(1)
+    let (configured, _) = resolve_configured_workers(policy, requested_workers);
+    configured.min(items).max(1)
 }
 
 /// Resolve the active R16 [`MemoryPolicy`] for media pipeline topology.
+#[allow(dead_code)]
 pub(crate) fn active_memory_policy() -> MemoryPolicy {
     match crate::memory_budget::shared_config().mode {
         ResourceMode::Standard => MemoryPolicy::Standard,
@@ -185,14 +250,23 @@ pub(crate) fn detect_file_format(path: &Path) -> Option<InputFormat> {
 
 /// Summarize the active R16 resource policy and worker concurrency for
 /// operation reports.
-pub(crate) fn resource_budget_summary(policy: &BudgetPolicy, workers: usize) -> Value {
+pub(crate) fn resource_budget_summary(
+    policy: &BudgetPolicy,
+    requested_workers: Option<u32>,
+    workers: usize,
+) -> Value {
     let limits = policy.runtime_limits();
     let ceiling = policy.system_ceiling();
+    let (configured_workers, worker_source) =
+        resolve_configured_workers(policy, requested_workers);
     json!({
         "mode": policy.mode.key(),
         "ceiling_bytes": if ceiling == UNBOUNDED_CEILING { Value::Null } else { json!(ceiling) },
         "software_caps_lifted": limits.software_caps_lifted,
         "cpu_cores": limits.cpu_cores,
+        "parallel_encodes": limits.parallel_encodes,
+        "configured_workers": configured_workers,
+        "worker_source": worker_source,
         "workers": workers,
     })
 }
@@ -299,6 +373,10 @@ pub struct RipRequest {
     /// The rate the sound is coded at, in kilobits a second.
     #[serde(default)]
     pub audio_bitrate_kbps: Option<u32>,
+    /// Worker threads for detection and ripping (`0` follows
+    /// `compute.parallel_encodes` and the active resource mode).
+    #[serde(default)]
+    pub workers: Option<u32>,
     /// How eagerly a boundary is kept, between nothing and everything.
     #[serde(default)]
     pub sensitivity: Option<f64>,
@@ -445,6 +523,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "overwrite",
     "video_bitrate_kbps",
     "audio_bitrate_kbps",
+    "workers",
     "sensitivity",
     "min_clip_ms",
     "max_clip_ms",
@@ -769,6 +848,7 @@ fn status(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             "overwrite": request.overwrite.unwrap_or(DEFAULT_OVERWRITE),
             "video_bitrate_kbps": request.video_bitrate_kbps.unwrap_or(DEFAULT_VIDEO_BITRATE_KBPS),
             "audio_bitrate_kbps": request.audio_bitrate_kbps.unwrap_or(DEFAULT_AUDIO_BITRATE_KBPS),
+            "workers": request.workers.unwrap_or(0),
         },
         "evidence": ["silence", "spectrum_change", "beat", "opening_repeat", "shot_change", "title_card", "letterbox_change", "overlay_change"],
     });
@@ -783,8 +863,8 @@ fn status(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
 fn detect_action(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     let input = input_path(request)?;
     let policy = crate::memory_budget::shared_system_policy();
-    let workers = worker_count(&policy, 2);
-    let detection = detect::detect_with_policy(&input, settings, &policy)?;
+    let workers = worker_count(&policy, request.workers, 2);
+    let detection = detect::detect_with_policy_and_workers(&input, settings, &policy, request.workers)?;
     Ok(json!({
         "action": "detect",
         "input": input.display().to_string(),
@@ -795,7 +875,7 @@ fn detect_action(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             "confidence": rejected.confidence,
             "reason": rejected.reason,
         })).collect::<Vec<_>>(),
-        "resource_budget": resource_budget_summary(&policy, workers),
+        "resource_budget": resource_budget_summary(&policy, request.workers, workers),
     }))
 }
 
@@ -898,7 +978,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     let audio_bitrate = request.audio_bitrate_kbps.unwrap_or(DEFAULT_AUDIO_BITRATE_KBPS);
 
     let policy = crate::memory_budget::shared_system_policy();
-    let detection = detect::detect_with_policy(&input, settings, &policy)?;
+    let detection = detect::detect_with_policy_and_workers(&input, settings, &policy, request.workers)?;
     if detection.segments.is_empty() {
         return Err("music_video_rip: no clips meet the requested duration and detection settings".into());
     }
@@ -1000,7 +1080,10 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         });
     }
 
-    let workers = worker_count(&policy, plans.len());
+    let (_, worker_source) = resolve_configured_workers(&policy, request.workers);
+    let workers = worker_count(&policy, request.workers, plans.len());
+    let reencode_topology =
+        reencode::topology_for_clip_workers(&policy, workers, worker_source == "sequential");
     let run_one = |plan: &ClipPlan| -> R<Value> {
         let _cover_lease = acquire_budget(&policy, "clip_cover",
             cover.as_ref().map_or(0, |art| (art.data.len() as u64).saturating_mul(4)))?;
@@ -1020,6 +1103,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
                 &tags,
                 false,
                 &policy,
+                reencode_topology.clone(),
             )?,
             _ => cut::cut_with_options(
                 &input,
@@ -1050,7 +1134,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             write_protected_file(sidecar_path, text.as_bytes(), overwrite)?;
             sidecar = Some(sidecar_path.display().to_string());
         }
-        Ok(json!({
+        let mut clip_json = json!({
             "index": plan.segment.index,
             "path": plan.target.display().to_string(),
             "start_ms": outcome.start_ms,
@@ -1071,7 +1155,11 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
                 "sidecar": sidecar,
             },
             "cover": outcome.cover_written,
-        }))
+        });
+        if let Some(ref receipt) = outcome.execution_receipt {
+            clip_json["execution_receipt"] = receipt.to_json();
+        }
+        Ok(clip_json)
     };
 
     let clips: Vec<Value> = if workers <= 1 || plans.len() <= 1 {
@@ -1116,7 +1204,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         out
     };
 
-    Ok(json!({
+    let mut response = json!({
         "action": "rip",
         "input": input.display().to_string(),
         "output_dir": output_dir.display().to_string(),
@@ -1137,8 +1225,85 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             "confidence": rejected.confidence,
             "reason": rejected.reason,
         })).collect::<Vec<_>>(),
-        "resource_budget": resource_budget_summary(&policy, workers),
-    }))
+        "resource_budget": resource_budget_summary(&policy, request.workers, workers),
+    });
+    if cut_mode == "reencode" {
+        if let Some(first_receipt) = response["clips"]
+            .as_array()
+            .and_then(|arr| arr.iter().find_map(|c| c.get("execution_receipt")))
+            .cloned()
+        {
+            let total_frames: u64 = response["clips"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c["execution_receipt"]["frames_encoded"].as_u64())
+                        .sum()
+                })
+                .unwrap_or(0);
+            let total_bytes: u64 = response["clips"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c["execution_receipt"]["bytes_processed"].as_u64())
+                        .sum()
+                })
+                .unwrap_or(0);
+            let total_transfers: u64 = response["clips"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c["execution_receipt"]["host_device_transfers"].as_u64())
+                        .sum()
+                })
+                .unwrap_or(0);
+            let total_elapsed: u64 = response["clips"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c["execution_receipt"]["elapsed_us"].as_u64())
+                        .sum()
+                })
+                .unwrap_or(0);
+            let any_hw = response["clips"]
+                .as_array()
+                .is_some_and(|arr| {
+                    arr.iter().any(|c| {
+                        c["execution_receipt"]["hardware_accelerated"]
+                            .as_bool()
+                            .unwrap_or(false)
+                    })
+                });
+            let any_fallback = response["clips"]
+                .as_array()
+                .is_some_and(|arr| {
+                    arr.iter().any(|c| {
+                        c["execution_receipt"]["fallback_used"]
+                            .as_bool()
+                            .unwrap_or(false)
+                    })
+                });
+            let fallback_reason = response["clips"].as_array().and_then(|arr| {
+                arr.iter().find_map(|c| {
+                    c["execution_receipt"]["fallback_reason"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+            });
+            let mut summary = first_receipt;
+            summary["hardware_accelerated"] = json!(any_hw);
+            summary["fallback_used"] = json!(any_fallback);
+            if fallback_reason.is_some() {
+                summary["fallback_reason"] = json!(fallback_reason);
+            }
+            summary["frames_encoded"] = json!(total_frames);
+            summary["bytes_processed"] = json!(total_bytes);
+            summary["host_device_transfers"] = json!(total_transfers);
+            summary["elapsed_us"] = json!(total_elapsed);
+            response["execution_receipt"] = summary;
+        }
+    }
+    Ok(response)
 }
 
 fn output_size(path: &Path) -> R<u64> {

@@ -33,10 +33,13 @@
 //! Pure policy and accounting: no rendering, no unsafe.
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 static BUDGET_CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SHARED_RESOURCE_MODE: AtomicU8 = AtomicU8::new(0);
+/// Runtime-configured `compute.parallel_encodes` override (`0` = automatic
+/// mode-proportional concurrency; `> 0` = explicitly requested worker count).
+static SHARED_PARALLEL_ENCODES: AtomicUsize = AtomicUsize::new(0);
 
 fn encode_resource_mode(mode: ResourceMode) -> u8 {
     match mode {
@@ -556,13 +559,14 @@ impl BudgetPolicy {
     }
 
     /// Effective runtime worker, queue, replay-ring, and I/O limits derived
-    /// from this policy.
+    /// from this policy and any active runtime `compute.parallel_encodes`
+    /// override.
     pub fn runtime_limits(&self) -> RuntimeLimits {
         let cpu_cores = host_cpu_cores();
         let yolo = self.mode.is_yolo();
-        let parallel_encodes = match self.mode {
-            ResourceMode::Standard | ResourceMode::Performance => 2,
-            ResourceMode::Yolo => cpu_cores,
+        let parallel_encodes = match shared_parallel_encodes() {
+            Some(configured) => configured.max(1),
+            None => auto_parallel_encodes(self.mode, cpu_cores),
         };
         RuntimeLimits {
             mode: self.mode,
@@ -575,6 +579,45 @@ impl BudgetPolicy {
             accelerators_uncapped: yolo,
             software_caps_lifted: yolo,
         }
+    }
+}
+
+/// Automatic worker count for `mode` on a host exposing `cpu_cores` usable
+/// cores when no explicit `compute.parallel_encodes` override is set:
+/// - `Standard`: proportional 50% of measured usable cores (minimum 2 when
+///   more than one core is available, 1 on a single-core host)
+/// - `Performance` / `Yolo`: all measured usable CPU cores
+pub fn auto_parallel_encodes(mode: ResourceMode, cpu_cores: usize) -> usize {
+    let cores = cpu_cores.max(1);
+    match mode {
+        ResourceMode::Standard => {
+            if cores <= 1 {
+                1
+            } else {
+                (cores / 2).max(2).min(cores)
+            }
+        }
+        ResourceMode::Performance | ResourceMode::Yolo => cores,
+    }
+}
+
+/// Active runtime `compute.parallel_encodes` override, or `None` when
+/// automatic mode-proportional scaling applies.
+pub fn shared_parallel_encodes() -> Option<usize> {
+    match SHARED_PARALLEL_ENCODES.load(Ordering::Acquire) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Replace the active runtime `compute.parallel_encodes` override (`None` or
+/// `Some(0)` restores automatic mode-proportional scaling) and return the
+/// previous override.
+pub fn set_shared_parallel_encodes(count: Option<usize>) -> Option<usize> {
+    let raw = count.unwrap_or(0);
+    match SHARED_PARALLEL_ENCODES.swap(raw, Ordering::AcqRel) {
+        0 => None,
+        n => Some(n),
     }
 }
 
@@ -1455,9 +1498,27 @@ struct DispatchReservation {
 /// the accounting after the caller has released its buffers.
 pub struct DispatchLease {
     id: u64,
+    host_bytes: u64,
 }
 
 impl DispatchLease {
+    /// Bytes currently accounted for in this reservation.
+    pub fn host_bytes(&self) -> u64 {
+        self.host_bytes
+    }
+
+    /// Atomically adjust this live reservation's host memory bytes against
+    /// `policy` and the current process configuration without releasing and
+    /// re-acquiring the slot.
+    pub fn resize(&mut self, policy: &BudgetPolicy, host_bytes: u64) -> Result<(), String> {
+        if host_bytes > self.host_bytes {
+            self.reserve_more_host(policy, host_bytes - self.host_bytes)?;
+        } else {
+            self.release_host(self.host_bytes - host_bytes);
+        }
+        Ok(())
+    }
+
     /// Atomically increase this lease's host-memory reservation against the
     /// shared ledger using the same ceiling and availability checks as
     /// [`reserve_dispatch`].
@@ -1471,7 +1532,9 @@ impl DispatchLease {
         }
         let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
         let live = shared_config().to_policy(policy.capacity);
-        ledger.reserve_host_delta(self.id, policy, &live, added_bytes)
+        ledger.reserve_host_delta(self.id, policy, &live, added_bytes)?;
+        self.host_bytes += added_bytes;
+        Ok(())
     }
 
     /// Release `released_bytes` from this lease's active host-memory
@@ -1482,6 +1545,7 @@ impl DispatchLease {
         }
         let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
         ledger.release_host_delta(self.id, released_bytes);
+        self.host_bytes = self.host_bytes.saturating_sub(released_bytes);
     }
 }
 
@@ -1744,7 +1808,7 @@ pub fn reserve_dispatch(
     // both its original plan and the current process configuration.
     let live = shared_config().to_policy(policy.capacity);
     let id = ledger.reserve_with_limits(policy, &live, host_bytes, local)?;
-    Ok(DispatchLease { id })
+    Ok(DispatchLease { id, host_bytes })
 }
 
 impl ResidencyLedger {
@@ -1877,6 +1941,7 @@ impl ResidencyLedger {
         });
         Ok(id)
     }
+
 }
 
 #[derive(Clone, Debug)]
@@ -3123,7 +3188,9 @@ mod tests {
         assert_eq!(yolo_policy.effective_reserve(), 0);
         assert_eq!(yolo_policy.effective_capacity(), host);
 
+        let saved_pe = set_shared_parallel_encodes(None);
         let std_limits = BudgetPolicy::new(ResourceMode::Standard, host).runtime_limits();
+        let perf_limits = BudgetPolicy::new(ResourceMode::Performance, host).runtime_limits();
         let yolo_limits = yolo_policy.runtime_limits();
         assert_eq!(std_limits.mode, ResourceMode::Standard);
         assert!(std_limits.queue_memory_capped);
@@ -3131,7 +3198,14 @@ mod tests {
         assert!(!std_limits.accelerators_uncapped);
         assert!(std_limits.io_sync_each_chunk);
         assert_eq!(std_limits.io_chunk_bytes, 1 << 20);
-        assert_eq!(std_limits.parallel_encodes, 2);
+        assert_eq!(
+            std_limits.parallel_encodes,
+            auto_parallel_encodes(ResourceMode::Standard, host_cpu_cores())
+        );
+        assert_eq!(
+            perf_limits.parallel_encodes,
+            auto_parallel_encodes(ResourceMode::Performance, host_cpu_cores())
+        );
 
         assert_eq!(yolo_limits.mode, ResourceMode::Yolo);
         assert!(!yolo_limits.queue_memory_capped);
@@ -3142,6 +3216,17 @@ mod tests {
         assert_eq!(yolo_limits.replay_ring_bytes, UNBOUNDED_CEILING);
         assert_eq!(yolo_limits.parallel_encodes, host_cpu_cores());
         assert_eq!(delivery_chunk_bytes(&yolo_policy, 1 << 20), YOLO_DELIVERY_CHUNK_BYTES);
+
+        // Explicit runtime compute.parallel_encodes override is honored without an artificial cap.
+        let requested = host_cpu_cores().saturating_add(5);
+        set_shared_parallel_encodes(Some(requested));
+        assert_eq!(
+            BudgetPolicy::new(ResourceMode::Standard, host)
+                .runtime_limits()
+                .parallel_encodes,
+            requested
+        );
+        set_shared_parallel_encodes(saved_pe);
 
         // Ledger in YOLO admits workloads exceeding physical RAM & VRAM without eviction,
         // and switching back to Standard immediately restores the 50% cap and evicts LRU.

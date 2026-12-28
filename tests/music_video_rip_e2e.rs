@@ -2705,3 +2705,508 @@ fn music_video_rip_lyrics_boundary_clear_overflow_and_sidecar_budget_on_real_med
         "completed YOLO sidecar operation must release all leases"
     );
 }
+
+fn write_six_video_capture(path: &Path) {
+    let starts: [u64; 6] = [0, 4_200, 8_400, 12_600, 16_800, 21_000];
+    let song_ends: [u64; 6] = [3_200, 7_400, 11_600, 15_800, 20_000, 25_200];
+    let lumas: [u8; 6] = [40, 200, 70, 220, 90, 180];
+    let freqs: [f64; 6] = [300.0, 620.0, 940.0, 420.0, 780.0, 1_120.0];
+    let total_ms = 25_200u64;
+
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        WIDTH as usize,
+        HEIGHT as usize,
+        FPS,
+        600,
+    ));
+    let mut writer =
+        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    let track = writer.add_audio(AudioTrackSpec::aac(
+        "Sound",
+        *b"eng",
+        RATE,
+        CHANNELS,
+        aac_config(),
+    ));
+    let frames = total_ms * u64::from(FPS) / 1000;
+    for index in 0..frames {
+        let t = index * 1000 / u64::from(FPS);
+        let clip_idx = starts
+            .iter()
+            .rposition(|&s| t >= s)
+            .unwrap_or(0);
+        let luma = if t >= song_ends[clip_idx] {
+            12u8
+        } else {
+            lumas[clip_idx]
+        };
+        let y = vec![luma; WIDTH as usize * HEIGHT as usize];
+        let u = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
+        let v = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
+        let keyframe = starts.contains(&t);
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, t * 1000, keyframe);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    let total_samples = (total_ms * u64::from(RATE) / 1000) as usize;
+    let mut pcm = Vec::with_capacity(total_samples + 1024);
+    for i in 0..total_samples {
+        let t = i as u64 * 1000 / u64::from(RATE);
+        let clip_idx = starts
+            .iter()
+            .rposition(|&s| t >= s)
+            .unwrap_or(0);
+        let sample = if t < song_ends[clip_idx] {
+            let phase = 2.0 * std::f64::consts::PI * freqs[clip_idx] * i as f64 / f64::from(RATE);
+            (18_000.0 * phase.sin()) as i16
+        } else {
+            0i16
+        };
+        pcm.push(sample);
+    }
+    while pcm.len() % 1024 != 0 {
+        pcm.push(0);
+    }
+    for frame in AacEncoder::new(RATE, CHANNELS, 192).encode_pcm(&pcm, 0) {
+        writer.set_audio_frame_samples(track, frame.samples_per_channel);
+        writer.write_audio_sample(track, &frame.data).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn write_real_320x240_capture(path: &Path) {
+    let w = 320u32;
+    let h = 240u32;
+    let fps = 10u32;
+    let total_ms = 2_000u64;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        w as usize,
+        h as usize,
+        fps,
+        800,
+    ));
+    let mut writer = Mp4Writer::create(path, w, h, fps, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    let track = writer.add_audio(AudioTrackSpec::aac(
+        "Sound",
+        *b"eng",
+        RATE,
+        CHANNELS,
+        aac_config(),
+    ));
+    let frames = total_ms * u64::from(fps) / 1000;
+    for index in 0..frames {
+        let t = index * 1000 / u64::from(fps);
+        let mut y = vec![0u8; (w * h) as usize];
+        for py in 0..h {
+            for px in 0..w {
+                let val = ((px / 8 + py / 8 + index as u32 * 5) % 160 + 40) as u8;
+                y[(py * w + px) as usize] = val;
+            }
+        }
+        let u = vec![120u8; ((w / 2) * (h / 2)) as usize];
+        let v = vec![136u8; ((w / 2) * (h / 2)) as usize];
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, t * 1000, index == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    let total_samples = (total_ms * u64::from(RATE) / 1000) as usize;
+    let mut pcm = Vec::with_capacity(total_samples + 1024);
+    for i in 0..total_samples {
+        let phase = 2.0 * std::f64::consts::PI * 440.0 * i as f64 / f64::from(RATE);
+        pcm.push((16_000.0 * phase.sin()) as i16);
+    }
+    while pcm.len() % 1024 != 0 {
+        pcm.push(0);
+    }
+    for frame in AacEncoder::new(RATE, CHANNELS, 192).encode_pcm(&pcm, 0) {
+        writer.set_audio_frame_samples(track, frame.samples_per_channel);
+        writer.write_audio_sample(track, &frame.data).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn runtime_worker_controls_and_yolo_honored_on_real_media() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("runtime_worker_controls");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let source = scratch.path().join("six_clips.mp4");
+    write_six_video_capture(&source);
+
+    let run_cli = |args: &[&str], envs: &[(&str, &str)]| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        cmd.args(args)
+            .env("DISC_LIBRARY_DATA", &data_dir)
+            .env_remove("DISC_PARALLEL_ENCODES")
+            .env_remove("DISC_SEQUENTIAL");
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().expect("disc-library CLI runs");
+        assert!(
+            output.status.success(),
+            "CLI {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from {args:?}: {e}\nstdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        })
+    };
+
+    let host_cores = memory_budget::host_cpu_cores();
+    let expected_std = memory_budget::auto_parallel_encodes(ResourceMode::Standard, host_cores);
+
+    // 1. Standard mode with compute.parallel_encodes=0 scales proportionally
+    // with usable host CPU cores (no hardcoded cap of 2).
+    run_cli(&["--settings-set", "memory_budget.mode=standard"], &[]);
+    run_cli(&["--settings-set", "compute.parallel_encodes=0"], &[]);
+    let status_std = run_cli(&["--memory-budget-status"], &[]);
+    assert_eq!(
+        status_std["runtime"]["parallel_encodes"],
+        json!(expected_std),
+        "{status_std}"
+    );
+
+    let req_std = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("out_std"),
+        "min_clip_ms": 2_500,
+    })
+    .to_string();
+    let rip_std = run_cli(&["--music-video-rip", &req_std], &[]);
+    let clip_count = rip_std["clips"].as_array().unwrap().len();
+    assert_eq!(clip_count, 6, "expected 6 detected clips: {rip_std}");
+    assert_eq!(rip_std["resource_budget"]["mode"], "standard");
+    assert_eq!(rip_std["resource_budget"]["worker_source"], "resource_mode");
+    assert_eq!(
+        rip_std["resource_budget"]["configured_workers"],
+        json!(expected_std)
+    );
+    assert_eq!(
+        rip_std["resource_budget"]["workers"],
+        json!(expected_std.min(clip_count))
+    );
+
+    // 2. Registered compute.parallel_encodes=4 applies directly to memory_budget
+    // and music_video_rip without being clamped to 2.
+    run_cli(&["--settings-set", "compute.parallel_encodes=4"], &[]);
+    let status_4 = run_cli(&["--memory-budget-status"], &[]);
+    assert_eq!(status_4["runtime"]["parallel_encodes"], json!(4), "{status_4}");
+    let req_4 = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("out_setting_4"),
+        "min_clip_ms": 2_500,
+    })
+    .to_string();
+    let rip_4 = run_cli(&["--music-video-rip", &req_4], &[]);
+    assert_eq!(rip_4["resource_budget"]["parallel_encodes"], json!(4), "{rip_4}");
+    assert_eq!(rip_4["resource_budget"]["configured_workers"], json!(4), "{rip_4}");
+    assert_eq!(rip_4["resource_budget"]["worker_source"], "setting", "{rip_4}");
+    assert_eq!(rip_4["resource_budget"]["workers"], json!(4), "{rip_4}");
+    for clip in rip_4["clips"].as_array().unwrap() {
+        let p = Path::new(clip["path"].as_str().unwrap());
+        let tracks = mp4::read_tracks(p).expect("ripped clip is valid MP4");
+        assert!(tracks.iter().any(|t| t.is_video()));
+        assert!(tracks.iter().any(|t| t.is_audio()));
+    }
+
+    // 3. compute.parallel_encodes=1 applies to detect too (1 worker).
+    run_cli(&["--settings-set", "compute.parallel_encodes=1"], &[]);
+    let req_det1 = json!({
+        "action": "detect",
+        "input": source,
+        "min_clip_ms": 2_500,
+    })
+    .to_string();
+    let det_1 = run_cli(&["--music-video-rip", &req_det1], &[]);
+    assert_eq!(det_1["resource_budget"]["configured_workers"], json!(1), "{det_1}");
+    assert_eq!(det_1["resource_budget"]["worker_source"], "setting", "{det_1}");
+    assert_eq!(det_1["resource_budget"]["workers"], json!(1), "{det_1}");
+
+    // 4. CLI --parallel-encodes overrides saved compute.parallel_encodes=1.
+    let req_cli5 = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("out_cli_5"),
+        "min_clip_ms": 2_500,
+    })
+    .to_string();
+    let rip_cli5 = run_cli(&["--parallel-encodes", "5", "--music-video-rip", &req_cli5], &[]);
+    assert_eq!(rip_cli5["resource_budget"]["parallel_encodes"], json!(5), "{rip_cli5}");
+    assert_eq!(rip_cli5["resource_budget"]["configured_workers"], json!(5), "{rip_cli5}");
+    assert_eq!(rip_cli5["resource_budget"]["worker_source"], "cli", "{rip_cli5}");
+    assert_eq!(rip_cli5["resource_budget"]["workers"], json!(5), "{rip_cli5}");
+
+    // 5. Explicit per-request `workers` is honored directly without any fixed cap
+    // (including counts larger than host CPU cores).
+    let uncapped_req = host_cores.saturating_add(7) as u32;
+    let req_explicit = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("out_explicit_uncapped"),
+        "min_clip_ms": 2_500,
+        "workers": uncapped_req,
+    })
+    .to_string();
+    let rip_explicit = run_cli(&["--music-video-rip", &req_explicit], &[]);
+    assert_eq!(
+        rip_explicit["resource_budget"]["worker_source"],
+        "request",
+        "{rip_explicit}"
+    );
+    assert_eq!(
+        rip_explicit["resource_budget"]["configured_workers"],
+        json!(uncapped_req),
+        "{rip_explicit}"
+    );
+    assert_eq!(
+        rip_explicit["resource_budget"]["workers"],
+        json!(clip_count),
+        "{rip_explicit}"
+    );
+
+    // 6. Performance and YOLO modes with compute.parallel_encodes=0 scale to all
+    // usable CPU cores, and YOLO lifts software caps.
+    run_cli(&["--settings-set", "compute.parallel_encodes=0"], &[]);
+    let req_perf = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("out_perf"),
+        "min_clip_ms": 2_500,
+    })
+    .to_string();
+    let rip_perf = run_cli(
+        &["--memory-budget-mode", "performance", "--music-video-rip", &req_perf],
+        &[],
+    );
+    assert_eq!(rip_perf["resource_budget"]["mode"], "performance", "{rip_perf}");
+    assert_eq!(
+        rip_perf["resource_budget"]["configured_workers"],
+        json!(host_cores),
+        "{rip_perf}"
+    );
+    assert_eq!(
+        rip_perf["resource_budget"]["workers"],
+        json!(host_cores.min(clip_count)),
+        "{rip_perf}"
+    );
+
+    let req_yolo = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("out_yolo"),
+        "min_clip_ms": 2_500,
+    })
+    .to_string();
+    let rip_yolo = run_cli(&["--yolo", "--music-video-rip", &req_yolo], &[]);
+    assert_eq!(rip_yolo["resource_budget"]["mode"], "yolo", "{rip_yolo}");
+    assert_eq!(rip_yolo["resource_budget"]["software_caps_lifted"], json!(true));
+    assert!(rip_yolo["resource_budget"]["ceiling_bytes"].is_null());
+    assert_eq!(
+        rip_yolo["resource_budget"]["configured_workers"],
+        json!(host_cores),
+        "{rip_yolo}"
+    );
+    assert_eq!(
+        rip_yolo["resource_budget"]["workers"],
+        json!(host_cores.min(clip_count)),
+        "{rip_yolo}"
+    );
+}
+
+#[test]
+fn reencode_uses_accelerator_scheduling_and_truthful_cpu_fallback_on_real_media() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("reencode_accelerator_scheduling");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let source = scratch.path().join("real_320x240.mp4");
+    write_real_320x240_capture(&source);
+
+    let run_cli = |args: &[&str], envs: &[(&str, &str)]| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        cmd.args(args)
+            .env("DISC_LIBRARY_DATA", &data_dir)
+            .env_remove("DISC_LIBRARY_DISABLE_ACCELERATORS")
+            .env_remove("DISC_SOFTWARE");
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().expect("disc-library CLI runs");
+        assert!(
+            output.status.success(),
+            "CLI {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from {args:?}: {e}\nstdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        })
+    };
+
+    // 1. Default R20 policy: accelerators_policy_enabled MUST be true (not
+    // hardcoded false), and execution_receipt must truthfully report either
+    // real hardware GPU execution or deterministic CPU fallback.
+    let req_default = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("reencode_default_mp4"),
+        "cut_mode": "reencode",
+        "container": "mp4",
+        "min_clip_ms": 500,
+        "video_bitrate_kbps": 800,
+    })
+    .to_string();
+    let res_default = run_cli(&["--music-video-rip", &req_default], &[]);
+    let receipt = &res_default["execution_receipt"];
+    assert_eq!(receipt["operation"], "music_video_rip_reencode", "{res_default}");
+    assert_eq!(receipt["accelerators_policy_enabled"], json!(true), "{res_default}");
+    assert!(receipt["frames_encoded"].as_u64().unwrap_or(0) >= 15, "{receipt}");
+    assert!(receipt["bytes_processed"].as_u64().unwrap_or(0) > 0, "{receipt}");
+    let clip0_receipt = &res_default["clips"][0]["execution_receipt"];
+    assert_eq!(clip0_receipt["accelerators_policy_enabled"], json!(true), "{clip0_receipt}");
+
+    if receipt["hardware_accelerated"].as_bool() == Some(true) {
+        assert!(
+            receipt["device_id"].as_str().unwrap_or("").starts_with("gpu:"),
+            "{receipt}"
+        );
+        assert!(
+            receipt["engine"].as_str().unwrap_or("").starts_with("hw-h264-"),
+            "{receipt}"
+        );
+        assert_eq!(receipt["fallback_used"], json!(false), "{receipt}");
+        assert_eq!(receipt["precision"], "8-bit NV12", "{receipt}");
+    } else {
+        assert_eq!(receipt["device_id"], "cpu:0", "{receipt}");
+        assert_eq!(receipt["fallback_used"], json!(true), "{receipt}");
+        assert!(
+            receipt["fallback_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "CPU fallback must report a truthful reason: {receipt}"
+        );
+        assert!(receipt["threads"].as_u64().unwrap_or(0) >= 1, "{receipt}");
+        assert_eq!(receipt["precision"], "8-bit YUV420p", "{receipt}");
+    }
+
+    // Confirm the produced MP4 clip is structurally valid and has video + audio.
+    let out_mp4 = Path::new(res_default["clips"][0]["path"].as_str().unwrap());
+    let out_tracks = mp4::read_tracks(out_mp4).expect("re-encoded MP4 parses cleanly");
+    let out_video = out_tracks.iter().find(|t| t.is_video()).expect("video track");
+    assert!(!out_video.avcc_record.is_empty(), "avcC record must be populated");
+    assert!(out_video.sizes.len() >= 15);
+    assert!(out_tracks.iter().any(|t| t.is_audio()));
+
+    // 2. Hardware unavailable under enabled R20 policy triggers deterministic
+    // CPU fallback and produces a fully decodable clip with truthful receipt.
+    let missing_dir = scratch.path().join("no_drivers_here");
+    let req_fb = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("reencode_hw_unavailable"),
+        "cut_mode": "reencode",
+        "container": "mp4",
+        "min_clip_ms": 500,
+        "video_bitrate_kbps": 800,
+    })
+    .to_string();
+    let res_fb = run_cli(
+        &["--music-video-rip", &req_fb],
+        &[
+            ("LIBVA_DRIVERS_PATH", missing_dir.to_str().unwrap()),
+            ("CUDA_VISIBLE_DEVICES", ""),
+            ("VK_ICD_FILENAMES", missing_dir.to_str().unwrap()),
+        ],
+    );
+    let fb_receipt = &res_fb["execution_receipt"];
+    assert_eq!(fb_receipt["accelerators_policy_enabled"], json!(true), "{fb_receipt}");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(fb_receipt["hardware_accelerated"], json!(false), "{fb_receipt}");
+        assert_eq!(fb_receipt["device_id"], "cpu:0", "{fb_receipt}");
+        assert_eq!(fb_receipt["fallback_used"], json!(true), "{fb_receipt}");
+        assert!(
+            fb_receipt["fallback_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{fb_receipt}"
+        );
+    }
+    let fb_mp4 = Path::new(res_fb["clips"][0]["path"].as_str().unwrap());
+    let fb_tracks = mp4::read_tracks(fb_mp4).expect("CPU fallback MP4 parses cleanly");
+    let fb_video = fb_tracks.iter().find(|t| t.is_video()).unwrap();
+    let mut fb_dec = BaselineH264Decoder::from_avcc(&fb_video.avcc_record).unwrap();
+    let mut fb_file = fs::File::open(fb_mp4).unwrap();
+    let mut fb_buf = Vec::new();
+    for idx in 0..fb_video.sizes.len().min(5) {
+        mp4::read_sample_into(&mut fb_file, fb_video, idx, &mut fb_buf).unwrap();
+        let pic = fb_dec.decode_avcc_sample(&fb_buf).unwrap();
+        assert_eq!(pic.width, 320);
+        assert_eq!(pic.height, 240);
+    }
+
+    // 3. Explicit CLI --accelerator cpu disables accelerators cleanly and
+    // reports accelerators_policy_enabled=false across MP4 and MKV re-encodes.
+    let req_cpu_mkv = json!({
+        "action": "rip",
+        "input": source,
+        "output_dir": scratch.path().join("reencode_cpu_mkv"),
+        "cut_mode": "reencode",
+        "container": "mkv",
+        "min_clip_ms": 500,
+        "video_bitrate_kbps": 800,
+    })
+    .to_string();
+    let res_cpu_mkv = run_cli(
+        &["--accelerator", "cpu", "--music-video-rip", &req_cpu_mkv],
+        &[],
+    );
+    let cpu_receipt = &res_cpu_mkv["execution_receipt"];
+    assert_eq!(cpu_receipt["accelerators_policy_enabled"], json!(false), "{cpu_receipt}");
+    assert_eq!(cpu_receipt["hardware_accelerated"], json!(false), "{cpu_receipt}");
+    assert_eq!(cpu_receipt["device_id"], "cpu:0", "{cpu_receipt}");
+    assert_eq!(cpu_receipt["host_device_transfers"], json!(0), "{cpu_receipt}");
+    assert_eq!(cpu_receipt["fallback_used"], json!(false), "{cpu_receipt}");
+    assert!(
+        cpu_receipt["fallback_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("disabled")),
+        "{cpu_receipt}"
+    );
+    let out_mkv = Path::new(res_cpu_mkv["clips"][0]["path"].as_str().unwrap());
+    let mkv_meta = mkv::read_mkv_metadata(out_mkv).expect("re-encoded MKV parses cleanly");
+    assert!(mkv_meta.tracks.iter().any(|t| t.track_type == 1 && !t.codec_private.is_empty()));
+
+    // 4. Re-encode MKV -> MP4 via default R20 accelerator scheduling path and
+    // verify truthful execution receipt is propagated through PictureEncoder.
+    let req_mkv_to_mp4 = json!({
+        "action": "rip",
+        "input": out_mkv,
+        "output_dir": scratch.path().join("reencode_mkv_to_mp4"),
+        "cut_mode": "reencode",
+        "container": "mp4",
+        "min_clip_ms": 500,
+        "video_bitrate_kbps": 800,
+    })
+    .to_string();
+    let res_mkv_to_mp4 = run_cli(&["--music-video-rip", &req_mkv_to_mp4], &[]);
+    let m2m_receipt = &res_mkv_to_mp4["execution_receipt"];
+    assert_eq!(m2m_receipt["accelerators_policy_enabled"], json!(true), "{m2m_receipt}");
+    assert!(m2m_receipt["frames_encoded"].as_u64().unwrap_or(0) >= 15, "{m2m_receipt}");
+    assert!(m2m_receipt["bytes_processed"].as_u64().unwrap_or(0) > 0, "{m2m_receipt}");
+}

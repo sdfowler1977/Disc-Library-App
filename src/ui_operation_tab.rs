@@ -3048,6 +3048,98 @@ fn format_output_projector_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(devices) = response["devices"].as_array() {
+        lines.push(format!("Desktop audio sources ({}):", devices.len()));
+        for dev in devices {
+            let kind = dev["kind"].as_str().unwrap_or("monitor");
+            let name = dev["name"].as_str().unwrap_or("");
+            let rate = dev["sample_rate"].as_u64().unwrap_or(0);
+            let ch = dev["channels"].as_u64().unwrap_or(0);
+            let pid = dev["process_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|p| format!(" pid={p}"))
+                .unwrap_or_default();
+            let def = if dev["is_default"] == true { " [default]" } else { "" };
+            push_wrapped(
+                &mut lines,
+                if ch == 0 || rate == 0 {
+                    format!("  [{kind}] {name} (format unavailable{pid}){def}")
+                } else {
+                    format!("  [{kind}] {name} ({ch}ch @ {rate} Hz{pid}){def}")
+                },
+            );
+        }
+    }
+    if response["selected"] == true || response["sessions"].is_array() {
+        if let Some(sel) = response.get("studio_selection") {
+            let enabled = sel["enabled"].as_bool().unwrap_or(true);
+            let target = sel["device_name"]
+                .as_str()
+                .or_else(|| sel["device"].as_str())
+                .unwrap_or("Default");
+            push_wrapped(
+                &mut lines,
+                if enabled {
+                    format!("Studio desktop source selected: {target}")
+                } else {
+                    "Studio desktop audio loopback disabled".to_string()
+                },
+            );
+        }
+    }
+    if let Some(label) = response["label"].as_str() {
+        let running = response["running"].as_bool().unwrap_or(false);
+        let frames = response["frames"].as_u64().unwrap_or(0);
+        let bytes = response["bytes"].as_u64().unwrap_or(0);
+        let state = if let Some(error) = response["error"].as_str() {
+            push_wrapped(&mut lines, format!("Capture failed: {error}"));
+            "failed"
+        } else if running { "running" } else { "stopped" };
+        push_wrapped(
+            &mut lines,
+            format!("Session {label}: {state} ({frames} frames, {bytes} bytes)"),
+        );
+        let peak_mem = response["peak_memory_bytes"].as_u64().unwrap_or(0);
+        let reserved_mem = response["reserved_memory_bytes"].as_u64().unwrap_or(0);
+        let unlimited = response["queue_unlimited"].as_bool().unwrap_or(false);
+        if peak_mem > 0 || reserved_mem > 0 || unlimited {
+            let queue_label = if unlimited { "unlimited" } else { "bounded" };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Memory ({queue_label} queue): peak {peak_mem} bytes, reserved {reserved_mem} bytes"
+                ),
+            );
+        }
+        if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Output: {out}"));
+        }
+    } else if let Some(sessions) = response["sessions"].as_array() {
+        lines.push(format!("Active/recorded sessions: {}", sessions.len()));
+        for s in sessions {
+            let label = s["label"].as_str().unwrap_or("desktop-audio");
+            let state = if let Some(error) = s["error"].as_str() {
+                push_wrapped(&mut lines, format!("{label} failed: {error}"));
+                "failed"
+            } else if s["running"].as_bool().unwrap_or(false) {
+                "running"
+            } else {
+                "stopped"
+            };
+            let frames = s["frames"].as_u64().unwrap_or(0);
+            let peak_mem = s["peak_memory_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("  {label}: {state} ({frames} frames, peak mem {peak_mem} bytes)"),
+            );
+        }
+    }
+    lines
+}
+
 fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     match response["action"].as_str().unwrap_or("") {
@@ -3433,6 +3525,21 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
                             "{duration:.1}s  ·  {tracks} sound track(s), {subtitles} subtitle track(s)"
                         ),
                     );
+                    if let Some(receipt) = clip.get("execution_receipt").filter(|r| r.is_object()) {
+                        let device = receipt["device_id"].as_str().unwrap_or("cpu:0");
+                        let engine = receipt["engine"].as_str().unwrap_or("unknown");
+                        let accel = if receipt["hardware_accelerated"].as_bool().unwrap_or(false) {
+                            "hardware"
+                        } else if receipt["fallback_used"].as_bool().unwrap_or(false) {
+                            "CPU fallback"
+                        } else {
+                            "CPU"
+                        };
+                        push_wrapped(
+                            &mut lines,
+                            format!("Re-encode: {device} ({engine}, {accel})"),
+                        );
+                    }
                     let words = clip["lyrics"]["source"].as_str().unwrap_or("");
                     if clip["cover"].as_bool() == Some(true) {
                         push_wrapped(&mut lines, "Cover art embedded".to_owned());
@@ -3622,6 +3729,46 @@ fn format_scene_cut_lines(response: &OperationValue) -> Vec<String> {
                     file["bytes"].as_u64().unwrap_or(0),
                 ),
             );
+        }
+    }
+    lines
+}
+
+/// One line of the audit report the loudness normalizer writes, for one file.
+fn format_loudness_file_lines(file: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let source = file["source"].as_str().unwrap_or("?");
+    push_wrapped(&mut lines, format!("Source: {source}"));
+    if let Some(error) = file["error"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("  failed: {error}"));
+        return lines;
+    }
+    if let Some(output) = file["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let before = file["measured_lufs"].as_f64();
+    let after = file["output_lufs"].as_f64();
+    let gain = file["applied_gain_db"].as_f64().unwrap_or(0.0);
+    let head = match (before, after) {
+        (Some(before), Some(after)) => format!(
+            "  {} LUFS -> {} LUFS  ·  gain {gain:+.2} dB  ·  {} pass(es)",
+            short_num(before.into()),
+            short_num(after.into()),
+            file["passes"].as_u64().unwrap_or(0),
+        ),
+        _ => format!("  no loudness reached  ·  gain {gain:+.2} dB"),
+    };
+    push_wrapped(&mut lines, head);
+    let peak = file["true_peak_after_dbtp"].as_f64().unwrap_or(0.0);
+    let range = file["range_after_lu"].as_f64();
+    let mut tail = format!("  true peak {peak:.2} dBTP");
+    if let Some(range) = range {
+        tail.push_str(&format!("  ·  range {range:.2} LU"));
+    }
+    push_wrapped(&mut lines, tail);
+    for warning in file["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = warning.as_str() {
+            push_wrapped(&mut lines, format!("  {text}"));
         }
     }
     lines
@@ -3892,6 +4039,38 @@ fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> 
     lines
 }
 
+/// The loudness normalizer answers with one document per request, so the panel
+/// reads the summary first and then one block per file.
+fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let profile = response["profile"].as_str().unwrap_or("?");
+    let target = response["target_lufs"].as_f64().unwrap_or(0.0);
+    let ceiling = response["ceiling_db"].as_f64().unwrap_or(0.0);
+    let mode = response["resource_mode"].as_str().unwrap_or("standard");
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Loudness normalizer: {profile}  ·  target {target:.1} LUFS  ·  ceiling {ceiling:.1} dBTP  ·  {}x oversampled  ·  {mode} ({workers} workers)",
+            response["oversample"].as_u64().unwrap_or(0),
+        ),
+    );
+    if let Some(summary) = response["summary"].as_object() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} source(s)  ·  {} written  ·  {} failed",
+                summary.get("sources").and_then(OperationValue::as_u64).unwrap_or(0),
+                summary.get("written").and_then(OperationValue::as_u64).unwrap_or(0),
+                summary.get("failed").and_then(OperationValue::as_u64).unwrap_or(0),
+            ),
+        );
+    }
+    for file in response["files"].as_array().into_iter().flatten() {
+        lines.extend(format_loudness_file_lines(file));
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -4086,7 +4265,7 @@ const MUSIC_VIDEO_RIP_DETECTION_FIELDS: [&str; 33] = [
 fn music_video_rip_allows(action: &str, key: &str) -> bool {
     match action {
         "status" => false,
-        "detect" => key == "input" || MUSIC_VIDEO_RIP_DETECTION_FIELDS.contains(&key),
+        "detect" => matches!(key, "input" | "workers") || MUSIC_VIDEO_RIP_DETECTION_FIELDS.contains(&key),
         "rip" => {
             matches!(
                 key,
@@ -4104,6 +4283,7 @@ fn music_video_rip_allows(action: &str, key: &str) -> bool {
                     | "overwrite"
                     | "video_bitrate_kbps"
                     | "audio_bitrate_kbps"
+                    | "workers"
             ) || MUSIC_VIDEO_RIP_DETECTION_FIELDS.contains(&key)
         }
         "identify" => matches!(key, "input" | "catalog_dir"),
@@ -4496,6 +4676,57 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     }
     if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
+fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("export");
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let bit_depth = response["bit_depth"].as_u64().unwrap_or(10);
+    if action == "probe" {
+        let version = response["version"].as_str().unwrap_or("V4.5");
+        let orientation = response["orientation_name"]
+            .as_str()
+            .unwrap_or("unknown");
+        let packing = response["packing"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "{width} x {height} · {bit_depth}-bit Cineon {version}"
+        ));
+        lines.push(format!("Orientation {orientation} · packing {packing}"));
+        if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("File: {path}"));
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let encoding = response["encoding"].as_str().unwrap_or("log");
+    let orientation = response["orientation"]
+        .as_str()
+        .unwrap_or("left_to_right_top_to_bottom");
+    lines.push(format!(
+        "{width} x {height} · {frames} frames · {bit_depth}-bit {encoding} Cineon"
+    ));
+    let mut details = format!("Orientation {orientation}");
+    if let Some(workers) = response["workers"].as_u64() {
+        details.push_str(&format!(" · workers {workers}"));
+    }
+    lines.push(details);
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    push_wrapped(&mut lines, format!("File: {first}"));
+                } else {
+                    push_wrapped(&mut lines, format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
     }
     lines
 }
@@ -7951,6 +8182,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "cineon_sequence_export" {
+            let lines = format_cineon_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Cineon"));
+            }
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -8136,6 +8373,18 @@ fn operation_result_lines(
         }
         if kind == "music_video_rip" {
             let lines = format_music_video_rip_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "loudness_normalizer" {
+            let lines = format_loudness_normalizer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
+        if kind == "desktop_audio_loopback" {
+            let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -8426,6 +8675,7 @@ fn operation_result_lines(
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "desktop_audio_loopback"
                 | "cd_rip"
                 | "radio_hub"
                 | "podcast_hub"
@@ -8452,6 +8702,7 @@ fn operation_result_lines(
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "loudness_normalizer"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
@@ -9090,6 +9341,47 @@ impl OperationPanel {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
                 music_video_rip_allows(self.action, key)
+            });
+        } else if self.kind == "desktop_audio_loopback" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "list" => false,
+                    "select" => matches!(
+                        key,
+                        "device"
+                            | "device_name"
+                            | "kind"
+                            | "enabled"
+                            | "sync_offset_ms"
+                            | "sample_rate"
+                            | "channels"
+                            | "queue_limit_ms"
+                            | "resource_mode"
+                    ),
+                    "start" => matches!(
+                        key,
+                        "device"
+                            | "device_name"
+                            | "kind"
+                            | "output"
+                            | "native_format"
+                            | "sample_rate"
+                            | "channels"
+                            | "bit_depth"
+                            | "sync_offset_ms"
+                            | "duration_ms"
+                            | "queue_limit_ms"
+                            | "chunk_frames"
+                            | "write_buffer_bytes"
+                            | "poll_interval_ms"
+                            | "resource_mode"
+                            | "wav_format"
+                            | "label"
+                    ),
+                    "stop" | "status" => matches!(key, "label"),
+                    _ => true,
+                }
             });
         } else if self.kind == "spectral_audio_editor" {
             fields.retain(|field| {
@@ -9760,6 +10052,7 @@ impl OperationPanel {
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "desktop_audio_loopback"
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "recording_recovery_prompt"
@@ -9789,6 +10082,7 @@ impl OperationPanel {
                 | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
+                | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
         ) || self.kind == "legacy_intake"
@@ -10280,8 +10574,11 @@ impl OperationPanel {
             if self.kind == "scene_collections" && (self.action != "relink" || key != "replacements") {
                 continue;
             }
+            if self.kind == "cineon_sequence_export" && self.action != "export" && key == "sources" {
+                continue;
+            }
             if !rows.is_empty() {
-                if (self.kind == "timeline_edl" || self.kind == "qoi_sequence") && key == "sources" {
+                if matches!(self.kind, "timeline_edl" | "qoi_sequence" | "cineon_sequence_export") && key == "sources" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
@@ -10300,6 +10597,12 @@ impl OperationPanel {
                         })
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(markers));
+                } else if self.kind == "loudness_normalizer" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -11062,6 +11365,23 @@ impl App {
             self.operation.result = "An operation is running".into();
             return Ok(());
         }
+        if let Some(index) = key.strip_prefix("op:desktop-source:") {
+            if self.operation.kind != "desktop_audio_loopback" || self.operation.action != "list" {
+                return Err("List desktop audio sources before choosing a device.".into());
+            }
+            let index = index.parse::<usize>().map_err(|_| "Invalid audio source")?;
+            let device = self.operation.last_response.as_ref()
+                .and_then(|response| response["devices"].get(index))
+                .ok_or("Refresh desktop audio sources to choose a device.")?;
+            let id = device["id"].as_str().ok_or("Missing audio device identifier")?.to_owned();
+            let kind = device["kind"].as_str().ok_or("Missing source kind")?.to_owned();
+            self.operation_action_inner("op:action:select")?;
+            self.operation.fields.insert("device".into(), id);
+            self.operation.fields.insert("kind".into(), kind);
+            self.operation.fields.remove("device_name");
+            self.operation.fields.insert("enabled".into(), "true".into());
+            return Ok(());
+        }
         if let Some(selection) = key.strip_prefix("op:audio-session:") {
             if self.operation.kind != "per_app_audio" || self.operation.action != "list_sessions" {
                 return Err("List audio sessions before choosing an application.".into());
@@ -11423,6 +11743,7 @@ impl App {
                     | "restore_presets"
                     | "scene_collections"
                     | "conversion_profiles"
+                    | "desktop_audio_loopback"
             ) {
                 "list"
             } else if value == "disc_mastering" {
@@ -11434,6 +11755,8 @@ impl App {
                 "rip"
             } else if value == "scene_cut" {
                 "analyze"
+            } else if value == "cineon_sequence_export" {
+                "export"
             } else if value == "midi_control" {
                 "devices"
             } else {
@@ -11457,6 +11780,12 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "desktop_audio_loopback" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for (key, fallback) in [("enabled", true), ("native_format", false)] {
+                    self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
+                }
+            }
             if value == "spherical_video" {
                 self.operation.workers.clear();
                 for name in ["write_metadata", "swapped_eyes", "stereo_half_size"] {
@@ -11641,6 +11970,30 @@ impl App {
                     if let Some(on) = self.operation.music_defaults[key].as_bool() {
                         self.operation.bool_defaults.insert(key.into(), on);
                     }
+                }
+            }
+            if value == "loudness_normalizer" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", true),
+                    ("yolo", false),
+                    ("limit", true),
+                    ("shape_range", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
                 }
             }
             if value == "chroma_key" {
@@ -12227,6 +12580,10 @@ impl App {
                 self.operation.last_response = None;
                 self.operation.result.clear();
                 self.operation.picture_open = false;
+            }
+            if self.operation.kind == "desktop_audio_loopback" && self.operation.action != value {
+                self.operation.last_response = None;
+                self.operation.result.clear();
             }
             if self.operation.kind == "autopilot" {
                 // A new action must not inherit execution consent or override a
@@ -12943,6 +13300,49 @@ impl App {
             );
         }
     }
+    fn draw_desktop_sources(&mut self, c: &mut Canvas, x: i32, y: i32, width: i32, bottom: i32) {
+        let Some(devices) = self.operation.last_response.as_ref().and_then(|r| r["devices"].as_array())
+        else { return };
+        let count = devices.len();
+        let per_page = ((bottom - y - 38) / 38).max(1) as usize;
+        let page = self.operation.job_page.min(count.saturating_sub(1) / per_page);
+        let rows: Vec<_> = devices.iter().enumerate().skip(page * per_page).take(per_page)
+            .map(|(index, device)| {
+                let name = device["name"].as_str().unwrap_or_default();
+                let kind = if let Some(pid) = device["process_id"].as_str() {
+                    if name.contains(&format!("PID {pid}")) {
+                        "Application".to_owned()
+                    } else {
+                        format!("Application {pid}")
+                    }
+                } else if device["is_default"] == true {
+                    "Default output".to_owned()
+                } else {
+                    "Output".to_owned()
+                };
+                let rate = device["sample_rate"].as_u64().unwrap_or(0);
+                let channels = device["channels"].as_u64().unwrap_or(0);
+                let format = if channels == 0 || rate == 0 {
+                    "Format unavailable".to_owned()
+                } else {
+                    format!("{channels} ch at {rate} Hz")
+                };
+                let label = format!("{kind}  \u{b7}  {name}  \u{b7}  {format}");
+                (format!("op:desktop-source:{index}"), label)
+            }).collect();
+        let heading = format!("Choose a source  \u{b7}  Page {} of {}", page + 1, count.div_ceil(per_page));
+        c.txt(x + 24, y, width - 224, &heading, 14, true, WHITE);
+        if page > 0 {
+            self.btn(c, x + width - 178, y, 70, 32, &format!("op:jobs:{}", page - 1), "Back", 0);
+        }
+        if (page + 1) * per_page < count {
+            self.btn(c, x + width - 100, y, 70, 32, &format!("op:jobs:{}", page + 1), "Next", 0);
+        }
+        for (i, (action, label)) in rows.iter().enumerate() {
+            self.btn(c, x + 24, y + 38 + i as i32 * 38, width - 48, 33, action, label, 0);
+        }
+    }
+
     fn draw_audio_sessions(&mut self, c: &mut Canvas, x: i32, y: i32, width: i32, bottom: i32) {
         let Some(sessions) = self.operation.last_response.as_ref()
             .and_then(|v| v["sessions"].as_array())
@@ -13840,6 +14240,10 @@ impl App {
                 ("preview_viewport", "compare") => "Compare",
                 ("preview_viewport", "guides") => "Guides",
                 ("preview_viewport", "scopes") => "Scopes",
+                ("desktop_audio_loopback", "list") => "Sources",
+                ("desktop_audio_loopback", "select") => "Select",
+                ("desktop_audio_loopback", "start") => "Start",
+                ("desktop_audio_loopback", "stop") => "Stop",
                 ("per_app_audio", "list_sessions") => "Sessions",
                 ("per_app_audio", "start") => "Start",
                 ("per_app_audio", "stop") => "Stop",
@@ -14134,6 +14538,8 @@ impl App {
                     "Photos in order".into()
                 } else if self.operation.kind == "clip_color_match" {
                     "Target clips or pictures".into()
+                } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
+                    "Reel sources".into()
                 } else {
                     key.replace('_', " ")
                 };
@@ -14179,6 +14585,17 @@ impl App {
                         _ => key,
                     };
                     format!("{caption}  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "desktop_audio_loopback" {
+                    format!(
+                        "{}: {}{}",
+                        match key {
+                            "enabled" => "Studio audio".to_owned(),
+                            "native_format" => "Use source format".to_owned(),
+                            _ => key.replace('_', " "),
+                        },
+                        if enabled { "On" } else { "Off" },
+                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                    )
                 } else {
                     format!(
                         "{}: {}{}",
@@ -14238,6 +14655,9 @@ impl App {
                         ("preview_viewport", "output_bit_depth") => "Output depth".to_owned(),
                         ("preview_viewport", "accelerator") => "Accelerator".to_owned(),
                         ("per_app_audio", "match_priority") => "Window match priority".to_owned(),
+                        ("desktop_audio_loopback", "kind") => "Source type".into(),
+                        ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
+                        ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
                         ("photo_slideshow", "controls") => "Controls".into(),
@@ -14485,6 +14905,7 @@ impl App {
                         "silence_db" => "Silence threshold (dB)",
                         "video_bitrate_kbps" => "Video bitrate (kbps)",
                         "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        "workers" => "Workers (0 = auto)",
                         _ => key,
                     }.replace('_', " ")
                 } else if self.operation.kind == "autopilot" && key == "source" {
@@ -14681,6 +15102,23 @@ impl App {
                     && key == "mkv_metadata_limit_bytes"
                 {
                     "MKV metadata limit (bytes, 0=uncapped)".to_owned()
+                } else if self.operation.kind == "desktop_audio_loopback" {
+                    match key {
+                        "device" => "Device ID or process ID",
+                        "device_name" => "Device or application name",
+                        "output" => "Output file",
+                        "sample_rate" => "Sample rate (Hz)",
+                        "channels" => "Channels",
+                        "bit_depth" => "Bit depth (16, 24 or 32 float)",
+                        "sync_offset_ms" => "Sync offset (ms)",
+                        "duration_ms" => "Duration (ms)",
+                        "queue_limit_ms" => "Queue (ms, 0 for unlimited)",
+                        "chunk_frames" => "Frames per chunk",
+                        "write_buffer_bytes" => "Write buffer (bytes)",
+                        "poll_interval_ms" => "Poll interval (ms)",
+                        "label" => "Session label",
+                        _ => key,
+                    }.to_owned()
                 } else { key.replace('_', " ") };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
@@ -14763,6 +15201,14 @@ impl App {
                 && self.operation.field("label").is_empty()
             {
                 "Stop all recordings"
+            } else if self.operation.kind == "desktop_audio_loopback" {
+                match self.operation.action {
+                    "list" => "Refresh sources",
+                    "select" => "Apply to Studio",
+                    "start" => "Start recording",
+                    "stop" => "Stop recording",
+                    _ => "Refresh status",
+                }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
             } else if self.operation.kind == "library_export" {
@@ -14891,6 +15337,14 @@ impl App {
             h - 64
         };
         if result_y < result_bottom {
+            if self.operation.kind == "desktop_audio_loopback" && self.operation.action == "list"
+                && result_bottom - result_y >= 76
+                && self.operation.last_response.as_ref().and_then(|r| r["devices"].as_array())
+                    .is_some_and(|devices| !devices.is_empty())
+            {
+                self.draw_desktop_sources(c, x, result_y, width, result_bottom);
+                return;
+            }
             if self.operation.kind == "spectral_audio_editor" {
                 let avail_h = result_bottom - result_y;
                 if avail_h >= 72 {
@@ -16477,7 +16931,8 @@ mod operation_tests {
         fs::write(source.with_extension("lrc"), "[00:00.123]Opening cue\n").unwrap();
         fs::write(data.path.join("studio.json"), serde_json::json!({
             "overrides": {"music_video_rip.min_clip_ms": 100, "music_video_rip.grid_size": 16,
-                "music_video_rip.container": "mp4", "music_video_rip.write_cover": false}
+                "music_video_rip.container": "mp4", "music_video_rip.write_cover": false,
+                "music_video_rip.workers": 3}
         }).to_string()).unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
@@ -16486,6 +16941,7 @@ mod operation_tests {
         assert_eq!(app.operation.action, "rip");
         assert_eq!(app.operation.music_defaults["container"], "mp4");
         assert_eq!(app.operation.music_defaults["min_clip_ms"], 100);
+        assert_eq!(app.operation.music_defaults["workers"], 3);
         app.draw(&mut canvas);
         let snapshot = |c: &mut Canvas, name: &str| {
             if let Some(root) = std::env::var_os("DISC_MUSIC_PANEL_SNAPSHOTS") {
@@ -25564,6 +26020,97 @@ mod operation_tests {
     }
 
     #[test]
+    fn desktop_audio_loopback_gui_actions_fields_and_formatting_work_end_to_end() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("desktop-audio-gui-e2e");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        app.action("operations_page").unwrap();
+        app.action("op:kind:desktop_audio_loopback").unwrap();
+        assert_eq!(app.operation.kind, "desktop_audio_loopback");
+        assert_eq!(app.operation.action, "list");
+        assert!(
+            app.operation.visible_fields().is_empty(),
+            "list action should show zero clutter fields"
+        );
+
+        #[cfg(windows)]
+        {
+            execute(&mut app, &mut canvas);
+            app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, "desktop-sources");
+            let devices = app.operation.last_response.as_ref().unwrap()["devices"].as_array().unwrap();
+            if let Some(device) = devices.first() {
+                let id = device["id"].as_str().unwrap().to_owned();
+                assert!(app.hits.iter().any(|h| h.action == "op:desktop-source:0"));
+                app.action("op:desktop-source:0").unwrap();
+                assert_eq!(app.operation.action, "select");
+                assert_eq!(app.operation.field("device"), id);
+                assert!(app.operation.effective_bool("enabled"));
+                app.operation.fields.clear();
+            }
+        }
+        app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "desktop-capture");
+        let start_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        for required in [
+            "device",
+            "output",
+            "native_format",
+            "sample_rate",
+            "channels",
+            "bit_depth",
+            "sync_offset_ms",
+            "duration_ms",
+            "queue_limit_ms",
+            "chunk_frames",
+            "write_buffer_bytes",
+            "poll_interval_ms",
+            "resource_mode",
+            "wav_format",
+            "label",
+        ] {
+            assert!(
+                start_keys.contains(&required),
+                "start action missing runtime-configurable field {required}: {start_keys:?}"
+            );
+        }
+
+        // Select a desktop source and execute from the native Operations UI.
+        app.action("op:action:select").unwrap();
+        app.operation
+            .fields
+            .insert("device".into(), "Default".into());
+        app.operation
+            .fields
+            .insert("resource_mode".into(), "yolo".into());
+        app.operation.fields.insert("enabled".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("desktop_audio_loopback select must succeed in GUI");
+        assert_eq!(resp["selected"], serde_json::json!(true));
+        let (lines, heading) =
+            operation_result_lines("desktop_audio_loopback", Some(resp), "")
+                .expect("formatted lines");
+        assert_eq!(heading, "Details");
+        assert!(
+            lines.iter().any(|l| l.contains("Studio desktop source selected")),
+            "{lines:?}"
+        );
+        disc_library::desktop_audio_loopback::clear_studio_source();
+    }
+
+    #[test]
     fn transport_rist_operations_tab_exposes_controls_executes_inspect_and_hides_passphrase() {
         let _lock = crate::overrides::test_env_lock();
         crate::overrides::clear_cli_overrides();
@@ -26774,6 +27321,116 @@ mod operation_tests {
         let picture = disc_library::preview_stills::decode_webp_bytes(&bytes, 0).unwrap();
         assert!(!picture.has_alpha);
         assert!(picture.rgba16.chunks_exact(4).all(|px| px[3] == u16::MAX));
+    }
+
+    #[test]
+    fn cineon_sequence_export_gui_exports_timeline_with_reel_sources_and_formats_result() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("cineon-sequence-gui");
+
+        let write_reel = |path: &std::path::Path, r: u16, g: u16, b: u16| {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                path,
+                4,
+                2,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            let mut sample = Vec::with_capacity(4 * 2 * 8);
+            for _ in 0..8 {
+                sample.extend_from_slice(&65_535u16.to_be_bytes());
+                sample.extend_from_slice(&r.to_be_bytes());
+                sample.extend_from_slice(&g.to_be_bytes());
+                sample.extend_from_slice(&b.to_be_bytes());
+            }
+            writer.write_video_sample(&sample, true).unwrap();
+            writer.write_video_sample(&sample, true).unwrap();
+            writer.finish().unwrap();
+        };
+
+        let reel_a = data.path.join("reel_a.mov");
+        let reel_b = data.path.join("reel_b.mov");
+        write_reel(&reel_a, 60_000, 10_000, 20_000);
+        write_reel(&reel_b, 10_000, 50_000, 40_000);
+        let edl = data.path.join("cineon.edl");
+        std::fs::write(
+            &edl,
+            "TITLE: GUI CINEON\nFCM: NON-DROP FRAME\n001  REELA    V     C        01:00:00:00 01:00:00:01 00:00:00:00 00:00:00:01\n002  REELB    V     C        01:00:00:00 01:00:00:01 00:00:00:01 00:00:00:02\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:cineon_sequence_export").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output_dir"),
+            "Cineon panel page 0 must expose output_dir"
+        );
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "Cineon panel page 2 must expose the timeline reel sources list"
+        );
+
+        // Populate the reel sources list via the native popup.
+        app.action("op:list:sources").unwrap();
+        for (reel, path) in [("REELA", &reel_a), ("REELB", &reel_b)] {
+            app.action("op:cell:reel").unwrap();
+            app.input(reel);
+            app.action("op:cell:path").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+
+        let output = data.path.join("cineon-gui-out");
+        app.action("op:field:output_dir").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:text_file").unwrap();
+        app.input(edl.to_str().unwrap());
+        app.action("op:choice:bit_depth:16").unwrap();
+        app.action("op:choice:encoding:linear").unwrap();
+
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["sources"]["REELA"], reel_a.to_str().unwrap());
+        assert_eq!(payload["sources"]["REELB"], reel_b.to_str().unwrap());
+        assert!(payload["text"].as_str().unwrap().contains("REELA"));
+
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("Cineon GUI export records response");
+        assert_eq!(response["frames"], 2);
+        assert_eq!(response["bit_depth"], 16);
+        let files = response["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        let first = crate::cineon_sequence::read(std::path::Path::new(
+            files[0].as_str().unwrap(),
+        ))
+        .unwrap();
+        let second = crate::cineon_sequence::read(std::path::Path::new(
+            files[1].as_str().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(&first.samples[0..3], &[60_000, 10_000, 20_000]);
+        assert_eq!(&second.samples[0..3], &[10_000, 50_000, 40_000]);
+
+        let (lines, label) = operation_result_lines("cineon_sequence_export", Some(response), "")
+            .expect("Cineon GUI result formats");
+        assert_eq!(label, "Cineon");
+        assert!(lines[0].contains("2 frames"), "{lines:?}");
+        assert!(lines[0].contains("16-bit linear Cineon"), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')));
     }
 
     #[test]

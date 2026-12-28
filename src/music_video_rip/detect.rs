@@ -266,8 +266,19 @@ pub(crate) fn detect_with_policy(
     settings: &DetectSettings,
     policy: &BudgetPolicy,
 ) -> R<Detection> {
+    detect_with_policy_and_workers(path, settings, policy, None)
+}
+
+/// Measure a recording under an explicit R16 [`BudgetPolicy`] and optional
+/// per-request worker count.
+pub(crate) fn detect_with_policy_and_workers(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+    requested_workers: Option<u32>,
+) -> R<Detection> {
     super::check_detect_settings(settings)?;
-    let workers = super::worker_count(policy, 2);
+    let workers = super::worker_count(policy, requested_workers, 2);
     let (sound, pictures) = if workers >= 2 {
         std::thread::scope(|scope| {
             let sound_handle = scope.spawn(|| analyse_sound(path, settings, policy));

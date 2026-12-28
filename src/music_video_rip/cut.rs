@@ -92,6 +92,8 @@ pub struct CutOutcome {
     pub cover_written: bool,
     /// What the cut had to say about the recording.
     pub notes: Vec<String>,
+    /// Truthful video execution receipt when the clip was re-encoded.
+    pub execution_receipt: Option<super::reencode::VideoEncodeReceipt>,
 }
 
 /// Cut one clip out of a recording.
@@ -150,6 +152,7 @@ pub(crate) fn cut_with_options(
             track_tags,
             overwrite,
             policy,
+            None,
         ),
         _ => cut_mp4(
             source, target, start_ms, end_ms, container, media_tags, track_tags, overwrite, policy,
@@ -300,6 +303,7 @@ fn cut_mp4(
         container: Container::Mp4,
         cover_written,
         notes,
+        execution_receipt: None,
     })
 }
 
@@ -863,6 +867,7 @@ fn cut_mp4_into_mkv(
         container: Container::Mkv,
         cover_written,
         notes,
+        execution_receipt: None,
     })
 }
 
@@ -890,15 +895,90 @@ pub(super) fn cut_mkv(
     track_tags: &TrackTags,
     overwrite: bool,
     policy: &BudgetPolicy,
+    topology: Option<crate::media_pipeline::compute::ComputeTopology>,
 ) -> R<CutOutcome> {
-    let meta = mkv::read_mkv_metadata(source)?;
+    let resolved_topology = topology.unwrap_or_else(super::reencode::active_reencode_topology);
+    match cut_mkv_attempt(
+        source,
+        target,
+        start_ms,
+        end_ms,
+        container,
+        video_bitrate,
+        audio_bitrate_kbps,
+        media_tags,
+        track_tags,
+        overwrite,
+        policy,
+        resolved_topology.clone(),
+        None,
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(super::reencode::EncodeStepError::HwFallback(reason)) => {
+            let _ = std::fs::remove_file(target);
+            cut_mkv_attempt(
+                source,
+                target,
+                start_ms,
+                end_ms,
+                container,
+                video_bitrate,
+                audio_bitrate_kbps,
+                media_tags,
+                track_tags,
+                overwrite,
+                policy,
+                resolved_topology,
+                Some(reason),
+            )
+            .map_err(|err| match err {
+                super::reencode::EncodeStepError::HwFallback(msg)
+                | super::reencode::EncodeStepError::Fatal(msg) => msg,
+            })
+        }
+        Err(super::reencode::EncodeStepError::Fatal(err)) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cut_mkv_attempt(
+    source: &Path,
+    target: &Path,
+    start_ms: u64,
+    end_ms: u64,
+    container: Container,
+    video_bitrate: Option<u32>,
+    audio_bitrate_kbps: u32,
+    media_tags: &MediaTags,
+    track_tags: &TrackTags,
+    overwrite: bool,
+    policy: &BudgetPolicy,
+    topology: crate::media_pipeline::compute::ComputeTopology,
+    forced_cpu_fallback_reason: Option<String>,
+) -> Result<CutOutcome, super::reencode::EncodeStepError> {
+    use super::reencode::EncodeStepError;
+
+    let meta = mkv::read_mkv_metadata(source).map_err(EncodeStepError::Fatal)?;
     let Some(video) = meta.tracks.iter().find(|track| track.track_type == 1).cloned() else {
-        return Err("The recording carries no picture".into());
+        return Err(EncodeStepError::Fatal("The recording carries no picture".into()));
     };
     let mut encoder = video_bitrate
-        .map(|rate| super::reencode::PictureEncoder::new(&video, rate, policy))
-        .transpose()?;
-    let cut_start_ms = if encoder.is_some() { start_ms } else { mkv_keyframe_start_ms(source, start_ms)? };
+        .map(|rate| {
+            super::reencode::PictureEncoder::new(
+                &video,
+                rate,
+                policy,
+                topology.clone(),
+                forced_cpu_fallback_reason.clone(),
+            )
+        })
+        .transpose()
+        .map_err(EncodeStepError::Fatal)?;
+    let cut_start_ms = if encoder.is_some() {
+        start_ms
+    } else {
+        mkv_keyframe_start_ms(source, start_ms).map_err(EncodeStepError::Fatal)?
+    };
     let cut_end_ms = end_ms.max(cut_start_ms);
     let mut notes = Vec::new();
     if cut_start_ms != start_ms {
@@ -967,13 +1047,19 @@ pub(super) fn cut_mkv(
         let mut private = track.codec_private.clone();
         if let Some(ref video_encoder) = encoder {
             if track.track_number == video.track_number {
-                private = video_encoder.config();
+                if let Some(cfg) = video_encoder.config() {
+                    private = cfg;
+                }
             } else if track.track_type == 2 && track.codec_id == "A_AAC" {
-                let audio = super::reencode::SoundEncoder::new(track, audio_bitrate_kbps, policy)?;
+                let audio = super::reencode::SoundEncoder::new(track, audio_bitrate_kbps, policy)
+                    .map_err(EncodeStepError::Fatal)?;
                 private = audio.config();
                 sound.insert(number, audio);
             } else {
-                notes.push(format!("Preserved track {} ({}) without recoding.", track.track_number, track.codec_id));
+                notes.push(format!(
+                    "Preserved track {} ({}) without recoding.",
+                    track.track_number, track.codec_id
+                ));
             }
         }
         specs.push(mkv::MkvTrackSpec {
@@ -996,18 +1082,83 @@ pub(super) fn cut_mkv(
         policy,
         "cut_mkv",
         att_bytes.saturating_mul(4).saturating_add(mkv::WRITER_BUFFER_BYTES),
-    )?;
+    )
+    .map_err(EncodeStepError::Fatal)?;
 
     let title = media_tags.title.clone();
-    let mut writer =
-        mkv::MkvWriter::create_with_tags_and_attachments(target, &title, &specs, &tags, &attachments)?;
     let video_out_num = map.get(&video.track_number).copied();
+    let defer_writer = encoder
+        .as_ref()
+        .is_some_and(|enc| enc.config().is_none());
+    let mut writer: Option<mkv::MkvWriter> = if defer_writer {
+        None
+    } else {
+        Some(
+            mkv::MkvWriter::create_with_tags_and_attachments(
+                target,
+                &title,
+                &specs,
+                &tags,
+                &attachments,
+            )
+            .map_err(EncodeStepError::Fatal)?,
+        )
+    };
+    enum DeferredMkvEvent {
+        Video(u64, u64, bool, Vec<u8>),
+        AudioEnc(u64, u64, Vec<u8>),
+        Subtitle(u64, u64, u64, Vec<u8>),
+        Block(u64, u64, bool, Vec<u8>),
+    }
+    let mut deferred_events: Vec<DeferredMkvEvent> = Vec::new();
     let mut video_samples = 0usize;
+    let mut submitted_video = 0usize;
+    let mut hw_fallback: Option<String> = None;
+
+    let open_deferred_writer = |writer: &mut Option<mkv::MkvWriter>,
+                                specs: &mut [mkv::MkvTrackSpec],
+                                sound: &mut BTreeMap<u64, super::reencode::SoundEncoder>,
+                                deferred: &mut Vec<DeferredMkvEvent>,
+                                avcc: &[u8]|
+     -> R<()> {
+        if writer.is_some() {
+            return Ok(());
+        }
+        if let Some(vnum) = video_out_num {
+            if let Some(spec) = specs.iter_mut().find(|s| s.track_number == vnum) {
+                spec.codec_private = avcc.to_vec();
+            }
+        }
+        let mut w =
+            mkv::MkvWriter::create_with_tags_and_attachments(target, &title, specs, &tags, &attachments)?;
+        for event in deferred.drain(..) {
+            match event {
+                DeferredMkvEvent::Video(num, pts, kf, data) => {
+                    w.write_block(num, pts, kf, &data)?;
+                }
+                DeferredMkvEvent::AudioEnc(num, rel, data) => {
+                    if let Some(audio) = sound.get_mut(&num) {
+                        audio.push(&mut w, num, rel, &data)?;
+                    }
+                }
+                DeferredMkvEvent::Subtitle(num, rel, dur, data) => {
+                    w.write_subtitle(num, rel, dur, &data)?;
+                }
+                DeferredMkvEvent::Block(num, rel, kf, data) => {
+                    w.write_block(num, rel, kf, &data)?;
+                }
+            }
+        }
+        *writer = Some(w);
+        Ok(())
+    };
+
     // Preserve the physical decode order, including B pictures. The muxer accepts
     // presentation timestamps out of order. Pass each borrowed frame straight
     // through instead of sorting and copying a queue of compressed payloads.
-    let mut payload = super::acquire_budget(policy, "mkv_block", 0)?;
-    mkv::stream_mkv_blocks(source, |_meta, blk| {
+    let mut payload = super::acquire_budget(policy, "mkv_block", 0)
+        .map_err(EncodeStepError::Fatal)?;
+    let stream_res = mkv::stream_mkv_blocks(source, |_meta, blk| {
         let Some(&out_num) = map.get(&blk.track_number) else {
             return Ok(true);
         };
@@ -1017,43 +1168,164 @@ pub(super) fn cut_mkv(
             if Some(out_num) == video_out_num {
                 if let Some(ref mut enc) = encoder {
                     payload.grow(policy, "mkv_block", (frame.len() as u64).saturating_mul(4))?;
-                    if let Some(coded) = enc.picture(frame, pts, cut_start_ms, cut_end_ms, video_samples == 0)? {
-                        writer.write_block(out_num, pts - cut_start_ms, coded.keyframe, &coded.avcc_sample)?;
+                    let is_first = submitted_video == 0;
+                    if pts >= cut_start_ms && pts < cut_end_ms {
+                        submitted_video += 1;
+                    }
+                    let units = match enc.picture(frame, pts, cut_start_ms, cut_end_ms, is_first) {
+                        Ok(u) => u,
+                        Err(EncodeStepError::HwFallback(reason)) => {
+                            hw_fallback = Some(reason);
+                            return Ok(false);
+                        }
+                        Err(EncodeStepError::Fatal(err)) => return Err(err),
+                    };
+                    for coded in units {
+                        if writer.is_none() {
+                            if let Some(cfg) = coded
+                                .avcc_record
+                                .as_deref()
+                                .filter(|c| !c.is_empty())
+                                .map(|c| c.to_vec())
+                                .or_else(|| enc.config())
+                            {
+                                open_deferred_writer(
+                                    &mut writer,
+                                    &mut specs,
+                                    &mut sound,
+                                    &mut deferred_events,
+                                    &cfg,
+                                )?;
+                            }
+                        }
+                        if let Some(ref mut w) = writer {
+                            w.write_block(out_num, coded.pts_ms, coded.keyframe, &coded.avcc_sample)?;
+                        } else {
+                            deferred_events.push(DeferredMkvEvent::Video(
+                                out_num,
+                                coded.pts_ms,
+                                coded.keyframe,
+                                coded.avcc_sample,
+                            ));
+                        }
                         video_samples += 1;
                     }
                     continue;
                 }
             }
-            if pts >= cut_end_ms || (pts < cut_start_ms && (track.track_type != 17
-                || pts.saturating_add(blk.duration_ms.unwrap_or(0)) <= cut_start_ms)) {
+            if pts >= cut_end_ms
+                || (pts < cut_start_ms
+                    && (track.track_type != 17
+                        || pts.saturating_add(blk.duration_ms.unwrap_or(0)) <= cut_start_ms))
+            {
                 continue;
             }
             payload.grow(policy, "mkv_block", (frame.len() as u64).saturating_mul(4))?;
             let relative = pts.saturating_sub(cut_start_ms);
-            if let Some(audio) = sound.get_mut(&out_num) {
-                audio.push(&mut writer, out_num, relative, frame)?;
+            if let Some(ref mut w) = writer {
+                if let Some(audio) = sound.get_mut(&out_num) {
+                    audio.push(w, out_num, relative, frame)?;
+                } else if track.track_type == 17 && blk.duration_ms.is_some() {
+                    let until = pts.saturating_add(blk.duration_ms.unwrap_or_default()).min(cut_end_ms);
+                    w.write_subtitle(out_num, relative, until.saturating_sub(pts.max(cut_start_ms)), frame)?;
+                } else {
+                    w.write_block(out_num, relative, blk.keyframe, frame)?;
+                }
+            } else if sound.contains_key(&out_num) {
+                deferred_events.push(DeferredMkvEvent::AudioEnc(out_num, relative, frame.to_vec()));
             } else if track.track_type == 17 && blk.duration_ms.is_some() {
                 let until = pts.saturating_add(blk.duration_ms.unwrap_or_default()).min(cut_end_ms);
-                writer.write_subtitle(out_num, relative, until.saturating_sub(pts.max(cut_start_ms)), frame)?;
+                deferred_events.push(DeferredMkvEvent::Subtitle(
+                    out_num,
+                    relative,
+                    until.saturating_sub(pts.max(cut_start_ms)),
+                    frame.to_vec(),
+                ));
             } else {
-                writer.write_block(out_num, relative, blk.keyframe, frame)?;
+                deferred_events.push(DeferredMkvEvent::Block(
+                    out_num,
+                    relative,
+                    blk.keyframe,
+                    frame.to_vec(),
+                ));
             }
             if Some(out_num) == video_out_num && !frame.is_empty() {
                 video_samples += 1;
             }
         }
         Ok(true)
-    })?;
-    for (number, audio) in &mut sound {
-        audio.flush(&mut writer, *number)?;
+    });
+    if let Some(reason) = hw_fallback {
+        return Err(EncodeStepError::HwFallback(reason));
     }
-    if video_samples == 0 {
-        return Err("The requested interval contains no video samples".into());
+    stream_res.map_err(EncodeStepError::Fatal)?;
+
+    if let Some(ref mut enc) = encoder {
+        let flushed = enc.flush()?;
+        if let Some(vnum) = video_out_num {
+            for coded in flushed {
+                if writer.is_none() {
+                    if let Some(cfg) = coded
+                        .avcc_record
+                        .as_deref()
+                        .filter(|c| !c.is_empty())
+                        .map(|c| c.to_vec())
+                        .or_else(|| enc.config())
+                    {
+                        open_deferred_writer(
+                            &mut writer,
+                            &mut specs,
+                            &mut sound,
+                            &mut deferred_events,
+                            &cfg,
+                        )
+                        .map_err(EncodeStepError::Fatal)?;
+                    }
+                }
+                if let Some(ref mut w) = writer {
+                    w.write_block(vnum, coded.pts_ms, coded.keyframe, &coded.avcc_sample)
+                        .map_err(EncodeStepError::Fatal)?;
+                } else {
+                    deferred_events.push(DeferredMkvEvent::Video(
+                        vnum,
+                        coded.pts_ms,
+                        coded.keyframe,
+                        coded.avcc_sample,
+                    ));
+                }
+                video_samples += 1;
+            }
+        }
+        if submitted_video > 0 && (writer.is_none() || video_samples == 0) && enc.is_hardware() {
+            return Err(EncodeStepError::HwFallback(
+                "Hardware H.264 encoder returned no decodable Matroska output; executed on multicore CPU"
+                    .to_owned(),
+            ));
+        }
     }
 
+    let Some(mut writer) = writer else {
+        return Err(EncodeStepError::Fatal(
+            "The requested interval contains no video samples".into(),
+        ));
+    };
+    for (number, audio) in &mut sound {
+        audio
+            .flush(&mut writer, *number)
+            .map_err(EncodeStepError::Fatal)?;
+    }
+    if video_samples == 0 {
+        return Err(EncodeStepError::Fatal(
+            "The requested interval contains no video samples".into(),
+        ));
+    }
+
+    let execution_receipt = encoder.as_ref().map(super::reencode::PictureEncoder::receipt);
     let duration_ms = cut_end_ms.saturating_sub(cut_start_ms);
-    writer.finish_with_chapters(Some(duration_ms), &chapters)?;
-    let bytes_written = super::output_size(target)?;
+    writer
+        .finish_with_chapters(Some(duration_ms), &chapters)
+        .map_err(EncodeStepError::Fatal)?;
+    let bytes_written = super::output_size(target).map_err(EncodeStepError::Fatal)?;
     Ok(CutOutcome {
         path: target.to_path_buf(),
         start_ms: cut_start_ms,
@@ -1073,6 +1345,7 @@ pub(super) fn cut_mkv(
         container: Container::Mkv,
         cover_written,
         notes,
+        execution_receipt,
     })
 }
 
@@ -1223,7 +1496,11 @@ fn cut_mkv_into_mp4(
     overwrite: bool,
     mut notes: Vec<String>,
     policy: &BudgetPolicy,
-) -> R<CutOutcome> {
+) -> Result<CutOutcome, super::reencode::EncodeStepError> {
+    use super::reencode::EncodeStepError;
+
+    let mut hw_fallback: Option<String> = None;
+    let res: R<CutOutcome> = (|| {
     if video.codec_id != "V_MPEG4/ISO/AVC" {
         return Err(format!(
             "Stream-copying Matroska video codec {:?} into MP4 is not supported; use container \"mkv\" or cut_mode \"reencode\"",
@@ -1604,7 +1881,16 @@ fn cut_mkv_into_mp4(
             writer.set_picture_rate(1_000_000_000, delta)?;
         }
     }
-    writer.set_video_config(encoder.as_ref().map(|enc| enc.config()).unwrap_or(avcc));
+    let mut config_written = false;
+    if let Some(ref enc) = encoder {
+        if let Some(cfg) = enc.config() {
+            writer.set_video_config(cfg);
+            config_written = true;
+        }
+    } else {
+        writer.set_video_config(avcc);
+        config_written = true;
+    }
     if !ilst_body.is_empty() {
         writer.set_custom_ilst_body(ilst_body);
     }
@@ -1708,20 +1994,41 @@ fn cut_mkv_into_mp4(
     };
 
     let mut video_samples = 0usize;
+    let mut submitted_video = 0usize;
     let mut pcm_chunk = Vec::new();
     mkv::stream_mkv_blocks(source, |_meta, blk| {
         if blk.track_number == video.track_number {
             for (idx, frame) in blk.frames.iter().enumerate() {
                 let pts = frame_time_ms(blk, video, idx);
                 if let Some(ref mut enc) = encoder {
-                    let Some(coded) = enc.picture(frame, pts, cut_start_ms, cut_end_ms, video_samples == 0)? else { continue; };
-                    writer.write_video_sample(&coded.avcc_sample, coded.keyframe)?;
+                    let is_first = submitted_video == 0;
+                    if pts >= cut_start_ms && pts < cut_end_ms {
+                        submitted_video += 1;
+                    }
+                    let units = match enc.picture(frame, pts, cut_start_ms, cut_end_ms, is_first) {
+                        Ok(u) => u,
+                        Err(EncodeStepError::HwFallback(reason)) => {
+                            hw_fallback = Some(reason);
+                            return Ok(false);
+                        }
+                        Err(EncodeStepError::Fatal(err)) => return Err(err),
+                    };
+                    for coded in units {
+                        if !config_written {
+                            if let Some(cfg) = coded.avcc_record.filter(|c| !c.is_empty()) {
+                                writer.set_video_config(cfg);
+                                config_written = true;
+                            }
+                        }
+                        writer.write_video_sample(&coded.avcc_sample, coded.keyframe)?;
+                        video_samples += 1;
+                    }
                 } else {
                     if pts < cut_start_ms || pts >= cut_end_ms { continue; }
                     let norm = mkv::normalize_video_nal_lengths(frame, nal_len_size);
                     writer.write_video_sample(&norm, blk.keyframe && idx == 0)?;
+                    video_samples += 1;
                 }
-                video_samples += 1;
             }
             return Ok(true);
         }
@@ -1862,6 +2169,43 @@ fn cut_mkv_into_mp4(
         Ok(true)
     })?;
 
+    if hw_fallback.is_some() {
+        return Err("hardware fallback".into());
+    }
+    if let Some(ref mut enc) = encoder {
+        let flushed = match enc.flush() {
+            Ok(units) => units,
+            Err(EncodeStepError::HwFallback(reason)) => {
+                hw_fallback = Some(reason);
+                return Err("hardware fallback".into());
+            }
+            Err(EncodeStepError::Fatal(err)) => return Err(err),
+        };
+        for coded in flushed {
+            if !config_written {
+                if let Some(cfg) = coded.avcc_record.filter(|c| !c.is_empty()) {
+                    writer.set_video_config(cfg);
+                    config_written = true;
+                }
+            }
+            writer.write_video_sample(&coded.avcc_sample, coded.keyframe)?;
+            video_samples += 1;
+        }
+        if !config_written {
+            if let Some(cfg) = enc.config() {
+                writer.set_video_config(cfg);
+                config_written = true;
+            }
+        }
+        if submitted_video > 0 && (video_samples == 0 || !config_written) && enc.is_hardware() {
+            hw_fallback = Some(
+                "Hardware H.264 encoder returned no decodable output; executed on multicore CPU"
+                    .to_owned(),
+            );
+            return Err("hardware fallback".into());
+        }
+    }
+
     for handler in audio_handlers.values_mut() {
         if let MkvAudioHandler::Transcode(state) = handler {
             flush_aac(&mut writer, state, true)?;
@@ -1870,6 +2214,7 @@ fn cut_mkv_into_mp4(
     if video_samples == 0 {
         return Err("The requested interval contains no video samples".into());
     }
+    let execution_receipt = encoder.as_ref().map(super::reencode::PictureEncoder::receipt);
     let clip_dur_ms = cut_end_ms.saturating_sub(cut_start_ms).max(1);
     for sub in sub_handlers.values() {
         if !sub.wrote_any {
@@ -1896,7 +2241,13 @@ fn cut_mkv_into_mp4(
         container: Container::Mp4,
         cover_written,
         notes,
+        execution_receipt,
     })
+    })();
+    if let Some(reason) = hw_fallback {
+        return Err(EncodeStepError::HwFallback(reason));
+    }
+    res.map_err(EncodeStepError::Fatal)
 }
 
 /// Build Matroska cover-art attachments when the caller requested a cover.

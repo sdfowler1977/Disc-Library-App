@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:22999e326c2ec7f85407ca5c84c42f7c4fd7188753d869051c22f6c2347f9e82",
+  "content_digest": "sha256:5f5754dc842313c07c77f5eb6e834d78645bc8535c06f8e18b687e8551c04bca",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -242,6 +242,31 @@
         "alpha:choice:keep|premultiplied|straight|discard",
         "source_alpha:choice:auto|straight|premultiplied",
         "background:text"
+      ]
+    },
+    "cineon_sequence_export": {
+      "label": "Cineon sequence export",
+      "actions": ["export", "probe"],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "bit_depth:choice:8|10|12|16",
+        "orientation:choice:left_to_right_top_to_bottom|left_to_right_bottom_to_top|right_to_left_top_to_bottom|right_to_left_bottom_to_top|top_to_bottom_left_to_right|top_to_bottom_right_to_left|bottom_to_top_left_to_right|bottom_to_top_right_to_left",
+        "encoding:choice:log|linear",
+        "name_pattern:text",
+        "frame_digits:uint",
+        "first_frame:uint",
+        "frame_count:uint",
+        "frame_step:uint",
+        "reference_low_code:float",
+        "reference_low_value:float",
+        "reference_high_code:float",
+        "reference_high_value:float",
+        "fps:uint",
+        "denominator:uint",
+        "text:text",
+        "text_file:path",
+        "sources:list:reel.text|path.path"
       ]
     },
     "webp_sequence": {
@@ -847,6 +872,48 @@
         "stems_dir:path",
         "stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
         "bitrate_kbps:uint"
+      ]
+    },
+    "loudness_normalizer": {
+      "label": "Loudness normalizer",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "profile:choice:ebu_r128|atsc_a85|custom",
+        "track:uint",
+        "downmix:bool",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "workers:uint",
+        "yolo:bool",
+        "target_lufs:float",
+        "target_range_lu:float",
+        "ceiling_db:float",
+        "tolerance_lu:float",
+        "max_passes:uint",
+        "oversample:uint",
+        "peak_kernel_half:uint",
+        "peak_kernel_window:float",
+        "momentary_ms:uint",
+        "short_term_ms:uint",
+        "hop_ms:uint",
+        "absolute_gate_lu:float",
+        "relative_gate_lu:float",
+        "range_relative_gate_lu:float",
+        "range_low_percentile:float",
+        "range_high_percentile:float",
+        "limit:bool",
+        "attack_ms:float",
+        "release_ms:float",
+        "lookahead_ms:float",
+        "shape_range:bool",
+        "dynamics_ratio:float"
       ]
     },
     "live_voice_chain": {
@@ -1458,7 +1525,7 @@
     "music_video_rip": {
       "label": "Music video rip",
       "actions": ["status", "detect", "rip", "identify", "lyrics"],
-      "fields": ["input:path", "output_dir:path", "output:path", "catalog_dir:path", "cover_path:path", "container:choice:source|mp4|mkv", "cut_mode:choice:stream_copy|reencode", "name_template:text", "lyrics_source:choice:auto|embedded|sidecar|none", "write_tags:bool", "write_cover:bool", "write_lyrics_sidecar:bool", "overwrite:bool", "video_bitrate_kbps:uint", "audio_bitrate_kbps:uint", "sensitivity:float", "min_clip_ms:uint", "max_clip_ms:uint", "silence_db:float", "min_silence_ms:uint", "boundary_window_ms:uint", "confidence_floor:float", "confidence_span:float", "level_window_ms:uint", "level_hop_ms:uint", "fft_size:uint", "frame_hop_ms:uint", "peak_floor_percent:uint", "peaks_per_frame:uint", "peak_tolerance:uint", "spectral_change_percent:uint", "onset_match_ms:uint", "tempo_min_bpm:float", "tempo_max_bpm:float", "grid_size:uint", "black_luma:uint", "shot_change_level:uint", "still_level:uint", "title_card_frames:uint", "title_card_extreme_percent:uint", "overlay_change_level:uint", "silence_weight:float", "spectral_weight:float", "onset_weight:float", "shot_weight:float", "title_card_weight:float", "letterbox_weight:float", "overlay_weight:float"]
+      "fields": ["input:path", "output_dir:path", "output:path", "catalog_dir:path", "cover_path:path", "container:choice:source|mp4|mkv", "cut_mode:choice:stream_copy|reencode", "name_template:text", "lyrics_source:choice:auto|embedded|sidecar|none", "write_tags:bool", "write_cover:bool", "write_lyrics_sidecar:bool", "overwrite:bool", "video_bitrate_kbps:uint", "audio_bitrate_kbps:uint", "workers:uint", "sensitivity:float", "min_clip_ms:uint", "max_clip_ms:uint", "silence_db:float", "min_silence_ms:uint", "boundary_window_ms:uint", "confidence_floor:float", "confidence_span:float", "level_window_ms:uint", "level_hop_ms:uint", "fft_size:uint", "frame_hop_ms:uint", "peak_floor_percent:uint", "peaks_per_frame:uint", "peak_tolerance:uint", "spectral_change_percent:uint", "onset_match_ms:uint", "tempo_min_bpm:float", "tempo_max_bpm:float", "grid_size:uint", "black_luma:uint", "shot_change_level:uint", "still_level:uint", "title_card_frames:uint", "title_card_extreme_percent:uint", "overlay_change_level:uint", "silence_weight:float", "spectral_weight:float", "onset_weight:float", "shot_weight:float", "title_card_weight:float", "letterbox_weight:float", "overlay_weight:float"]
     },
     "restore_presets": {
       "label": "Restoration presets",
@@ -2304,6 +2371,11 @@
         "genre:text",
         "year:text"
       ]
+    },
+    "desktop_audio_loopback": {
+      "label": "Desktop audio loopback",
+      "actions": ["list", "select", "start", "stop", "status"],
+      "fields": ["device:text", "device_name:text", "kind:choice:monitor|application", "enabled:bool", "output:path", "native_format:bool", "sample_rate:uint", "channels:uint", "bit_depth:uint", "sync_offset_ms:float", "duration_ms:uint", "queue_limit_ms:uint", "chunk_frames:uint", "write_buffer_bytes:uint", "poll_interval_ms:uint", "resource_mode:choice:auto|standard|performance|yolo", "wav_format:choice:auto|wav|rf64", "label:text"]
     },
     "autopilot": {
       "label": "Autopilot",
