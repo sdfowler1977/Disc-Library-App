@@ -96,7 +96,10 @@ impl CaptureHandle {
     }
 
     pub fn finished(&self) -> bool {
-        matches!(&self.inner, Inner::Studio(handle) if handle.finished())
+        match &self.inner {
+            Inner::Basic(handle) => handle.finished(),
+            Inner::Studio(handle) => handle.finished(),
+        }
     }
 
     /// The pause controller shared by this capture's recording sink.
