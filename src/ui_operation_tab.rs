@@ -21548,6 +21548,7 @@ mod operation_tests {
             12_000,
             &crate::media_pipeline::types::MediaTags::default(),
             None,
+            None,
         )
         .unwrap();
 
