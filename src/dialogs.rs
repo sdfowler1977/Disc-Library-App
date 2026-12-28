@@ -638,6 +638,10 @@ impl App {
             self.hk_editing.clear();
             return;
         }
+        if self.page == Page::Operations && self.operation.spectral_open {
+            self.operation.spectral_open = false;
+            return;
+        }
         if self.midi_open {
             self.stop_midi_listener();
             self.midi_open = false;
@@ -1453,7 +1457,15 @@ impl App {
             self.batch_text(s);
             return;
         }
-        if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Operations {
+            if self.operation.kind == "ab_compare"
+                && (self.operation.editing == "source" || self.operation.dynamic_editing == "second") {
+                self.operation.ab_pair = None;
+                crate::comparison::clear_preview();
+            }
+            self.operation.input(s);
+            return
+        }
         if self.page == Page::Restore {self.restore_input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
@@ -1777,8 +1789,13 @@ impl App {
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
-        #[cfg(target_os="linux")]
-        let p = p.canonicalize().msg()?;
+        #[cfg(target_os = "linux")]
+        {
+            let canon = p.canonicalize().msg()?;
+            return disc_os_ffi::wayland_pipewire::open_directory_portal(&canon)
+                .or_else(|_| disc_os_ffi::fs::shell_open_folder(self.win, &canon));
+        }
+        #[cfg(windows)]
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
@@ -1787,6 +1804,12 @@ impl App {
             self.settings_editing = None;
         }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
+        if self.page == Page::Operations && self.operation.ab_open {
+            self.operation.ab_open = false;
+            self.operation.ab_pair = None;
+            self.operation.ab_view = None;
+            crate::comparison::clear_preview();
+        }
         if key == "restore_page" || key.starts_with("restore:") {return self.restore_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
@@ -2154,7 +2177,7 @@ impl App {
                 let _ = self.mcp.studio_set_mode("standard");
                 self.refresh_settings_validation();
                 self.cap_editing.clear();
-                self.status = "Standard Mode active — automated professional disc intake and standard MP4 capture.".into();
+                self.status = "Standard Mode active — automated disc intake, full capture tuning, and standard MP4 defaults.".into();
             }
             "capmode:professional" => {
                 self.edit.extra.capture_mode = "professional".into();

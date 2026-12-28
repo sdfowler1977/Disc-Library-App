@@ -1040,9 +1040,9 @@ fn the_operation_is_served_over_rpc() {
         "MCP schema must advertise vectorscope_cells maximum 1024: {tool}"
     );
     assert_eq!(
-        tool["inputSchema"]["properties"]["lut_edge"]["maximum"],
-        json!(256),
-        "MCP schema must advertise lut_edge maximum 256: {tool}"
+        tool["inputSchema"]["properties"]["lut_edge"],
+        json!({"type":"integer","minimum":2}),
+        "MCP must expose every representable cube grid: {tool}"
     );
 
     // The served measurement is the measurement the command line gave.

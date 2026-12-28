@@ -4076,6 +4076,104 @@ pub fn decode_opus_packets(
     Ok(PcmTrack::new(48_000, head.channels, pcm48))
 }
 
+/// Incremental packet-by-packet Ogg Opus decoder for bounded prefix sampling.
+pub(crate) struct OpusPacketDecoder {
+    head: OpusHead,
+    decoders: Vec<CeltStreamDecoder>,
+    remaining_pre_skip: usize,
+}
+
+impl OpusPacketDecoder {
+    pub(crate) fn new(head_bytes: &[u8]) -> Result<Self, String> {
+        let head = parse_opus_head(head_bytes)?;
+        let decoders: Vec<CeltStreamDecoder> = (0..head.streams)
+            .map(|s| CeltStreamDecoder::new(if s < head.coupled { 2 } else { 1 }))
+            .collect();
+        let remaining_pre_skip = head.pre_skip;
+        Ok(Self {
+            head,
+            decoders,
+            remaining_pre_skip,
+        })
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        self.head.channels
+    }
+
+    pub(crate) fn pre_skip(&self) -> usize {
+        self.head.pre_skip
+    }
+
+    pub(crate) fn parse_tags(tags: &[u8]) -> ([u8; 3], String) {
+        parse_opus_tags(tags)
+    }
+
+    pub(crate) fn decode_packet_bounded(
+        &mut self,
+        pkt: &[u8],
+        out: &mut Vec<f32>,
+        max_frames: usize,
+    ) -> Result<usize, String> {
+        if max_frames == 0 {
+            return Ok(0);
+        }
+        let mut pos = 0usize;
+        let mut stream_outputs: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.head.streams);
+        let mut pkt_frames = 0usize;
+
+        for s in 0..self.head.streams {
+            let self_delim = s + 1 < self.head.streams;
+            let sub = parse_opus_subpacket(pkt, &mut pos, self_delim)?;
+            let (start_b, end_b, lm) = celt_config_params(sub.config)?;
+            let stream_ch = usize::from(sub.stereo) + 1;
+            let out_ch = self.decoders[s].channels;
+            let mut stream_pcm = Vec::new();
+            for frame_bytes in sub.frames {
+                let decoded =
+                    self.decoders[s].decode_frame(frame_bytes, start_b, end_b, stream_ch, lm)?;
+                stream_pcm.extend_from_slice(&decoded);
+            }
+            let frames = stream_pcm.len() / out_ch;
+            if s == 0 {
+                pkt_frames = frames;
+            }
+            stream_outputs.push((out_ch, stream_pcm));
+        }
+
+        let skip = self.remaining_pre_skip.min(pkt_frames);
+        self.remaining_pre_skip -= skip;
+        let take = (pkt_frames - skip).min(max_frames);
+        let base = out.len();
+        out.resize(base + take * self.head.channels, 0.0);
+        for f_out in 0..take {
+            let f = skip + f_out;
+            for out_c in 0..self.head.channels {
+                let mapped = usize::from(self.head.mapping[out_c]);
+                let sample = if mapped == 255 {
+                    0.0
+                } else if mapped < self.head.coupled * 2 {
+                    let s = mapped / 2;
+                    let lc = mapped % 2;
+                    let (sc, ref buf) = stream_outputs[s];
+                    buf.get(f * sc + lc).copied().unwrap_or(0.0)
+                } else {
+                    let s = self.head.coupled + (mapped - self.head.coupled * 2);
+                    if s < stream_outputs.len() {
+                        let (sc, ref buf) = stream_outputs[s];
+                        buf.get(f * sc).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                };
+                out[base + f_out * self.head.channels + out_c] =
+                    (f64::from(sample) * self.head.output_gain) as f32;
+            }
+        }
+        Ok(take)
+    }
+}
+
 /// Decode one Ogg Opus logical bitstream from its `OpusHead`, `OpusTags`, and
 /// audio packets.
 pub fn decode_opus_stream(
