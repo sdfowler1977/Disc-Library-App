@@ -32,6 +32,8 @@ use std::time::Duration;
 mod media_pipeline {
     pub use disc_library::media_pipeline::*;
 }
+use disc_library::memory_budget;
+use disc_library::overrides;
 
 #[path = "../src/crash_safe_mp4.rs"]
 mod crash_safe_mp4;
@@ -993,6 +995,10 @@ fn the_served_surface_advertises_and_runs_the_operation() {
         "fps",
         "naming",
         "verify",
+        "resource_mode",
+        "workers",
+        "encoder_preference",
+        "max_frames",
     ] {
         assert!(
             properties.contains_key(expected),
@@ -1003,7 +1009,17 @@ fn the_served_surface_advertises_and_runs_the_operation() {
     assert_eq!(properties["segment_format"]["enum"], json!(["fmp4", "ts"]));
     assert_eq!(properties["video_codec"]["enum"], json!(["h264"]));
     assert_eq!(properties["audio_codec"]["enum"], json!(["aac"]));
+    assert_eq!(
+        properties["resource_mode"]["enum"],
+        json!(["auto", "standard", "performance", "yolo"])
+    );
+    assert_eq!(
+        properties["encoder_preference"]["enum"],
+        json!(["auto", "hardware", "software"])
+    );
     assert_eq!(properties["segment_ms"]["type"], json!("integer"));
+    assert_eq!(properties["workers"]["type"], json!("integer"));
+    assert_eq!(properties["max_frames"]["type"], json!("integer"));
     assert_eq!(properties["verify"]["type"], json!("boolean"));
 
     // The export runs over the wire. The wire schema types formats as text,
@@ -1124,4 +1140,245 @@ fn the_settings_registry_carries_the_operation() {
     );
     assert_eq!(receipt["status"], json!("exported"));
     assert_eq!(receipt["segment_ms"], json!(SEGMENT_MS));
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for adjudicated audit findings 1-4.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn naming_path_escape_is_refused_across_direct_cli_and_mcp() {
+    let scratch = Scratch::new("naming-escape");
+    let root = scratch.data();
+    let source = scratch.path().join("source.mp4");
+    write_fixture(&source);
+    let output = scratch.path().join("package");
+    let escaped = scratch.path().join("escaped-master.m3u8");
+
+    // Direct operation rejects traversal templates without creating files or folders.
+    let err = operation(&json!({
+        "source": source.display().to_string(),
+        "output": output.display().to_string(),
+        "naming": { "master": "../escaped-master.m3u8" },
+    }))
+    .expect_err("path traversal naming must be refused");
+    assert!(
+        err.contains("escape") || err.contains("traverse") || err.contains("inside"),
+        "unexpected refusal message: {err}"
+    );
+    assert!(!escaped.exists(), "escaped master playlist must not exist");
+    assert!(!output.exists(), "output folder must not be created on refused naming");
+
+    // CLI refuses object and JSON-string naming traversal templates too.
+    let cli_err = cli_fails(
+        &root,
+        &[
+            "--adaptive-stream-export",
+            &json!({
+                "source": source.display().to_string(),
+                "output": output.display().to_string(),
+                "naming": { "master": "../escaped-master.m3u8" },
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        cli_err.contains("escape") || cli_err.contains("traverse") || cli_err.contains("inside"),
+        "CLI refusal: {cli_err}"
+    );
+    assert!(!escaped.exists(), "CLI must not write escaped file");
+
+    let ts_err = operation(&json!({
+        "source": source.display().to_string(),
+        "output": output.display().to_string(),
+        "segment_format": "ts",
+        "naming": { "video_segment": "../seg_{number:05}.ts" },
+    }))
+    .expect_err("TS segment traversal must be refused");
+    assert!(
+        ts_err.contains("escape") || ts_err.contains("traverse") || ts_err.contains("inside"),
+        "TS refusal: {ts_err}"
+    );
+    assert!(!scratch.path().join("seg_00001.ts").exists());
+
+    // Served MCP refuses traversal locally and stays healthy for a following request.
+    let server = Server::start(&root);
+    let refused = server.call(
+        "adaptive_stream_export",
+        json!({
+            "source": source.display().to_string(),
+            "output": output.display().to_string(),
+            "naming": r#"{"master":"../escaped-master.m3u8"}"#,
+        }),
+    );
+    assert_eq!(refused["isError"], json!(true), "MCP must refuse traversal: {refused}");
+    assert!(!escaped.exists(), "MCP must not write escaped file");
+
+    let valid_out = scratch.path().join("package-ok");
+    let ok = server.call(
+        "adaptive_stream_export",
+        json!({
+            "source": source.display().to_string(),
+            "output": valid_out.display().to_string(),
+            "segment_ms": SEGMENT_MS,
+        }),
+    );
+    assert_eq!(ok["isError"], json!(false), "MCP remains healthy after refusal: {ok}");
+}
+
+#[test]
+fn short_source_reports_measured_duration_consistently_in_receipt_mpd_and_hls() {
+    let scratch = Scratch::new("short-source-duration");
+    let source = scratch.path().join("source.mp4");
+    write_fixture(&source);
+    let output = scratch.path().join("package-default-4s");
+
+    // The fixture is 30 frames at 25 fps = 1.200 s, shorter than the default 4000 ms segment.
+    let receipt = operation(&json!({
+        "source": source.display().to_string(),
+        "output": output.display().to_string(),
+        "formats": ["hls", "dash"],
+    }))
+    .expect("short-source export succeeds");
+
+    assert_eq!(receipt["segments"], json!(1));
+    assert_eq!(
+        receipt["duration_us"],
+        json!(1_200_000),
+        "receipt must report measured 1.200s duration, not 4.000s: {receipt}"
+    );
+
+    let mpd = fs::read_to_string(output.join("manifest.mpd")).expect("manifest reads");
+    assert!(
+        mpd.contains("mediaPresentationDuration=\"PT1.200S\""),
+        "MPD mediaPresentationDuration must match measured duration: {mpd}"
+    );
+    assert!(
+        mpd.contains("<Period duration=\"PT1.200S\">"),
+        "MPD Period duration must match measured duration: {mpd}"
+    );
+    assert!(
+        !mpd.contains("PT4.000S"),
+        "MPD must not report false 4.000s duration: {mpd}"
+    );
+
+    let video_m3u8 =
+        fs::read_to_string(output.join("video/h264_96p.m3u8")).expect("video playlist reads");
+    assert!(
+        video_m3u8.contains("#EXTINF:1.200,\n"),
+        "HLS video playlist must report 1.200s segment: {video_m3u8}"
+    );
+    let audio_m3u8 =
+        fs::read_to_string(output.join("audio/eng.m3u8")).expect("audio playlist reads");
+    assert!(
+        audio_m3u8.contains("#EXTINF:1.200,\n"),
+        "HLS audio playlist must report 1.200s segment: {audio_m3u8}"
+    );
+}
+
+#[test]
+fn subtitle_cue_assignment_follows_frame_rounded_video_segment_grid() {
+    let scratch = Scratch::new("subtitle-frame-grid");
+    let source = scratch.path().join("source.mp4");
+    write_fixture(&source);
+    let subtitles = scratch.path().join("grid.srt");
+    // At 25 fps with segment_ms = 333, each video segment is floor(333/40) = 8 frames = 320 ms.
+    // A cue starting at 320 ms belongs at the start of segment 2 (00:00:00.000), NOT segment 1.
+    fs::write(
+        &subtitles,
+        "1\n00:00:00,080 --> 00:00:00,240\nIn segment one\n\n2\n00:00:00,320 --> 00:00:00,520\nStarts on segment two boundary\n",
+    )
+    .expect("subtitles written");
+    let output = scratch.path().join("package-333ms");
+
+    let receipt = operation(&json!({
+        "source": source.display().to_string(),
+        "output": output.display().to_string(),
+        "segment_ms": 333,
+        "subtitles": [subtitles.display().to_string()],
+        "subtitle_languages": ["eng"],
+    }))
+    .expect("export succeeds");
+
+    assert_eq!(receipt["segments"], json!(4));
+    let seg1 = fs::read_to_string(output.join("subtitles/eng/seg_00001.vtt")).expect("seg1 reads");
+    let seg2 = fs::read_to_string(output.join("subtitles/eng/seg_00002.vtt")).expect("seg2 reads");
+    assert!(seg1.contains("In segment one"), "seg1: {seg1}");
+    assert!(
+        !seg1.contains("Starts on segment two boundary"),
+        "cue at 320ms must not land in 320ms-long segment 1: {seg1}"
+    );
+    assert!(
+        seg2.contains("00:00:00.000 --> 00:00:00.200\nStarts on segment two boundary"),
+        "cue at 320ms must land at start of segment 2: {seg2}"
+    );
+
+    let sub_m3u8 =
+        fs::read_to_string(output.join("subtitles/eng.m3u8")).expect("subtitle playlist reads");
+    assert!(sub_m3u8.contains("#EXTINF:0.320,\n"), "subtitle playlist matches 320ms grid: {sub_m3u8}");
+}
+
+#[test]
+fn resource_policy_workers_encoder_preference_and_max_frames_are_honored() {
+    let scratch = Scratch::new("resource-execution");
+    let source = scratch.path().join("source.mp4");
+    write_fixture(&source);
+
+    // 1. Explicit resource_mode=yolo, explicit workers=5 (honored without clamping),
+    //    and encoder_preference=auto (not forced to software).
+    let out_yolo = scratch.path().join("pkg-yolo");
+    let yolo = operation(&json!({
+        "source": source.display().to_string(),
+        "output": out_yolo.display().to_string(),
+        "segment_ms": SEGMENT_MS,
+        "renditions": "96,48",
+        "resource_mode": "yolo",
+        "workers": 5,
+        "encoder_preference": "auto",
+    }))
+    .expect("yolo export succeeds");
+    assert_eq!(yolo["resource_mode"], json!("yolo"));
+    assert_eq!(yolo["workers"], json!(5), "explicit worker count must not be clamped");
+    assert_eq!(yolo["active_workers"], json!(3), "2 renditions + 1 audio track = 3 active tasks");
+    assert_eq!(yolo["encoder_preference"], json!("auto"));
+    assert_eq!(yolo["max_frames"], Value::Null);
+    assert_eq!(yolo["truncated"], json!(false));
+
+    // 2. Explicit resource_mode=performance and encoder_preference=software with workers=1.
+    let out_perf = scratch.path().join("pkg-perf");
+    let perf = operation(&json!({
+        "source": source.display().to_string(),
+        "output": out_perf.display().to_string(),
+        "segment_ms": SEGMENT_MS,
+        "resource_mode": "performance",
+        "workers": 1,
+        "encoder_preference": "software",
+    }))
+    .expect("performance export succeeds");
+    assert_eq!(perf["resource_mode"], json!("performance"));
+    assert_eq!(perf["workers"], json!(1));
+    assert_eq!(perf["active_workers"], json!(1));
+    assert_eq!(perf["encoder_preference"], json!("software"));
+    assert_eq!(perf["accelerators_enabled"], json!(false));
+    assert_eq!(perf["truncated"], json!(false));
+
+    // 3. Explicit max_frames truncates cleanly and reports truncation truthfully.
+    let out_capped = scratch.path().join("pkg-capped");
+    let capped = operation(&json!({
+        "source": source.display().to_string(),
+        "output": out_capped.display().to_string(),
+        "segment_ms": SEGMENT_MS,
+        "max_frames": 10,
+    }))
+    .expect("capped export succeeds");
+    assert_eq!(capped["max_frames"], json!(10));
+    assert_eq!(capped["truncated"], json!(true));
+    assert_eq!(capped["segments"], json!(1));
+    assert_eq!(capped["duration_us"], json!(400_000));
+    let check = operation(&json!({
+        "action": "validate",
+        "output": out_capped.display().to_string(),
+    }))
+    .expect("capped package validates");
+    assert_eq!(check["status"], json!("valid"), "validate: {check}");
 }

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:a35fc5fb90ab5d2d95a5d7c1c0bbc22c72cf0601aa6479e87e01d91e19705867",
+  "content_digest": "sha256:9cfc938d4b168437a187952a038c63a3b4dc81ec8809078b97c5c188d512f19d",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -470,7 +470,11 @@
         "subtitle_languages:text",
         "fps:text",
         "naming:text",
-        "verify:bool"
+        "verify:bool",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "workers:uint",
+        "encoder_preference:choice:auto|hardware|software",
+        "max_frames:uint"
       ]
     },
     "webp_sequence": {

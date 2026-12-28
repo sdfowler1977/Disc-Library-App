@@ -5562,6 +5562,18 @@ fn format_adaptive_stream_export_lines(response: &OperationValue) -> Vec<String>
                 duration as f64 / 1_000_000.0,
                 bytes as f64 / 1_048_576.0
             ));
+            if let Some(mode) = response["resource_mode"].as_str() {
+                let workers = response["active_workers"]
+                    .as_u64()
+                    .or_else(|| response["workers"].as_u64())
+                    .unwrap_or(1);
+                let pref = response["encoder_preference"].as_str().unwrap_or("auto");
+                let mut line = format!("Policy {mode}   ·   {workers} workers   ·   encoder {pref}");
+                if response["truncated"].as_bool().unwrap_or(false) {
+                    line.push_str("   ·   truncated at max_frames");
+                }
+                lines.push(line);
+            }
             if let Some(renditions) = response["video_renditions"].as_array() {
                 for rendition in renditions {
                     let id = rendition["id"].as_str().unwrap_or_default();
@@ -19704,6 +19716,30 @@ mod operation_tests {
             app.hits.iter().any(|hit| hit.action == "op:toggle:verify"),
             "op:toggle:verify"
         );
+        // The resource execution controls are exposed on page 1 (cycle control) and page 2.
+        for choice in ["auto", "standard", "performance", "yolo"] {
+            let action = format!("op:choice:resource_mode:{choice}");
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "missing cycle option {action}"
+            );
+            app.action(&action).unwrap();
+            app.draw(&mut canvas);
+        }
+        // Reset resource_mode back to auto before exporting.
+        app.action("op:choice:resource_mode:auto").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:field:workers",
+            "op:choice:encoder_preference:auto",
+            "op:choice:encoder_preference:hardware",
+            "op:choice:encoder_preference:software",
+            "op:field:max_frames",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
         app.action("op:fields:0").unwrap();
         app.draw(&mut canvas);
         app.action("op:field:source").unwrap();
