@@ -105,3 +105,19 @@ pub(crate) mod win_kernel {
         ) -> i32;
     }
 }
+
+/// Canonical Windows dwmapi declarations shared across all Windows FFI
+/// modules in this crate so `DwmGetWindowAttribute` has a single extern
+/// signature everywhere.
+#[cfg(windows)]
+pub(crate) mod win_dwm {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub(crate) fn DwmGetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *mut core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+}
