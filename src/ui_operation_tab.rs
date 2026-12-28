@@ -4568,6 +4568,78 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the room acoustics panel shows after a run.
+fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let engine = response["engine"].as_str().unwrap_or("algorithmic");
+    let room = response["room"].as_str().unwrap_or("hall");
+    let action = response["action"].as_str().unwrap_or("render");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let mode = response["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!("Room acoustics: {engine} engine  ·  {room} room  ·  {processed} file(s)  ·  mode {mode}"),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let report = &file["report"];
+        let name = file["output"]
+            .as_str()
+            .or_else(|| file["source"].as_str())
+            .unwrap_or("");
+        let decay = report["decay_s"].as_f64().unwrap_or(0.0);
+        let measured = report["measured_rt60_s"].as_f64();
+        let mix = report["mix"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{name}  ·  {decay:.2} s decay  ·  mix {mix:.2}  ·  {}",
+                match measured {
+                    Some(value) => format!("measured {value:.2} s"),
+                    None => "decay not measured".to_owned(),
+                }
+            ),
+        );
+        let diffusion = report["diffusion"].as_f64().unwrap_or(0.0);
+        let predelay = report["predelay_ms"].as_f64().unwrap_or(0.0);
+        let damping = report["damping"].as_f64().unwrap_or(0.0);
+        let width = report["stereo_width"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Diffusion {diffusion:.2}  ·  pre-delay {predelay:.0} ms  ·  damping {damping:.2}  ·  width {width:.2}"
+            ),
+        );
+        if action == "monitor" {
+            let backend = report["backend"].as_str().unwrap_or("headless");
+            let hardware = report["hardware_active"].as_bool().unwrap_or(false);
+            let latency = report["latency_frames"].as_u64().unwrap_or(0);
+            let duration = report["duration_seconds"].as_f64().unwrap_or(0.0);
+            let peak = report["peak_dbfs"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Live room: {backend}  ·  {}  ·  latency {latency} frames  ·  {duration:.2} s  ·  {peak:.1} dBFS",
+                    if hardware {
+                        "hardware output"
+                    } else {
+                        "headless monitor"
+                    }
+                ),
+            );
+        } else {
+            let output_peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
+            let trim = report["ceiling_trim_db"].as_f64().unwrap_or(0.0);
+            let tail = report["tail_seconds"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Output {output_peak:.1} dBFS  ·  tail {tail:.2} s  ·  trim {trim:.2} dB"
+                ),
+            );
+        }
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -9590,6 +9662,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_reverb" {
+            let lines = format_audio_reverb_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
         if kind == "desktop_audio_loopback" {
             let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
@@ -9957,6 +10035,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_reverb"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
@@ -12341,6 +12420,12 @@ impl OperationPanel {
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
+                } else if self.kind == "audio_reverb" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -13866,6 +13951,28 @@ impl App {
                     ("yolo", false),
                     ("limit", true),
                     ("shape_range", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "audio_reverb" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", true),
+                    ("early_reflections", true),
                 ] {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()
@@ -16773,6 +16880,7 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
+                        ("audio_reverb", "resource_mode") => "Resource mode".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
                         ("photo_slideshow", "controls") => "Controls".into(),
@@ -27790,6 +27898,143 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn the_room_acoustics_panel_reverbs_a_programme_and_shows_the_room() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-audio-reverb");
+        let source = data.path.join("src.flac");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..48_000usize)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32
+                        * 0.08;
+                    [v, v]
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &source,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_reverb").unwrap();
+
+        // Every parameter the room publishes is offered by the panel, on
+        // whichever page of fields it sits.
+        let fields = app.operation.visible_fields();
+        let mut reached = std::collections::BTreeSet::new();
+        let mut room_page = 0usize;
+        let mut room_hit = String::new();
+        for page in 0..fields.len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
+            // The room offers seven choices, so the panel steps through them
+            // with a single button rather than seven.
+            if let Some(hit) = app
+                .hits
+                .iter()
+                .find(|hit| hit.action.starts_with("op:choice:room:"))
+            {
+                room_page = page;
+                room_hit = hit.action.clone();
+            }
+        }
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:diffusion",
+            "op:field:decay_s",
+            "op:field:predelay_ms",
+            "op:field:damping",
+            "op:field:stereo_width",
+            "op:field:mix",
+            "op:choice:action:monitor",
+        ] {
+            assert!(reached.contains(action), "{action}");
+        }
+        assert!(
+            reached
+                .iter()
+                .any(|action| action.starts_with("op:choice:resource_mode:")),
+            "the panel offers the resource_mode cycle control"
+        );
+        assert!(!room_hit.is_empty(), "the panel offers the room choices");
+
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let out = data.path.join("room.wav");
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action(&format!("op:fields:{room_page}")).unwrap();
+        for _ in 0..8 {
+            if app.operation.field("room") == "cathedral" {
+                break;
+            }
+            app.action(&room_hit).unwrap();
+            app.draw(&mut canvas);
+            if let Some(hit) = app
+                .hits
+                .iter()
+                .find(|hit| hit.action.starts_with("op:choice:room:"))
+            {
+                room_hit = hit.action.clone();
+            }
+        }
+        assert_eq!(app.operation.field("room"), "cathedral");
+        app.operation.fields.insert("diffusion".into(), "0.9".into());
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "{}", app.operation.result);
+        let reverb: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(reverb["room"], serde_json::json!("cathedral"));
+        assert_eq!(
+            reverb["files"][0]["report"]["diffusion"],
+            serde_json::json!(0.9)
+        );
+        let (lines, _) = operation_result_lines(
+            "audio_reverb",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_reverb formats human-readable lines");
+        assert!(lines[0].starts_with("Room acoustics:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Diffusion 0.90")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // An out-of-range diffusion is refused, names the field, and leaves
+        // no delivery behind.
+        let bad = data.path.join("bad.wav");
+        app.operation.output = bad.to_str().unwrap().to_owned();
+        app.operation.fields.insert("diffusion".into(), "1.5".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            !bad.exists(),
+            "an out-of-range diffusion must not write a delivery"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("diffusion"),
+            "{}",
+            app.operation.result
+        );
     }
 
     #[test]
