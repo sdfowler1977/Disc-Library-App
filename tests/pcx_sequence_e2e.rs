@@ -1997,3 +1997,80 @@ fn finding8_exact_is_truthful_for_8bit_exact_and_16bit_lossy_sources() {
     );
     assert_eq!(res["exact"], json!(false), "16-bit alpha truncation must report exact: false");
 }
+
+/// The import keeps the pictures it reads inside the memory budget the user
+/// chose, and the uncapped mode the user chooses keeps them uncapped.
+#[test]
+fn the_import_keeps_the_pictures_inside_the_memory_budget() {
+    let scratch = Scratch::new("import-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real pictures written by the product's own encoder.
+    let sequence = root.join("sequence");
+    fs::create_dir_all(&sequence).expect("the folder is created");
+    for index in 0..FRAMES {
+        write_pcx(
+            &sequence.join(format!("frame{:04}.pcx", index + 1)),
+            &flat_picture(WIDTH, HEIGHT, [10, 20, 30]),
+            PixelFormat::Rgb24,
+            Compression::Rle,
+        );
+    }
+
+    // A ceiling with no room refuses the import and names the budget.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({ "action": "configure", "mode": "standard", "ceiling_bytes": 1 }).to_string(),
+        ],
+    );
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": sequence.to_string_lossy(),
+                "output": root.join("refused.mov").to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("memory budget"),
+        "the refusal names the budget: {refusal}"
+    );
+
+    // The YOLO mode the user selects keeps the same import uncapped.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({ "action": "configure", "mode": "yolo", "ceiling_bytes": 1 }).to_string(),
+        ],
+    );
+    let restored = root.join("restored.mov");
+    let answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": sequence.to_string_lossy(),
+            "output": restored.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["frames"], json!(FRAMES), "{answer}");
+    assert_eq!(answer["width"], json!(WIDTH as usize), "{answer}");
+    assert_eq!(answer["height"], json!(HEIGHT as usize), "{answer}");
+    assert!(
+        restored.is_file(),
+        "the uncapped import writes the source it was asked for"
+    );
+
+    // The pictures that were read back hold the colours they were written with.
+    let picture = read_pcx(&sequence.join("frame0001.pcx"));
+    assert_eq!(picture.image.width, WIDTH);
+    assert_eq!(picture.image.height, HEIGHT);
+    assert_eq!(&picture.image.rgb[0..3], &[10, 20, 30]);
+}

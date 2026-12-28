@@ -1390,24 +1390,34 @@ pub fn decode_pcx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         .ok_or("PCX dimensions overflow")?;
     let samples = pixels.checked_mul(4).ok_or("PCX dimensions overflow")?;
     let mut rgba16 = reserve_u16_buffer(samples, resident)?;
-    let decoded = crate::pcx::decode_with_resident(data, resident)?;
-    let image = decoded.image;
-    for pixel in 0..pixels {
-        let colour = image.colour(pixel);
-        let alpha = image.alpha.as_ref().map_or(255, |plane| plane[pixel]);
-        let at = pixel * 4;
-        rgba16[at] = u16::from(colour[0]) * 257;
-        rgba16[at + 1] = u16::from(colour[1]) * 257;
-        rgba16[at + 2] = u16::from(colour[2]) * 257;
-        rgba16[at + 3] = u16::from(alpha) * 257;
-    }
-    let has_alpha = image.alpha.is_some();
+    // The decoded picture holds its own reservation while it is alive; the
+    // scope ends once the samples are copied, so the reservation is released
+    // before the preview frame takes over.
+    let (width, height, has_alpha, format) = {
+        let decoded = crate::pcx::decode_with_resident(data, resident)?;
+        let image = &decoded.image;
+        for pixel in 0..pixels {
+            let colour = image.colour(pixel);
+            let alpha = image.alpha.as_ref().map_or(255, |plane| plane[pixel]);
+            let at = pixel * 4;
+            rgba16[at] = u16::from(colour[0]) * 257;
+            rgba16[at + 1] = u16::from(colour[1]) * 257;
+            rgba16[at + 2] = u16::from(colour[2]) * 257;
+            rgba16[at + 3] = u16::from(alpha) * 257;
+        }
+        (
+            image.width,
+            image.height,
+            image.alpha.is_some(),
+            decoded.format,
+        )
+    };
     let channels = if has_alpha { 4 } else { 3 };
     let color = ColorMetadata::default();
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "pcx".to_owned(),
-        codec: match (decoded.format, has_alpha) {
+        codec: match (format, has_alpha) {
             (crate::pcx::PixelFormat::Palette8, _) => "pcx_pal8".to_owned(),
             (crate::pcx::PixelFormat::Rgb24, _) => "pcx_rgb8".to_owned(),
             (crate::pcx::PixelFormat::Rgba32, true) => "pcx_rgb8a".to_owned(),
@@ -1419,8 +1429,8 @@ pub fn decode_pcx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         ..Default::default()
     };
     FrameData::from_leased_rgba16(
-        image.width,
-        image.height,
+        width,
+        height,
         rgba16,
         8,
         has_alpha,

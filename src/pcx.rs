@@ -193,7 +193,12 @@ pub struct Encoded {
 }
 
 /// A picture read back from a file.
-#[derive(Clone, Debug)]
+///
+/// The picture holds an RAII reservation against the process-wide R16 memory
+/// ledger for as long as its colour and alpha buffers are alive, so a retained
+/// preview or sequence picture stays accounted for until it is dropped or
+/// replaced.
+#[derive(Debug)]
 pub struct Decoded {
     /// The picture the file carries.
     pub image: Image,
@@ -201,6 +206,55 @@ pub struct Decoded {
     pub format: PixelFormat,
     /// The storage the file carried.
     pub compression: Compression,
+    /// The reservation covering the retained colour and alpha buffers.
+    memory_lease: Option<crate::memory_budget::HostMemoryLease>,
+}
+
+impl Decoded {
+    /// Total pixel buffer bytes this picture currently retains.
+    pub fn retained_bytes(&self) -> usize {
+        self.image
+            .rgb
+            .len()
+            .saturating_add(self.image.alpha.as_ref().map_or(0, |plane| plane.len()))
+    }
+
+    /// Bytes this picture retains that are NOT already reserved in the shared
+    /// R16 ledger (`0` whenever the picture owns a live RAII lease).
+    pub fn unreserved_resident_bytes(&self) -> usize {
+        if self.memory_lease.is_some() {
+            0
+        } else {
+            self.retained_bytes()
+        }
+    }
+
+    /// Clone this picture, reserving its buffers against the shared R16 memory
+    /// ledger before allocating, so an over-budget copy is refused instead of
+    /// quietly exceeding the ceiling.
+    pub fn try_clone(&self) -> Result<Decoded, String> {
+        let lease = crate::memory_budget::reserve_host_memory(self.retained_bytes() as u64, 0)?;
+        Ok(Decoded {
+            image: self.image.clone(),
+            format: self.format,
+            compression: self.compression,
+            memory_lease: Some(lease),
+        })
+    }
+}
+
+impl Clone for Decoded {
+    fn clone(&self) -> Self {
+        // The copy owns a second set of buffers, so it records its own
+        // reservation rather than leaning on the original's.
+        let lease = crate::memory_budget::record_host_memory(self.retained_bytes() as u64);
+        Decoded {
+            image: self.image.clone(),
+            format: self.format,
+            compression: self.compression,
+            memory_lease: Some(lease),
+        }
+    }
 }
 
 /// Whether the bytes open a PCX picture.
@@ -496,10 +550,8 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
         .and_then(|v| v.checked_add(alpha_bytes))
         .ok_or_else(|| "the picture buffer size overflows".to_owned())?;
 
-    let _lease = crate::memory_budget::reserve_host_memory(
-        working_bytes as u64,
-        resident as u64,
-    )?;
+    let mut lease =
+        crate::memory_budget::reserve_host_memory(working_bytes as u64, resident as u64)?;
 
     let data = &bytes[HEADER_BYTES..data_end];
     match info.compression {
@@ -609,10 +661,19 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
     }
 
     let image = Image::new(info.width, info.height, rgb, alpha)?;
+    // The scanline buffer dies with this frame, so the reservation now covers
+    // only the colour and alpha buffers the picture keeps alive.
+    drop(scanline);
+    let retained = image
+        .rgb
+        .len()
+        .saturating_add(image.alpha.as_ref().map_or(0, |plane| plane.len()));
+    lease.shrink(retained as u64);
     Ok(Decoded {
         image,
         format: info.format,
         compression: info.compression,
+        memory_lease: Some(lease),
     })
 }
 
@@ -1193,5 +1254,37 @@ mod tests {
         let opaque = Image::new(2, 1, rgb, Some(vec![255, 255])).unwrap();
         assert!(encode(&opaque, PixelFormat::Rgb24, Compression::Rle).unwrap().exact);
         assert!(encode(&opaque, PixelFormat::Palette8, Compression::Rle).unwrap().exact);
+    }
+
+    #[test]
+    fn a_decoded_picture_accounts_for_its_own_buffers() {
+        let encoded = encode(&picture(7, 5), PixelFormat::Rgb24, Compression::Rle)
+            .expect("the picture is written");
+        let decoded = decode(&encoded.bytes).expect("the picture reads back");
+        assert_eq!(
+            decoded.retained_bytes(),
+            7 * 5 * 3,
+            "the picture retains a colour plane"
+        );
+        assert_eq!(
+            decoded.unreserved_resident_bytes(),
+            0,
+            "the retained buffers are already reserved in the shared ledger"
+        );
+    }
+
+    #[test]
+    fn a_copied_picture_accounts_for_its_own_buffers() {
+        let encoded = encode(&picture(7, 5), PixelFormat::Rgb24, Compression::Rle)
+            .expect("the picture is written");
+        let decoded = decode(&encoded.bytes).expect("the picture reads back");
+        let copy = decoded.clone();
+        assert_eq!(copy.retained_bytes(), decoded.retained_bytes());
+        assert_eq!(
+            copy.unreserved_resident_bytes(),
+            0,
+            "the copy's buffers are reserved in their own right"
+        );
+        assert_eq!(copy.image.rgb, decoded.image.rgb);
     }
 }
