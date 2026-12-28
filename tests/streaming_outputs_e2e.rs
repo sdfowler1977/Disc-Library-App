@@ -592,7 +592,7 @@ fn spawn_srt_binary_listener(
     (port, child)
 }
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "add",
     "remove",
     "list",
@@ -603,15 +603,18 @@ const ACTIONS: [&str; 10] = [
     "record_template",
     "vcam",
     "hotkey",
+    "failover",
 ];
 
-const ACTION_FIELDS: [&[&str]; 10] = [
+const ACTION_FIELDS: [&[&str]; 11] = [
     &[
         "id",
         "name",
         "url",
         "protocol",
         "stream_key",
+        "backup_url",
+        "backup_stream_key",
         "enabled",
         "bitrate_kbps",
         "width",
@@ -624,7 +627,15 @@ const ACTION_FIELDS: [&[&str]; 10] = [
     &["id", "name"],
     &[],
     &["id"],
-    &["targets", "frames"],
+    &[
+        "targets",
+        "frames",
+        "max_frames",
+        "yolo",
+        "source",
+        "test_pattern",
+        "media_source",
+    ],
     &[
         "direction",
         "rung",
@@ -653,6 +664,10 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "preferred_format",
         "supported_formats",
         "publish",
+        "source",
+        "test_pattern",
+        "media_source",
+        "yolo",
     ],
     &[
         "chord",
@@ -663,6 +678,7 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "focused",
         "pressed",
     ],
+    &["id", "command", "failback", "promote_after_failures", "hold_ms"],
 ];
 
 #[test]
@@ -806,7 +822,36 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             && !listing_str.contains(whip_key)
     );
 
-    // 4. Fan-out 3 frames simultaneously across ALL THREE real loopback sockets
+    // R5: Headless fan-out with no live studio frame, no media source, and
+    // no explicit `test_pattern: true` MUST be refused instead of silently
+    // broadcasting a synthetic test pattern!
+    let no_source_err = cli_err(
+        &data,
+        json!({
+            "action": "fanout",
+            "targets": ["main"],
+            "frames": 1
+        }),
+    );
+    assert!(
+        no_source_err.contains("test_pattern") || no_source_err.contains("No live studio"),
+        "headless fanout without a source must truthfully refuse: {no_source_err}"
+    );
+    let no_vcam_source_err = cli_err(
+        &data,
+        json!({
+            "action": "vcam",
+            "width": 320,
+            "height": 180,
+            "publish": true
+        }),
+    );
+    assert!(
+        no_vcam_source_err.contains("test_pattern") || no_vcam_source_err.contains("No live studio"),
+        "headless vcam publish without a source must truthfully refuse: {no_vcam_source_err}"
+    );
+
+    // 4. Fan-out 3 diagnostic frames simultaneously across ALL THREE real loopback sockets
     //    with distinct per-destination resolutions (320x180, 160x120, 320x180)!
     let big_frame_bytes = 320u64 * 180 * 3 / 2;
     let small_frame_bytes = 160u64 * 120 * 3 / 2;
@@ -815,10 +860,13 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         json!({
             "action": "fanout",
             "targets": ["main", {"id": "backup"}, "webrtc"],
-            "frames": 3
+            "frames": 3,
+            "test_pattern": true
         }),
     );
     assert_eq!(fanout["action"], json!("fanout"));
+    assert_eq!(fanout["video_source"], json!("test_pattern"));
+    assert_eq!(fanout["diagnostic_test_pattern"], json!(true));
     assert_eq!(fanout["frames"], json!(3));
     assert_eq!(fanout["published"], json!(9), "{fanout}");
     assert_eq!(fanout["coverage_percent"], json!(100.0));
@@ -1003,7 +1051,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     let all_dead_err = cli_err(
         &data,
-        json!({"action": "fanout", "targets": ["dead"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["dead"], "frames": 2, "test_pattern": true}),
     );
     assert!(
         all_dead_err.contains("delivered 0 frames"),
@@ -1029,7 +1077,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     let partial = cli_ok(
         &data,
-        json!({"action": "fanout", "targets": ["live2", "dead"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["live2", "dead"], "frames": 2, "test_pattern": true}),
     );
     assert_eq!(partial["published"], json!(2));
     assert_eq!(partial["coverage_percent"], json!(50.0));
@@ -1043,7 +1091,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     let status = cli_ok(&data, json!({"action": "status"}));
     assert_eq!(status["count"], json!(5));
     assert_eq!(status["ladder"]["rungs"], json!([1000, 2000, 4000, 8000]));
-    assert_eq!(status["ladder"]["rung"], json!(1));
+    // The dead destination's refusal marked the last fan-out congested, so
+    // the automatic adaptation already walked the ladder down to the bottom
+    // rung before any manual rate_step runs.
+    assert_eq!(status["ladder"]["rung"], json!(0));
     assert_eq!(status["reconnect"]["max_attempts"], json!(null));
     assert_eq!(status["reconnect"]["initial_delay_ms"], json!(1000));
     assert_eq!(status["reconnect"]["growth"], json!(2.0));
@@ -1053,10 +1104,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(one["target"]["frames_sent"], json!(3));
 
     let down = cli_ok(&data, json!({"action": "rate_step", "direction": "down"}));
-    assert_eq!(down["previous_rung"], json!(1));
+    assert_eq!(down["previous_rung"], json!(0));
     assert_eq!(down["rung"], json!(0));
     assert_eq!(down["bitrate_kbps"], json!(1000));
-    assert_eq!(down["decision"]["decision"], json!("stepped_down"));
+    assert_eq!(down["decision"]["decision"], json!("unchanged"));
 
     let up = cli_ok(&data, json!({"action": "rate_step", "direction": "up"}));
     assert_eq!(up["rung"], json!(1));
@@ -1137,7 +1188,8 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             "height": 720,
             "frame_rate": 25,
             "supported_formats": ["i420", {"format": "nv12"}],
-            "publish": true
+            "publish": true,
+            "test_pattern": true
         }),
     );
     assert_eq!(camera["published"], json!(true));
@@ -1222,7 +1274,7 @@ fn the_whips_scheme_opens_tls_even_on_loopback_non_443_port() {
     );
     let err = cli_err(
         &data,
-        json!({"action": "fanout", "targets": ["secure-whip"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["secure-whip"], "frames": 1, "test_pattern": true}),
     );
     assert!(err.contains("delivered 0 frames"), "{err}");
     assert!(!err.contains(token), "token must be redacted: {err}");
@@ -1257,7 +1309,7 @@ fn concurrent_streaming_outputs_add_and_fanout_do_not_clobber_studio_state() {
     let fanout_handle = thread::spawn(move || {
         cli_ok(
             &data_f,
-            json!({"action": "fanout", "targets": ["live0"], "frames": 2}),
+            json!({"action": "fanout", "targets": ["live0"], "frames": 2, "test_pattern": true}),
         )
     });
 
@@ -1333,7 +1385,7 @@ fn the_rtmps_transport_opens_a_tls_session_with_the_peer() {
         }),
     );
 
-    let err = cli_err(&data, json!({"action": "fanout", "targets": ["secure"], "frames": 1}));
+    let err = cli_err(&data, json!({"action": "fanout", "targets": ["secure"], "frames": 1, "test_pattern": true}));
     assert!(
         err.contains("delivered 0 frames"),
         "a peer that is not a TLS server cannot take the picture: {err}"
@@ -1464,12 +1516,12 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     // Verify P1-3 persistent live vcam publish over MCP retains frames across calls!
     let vc1 = server.call(
         "streaming_outputs",
-        json!({"action": "vcam", "width": 320, "height": 180, "frame_rate": 30, "publish": true}),
+        json!({"action": "vcam", "width": 320, "height": 180, "frame_rate": 30, "publish": true, "test_pattern": true}),
     );
     assert_eq!(vc1["published"], json!(true));
     assert_eq!(vc1["ring_depth"], json!(1));
     thread::sleep(Duration::from_millis(50));
-    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true}));
+    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true, "test_pattern": true}));
     assert_eq!(vc2["published"], json!(true));
     assert_eq!(vc2["ring_depth"], json!(2), "persistent vcam ring must retain frames across calls");
     assert_eq!(vc2["frames_published"], json!(2));
@@ -1477,7 +1529,7 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     // Direct JSON-RPC method call ("method": "streaming_outputs") fans out 2 real frames!
     let direct_fanout = server.rpc(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2, "test_pattern": true}),
     );
     assert_eq!(direct_fanout["published"], json!(4), "{direct_fanout}");
     assert_eq!(direct_fanout["coverage_percent"], json!(100.0));
@@ -2023,7 +2075,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
 
     let hevc_only_err = server.fails(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["hevc_probe"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["hevc_probe"], "frames": 1, "test_pattern": true}),
     );
     assert!(
         hevc_only_err.contains("hevc") && hevc_only_err.contains("delivered 0 frames"),
@@ -2033,7 +2085,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
 
     let av1_only_err = server.fails(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["av1_probe"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["av1_probe"], "frames": 1, "test_pattern": true}),
     );
     assert!(
         av1_only_err.contains("av1") && av1_only_err.contains("delivered 0 frames"),
@@ -2043,7 +2095,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     // Mixed fan-out: hevc_probe fails locally while h264_ok delivers all frames cleanly!
     let mixed = server.call(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["hevc_probe", "h264_ok"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["hevc_probe", "h264_ok"], "frames": 2, "test_pattern": true}),
     );
     assert_eq!(mixed["published"], json!(2));
     assert_eq!(mixed["refused"].as_array().unwrap().len(), 1);

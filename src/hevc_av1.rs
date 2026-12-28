@@ -4043,4 +4043,26 @@ pub(crate) mod tests {
         // An ISO-BMFF file with only ftyp (or an H.264 avc1 track) is rejected cleanly.
         assert!(parse_bitstream(&ftyp_box).is_err());
     }
+
+    #[test]
+    fn vulkan_av1_sequence_header_obu_parses_through_spec_parser() {
+        let hdr8 = disc_os_ffi::vulkan_video::av1::av1_sequence_header(1920, 1080, 60, false);
+        let parsed8 = parse_sequence_header(&hdr8.obu)
+            .expect("Vulkan AV1 1080p60 OBU must parse cleanly under hevc_av1::parse_sequence_header");
+        assert_eq!(parsed8.width, 1920);
+        assert_eq!(parsed8.height, 1080);
+        assert_eq!(parsed8.bit_depth, 8);
+        assert_eq!(parsed8.frame_rate, Some((60, 1)));
+        assert_eq!(parsed8.profile, 0);
+        assert_eq!(parsed8.level_index, 9);
+
+        let hdr10 = disc_os_ffi::vulkan_video::av1::av1_sequence_header(3840, 2160, 30, true);
+        let parsed10 = parse_sequence_header(&hdr10.obu)
+            .expect("Vulkan AV1 4K30 10-bit OBU must parse cleanly");
+        assert_eq!(parsed10.width, 3840);
+        assert_eq!(parsed10.height, 2160);
+        assert_eq!(parsed10.bit_depth, 10);
+        assert_eq!(parsed10.frame_rate, Some((30, 1)));
+        assert_eq!(parsed10.level_index, 12);
+    }
 }

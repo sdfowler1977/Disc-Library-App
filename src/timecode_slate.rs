@@ -58,6 +58,10 @@ pub enum VideoCodecChoice {
     H264,
     /// 10-bit 4:2:2 SMPTE RDD 36 ProRes HQ (`apch`) in `.mov`.
     ProRes,
+    /// 10-bit 4:4:4 SMPTE RDD 36 ProRes 4444 (`ap4h`) in `.mov`.
+    ProRes4444,
+    /// 10-bit 4:4:4 SMPTE RDD 36 ProRes 4444 XQ (`ap4x`) in `.mov`.
+    ProRes4444Xq,
     /// Lossless QuickTime PNG (`png `) in `.mov`.
     Png,
 }
@@ -68,6 +72,8 @@ impl VideoCodecChoice {
             "auto" => Ok(Self::Auto),
             "h264" => Ok(Self::H264),
             "prores" => Ok(Self::ProRes),
+            "prores_4444" | "ap4h" => Ok(Self::ProRes4444),
+            "prores_4444_xq" | "ap4x" => Ok(Self::ProRes4444Xq),
             "png" => Ok(Self::Png),
             other => Err(format!(
                 "The codec {other:?} is not one of {}",

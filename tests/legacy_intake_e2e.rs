@@ -3119,7 +3119,7 @@ fn audit_p1_01_mp4_ctts_reordering_and_sub_ms_timing_e2e() {
     let rvt = remux_tracks.iter().find(|t| t.is_video()).unwrap();
     assert_eq!(rvt.timescale, 90_000);
     assert_eq!(rvt.sample_durations, vec![3003u32; 4]);
-    assert_eq!(rvt.composition_offsets, vec![0i32, 6006, -3003, -3003]);
+    assert_eq!(rvt.composition_offsets, vec![0i64, 6006, -3003, -3003]);
 
     // 2. Convert with cfr=true reorders frames into exact presentation order [40, 100, 160, 220]!
     let conv_mp4 = scratch.path().join("converted_presentation_order.mp4");
@@ -4086,7 +4086,10 @@ fn bar_audit_88_h264_flv_bframes_preserve_all_frames_and_monotonic_pts_e2e() {
         let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
         assert_eq!(vt.sizes.len(), 10, "{ext} stsz must have all 10 video frames");
         assert_eq!(vt.composition_offsets.len(), 10, "{ext} ctts must cover all 10 frames");
-        let expected_ctts: Vec<i32> = schedule_dts_cto.iter().map(|&(_, cto, _)| cto * 90).collect();
+        let expected_ctts: Vec<i64> = schedule_dts_cto
+            .iter()
+            .map(|&(_, cto, _)| i64::from(cto) * 90)
+            .collect();
         assert_eq!(vt.composition_offsets, expected_ctts);
 
         // Parse video elst box body (find_iso_boxes strips the 8-byte size+type header:
