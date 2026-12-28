@@ -101,6 +101,12 @@ pub fn cli(a: &[String]) -> R<String> {
     // Development declarations and their digests are diagnostics. Ordinary
     // calls use embedded controls and validate their actual operation inputs.
     if a.get(1).is_some_and(|arg| arg == "--widget-diagnostics") {
+        let operations = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let document: serde_json::Value = serde_json::from_str(operations)
+            .map_err(|e| format!("Operations declaration: {e}"))?;
+        if document["content_digest"] != crate::capture_studio_widgets::canonical_digest(operations) {
+            return Err("Operations declaration digest mismatch".into());
+        }
         crate::capture_studio_widgets::diagnose_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         disc_library::studio_shell::validate_shipped_studio_shell()

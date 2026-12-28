@@ -2491,3 +2491,21 @@ fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_d
         u64::MAX
     );
 }
+
+#[test]
+fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
+    let mut settings = SettingsRegistry::new();
+    for (key, value) in [
+        ("watch_state.threshold_percent", SettingValue::Float(81.25)),
+        ("watch_state.auto_resume", SettingValue::Bool(false)),
+        ("watch_state.checkpoint_ms", SettingValue::Int(0)),
+    ] {
+        settings.set_user(key, value).unwrap();
+        assert_eq!(settings_registry::setting_category(key), "disc_tape_compute");
+    }
+    assert!(settings.set_user("watch_state.threshold_percent", SettingValue::Float(101.0)).is_err());
+    let restored = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+    assert_eq!(restored.get_float("watch_state.threshold_percent").unwrap(), 81.25);
+    assert!(!restored.get_bool("watch_state.auto_resume").unwrap());
+    assert_eq!(restored.get_int("watch_state.checkpoint_ms").unwrap(), 0);
+}

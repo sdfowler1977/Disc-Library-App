@@ -250,7 +250,10 @@ pub fn operation_with_catalog<'a>(
 ) -> Result<Value> {
     let req: Request = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
     let action = req.action.as_str();
-    let percent = threshold(req.threshold_percent.unwrap_or(DEFAULT_THRESHOLD))?;
+    let percent = match req.threshold_percent {
+        Some(value) => threshold(value)?,
+        None => preferences(dir)?.threshold_percent,
+    };
     let list = matches!(
         action,
         "profiles" | "select" | "continue" | "history" | "library"
@@ -265,6 +268,9 @@ pub fn operation_with_catalog<'a>(
     }
     if list && (req.source.is_some() || req.title.is_some()) {
         return Err(format!("{action} does not take a source or title"));
+    }
+    if req.title == Some(0) {
+        return Err("Disc titles start at one. Omit title for a file.".into());
     }
     if req.position_ms.is_some() != (action == "update") {
         return Err("Only update takes a position_ms and it is required".into());
@@ -514,6 +520,31 @@ mod tests {
         for item in library.items(DEFAULT_PROFILE).unwrap() {
             assert_eq!(item.position_ms, u64::from(item.title) * 100);
         }
+    }
+
+    #[test]
+    fn core_uses_local_settings_unless_a_request_overrides_them() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("watch-settings");
+        fs::write(
+            data.path.join("studio.json"),
+            json!({"overrides":{"watch_state.threshold_percent":78.25}}).to_string(),
+        )
+        .unwrap();
+        let list = json!({"action":"continue"});
+        let custom = json!({"action":"continue","threshold_percent":64.5});
+        assert_eq!(
+            operation_in(&custom, &data.path).unwrap()["threshold_percent"],
+            64.5
+        );
+        assert_eq!(
+            operation_in(&list, &data.path).unwrap()["threshold_percent"],
+            78.25
+        );
+        let bad_title = json!({"action":"status","source":data.path,"title":0});
+        assert!(operation_in(&bad_title, &data.path)
+            .unwrap_err()
+            .contains("start at one"));
     }
 
     #[test]

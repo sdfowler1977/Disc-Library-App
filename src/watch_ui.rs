@@ -594,6 +594,21 @@ mod watch_state_gui {
         assert_eq!(inspect()["item"]["position_ms"], saved);
         app.action("pv:watched").unwrap();
         assert_eq!(inspect()["item"]["watched"], true);
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        evidence(&mut canvas, "playback.png");
+        let header = app.hits.iter().find(|h| h.action == "pv:watched").unwrap();
+        let replay = app.hits.iter().find(|h| h.action == "preview").unwrap();
+        // The profile has a clear gutter after the title. The transport and
+        // its display information must remain inside the preview surface.
+        let pixels = canvas.data();
+        for y in header.y..header.y + header.h {
+            assert_eq!(pixels[(y * 1200 + header.x - 190) as usize], PANEL);
+        }
+        assert_eq!(
+            pixels[((replay.y + replay.h + 30) * 1200 + replay.x) as usize],
+            PANEL
+        );
         app.action("pv:watched").unwrap();
         assert_eq!(inspect()["item"]["watched"], false);
         app.action("preview").unwrap();

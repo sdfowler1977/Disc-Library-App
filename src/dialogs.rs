@@ -30,7 +30,7 @@ impl App {
         let ht = if self.page == Page::Connections {
             654
         } else if self.page == Page::Preview {
-            548
+            600
         } else if self.page == Page::Capture {
             540
         } else {
@@ -45,7 +45,7 @@ impl App {
         c.txt(
             x,
             t + 17,
-            s - 66,
+            if self.page == Page::Preview && self.viewing.is_some() { 222 } else { s - 66 },
             match self.page {
                 Page::Details => "Movie details",
                 Page::Preview => "Video preview",
@@ -277,7 +277,7 @@ impl App {
         if self.page == Page::Preview {
             if let Some(viewing) = &self.viewing {
                 let watched = viewing.playback.item.watched;
-                c.txt(x + 200, t + 25, 205, &viewing.playback.profile, 15, true, CYAN);
+                c.txt(x + 236, t + 25, 170, &viewing.playback.profile, 15, true, CYAN);
                 self.btn(c, x + 418, t + 18, 164, 34, "pv:watched",
                     if watched { "Mark unwatched" } else { "Mark watched" }, 0);
             }

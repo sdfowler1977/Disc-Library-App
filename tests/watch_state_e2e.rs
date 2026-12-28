@@ -182,6 +182,19 @@ fn served_watch_state_scopes_failures_and_reopens_saved_media() {
         json!({"input":{"action":"update","source":source,"position_ms":750}}),
     );
     assert_eq!(good["resume_ms"], 750);
+    let connection = lib.0.join("connection");
+    fs::write(&connection, format!("127.0.0.1:{port}\n{key}\n")).unwrap();
+    let studio: Value = serde_json::from_str(&lib.run(
+        &[
+            "--studio",
+            connection.to_str().unwrap(),
+            "watch_state",
+            r#"{"action":"continue"}"#,
+        ],
+        true,
+    ))
+    .unwrap();
+    assert_eq!(studio["items"][0], good["item"]);
     for arguments in [
         json!({"action":"update","source":source,"position_ms":3000}),
         json!({"action":"select","profile":" "}),
@@ -203,8 +216,33 @@ fn served_watch_state_scopes_failures_and_reopens_saved_media() {
         tool_call(port, &key, "library_catalog", json!({"action":"status"}))["action"],
         "status"
     );
+    let recording = std::env::var_os("DISC_TEST_WATCH_MEDIA").map(PathBuf::from);
+    let saved = recording.as_ref().map(|path| {
+        let duration = disc_library::watch_state::file_duration(path).unwrap();
+        let position = duration / 2;
+        let progress = tool_call(
+            port,
+            &key,
+            "watch_state",
+            json!({"action":"update","source":path,"position_ms":position}),
+        );
+        assert_eq!(progress["resume_ms"], position);
+        progress["item"].clone()
+    });
     drop(server);
     let (_server, port, key) = start_serve(&lib.0);
+    if let Some(item) = saved {
+        let reply = tool_call(
+            port,
+            &key,
+            "watch_state",
+            json!({"action":"resume","source":item["source"]}),
+        );
+        assert_eq!(reply["item"], item);
+        assert_eq!(reply["start_ms"], item["position_ms"]);
+        assert!(reply["playback"]["frame_index"].as_u64().unwrap() > 0);
+        assert!(reply["playback"]["time_ms"].as_u64().unwrap() > 0);
+    }
     let resumed = tool_call(
         port,
         &key,
@@ -227,6 +265,17 @@ fn disc_titles_use_separate_clocks_and_keep_the_original_remote_session() {
     assert_eq!(play["playback"]["media_backed"], true);
     let jump = lib.remote(&disc, json!({"action":"jump","chapter":2}));
     assert_eq!(jump["position_ms"], 60060);
+    let legacy = Library::new("existing-session");
+    fs::copy(
+        lib.0.join("dvd-remote-session.json"),
+        legacy.0.join("dvd-remote-session.json"),
+    )
+    .unwrap();
+    let recovered = legacy.watch("continue", json!({}));
+    assert_eq!(recovered["items"][0]["position_ms"], 60060);
+    assert_eq!(recovered["items"][0]["last_watched_ms"], Value::Null);
+    legacy.watch("unwatched", json!({"source":disc, "title":1}));
+    assert_eq!(legacy.watch("continue", json!({}))["items"], json!([]));
     let saved = lib.watch("continue", json!({}));
     assert_eq!(saved["items"][0]["title"], 1, "{saved} {jump}");
     assert_eq!(saved["items"][0]["position_ms"], 60060);

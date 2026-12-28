@@ -2831,7 +2831,7 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 120,
+                span - 302,
                 lib_decl.root_title("Library"),
                 24,
                 true,
@@ -4116,6 +4116,7 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
     let mut c = Canvas::new(1200, 750);
     a.draw(&mut c);
     for expected in [
+        "lib:watch",
         "lib:library-back",
         "lib:library-refresh",
         "lib:library-save",
