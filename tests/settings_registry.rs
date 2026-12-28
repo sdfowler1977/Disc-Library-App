@@ -2,8 +2,13 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_track_splitter;
+pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
+pub use disc_library::memory_budget;
+pub use disc_library::spectral_editor_defaults;
+pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
+pub use disc_library::render_delay_filter;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -24,6 +29,99 @@ use settings_registry::{
 /// A key that only the basic mode shows and that no preset holds, so every
 /// layer of it can be walked one after another.
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
+
+#[test]
+fn the_render_delay_settings_are_read_back() {
+    let mut registry = SettingsRegistry::new();
+
+    // The built-in default holds nothing back.
+    let spec = settings_registry::render_delay_spec(&registry).expect("the delay reads");
+    assert!(!spec.enabled);
+    assert_eq!(spec.effective_delay_ms(), 0);
+
+    // The saved values are read back as the delay they name.
+    registry
+        .set_user("render_delay.enabled", SettingValue::Bool(true))
+        .unwrap();
+    registry
+        .set_user("render_delay.delay_ms", SettingValue::Int(120))
+        .unwrap();
+    registry
+        .set_user(
+            "render_delay.unit",
+            SettingValue::Text("milliseconds".into()),
+        )
+        .unwrap();
+    let spec = settings_registry::render_delay_spec(&registry).expect("the delay reads");
+    assert!(spec.enabled);
+    assert_eq!(spec.effective_delay_ms(), 120);
+
+    // A source may carry a delay of its own.
+    registry
+        .set_user(
+            "render_delay.sources",
+            SettingValue::Text(r#"{"camera:0":{"delay_ms":60}}"#.into()),
+        )
+        .unwrap();
+    let sources = settings_registry::render_delay_sources(&registry).expect("the sources read");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(
+        sources
+            .get("camera:0")
+            .map(|spec| spec.effective_delay_ms()),
+        Some(60)
+    );
+
+    // A saved document the filter cannot read is refused.
+    assert!(registry
+        .set_user(
+            "render_delay.sources",
+            SettingValue::Text(r#"{"camera:0":{"nonsense":1}}"#.into()),
+        )
+        .is_err());
+}
+
+#[test]
+fn render_delay_settings_respect_standard_budget_and_yolo_uncapped() {
+    let mut registry = SettingsRegistry::new();
+    // 16 MiB Standard ceiling: fits ~1 frame at 1920x1080 BGRA (~8.3 MiB),
+    // not 30 frames (1000 ms at 30 fps ~= 249 MiB).
+    registry
+        .set_user("memory_budget.ceiling_bytes", SettingValue::Int(16 * 1024 * 1024))
+        .unwrap();
+    let refused = registry
+        .set_user("render_delay.delay_ms", SettingValue::Int(1_000))
+        .expect_err("over-budget delay must be refused in Standard mode");
+    assert!(
+        refused.to_string().contains("Standard"),
+        "error should name active Standard budget: {refused}"
+    );
+    // A 1-frame delay fits inside the 16 MiB ceiling.
+    registry
+        .set_user("render_delay.delay_ms", SettingValue::Int(30))
+        .expect("in-budget delay is accepted");
+    // Per-source overrides that exceed the ceiling are refused too.
+    assert!(registry
+        .set_user(
+            "render_delay.sources",
+            SettingValue::Text(r#"{"cam:0":{"delay_ms":1000}}"#.into()),
+        )
+        .is_err());
+
+    // Switching to YOLO lifts software memory budget caps.
+    registry
+        .set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+        .unwrap();
+    registry
+        .set_user("render_delay.delay_ms", SettingValue::Int(1_000))
+        .expect("YOLO mode lifts software render delay ceiling");
+    registry
+        .set_user(
+            "render_delay.sources",
+            SettingValue::Text(r#"{"cam:0":{"delay_ms":1000}}"#.into()),
+        )
+        .expect("YOLO mode accepts per-source delays without artificial ceiling");
+}
 
 #[test]
 fn the_layers_are_walked_from_the_highest_to_the_lowest() {
@@ -522,26 +620,28 @@ fn a_proposal_is_refused_while_the_assistant_is_off() {
 fn a_setting_of_the_other_mode_is_refused() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.mode(), Mode::Standard);
+    assert_eq!(registry.mode().label(), "Standard Mode");
 
-    // The professional settings are not shown while the basic mode runs.
-    let refused = registry.set_user("cap.pro.video_kbps", SettingValue::Int(24000));
-    let reason = refused.unwrap_err().to_string();
-    assert!(
-        reason.contains("Professional"),
-        "the refusal must name the mode that owns the setting: {reason}"
-    );
-
-    // In the professional mode they are.
-    registry.set_mode(Mode::Professional);
+    // Both Standard Mode and Professional Mode expose full capture, studio,
+    // rate-control, and automation controls while keeping automated defaults
+    // in Standard Mode and manual defaults in Professional Mode.
     registry
         .set_user("cap.pro.video_kbps", SettingValue::Int(24000))
         .unwrap();
     assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 24000);
+    registry
+        .set_user("enc.rate_control", SettingValue::Text("vbr_2pass".into()))
+        .unwrap();
+    assert_eq!(registry.get_text("enc.rate_control").unwrap(), "vbr_2pass");
 
-    // The basic settings are then the ones that are refused.
-    assert!(registry
+    registry.set_mode(Mode::Professional);
+    assert_eq!(registry.mode().label(), "Professional Mode");
+    assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 24000);
+
+    registry
         .set_user("cap.basic.motion_threshold", SettingValue::Int(20))
-        .is_err());
+        .unwrap();
+    assert_eq!(registry.get_int("cap.basic.motion_threshold").unwrap(), 20);
 }
 
 #[test]
@@ -737,8 +837,8 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
 
     // The registry is written to a file and read back from it.
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("settings-registry-test");
+        .join("bloat/tmp")
+        .join(format!("settings-registry-test-{}", std::process::id()));
     let path = folder.join("settings.json");
     registry
         .set_user("cap.basic.auto_crop", SettingValue::Bool(false))
@@ -818,6 +918,35 @@ fn the_request_surface_describes_gets_and_sets() {
     let parsed: Value = serde_json::from_str(&answered).unwrap();
     assert_eq!(parsed["ok"], json!(true));
     assert!(parsed["result"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn radio_and_podcast_formats_and_fragment_limits_round_trip_via_settings_rpc() {
+    let mut registry = SettingsRegistry::new();
+    for key in ["radio.output_format", "podcast.output_format"] {
+        for name in radio_podcast::AUDIO_OUTPUT_FORMATS {
+            audio_track_splitter::stream::OutputFormat::from_option(name).unwrap();
+            registry.set_user(key, SettingValue::Text(name.into())).unwrap();
+        }
+    }
+    for (key, value, invalid) in [
+        ("radio.output_format", json!("m4b"), json!("mkv")),
+        ("podcast.output_format", json!("m4b"), json!("mkv")),
+        ("output.fragment_frames", json!(3), json!(0)),
+        ("output.fragment_bytes", json!(4096), json!(-1)),
+    ] {
+        for (candidate, ok) in [(&value, true), (&invalid, false)] {
+            let request = json!({"method": "settings.set", "key": key, "value": candidate});
+            let response = rpc_dispatch(&mut registry, &request.to_string());
+            let result: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(result["ok"], ok, "{request}: {result}");
+        }
+        let request = json!({"method": "settings.get", "key": key});
+        let response = rpc_dispatch(&mut registry, &request.to_string());
+        let result: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(result["result"]["value"], value, "{key}: {result}");
+    }
+    assert!(registry.audit().is_empty());
 }
 
 #[test]
@@ -1115,8 +1244,8 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     );
 
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("settings-registry-yolo-test");
+        .join("bloat/tmp")
+        .join(format!("settings-registry-yolo-test-{}", std::process::id()));
     let path = folder.join("studio.json");
     registry.save_file(&path).unwrap();
     let disk_reloaded = SettingsRegistry::load_file(&path).unwrap();
@@ -1274,7 +1403,7 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
     }
 
     // Every unsupported container in audio_codecs::FORMAT_CHOICES is refused everywhere.
-    for bad_fmt in ["wave", "m4b", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
+    for bad_fmt in ["wave", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
         assert!(
             audio_track_splitter::stream::OutputFormat::from_option(bad_fmt).is_err(),
             "{bad_fmt} is unsupported by OutputFormat::from_option"
@@ -1528,6 +1657,32 @@ fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict(
             "malformed restore_presets.default_preset must fail load: {bad_persisted}"
         );
     }
+}
+
+#[test]
+fn ab_compare_and_child_keys_map_to_nle_color_category() {
+    let registry = SettingsRegistry::new();
+    for key in [
+        "ab_compare",
+        "ab_compare.mode",
+        "ab_compare.reference",
+        "ab_compare.alignment",
+        "ab_compare.split_ratio",
+        "ab_compare.difference_gain",
+        "ab_compare.metrics",
+    ] {
+        assert!(
+            registry.descriptor(key).is_some(),
+            "{key} must be registered in SettingsRegistry"
+        );
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "nle_color",
+            "{key} must belong to the nle_color Settings category"
+        );
+    }
+    assert_eq!(registry.get_text("ab_compare.reference").unwrap(), "first");
+    assert_eq!(registry.get_text("ab_compare.alignment").unwrap(), "frame");
 }
 
 #[test]

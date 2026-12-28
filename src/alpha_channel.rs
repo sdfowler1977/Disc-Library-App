@@ -273,7 +273,7 @@ const DETECTION_MIN_PIXELS: u64 = 32;
 const READ_CACHE_FRAMES: usize = 4;
 
 /// Divide a premultiplied colour sample by its alpha sample.
-fn unpremultiply(colour: u16, alpha: u16) -> u16 {
+pub(crate) fn unpremultiply(colour: u16, alpha: u16) -> u16 {
     if alpha == 0 {
         return 0;
     }
@@ -285,7 +285,7 @@ fn unpremultiply(colour: u16, alpha: u16) -> u16 {
 }
 
 /// Multiply a straight colour sample by its alpha sample.
-fn premultiply(colour: u16, alpha: u16) -> u16 {
+pub(crate) fn premultiply(colour: u16, alpha: u16) -> u16 {
     let scaled = (u32::from(colour) * u32::from(alpha) + 32_767) / 65_535;
     scaled.min(65_535) as u16
 }
@@ -309,7 +309,7 @@ fn as_straight(colour: u16, alpha: u16, source: SourceAlpha) -> u16 {
 
 /// What the exporter learned about how the source stores colour.
 #[derive(Clone, Copy, Debug, Default)]
-struct AlphaStatistics {
+pub(crate) struct AlphaStatistics {
     /// Pixels whose colour is brighter than their alpha, which a premultiplied
     /// picture can never hold.
     violations: u64,
@@ -373,7 +373,7 @@ impl AlphaStatistics {
     /// premultiplied picture keeps the colour the alpha implies steady while
     /// the stored colour follows the alpha, and a straight picture does the
     /// opposite.
-    fn verdict(&self) -> (SourceAlpha, &'static str) {
+    pub(crate) fn verdict(&self) -> (SourceAlpha, &'static str) {
         if self.violations > 0 {
             return (SourceAlpha::Straight, "straight");
         }
@@ -454,7 +454,7 @@ fn apply_alpha_mode(
 }
 
 /// The picture a decoded frame carries, as 16-bit colour with any alpha.
-fn frame_to_picture(frame: &PrecisionFrame) -> Picture {
+pub(crate) fn frame_to_picture(frame: &PrecisionFrame) -> Picture {
     match frame {
         PrecisionFrame::Rgb16(picture) => picture.clone(),
         PrecisionFrame::Yuv(picture) => picture.to_picture16(),
@@ -675,7 +675,7 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
 
 /// Sample the source and work out how it stores colour against its alpha
 /// channel.
-fn detect_source_alpha(
+pub(crate) fn detect_source_alpha(
     reader: &mut PrecisionVideoReader,
     header: &crate::footage::PrecisionHeader,
 ) -> Result<AlphaStatistics, String> {
