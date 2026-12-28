@@ -2081,7 +2081,7 @@ fn assert_widget_entrypoints(
 }
 
 #[test]
-fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
+fn relocated_binary_uses_embedded_widgets_when_disk_copy_is_corrupt() {
     let root = scratch_dir("relocated-bin");
     let data = root.join("data");
     let reloc = root.join("install");

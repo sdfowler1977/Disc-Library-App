@@ -1202,20 +1202,26 @@ pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf
     resolve_widget_document_path_in(&candidate_widget_roots(), relative)
 }
 
-/// Inspect an optional on-disk declaration for diagnostics. This must not be
-/// called on the startup or operation path: the embedded declaration is the
-/// binding's runtime contract.
+/// Inspect an optional on-disk declaration. `verify_digest` is enabled only by
+/// explicit diagnostics (`diagnose_shipped_declarations`); runtime loading
+/// accepts structurally valid overrides and falls back to the embedded binding
+/// when a local copy is missing or invalid.
 fn load_shipped(
     document_path: &str,
     widget: &str,
     commands: &[&str],
+    verify_digest: bool,
 ) -> Result<Option<Value>, BindingError> {
     match resolve_widget_document_path(document_path) {
         Some(path) => {
             let text = std::fs::read_to_string(&path).map_err(|error| {
                 BindingError::Parse(format!("{} could not be read: {error}", path.display()))
             })?;
-            validate_declaration(&text, widget, commands).map(Some)
+            if verify_digest {
+                validate_declaration(&text, widget, commands).map(Some)
+            } else {
+                validate_declaration_runtime(&text, widget, commands).map(Some)
+            }
         }
         None => Ok(None),
     }
@@ -1230,11 +1236,13 @@ pub fn diagnose_shipped_declarations() -> Result<(), BindingError> {
         CAPTURE_STUDIO_DOCUMENT_PATH,
         CAPTURE_STUDIO_WIDGET,
         &CAPTURE_STUDIO_COMMANDS,
+        true,
     )?;
     load_shipped(
         STREAM_DECK_PAD_DOCUMENT_PATH,
         STREAM_DECK_PAD_WIDGET,
         &STREAM_DECK_PAD_COMMANDS,
+        true,
     )?;
     Ok(())
 }
@@ -1246,6 +1254,7 @@ pub fn validate_shipped_declarations() -> Result<(), BindingError> {
         CAPTURE_STUDIO_DOCUMENT_PATH,
         CAPTURE_STUDIO_WIDGET,
         &CAPTURE_STUDIO_COMMANDS,
+        false,
     )
     .ok()
     .flatten()
@@ -1254,6 +1263,7 @@ pub fn validate_shipped_declarations() -> Result<(), BindingError> {
         STREAM_DECK_PAD_DOCUMENT_PATH,
         STREAM_DECK_PAD_WIDGET,
         &STREAM_DECK_PAD_COMMANDS,
+        false,
     )
     .ok()
     .flatten()

@@ -2148,6 +2148,55 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "ab_compare" => {
+            let allowed: &[&str] = &[
+                "source",
+                "second",
+                "output",
+                "reference",
+                "alignment",
+                "mode",
+                "split_ratio",
+                "difference_gain",
+                "metrics",
+                "video_codec",
+                "rate_control",
+                "multipass",
+                "video_bitrate_kbps",
+                "max_bitrate_kbps",
+                "qp_crf",
+                "cfr",
+                "output_fps",
+                "keyframe_interval",
+                "preset",
+                "profile",
+            ];
+            reject_unknown_fields(&Value::Object(fields.clone()), "ab_compare", allowed)?;
+            for (field, choices) in [("reference", ["first", "second"]), ("alignment", ["frame", "time"])] {
+                if fields.get(field).is_some_and(|v| !v.as_str().is_some_and(|s| choices.contains(&s))) {
+                    return Err(format!("Invalid comparison {field}"));
+                }
+            }
+            for required in ["source", "second", "output"] {
+                let value = fields
+                    .get(required)
+                    .ok_or_else(|| format!("The A/B comparison needs {required}"))?;
+                let text = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| format!("The ab_compare {required} must name a file"))?;
+                if Path::new(text)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(format!(
+                        "The ab_compare {required} path must not contain parent directory traversal ('..')"
+                    ));
+                }
+            }
+            validate_ab_compare_option_fields(fields, true)?;
+        }
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
@@ -2156,6 +2205,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         }
         "video_stabilizer" => {
             crate::video_stabilizer::validate_request(&Value::Object(fields.clone()))?;
+        }
+        "library_export" => {
+            crate::library_export::validate_request_fields(fields)?;
         }
         "captions" => {
             let action = match fields.get("action") {
@@ -2349,6 +2401,18 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "live_voice_chain" => {
+            const MEDIA: &[&str] = &["source", "output", "format", "track", "downmix", "bitrate_kbps"];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown live_voice_chain action {value}"));
+                }
+                if !MEDIA.contains(&key.as_str())
+                    && !disc_library::live_voice_chain::FIELD_NAMES.contains(&key.as_str()) {
+                    return Err(format!("Unknown live_voice_chain field {key:?}"));
+                }
+            }
+        }
         "audio_mastering" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -2436,6 +2500,44 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                             ));
                         }
                     }
+                }
+            }
+        }
+        "spectral_audio_editor" => {
+            let action = match fields.get("action") {
+                None => "analyze",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The spectral audio editor action must be text")?,
+            };
+            let mut allowed: Vec<&str> = vec![
+                "action",
+                "source",
+                "track",
+                "fft_size",
+                "hop_size",
+                "fade_ms",
+                "history_limit",
+            ];
+            match action {
+                "analyze" => allowed.extend_from_slice(&["spectrogram_columns", "spectrogram_rows"]),
+                "undo" | "redo" | "status" | "reset" | "preview" | "export" => {}
+                "select" | "attenuate" | "remove" | "heal" => allowed
+                    .extend_from_slice(&["start_ms", "end_ms", "low_hz", "high_hz", "channel"]),
+                other => return Err(format!("Unknown spectral audio editor action {other}")),
+            }
+            if action == "attenuate" {
+                allowed.push("gain_db");
+            }
+            if action == "preview" {
+                allowed.push("hardware");
+            }
+            if action == "export" {
+                allowed.extend_from_slice(&["output", "format", "bitrate_kbps"]);
+            }
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown spectral_audio_editor field {key:?}"));
                 }
             }
         }
@@ -2666,6 +2768,201 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         _ => {}
     }
     Ok(())
+}
+
+fn validate_ab_compare_option_fields(
+    fields: &serde_json::Map<String, Value>,
+    allow_null: bool,
+) -> R<()> {
+    for (field, choices) in [
+        ("reference", &["first", "second"][..]),
+        ("alignment", &["frame", "time"][..]),
+    ] {
+        if let Some(val) = fields.get(field) {
+            if !(allow_null && val.is_null())
+                && !val.as_str().is_some_and(|s| choices.contains(&s))
+            {
+                return Err(format!("Invalid comparison {field}"));
+            }
+        }
+    }
+    if let Some(mode) = fields.get("mode") {
+        if !(allow_null && mode.is_null()) {
+            mode.as_str()
+                .and_then(|text| {
+                    [
+                        "side_by_side",
+                        "split_horizontal",
+                        "split_vertical",
+                        "difference",
+                        "heatmap",
+                    ]
+                    .contains(&text)
+                    .then_some(())
+                })
+                .ok_or("The ab_compare mode must be side_by_side, split_horizontal, split_vertical, difference or heatmap")?;
+        }
+    }
+    if let Some(ratio) = fields.get("split_ratio") {
+        if !(allow_null && ratio.is_null()) {
+            let number = ratio
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or("The ab_compare split_ratio must be a finite number")?;
+            if !(0.0..=1.0).contains(&number) {
+                return Err("The ab_compare split_ratio must sit between 0 and 1".into());
+            }
+        }
+    }
+    if let Some(gain) = fields.get("difference_gain") {
+        if !(allow_null && gain.is_null()) {
+            let number = gain
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or("The ab_compare difference_gain must be a finite number")?;
+            if number <= 0.0 {
+                return Err("The ab_compare difference_gain must be larger than zero".into());
+            }
+        }
+    }
+    if let Some(metrics) = fields.get("metrics") {
+        if !(allow_null && metrics.is_null()) {
+            metrics
+                .as_bool()
+                .ok_or("The ab_compare metrics flag must be a switch")?;
+        }
+    }
+    for (field, choices) in [
+        (
+            "video_codec",
+            &[
+                "auto",
+                "h264",
+                "h264_intra",
+                "hevc",
+                "prores",
+                "prores_hq",
+                "prores_lt",
+                "prores_proxy",
+            ][..],
+        ),
+        (
+            "rate_control",
+            &["vbr", "cbr", "crf", "cqp", "lossless", "abr"][..],
+        ),
+        ("multipass", &["single", "quarter_res", "full_res"][..]),
+        (
+            "preset",
+            &[
+                "ultrafast",
+                "fast",
+                "balanced",
+                "quality",
+                "max_quality",
+                "low_latency",
+            ][..],
+        ),
+        (
+            "profile",
+            &["baseline", "main", "high"][..],
+        ),
+    ] {
+        if let Some(val) = fields.get(field) {
+            if !(allow_null && val.is_null()) {
+                let text = val
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .ok_or_else(|| format!("The ab_compare {field} must be text"))?;
+                if !choices.contains(&text.as_str()) {
+                    return Err(format!(
+                        "Unknown ab_compare {field} {text:?}; expected one of {}",
+                        choices.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    let mut target_kbps: Option<u64> = None;
+    if let Some(val) = fields.get("video_bitrate_kbps") {
+        if !(allow_null && val.is_null()) {
+            let n = val
+                .as_u64()
+                .filter(|&v| v > 0 && v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare video_bitrate_kbps must be a positive integer")?;
+            target_kbps = Some(n);
+        }
+    }
+    if let Some(val) = fields.get("max_bitrate_kbps") {
+        if !(allow_null && val.is_null()) {
+            let n = val
+                .as_u64()
+                .filter(|&v| v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare max_bitrate_kbps must be a non-negative integer")?;
+            if n > 0 {
+                let effective_target = target_kbps.unwrap_or(6000);
+                if n < effective_target {
+                    return Err(format!(
+                        "The ab_compare max_bitrate_kbps ({n}) must be at least video_bitrate_kbps ({effective_target})"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(val) = fields.get("qp_crf") {
+        if !(allow_null && val.is_null()) {
+            val.as_u64()
+                .filter(|&v| v <= 51)
+                .ok_or("The ab_compare qp_crf must be an integer between 0 and 51")?;
+        }
+    }
+    if let Some(val) = fields.get("cfr") {
+        if !(allow_null && val.is_null()) {
+            val.as_bool()
+                .ok_or("The ab_compare cfr flag must be a switch")?;
+        }
+    }
+    if let Some(val) = fields.get("output_fps") {
+        if !(allow_null && val.is_null()) {
+            crate::comparison::parse_output_fps(val)?;
+        }
+    }
+    if let Some(val) = fields.get("keyframe_interval") {
+        if !(allow_null && val.is_null()) {
+            val.as_u64()
+                .filter(|&v| v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare keyframe_interval must be a non-negative integer")?;
+        }
+    }
+    Ok(())
+}
+
+const AB_COMPARE_SAVED_FIELDS: &[&str] = &[
+    "reference",
+    "alignment",
+    "mode",
+    "split_ratio",
+    "difference_gain",
+    "metrics",
+    "video_codec",
+    "rate_control",
+    "multipass",
+    "video_bitrate_kbps",
+    "max_bitrate_kbps",
+    "qp_crf",
+    "cfr",
+    "output_fps",
+    "keyframe_interval",
+    "preset",
+    "profile",
+];
+
+fn validate_ab_compare_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
+    reject_unknown_fields(
+        &Value::Object(values.clone()),
+        "ab_compare",
+        AB_COMPARE_SAVED_FIELDS,
+    )?;
+    validate_ab_compare_option_fields(values, false)
 }
 
 static LAST_MEMORY_BUDGET_SYNC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -5870,6 +6167,7 @@ pub fn help() -> String {
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
+         --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
@@ -5989,6 +6287,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
+    if name == "library_export" && args.len() == 1 && serde_json::from_str::<Value>(action).is_ok() {
+        return Err("The library export request must be an object".into());
+    }
     if !matches!(
         name,
         "transport_srt"
@@ -6015,6 +6316,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "color_scopes"
             | "spherical_video"
             | "clip_color_match"
+            | "library_export"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -6030,6 +6332,8 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "premiere_ingest"
             | "per_app_audio"
             | "broadcast_capture"
+            | "watch_folder_auto_convert"
+            | "spectral_audio_editor"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -6462,7 +6766,7 @@ fn operation_defaults_inner(
             ));
         }
     }
-    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
         if values.is_empty() {
             return Err(format!(
                 "The {name} saved default must set at least one field"
@@ -6501,6 +6805,9 @@ fn operation_defaults_inner(
     }
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
+    }
+    if name == "spectral_audio_editor" {
+        crate::spectral_audio_editor::validate_defaults(&values)?;
     }
     if name == "cd_rip" {
         crate::cd_rip::validate_defaults(&values)?;
@@ -6548,6 +6855,9 @@ fn operation_defaults_inner(
     }
     if name == "accel_kernels" {
         crate::accel_kernels::validate_defaults(&values)?;
+    }
+    if name == "ab_compare" {
+        validate_ab_compare_defaults(&values)?;
     }
     if name == "library_catalog" {
         reject_unknown_fields(
@@ -6599,6 +6909,9 @@ fn operation_defaults_inner(
         } else {
             crate::restore_presets::validate_persisted_defaults(&Value::Object(values.clone()))?;
         }
+    }
+    if name == "library_export" {
+        crate::library_export::validate_defaults(&values)?;
     }
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
@@ -6656,6 +6969,12 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("scene_cut.") {
         crate::scene_cut::validate_default_field(field, value.to_json())?;
+    }
+    if key == "ab_compare.output_fps" {
+        crate::comparison::parse_output_fps(&value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("spectral_audio_editor.") {
+        disc_library::spectral_editor_defaults::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("cd_rip.") {
         crate::cd_rip::validate_default_field(field, value.to_json())?;
@@ -6843,8 +7162,31 @@ pub fn operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, false, None)
 }
 
+pub fn operation_cancellable(
+    name: &str,
+    input: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> R<Value> {
+    match name {
+        "watch_folder_auto_convert" => {
+            let x = operation_input(name, input, false)?;
+            crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
+        }
+        _ => execute_operation(name, input, false, None),
+    }
+}
+
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+pub fn gui_watch_folder_auto_convert(
+    input: &str,
+    stop: &std::sync::atomic::AtomicBool,
+    on_progress: &mut (dyn FnMut(Value) + Send),
+) -> R<Value> {
+    let x = operation_input("watch_folder_auto_convert", input, true)?;
+    crate::watch_folder_convert_live::watch_gui_stream(&x, stop, on_progress)
 }
 
 pub fn gui_photo_slideshow(input: &str, progress: &crate::photo_slideshow::Progress) -> R<Value> {
@@ -6881,14 +7223,53 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             _ => Ok(()),
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" =>
+        "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
+        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" =>
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
-        "captions" | "streaming_outputs" | "recording_pause" =>
+        "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
             validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
+        "watch_folder_auto_convert" => {
+            let action_check = match request.get("action").and_then(Value::as_str) {
+                Some(action) => {
+                    let trimmed = action.trim();
+                    if !trimmed.is_empty()
+                        && !matches!(
+                            trimmed,
+                            "status"
+                                | "list"
+                                | "scan"
+                                | "run"
+                                | "watch"
+                                | "stop"
+                                | "cancel"
+                                | "retry"
+                        )
+                    {
+                        Err(format!(
+                            "Unknown watch-folder auto-convert action \"{trimmed}\"; use status, list, scan, run, watch, stop, cancel or retry"
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Ok(()),
+            };
+            action_check.and_then(|()| {
+                if let Some(profile) = request.get("delivery_profile").and_then(Value::as_str) {
+                    let trimmed = profile.trim();
+                    if !trimmed.is_empty()
+                        && crate::delivery_profiles::PlaybackProfile::from_id(trimmed).is_none()
+                    {
+                        return Err(format!("Unknown delivery profile \"{trimmed}\""));
+                    }
+                }
+                Ok(())
+            })
+        }
         "time_remap" => {
             let mut normalized = fields.clone();
             if let Some(source) = normalized.remove("source_path") {
@@ -6911,6 +7292,15 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
 }
 
 pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Value> {
+    merged_operation_fields(name, request, gui, false)
+}
+
+/// Resolve the same defaults as execution before the operator has selected media.
+pub(crate) fn voice_panel_defaults() -> R<Value> {
+    merged_operation_fields("live_voice_chain", &serde_json::json!({}), true, true)
+}
+
+fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
@@ -6995,9 +7385,11 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
+            | "ab_compare"
             | "color_scopes"
             | "spherical_video"
             | "clip_color_match"
+            | "library_export"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -7015,6 +7407,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_mastering"
             | "audio_route"
             | "video_stabilizer"
+            | "live_voice_chain"
+            | "spectral_audio_editor"
             | "midi_control"
             | "premiere_ingest"
     ) {
@@ -7025,7 +7419,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             explicit.clone(),
         ))?;
     }
-    crate::operation_contract::check(name, request, false)
+    crate::operation_contract::check(name, request, defaults)
         .map_err(|error| operation_error(name, request, error))?;
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
@@ -7065,6 +7459,17 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             .and_then(Value::as_str)
             .unwrap_or("analyze");
         let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    let library_export_allowed = if name == "library_export" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("scan");
+        let allowed = crate::library_export::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -7115,8 +7520,12 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         String::new()
     };
-    let named_request_keys: Vec<String> =
-        if gui && matches!(name, "restore_presets" | "midi_control" | "premiere_ingest") {
+    let named_request_keys: Vec<String> = if gui
+        && matches!(
+            name,
+            "restore_presets" | "midi_control" | "premiere_ingest" | "watch_folder_auto_convert"
+        )
+    {
         explicit.keys().cloned().collect()
     } else {
         Vec::new()
@@ -7150,7 +7559,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     if gui
         && !matches!(
             name,
-            "dvd_nav"
+            "library_export" | "live_voice_chain"
+                | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
                 | "clip_color_match"
@@ -7179,6 +7589,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         } else if matches!(
             name,
             "scene_collections"
+                | "ab_compare"
                 | "audio_track_splitter"
                 | "scene_cut"
                 | "radio_recorder"
@@ -7217,8 +7628,10 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "memory_budget"
                 | "library_catalog"
                 | "restore_presets"
+                | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "spectral_audio_editor"
                 | "cd_rip"
         ) {
             let allowed_saved: &[&str] = match name {
@@ -7226,6 +7639,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
                 }
                 "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                "ab_compare" => AB_COMPARE_SAVED_FIELDS,
                 "restore_presets" => &[
                     "default_preset",
                     "target_height",
@@ -7237,6 +7651,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 _ => &["directory"],
@@ -7249,17 +7664,20 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
+            if name == "spectral_audio_editor" {
+                crate::spectral_audio_editor::validate_defaults(&saved_map)?;
+            }
             if name == "cd_rip" {
                 crate::cd_rip::validate_defaults(&saved_map)?;
             }
-        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         } else if name == "premiere_ingest" {
             crate::premiere_ingest::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = action_allowed {
+        if let Some(allowed) = action_allowed.or(library_export_allowed) {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = scene_cut_allowed {
@@ -7325,8 +7743,10 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "webp_sequence" => Some("webp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
+        "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
         "layout_scaling" => Some("layout."),
+        "ab_compare" => Some("ab_compare."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "legacy_intake" => Some("legacy_intake."),
         "preview_viewport" => Some("preview_viewport."),
@@ -7345,8 +7765,9 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
-        "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
+        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
@@ -7383,6 +7804,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                         "target_lufs",
                         "ceiling_db",
                     ],
+                    "live_voice_chain" if matches!(field, "format" | "bitrate_kbps") => &["format", "bitrate_kbps"],
+                    "live_voice_chain" => disc_library::live_voice_chain::FIELD_NAMES,
                     _ => &["format", "stem_format", "bitrate_kbps"],
                 };
                 if !consumed.contains(&field) {
@@ -7460,6 +7883,17 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 }
                 None if prefix == "audio."
                     && field == "bitrate_kbps"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    continue
+                }
+                // The voice chain takes its preset as the base, so a voice
+                // setting that still carries a built-in value must not
+                // flatten the preset that was chosen. Only a setting the user
+                // has chosen rides over the preset.
+                None if name == "live_voice_chain"
+                    && field.starts_with("voice_")
+                    && field != "voice_preset"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     continue
@@ -8009,7 +8443,8 @@ pub(crate) fn run_operation(
         "per_app_audio" => per_app_audio::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" => sound::operation(name, &x),
+        | "audio_route" | "live_voice_chain" => sound::operation(name, &x),
+        "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -8033,6 +8468,10 @@ pub(crate) fn run_operation(
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "spectral_audio_editor" => {
+            sync_memory_budget_settings()?;
+            crate::spectral_audio_editor::operation(&x)
         }
         "cd_rip" => crate::cd_rip::operation(&x),
         "radio_recorder" => {
@@ -8104,6 +8543,7 @@ pub(crate) fn run_operation(
             register_scope_codecs();
             crate::clip_color_match::operation(&x)
         }
+        "library_export" => crate::library_export::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
         "render_delay" => {
             sync_memory_budget_settings()?;
@@ -8114,6 +8554,7 @@ pub(crate) fn run_operation(
             register_stabilizer_host();
             crate::video_stabilizer::operation(&x)
         }
+        "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the

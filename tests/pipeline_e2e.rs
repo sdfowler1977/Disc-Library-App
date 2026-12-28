@@ -111,8 +111,6 @@ mod media_pipeline {
     mod h264_deblock;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
-    #[path = "../../src/media_pipeline/prores.rs"]
-    pub mod prores;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
     #[path = "../../src/media_pipeline/mkv.rs"]
@@ -131,6 +129,8 @@ mod media_pipeline {
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
+    #[path = "../../src/media_pipeline/prores.rs"]
+    pub mod prores;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/quality.rs"]
@@ -3630,6 +3630,20 @@ mod queue {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("disc-library-sota-e2e-capture-data"))
     }
+
+    #[cfg(windows)]
+    pub struct Config {
+        pub device: String,
+    }
+
+    #[cfg(windows)]
+    impl Config {
+        pub fn load() -> Self {
+            let saved = std::fs::read_to_string(home().join("settings")).unwrap_or_default();
+            let device = saved.lines().nth(12).filter(|value| !value.is_empty()).unwrap_or("cpu");
+            Self { device: device.to_owned() }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -3672,6 +3686,7 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
+// The legacy footage decoder uses explicit paths for its path-loaded children.
 #[cfg(windows)]
 #[path = "../src"]
 mod readers {
@@ -3706,6 +3721,10 @@ mod per_app_audio {
 }
 
 mod engine_cli {
+    pub fn sync_memory_budget_settings() -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
         if path.is_file() {

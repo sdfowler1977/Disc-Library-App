@@ -6,10 +6,10 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-mod asf;
-mod bink;
+pub(crate) mod asf;
+pub(crate) mod bink;
 pub(crate) mod dv;
-mod smacker;
+pub(crate) mod smacker;
 pub(crate) mod matroska_stream;
 pub(crate) mod hevc;
 
@@ -201,7 +201,7 @@ fn picture_span(mut span: MediaSpan, expected: Option<usize>, budget: &ParseBudg
     Ok(span)
 }
 
-fn frame_rgb<const CHANNELS: usize>(
+pub(crate) fn frame_rgb<const CHANNELS: usize>(
     data: &[u8],
     width: usize,
     height: usize,
@@ -1013,8 +1013,7 @@ fn block_layout<R: Read>(reader: &mut BoundedReader<R>) -> Result<BlockLayout, S
     })
 }
 
-#[cfg(test)]
-fn block_frames(p: &[u8]) -> Result<(u64, i16, Vec<&[u8]>), String> {
+pub(crate) fn block_frames(p: &[u8]) -> Result<(u64, i16, Vec<&[u8]>), String> {
     let mut reader = BoundedReader::new(p, p.len());
     let layout = block_layout(&mut reader)?;
     let mut start = p.len() - reader.remaining();
@@ -1147,7 +1146,7 @@ fn matroska_block(
 #[derive(Default)]
 pub(crate) struct MkvTrack {
     pub(crate) number: u64,
-    kind: u64,
+    pub(crate) kind: u64,
     pub(crate) codec: String,
     pub(crate) private: Vec<u8>,
     pub(crate) width: usize,
@@ -1164,6 +1163,11 @@ pub(crate) struct MkvTrack {
     uncompressed_fourcc: [u8; 4],
     pub(crate) color: Option<disc_library::time_remap::ColorMetadata>,
     video_bits_per_channel: u8,
+    pub(crate) color_primaries: Option<u8>,
+    pub(crate) transfer_characteristics: Option<u8>,
+    pub(crate) matrix_coefficients: Option<u8>,
+    pub(crate) color_range: Option<u8>,
+    pub(crate) bits_per_channel: Option<u8>,
     pub(crate) colour: MatroskaColour,
 }
 
@@ -1250,29 +1254,43 @@ impl MkvTrack {
                                 0x55B1 => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.matrix = Some(n);
+                                    if let Ok(v) = u8::try_from(n) {
+                                        self.matrix_coefficients = Some(v);
+                                    }
                                     col.matrix_coefficients = u16::try_from(n).map_err(|_| "Invalid matrix")?;
                                     seen = true;
                                 }
                                 0x55B2 => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.bits_per_channel = Some(n);
-                                    self.video_bits_per_channel = u8::try_from(n).map_err(|_| "Invalid bit depth")?;
+                                    let v = u8::try_from(n).map_err(|_| "Invalid bit depth")?;
+                                    self.bits_per_channel = Some(v);
+                                    self.video_bits_per_channel = v;
                                 }
                                 0x55B9 => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.range = Some(n);
+                                    if let Ok(v) = u8::try_from(n) {
+                                        self.color_range = Some(v);
+                                    }
                                     col.full_range = n == 2;
                                     seen = true;
                                 }
                                 0x55BA => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.transfer = Some(n);
+                                    if let Ok(v) = u8::try_from(n) {
+                                        self.transfer_characteristics = Some(v);
+                                    }
                                     col.transfer_characteristics = u16::try_from(n).map_err(|_| "Invalid transfer")?;
                                     seen = true;
                                 }
                                 0x55BB => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.primaries = Some(n);
+                                    if let Ok(v) = u8::try_from(n) {
+                                        self.color_primaries = Some(v);
+                                    }
                                     col.primaries = u16::try_from(n).map_err(|_| "Invalid primaries")?;
                                     seen = true;
                                 }
@@ -1336,8 +1354,7 @@ impl MkvTrack {
     }
 }
 
-#[cfg(test)]
-fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
+pub(crate) fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
     let mut track = MkvTrack::initial();
     let mut has_bcp47 = false;
     elements(data, 0, data.len(), |id, p| track.field(id, p, &mut has_bcp47))?;

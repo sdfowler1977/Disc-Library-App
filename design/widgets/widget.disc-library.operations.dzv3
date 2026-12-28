@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ccf1aced8cfb7a0e4be8552480f00988f84f393b5d9e112bd4c6caac2f292694",
+  "content_digest": "sha256:5fd0de0a8b29320b2a119f97736671c88e308e3a6d67233005ff42a1c5ecdb70",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -205,6 +205,31 @@
         "accelerator:choice:auto|gpu|npu|cpu",
         "audio_sync_max_offset_ms:uint",
         "audio_resync_horizon_ms:uint"
+      ]
+    },
+    "ab_compare": {
+      "label": "A/B comparison",
+      "fields": [
+        "source:path",
+        "second:path",
+        "output:path",
+        "mode:choice:side_by_side|split_horizontal|split_vertical|difference|heatmap",
+        "alignment:choice:frame|time",
+        "reference:choice:first|second",
+        "split_ratio:float",
+        "difference_gain:float",
+        "metrics:bool",
+        "video_codec:choice:auto|h264|h264_intra|hevc|prores|prores_hq|prores_lt|prores_proxy",
+        "rate_control:choice:vbr|cbr|crf|cqp|lossless|abr",
+        "multipass:choice:single|quarter_res|full_res",
+        "video_bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "qp_crf:uint",
+        "cfr:bool",
+        "keyframe_interval:uint",
+        "preset:choice:ultrafast|fast|balanced|quality|max_quality|low_latency",
+        "profile:choice:baseline|main|high",
+        "output_fps:text"
       ]
     },
     "alpha_channel_export": {
@@ -707,6 +732,41 @@
         "downmix:bool",
         "stems_dir:path",
         "stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "live_voice_chain": {
+      "label": "Live voice chain",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "track:uint",
+        "downmix:bool",
+        "voice_preset:choice:off|podcast|streaming|broadcast",
+        "voice_suppression_enabled:bool",
+        "voice_suppression_strength:float",
+        "voice_suppression_adaptation:float",
+        "voice_suppression_quality:choice:low_latency|balanced|high_quality",
+        "voice_suppression_speech_presence:bool",
+        "voice_de_esser_enabled:bool",
+        "voice_de_esser_split_hz:float",
+        "voice_de_esser_amount_db:float",
+        "voice_de_esser_threshold_db:float",
+        "voice_de_esser_max_reduction_db:float",
+        "voice_de_esser_quality:float",
+        "voice_de_esser_attack_ms:float",
+        "voice_de_esser_release_ms:float",
+        "voice_de_esser_mix:float",
+        "voice_loudness_enabled:bool",
+        "voice_target_lufs:float",
+        "voice_ceiling_dbtp:float",
+        "voice_limiter_release_ms:float",
+        "voice_limiter_lookahead_ms:float",
+        "voice_ride_ms:float",
+        "voice_max_boost_db:float",
+        "voice_max_cut_db:float",
+        "voice_limiter_attack_ms:float",
         "bitrate_kbps:uint"
       ]
     },
@@ -1651,6 +1711,11 @@
       "actions": ["analyze", "export", "cut"],
       "fields": ["source:path", "output:path", "overwrite:bool", "cut_mode:choice:segments|chaptered", "bitrate_kbps:uint", "stream_copy:bool", "workers:uint", "max_frames:uint", "histogram_bins:uint", "block_size:uint", "block_delta:uint", "block_change_percent:uint", "adaptive_window:uint", "cut_margin_percent:uint", "cut_gap_frames:uint", "black_threshold:uint", "black_spread:uint", "black_min_frames:uint", "freeze_threshold:uint", "freeze_min_frames:uint"]
     },
+    "library_export": {
+      "label": "Library export",
+      "actions": ["scan", "read", "export", "extract_art", "embed_art"],
+      "fields": ["root:path", "source:path", "art:path", "output:path", "target:choice:kodi|jellyfin|plex", "kinds:choice:movie|episode|disc", "workers:uint", "collision:choice:rename|skip|overwrite|fail", "dry_run:bool", "embed:bool", "xml_indent:bool", "title:text", "year:uint", "plot:text", "genre:text", "studio:text", "director:text", "actors:text", "rating:float", "showtitle:text", "season:uint", "episode:uint", "movie_folder_template:text", "show_folder_template:text", "season_folder_template:text", "movie_nfo_template:text", "show_nfo_template:text", "episode_nfo_template:text", "poster_name:text", "fanart_name:text", "banner_name:text"]
+    },
     "radio_hub": {
       "label": "Internet radio",
       "actions": [
@@ -1818,6 +1883,73 @@
         "max_episodes_per_refresh:uint"
       ],
       "label": "Radio and podcasts"
+    },
+    "watch_folder_auto_convert": {
+      "label": "Watch folder convert",
+      "actions": [
+        "status",
+        "list",
+        "scan",
+        "run",
+        "watch",
+        "stop",
+        "cancel",
+        "retry"
+      ],
+      "fields": [
+        "folders:path",
+        "output_dir:path",
+        "delivery_profile:choice:archival-master|home-theater-4k-hdr|living-room-1080p|portable|8k-ready",
+        "move_originals:bool",
+        "settle_ms:uint",
+        "include_subfolders:bool",
+        "workers:uint",
+        "max_attempts:uint",
+        "scan_depth:uint",
+        "poll_ms:uint",
+        "reconcile_interval_ms:uint",
+        "backoff_floor_ms:uint",
+        "backoff_ceiling_ms:uint",
+        "backoff_growth:float",
+        "duration_ms:uint",
+        "id:uint"
+      ]
+    },
+    "spectral_audio_editor": {
+      "label": "Spectral Audio Editor",
+      "actions": [
+        "analyze",
+        "select",
+        "attenuate",
+        "remove",
+        "heal",
+        "undo",
+        "redo",
+        "preview",
+        "export",
+        "status",
+        "reset"
+      ],
+      "fields": [
+        "source:path",
+        "track:uint",
+        "start_ms:float",
+        "end_ms:float",
+        "low_hz:float",
+        "high_hz:float",
+        "channel:uint",
+        "gain_db:float",
+        "fft_size:uint",
+        "hop_size:uint",
+        "fade_ms:float",
+        "history_limit:uint",
+        "spectrogram_columns:uint",
+        "spectrogram_rows:uint",
+        "hardware:bool",
+        "output:path",
+        "format:text",
+        "bitrate_kbps:uint"
+      ]
     },
     "midi_control": {
       "label": "MIDI control surface",
