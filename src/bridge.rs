@@ -652,6 +652,18 @@ impl Default for Studio {
     }
 }
 
+/// The studio behind the request surface drives the control surface the
+/// same way it drives a keystroke.
+impl disc_library::midi_control::StudioActions for Studio {
+    fn run(
+        &self,
+        operation: &crate::hotkey_macros::Operation,
+        context: &V,
+    ) -> Result<V, String> {
+        self.run_surface_action(operation, context)
+    }
+}
+
 /// A name safe to use as a file name: letters, digits, dashes and underscores.
 fn sanitize_name(name: &str) -> R<String> {
     if name.is_empty()
@@ -3665,7 +3677,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, media, image, text, browser, srt, network_stream, whep_stream, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -3706,6 +3718,16 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::Rist, Some(endpoint)) => {
+                    if !matches!(
+                        crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?,
+                        crate::screen_capture::studio::stream::Endpoint::Rist { .. }
+                    ) {
+                        return Err("RIST source needs a rist:// endpoint".into());
+                    }
+                    endpoint.to_string()
+                }
+                (SourceKind::Rist, None) => return Err("RIST source needs an endpoint".into()),
                 (_, Some(id)) => sanitize_name(id)?,
                 (_, None) => kind.name().to_string(),
             };
@@ -4782,6 +4804,26 @@ impl Studio {
         }
     }
 
+    /// Runs the studio action a control surface fired.
+    ///
+    /// The mapping carries the same operation vocabulary a keystroke
+    /// carries, so a pad reaches the same scene switch, mute, recording and
+    /// streaming controls a keystroke reaches.
+    fn run_surface_action(
+        &self,
+        operation: &crate::hotkey_macros::Operation,
+        context: &V,
+    ) -> R<V> {
+        use crate::hotkey_macros::{ExpandedAction, Operation as MacroOperation};
+        match ExpandedAction::try_from(operation.clone()) {
+            Ok(expanded) => self.execute_expanded_action(expanded, context),
+            Err(error) => match operation {
+                MacroOperation::RunMacro { name } => self.run_macro(name, None, context),
+                _ => Err(error),
+            },
+        }
+    }
+
     fn load_hotkey_profile(&self, args: &V) -> R<V> {
         use crate::hotkey_macros::{Engine, Profile, FORMAT_MARKER};
         let persist = args.get("persist").and_then(V::as_bool).unwrap_or(true);
@@ -5505,7 +5547,7 @@ impl Studio {
             } else {
                 None
             }
-        } else if kind == "srt" {
+        } else if kind == "srt" || kind == "rist" {
             Some(name.to_owned())
         } else {
             Some(safe_source_token(name, kind))
@@ -6355,6 +6397,67 @@ impl State {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.load_hotkey_profile(args)
     }
+    /// Runs one control-surface operation against the live studio, so a pad
+    /// the user binds in the window drives the same studio the rest of the
+    /// window drives.
+    pub(crate) fn run_midi_control(&self, args: &V) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        let request = crate::engine_cli::operation_input(
+            "midi_control",
+            &serde_json::to_string(args).unwrap_or_else(|_| "{}".to_owned()),
+            true,
+        )?;
+        let result = crate::engine_cli::midi_control_operation_with_studio(
+            &request,
+            Some(&self.shared.studio),
+        )?;
+        self.shared.studio.refresh_settings()?;
+        Ok(result)
+    }
+
+    /// Starts a background MIDI listener against the live studio so GUI Learn
+    /// captures the next incoming message without blocking the window loop.
+    pub(crate) fn start_midi_learn_listen(
+        &self,
+        input_device: Option<String>,
+        duration_ms: u64,
+    ) -> R<(Arc<AtomicBool>, mpsc::Receiver<R<V>>)> {
+        if duration_ms == 0 {
+            return Err("MIDI learn timeout must be greater than zero milliseconds.".into());
+        }
+        self.shared.studio.refresh_settings()?;
+        let mut args = json!({
+            "action": "listen",
+            "duration_ms": duration_ms,
+        });
+        if let Some(device) = input_device.filter(|d| !d.trim().is_empty()) {
+            args["input_device"] = json!(device);
+        }
+        let request = crate::engine_cli::operation_input(
+            "midi_control",
+            &args.to_string(),
+            true,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let shared = Arc::clone(&self.shared);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("midi-learn-listen".into())
+            .spawn(move || {
+                let result = crate::midi_control_operation::listen_with_stop(
+                    &request,
+                    Duration::from_millis(duration_ms),
+                    Some(&shared.studio),
+                    Some(&stop_worker),
+                    true,
+                );
+                let _ = shared.studio.refresh_settings();
+                let _ = tx.send(result);
+            })
+            .map_err(|error| format!("Cannot start MIDI learn listener: {error}"))?;
+        Ok((stop, rx))
+    }
     pub(crate) fn run_studio_macro(&self, name: &str, profile: Option<&Path>) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.run_macro(name, profile, &json!({}))
@@ -6864,7 +6967,7 @@ impl Desktop {
  tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
  tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|media|image|text|browser|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|media|image|text|browser|srt|rist|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -7152,6 +7255,107 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }
                 }
                 entry["inputSchema"]["properties"] = props;
+            } else if name == "crash_safe_recover" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "path": {"type": "string", "minLength": 1}
+                });
+            } else if name == "recording_recovery_prompt" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::recording_recovery_prompt::ACTIONS},
+                    "path": {"type": "string", "minLength": 1}
+                });
+            } else if name == "radio_recorder" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                if let Some(m) = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "status", "stations_list", "station_add", "station_remove",
+                        "record_station", "record", "record_multi",
+                        "wishlist_list", "wishlist_add", "wishlist_remove",
+                        "schedule_list", "schedule_add", "schedule_remove",
+                        "schedule_due", "schedule_run_due",
+                        "scheduler_status", "scheduler_start", "scheduler_stop",
+                        "history"
+                    ]},
+                    "id": {"type": ["string", "integer"]},
+                    "station_id": {"type": "string"},
+                    "station_ids": {"type": "array", "items": {"type": "string"}},
+                    "name": {"type": "string"},
+                    "url": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "country": {"type": "string"},
+                    "language": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "codec": {"type": "string"},
+                    "notes": {"type": "string"},
+                    "query": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "title": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::AUDIO_OUTPUT_FORMATS},
+                    "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    "duration_secs": {"type": "integer", "minimum": 1}
+                }).as_object() {
+                    props.extend(m.clone());
+                }
+                if let Some(m) = json!({
+                    "max_bytes": {"type": "integer", "minimum": 1024},
+                    "max_tracks": {"type": "integer", "minimum": 1},
+                    "split_on_metadata": {"type": "boolean"},
+                    "split_on_silence": {"type": "boolean"},
+                    "split_songs": {"type": "boolean"},
+                    "wishlist_only": {"type": "boolean"},
+                    "write_tags": {"type": "boolean"},
+                    "max_parallel_stations": {"type": "integer", "minimum": 1},
+                    "max_concurrent": {"type": "integer", "minimum": 1},
+                    "poll_interval_ms": {"type": "integer", "minimum": 1},
+                    "store_path": {"type": "string"},
+                    "stream_url": {"type": "string"},
+                    "station_name": {"type": "string"},
+                    "start_utc": {"type": "string"},
+                    "now_utc": {"type": "string"},
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "recurrence": {"type": "string", "enum": crate::radio_podcast::SCHEDULE_RECURRENCES},
+                    "repeat": {"type": "string", "enum": ["once", "daily", "weekly"]},
+                    "days_of_week": {"type": "array", "items": {"type": "string"}},
+                    "stations": {"type": "array", "items": {"type": "object"}},
+                    "enabled": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                    "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
+                }).as_object() {
+                    props.extend(m.clone());
+                }
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
+            } else if name == "podcast_manager" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::radio_podcast::PODCAST_ACTIONS},
+                    "id": {"type": "string"},
+                    "subscription_id": {"type": "string"},
+                    "feed_url": {"type": "string"},
+                    "url": {"type": "string"},
+                    "guid": {"type": "string"},
+                    "episode_index": {"type": "integer", "minimum": 0},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::AUDIO_OUTPUT_FORMATS},
+                    "write_tags": {"type": "boolean"},
+                    "poll_interval_minutes": {"type": "integer", "minimum": 5, "maximum": 43200},
+                    "auto_download": {"type": "boolean"},
+                    "auto_download_limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "max_episodes_retained": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "schedule_enabled": {"type": "boolean"},
+                    "now_utc": {"type": "string"},
+                    "downloaded_only": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
+                });
             } else if name == "per_app_audio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -8032,7 +8236,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 );
                 props.insert(
                     "protocol".into(),
-                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip"]}),
+                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip", "rist"]}),
                 );
                 props.insert(
                     "direction".into(),
@@ -8074,6 +8278,68 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }),
                 );
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "transport_rist" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                for (k, v) in [
+                    ("input", json!({"type": ["object", "string"]})),
+                    ("action", json!({"type": "string", "enum": crate::transport_rist::ACTIONS})),
+                    ("role", json!({"type": "string", "enum": ["caller", "listener", "rendezvous"]})),
+                    ("url", json!({"type": "string"})),
+                    ("source", json!({"type": "string"})),
+                    ("output", json!({"type": "string"})),
+                    ("peer", json!({"type": "string"})),
+                    ("bind", json!({"type": "string"})),
+                    ("profile", json!({"type": "string", "enum": ["simple", "main"]})),
+                    ("encryption", json!({"type": "string", "enum": ["none", "aes128", "aes256"]})),
+                    ("passphrase", json!({"type": "string", "writeOnly": true})),
+                    ("pbkdf2_iterations", json!({"type": "integer", "minimum": 1})),
+                    ("key_rotation_packets", json!({"type": "integer", "minimum": 0})),
+                    ("tunnel_mode", json!({"type": "string", "enum": ["reduced_overhead", "ipv4_udp"]})),
+                    ("tunnel_src_ip", json!({"type": "string"})),
+                    ("tunnel_dst_ip", json!({"type": "string"})),
+                    ("nack_mode", json!({"type": "string", "enum": ["range", "bitmask", "both"]})),
+                    ("buffer_ms", json!({"type": "integer", "minimum": 0})),
+                    ("latency_ms", json!({"type": "integer", "minimum": 0})),
+                    ("mtu", json!({"type": "integer", "minimum": 16})),
+                    ("reorder_window_packets", json!({"type": "integer", "minimum": 0})),
+                    ("nack_interval_ms", json!({"type": "integer", "minimum": 1})),
+                    ("max_retransmits", json!({"type": "integer", "minimum": 0})),
+                    ("rtcp_interval_ms", json!({"type": "integer", "minimum": 1, "maximum": 100})),
+                    ("keepalive_ms", json!({"type": "integer", "minimum": 1000, "maximum": 10000})),
+                    ("keepalive_startup_burst", json!({"type": "integer", "minimum": 3, "maximum": 10})),
+                    ("keepalive_startup_interval_ms", json!({"type": "integer", "minimum": 0})),
+                    ("peer_idle_timeout_ms", json!({"type": "integer", "minimum": 0})),
+                    ("reassembly_max_bytes", json!({"type": "integer", "minimum": 0})),
+                    ("reassembly_timeout_ms", json!({"type": "integer", "minimum": 0})),
+                    ("drain_ms", json!({"type": "integer", "minimum": 0})),
+                    ("timeout_ms", json!({"type": "integer", "minimum": 1})),
+                    ("virt_src_port", json!({"type": "integer", "minimum": 1, "maximum": 65534})),
+                    ("virt_dst_port", json!({"type": "integer", "minimum": 1, "maximum": 65534})),
+                    ("bandwidth_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("cname", json!({"type": "string"})),
+                    ("payload_type", json!({"type": "integer", "minimum": 0, "maximum": 127})),
+                    ("count", json!({"type": "integer", "minimum": 1})),
+                    (
+                        "packets",
+                        json!({
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "kind": {"type": "integer", "minimum": 0, "maximum": 255},
+                                    "pts_ms": {"type": "integer", "minimum": 0},
+                                    "payload_base64": {"type": "string"}
+                                },
+                                "required": ["kind", "pts_ms", "payload_base64"]
+                            }
+                        }),
+                    ),
+                ] {
+                    props.insert(k.into(), v);
+                }
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "disc_mastering" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -8586,6 +8852,15 @@ impl App for Desktop {
             if k == "streaming_outputs" {
                 self.studio.refresh_settings()?;
                 let result = crate::engine_cli::streaming_outputs_operation_with_studio(
+                    &merged,
+                    Some(&self.studio),
+                )?;
+                self.studio.refresh_settings()?;
+                return Ok(result);
+            }
+            if k == "midi_control" {
+                self.studio.refresh_settings()?;
+                let result = crate::engine_cli::midi_control_operation_with_studio(
                     &merged,
                     Some(&self.studio),
                 )?;
@@ -9234,11 +9509,30 @@ impl App for Desktop {
             "recover_recording" => {
                 let path = Path::new(field(x, "path")?);
                 let recover = x["recover"].as_bool().unwrap_or(true);
-                let summary =
-                    crate::container_recording::inspect_or_recover_hybrid_mp4(path, recover)?;
+                if recover && crate::recording_recovery_prompt::is_active_recording(path) {
+                    return Err(format!("{}: recording is still active", path.display()));
+                }
+                let before =
+                    crate::container_recording::inspect_or_recover_hybrid_mp4(path, false)?;
+                let had_fragments = before.fragments > 0;
+                let had_samples = before.tracks.iter().any(|t| t.samples > 0);
+                let (summary, did_recover, verified, journal_cleared) =
+                    if recover && had_fragments && had_samples {
+                        let summary =
+                            crate::container_recording::inspect_or_recover_hybrid_mp4(path, true)?;
+                        let (verified, journal_cleared) =
+                            crate::recording_recovery_prompt::verify_and_reconcile_iso_recovery(
+                                path,
+                            )?;
+                        (summary, verified, verified, journal_cleared)
+                    } else {
+                        (before, false, false, false)
+                    };
                 Ok(json!({
                     "path": path.display().to_string(),
-                    "recovered": recover,
+                    "recovered": did_recover,
+                    "verified": verified,
+                    "journal_cleared": journal_cleared,
                     "fragments": summary.fragments,
                     "dropped_bytes": summary.dropped_bytes,
                     "tracks": summary.tracks.iter().map(|t| json!({
@@ -9607,6 +9901,7 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
     let _radio_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
@@ -9620,6 +9915,10 @@ pub fn headless(port: Option<u64>) -> R<()> {
         None
     };
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "headless_server",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
     let mut queue = crate::queue::history();
     {
         use std::io::Write as _;

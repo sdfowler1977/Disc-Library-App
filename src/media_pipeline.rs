@@ -1,7 +1,7 @@
 //! Pure-Rust media pipeline: probe, decode, encode, mux.
 //!
 //! Everything the rip, convert, mux and probe stages need runs inside this
-//! process. No stage spawns `ffmpeg` or `ffprobe`; the codecs below are owned
+//! process. No stage spawns external media or probe executables; the codecs below are owned
 //! Rust implementations and the only operating-system calls live in
 //! `disc-os-ffi`, where the unsafe code is isolated.
 //!
@@ -1298,7 +1298,7 @@ pub(crate) fn encode_program_stream(
                 if let Some(stream) = audio_stream {
                     demuxer = demuxer.only_audio(stream);
                 }
-                let mut reader = Mpeg2Reader::new();
+                let mut reader = Mpeg2Reader::resilient();
                 let mut pictures = Pictures::new(deinterlace);
                 let mut last_bytes = 0u64;
                 let mut decoded_any = false;
@@ -1365,6 +1365,11 @@ pub(crate) fn encode_program_stream(
                     {
                         return Ok(());
                     }
+                }
+                let damage = reader.damage();
+                crate::media_pipeline::mpeg2::publish_damage(damage);
+                if damage.any() {
+                    eprintln!("{damage}");
                 }
                 Ok(())
             })();
@@ -2492,7 +2497,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
 
-    let mut reader = Mpeg2Reader::new();
+    let mut reader = Mpeg2Reader::resilient();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
@@ -2581,6 +2586,11 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     drain(&mut reader, true)?;
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
+    }
+    let damage = reader.damage();
+    mpeg2::publish_damage(damage);
+    if damage.any() {
+        eprintln!("{damage}");
     }
     let _ = apply_mixed_ntsc_field_clock(&mut writer, rate_num, rate_den, &frame_fields)?;
     writer.finish()?;
@@ -3002,7 +3012,7 @@ fn encode_matroska_from(
     }
 
     if is_mpeg2 && !mpeg2_stream.is_empty() {
-        let mut reader = Mpeg2Reader::new();
+        let mut reader = Mpeg2Reader::resilient();
         let mut pictures = Pictures::new(request.deinterlace);
         reader.push(&mpeg2_stream);
         reader.finish();
