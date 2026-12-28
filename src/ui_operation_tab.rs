@@ -29659,4 +29659,90 @@ mod operation_tests {
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
     }
+
+    #[test]
+    fn rolling_shutter_gui_runs_ordinary_and_scoped_failure_cleanly() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("rolling-shutter-gui");
+        let source = data.path.join("clip.m2v");
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 48,
+                frame_count: 4,
+                aspect: VideoAspect::Ratio4x3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 176,
+            }),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Saved defaults accept tuning fields and refuse request-owned fields.
+        app.action(r#"cfg:set:rolling_shutter:{"correction_strength":1.25,"workers":1,"analysis_height":32}"#)
+            .unwrap();
+        assert!(
+            app.action(r#"cfg:set:rolling_shutter:{"output":"nope.mp4"}"#)
+                .is_err()
+        );
+
+        app.action("operations_page").unwrap();
+        let page = operation_names()
+            .iter()
+            .position(|k| *k == "rolling_shutter")
+            .unwrap()
+            / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:rolling_shutter"));
+
+        app.action("op:kind:rolling_shutter").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:source"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:analyze"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:preview"));
+
+        // Ordinary artifact-free analyze execution through the GUI.
+        app.action("op:action:analyze").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["operation"], "rolling_shutter");
+        assert_eq!(response["action"], "analyze");
+        assert_eq!(response["frames"], 4);
+        assert_eq!(response["correction_strength"], 1.25);
+
+        // Scoped failure (out-of-range preview frame) fails locally without
+        // disabling subsequent operations.
+        app.action("op:action:preview").unwrap();
+        app.draw(&mut canvas);
+        app.operation.fields.insert("frame".into(), "99".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("out of range"),
+            "expected scoped out-of-range message in GUI result, got: {}",
+            app.operation.result
+        );
+
+        // Subsequent ordinary analyze succeeds cleanly in the same GUI session.
+        app.operation.fields.remove("frame");
+        app.action("op:action:analyze").unwrap();
+        execute(&mut app, &mut canvas);
+        let recovered = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(recovered["operation"], "rolling_shutter");
+        assert_eq!(recovered["frames"], 4);
+    }
 }

@@ -30,8 +30,8 @@
 
 use crate::audio_mastering::Soundtrack;
 use crate::footage::{
-    pack_b64a, pack_yuv16, probe_precision_header, read_precision, yuv16_fourcc, PrecisionClip,
-    PrecisionFrame, PrecisionHeader, PrecisionVideoReader,
+    pack_b64a, pack_yuv16, probe_precision_header, read_precision_budgeted, yuv16_fourcc,
+    PrecisionClip, PrecisionFrame, PrecisionHeader, PrecisionVideoReader,
 };
 use crate::legacy_footage::hevc::HevcPrecisionIntraEncoder;
 use crate::media_pipeline::{
@@ -472,6 +472,41 @@ fn estimate_preview_buffers_bytes(
     Ok(ppm_peak.max(measure_peak))
 }
 
+/// Extra RGB24 video-buffer residency incurred during fallback decode paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeFallbackOverhead {
+    /// Native precision decode (MP4/MOV, Matroska, or AVI v210/yuv16/BGRA32),
+    /// or post-decode accounting after temporary decode buffers are dropped.
+    None,
+    /// Generic sequential fallback (`footage::read_precision_budgeted`): builds
+    /// RGB16 frames one at a time and drops each RGB24 frame as it converts,
+    /// so at most one RGB24 frame (`3 B/px`) coexists with RGB16 output.
+    SequentialRgb24,
+    /// Standard AVI fallback (`legacy_footage::read_avi_precision` -> `read_avi`):
+    /// retains the full RGB24 frame list (`3 B/px * frames`) while building
+    /// RGB16 output (`6 B/px * frames`), totaling `9 B/px` of video buffers.
+    AviRetainedRgb24,
+}
+
+fn classify_decode_fallback(source: &Path, header: &PrecisionHeader) -> DecodeFallbackOverhead {
+    if matches!(
+        crate::media_pipeline::source::detect(source),
+        Ok(crate::media_pipeline::source::SourceKind::Avi)
+    ) {
+        // `read_avi_precision` decodes v210 (10-bit), yuv16 (16-bit), and
+        // 32-bit BGRA (`has_alpha == true`) directly; all other 8-bit opaque
+        // AVI paths fall through to `read_avi` and retain the full RGB24 list.
+        if header.bit_depth == 8 && !header.has_alpha {
+            return DecodeFallbackOverhead::AviRetainedRgb24;
+        }
+        return DecodeFallbackOverhead::None;
+    }
+    if !header.supports_streaming {
+        return DecodeFallbackOverhead::SequentialRgb24;
+    }
+    DecodeFallbackOverhead::None
+}
+
 /// Computes the realistic peak resident memory footprint before decoding pixels
 /// so the R16 budget is acquired prior to the large allocation.
 #[allow(clippy::too_many_arguments)]
@@ -483,7 +518,7 @@ fn estimate_peak_bytes(
     chroma: ChromaSubsampling,
     has_alpha: bool,
     is_native_yuv: bool,
-    legacy_rgb24_decode: bool,
+    fallback_overhead: DecodeFallbackOverhead,
     audio_peak_bytes: u64,
     source_file_bytes: u64,
     settings: &Settings,
@@ -506,16 +541,48 @@ fn estimate_peak_bytes(
         .checked_mul(frame_count_u64)
         .ok_or("Clip video memory footprint overflows memory accounting")?;
 
-    // Fallback/legacy decode (`read_precision` -> `footage::read` / `read_avi`)
-    // decodes RGB24 frames (3 bytes/px) alongside RGB16 frames (6 bytes/px),
-    // raising video decode peak to ~9 bytes/px plus the compressed input.
-    let legacy_rgb24_bytes = if legacy_rgb24_decode {
-        pixels
-            .checked_mul(3)
-            .and_then(|b| b.checked_mul(frame_count_u64))
-            .ok_or("Legacy RGB24 decode working set overflows memory accounting")?
-    } else {
-        0
+    let decode_peak = match fallback_overhead {
+        DecodeFallbackOverhead::None => clip_video_bytes
+            .checked_add(source_file_bytes)
+            .and_then(|b| b.checked_add(audio_peak_bytes))
+            .ok_or("Decode peak memory footprint overflows memory accounting")?,
+        DecodeFallbackOverhead::SequentialRgb24 => {
+            // Sequential fallback builds RGB16 frames one at a time and drops
+            // converted RGB24 frames during the loop, so it does not retain a
+            // full RGB24 clip beside the RGB16 clip:
+            // - Phase 1 (generic `footage::read`): N RGB24 frames + compressed input
+            // - Phase 2 (conversion / streaming MPEG-2): N RGB16 frames + 1 RGB24 frame
+            let one_rgb24 = pixels
+                .checked_mul(3)
+                .ok_or("Sequential RGB24 scratch overflows memory accounting")?;
+            let all_rgb24 = one_rgb24
+                .checked_mul(frame_count_u64)
+                .ok_or("Sequential RGB24 phase overflows memory accounting")?;
+            let read_phase = all_rgb24
+                .checked_add(source_file_bytes)
+                .ok_or("Sequential decode input working set overflows memory accounting")?;
+            let convert_phase = clip_video_bytes
+                .checked_add(one_rgb24)
+                .ok_or("Sequential conversion working set overflows memory accounting")?;
+            read_phase
+                .max(convert_phase)
+                .checked_add(audio_peak_bytes)
+                .ok_or("Decode peak memory footprint overflows memory accounting")?
+        }
+        DecodeFallbackOverhead::AviRetainedRgb24 => {
+            // Standard AVI fallback (`read_avi_precision` -> `read_avi`)
+            // retains the full RGB24 frame list (3 B/px) alongside the RGB16
+            // output clip (6 B/px), totaling 9 B/px of video buffers plus
+            // compressed input.
+            let avi_video_bytes = pixels
+                .checked_mul(9)
+                .and_then(|b| b.checked_mul(frame_count_u64))
+                .ok_or("AVI retained RGB24 decode working set overflows memory accounting")?;
+            avi_video_bytes
+                .checked_add(source_file_bytes)
+                .and_then(|b| b.checked_add(audio_peak_bytes))
+                .ok_or("Decode peak memory footprint overflows memory accounting")?
+        }
     };
 
     let target_h = effective_analysis_height(settings, height, mode);
@@ -543,11 +610,6 @@ fn estimate_peak_bytes(
         .checked_mul(per_worker_scratch)
         .ok_or("Analysis scratch buffer overflows memory accounting")?;
 
-    let decode_peak = clip_video_bytes
-        .checked_add(legacy_rgb24_bytes)
-        .and_then(|b| b.checked_add(source_file_bytes))
-        .and_then(|b| b.checked_add(audio_peak_bytes))
-        .ok_or("Decode peak memory footprint overflows memory accounting")?;
     let plan_peak = clip_video_bytes
         .checked_add(audio_peak_bytes)
         .and_then(|b| b.checked_add(analysis_scratch))
@@ -1695,8 +1757,7 @@ pub fn operation(input: &Value) -> R<Value> {
     // 2. Reserve the realistic peak working set BEFORE full decode (R16).
     let source_file_bytes = std::fs::metadata(source).map(|m| m.len()).unwrap_or(0);
     let planned_workers = resolve_workers(settings.workers, header.frame_count, mode);
-    let legacy_rgb24_decode = !header.supports_streaming
-        || (!header.is_native_yuv && header.bit_depth == 8 && !header.has_alpha);
+    let fallback_overhead = classify_decode_fallback(source, &header);
     let header_audio_bytes = header_audio_peak_bytes(&header)?;
     let est_peak = estimate_peak_bytes(
         header.width,
@@ -1706,7 +1767,7 @@ pub fn operation(input: &Value) -> R<Value> {
         header.chroma,
         header.has_alpha,
         header.is_native_yuv,
-        legacy_rgb24_decode,
+        fallback_overhead,
         header_audio_bytes,
         source_file_bytes,
         &settings,
@@ -1715,9 +1776,42 @@ pub fn operation(input: &Value) -> R<Value> {
     )?;
     let mut lease = BudgetLease::reserve("rolling_shutter", est_peak, yolo)?;
 
-    // 3. Full-precision decode (R7).
-    let clip = read_precision(source)
-        .map_err(|e| format!("Could not read {}: {e}", settings.source))?;
+    // 3. Full-precision decode (R7) with active in-decode R16 budget enforcement
+    //    so fallback formats whose headers underestimate frame_count refuse
+    //    BEFORE allocating beyond the active memory budget.
+    let clip = read_precision_budgeted(source, |progress| {
+        let mut required = progress.live_bytes;
+        if progress.width > 0 && progress.height > 0 && progress.frame_count > 0 {
+            let step_workers = resolve_workers(settings.workers, progress.frame_count, mode);
+            let step_peak = estimate_peak_bytes(
+                progress.width,
+                progress.height,
+                progress.frame_count,
+                header.bit_depth,
+                header.chroma,
+                header.has_alpha,
+                progress.is_native_yuv,
+                fallback_overhead,
+                progress.audio_bytes,
+                source_file_bytes,
+                &settings,
+                step_workers,
+                mode,
+            )?;
+            required = required.max(step_peak);
+        }
+        if required > lease.reserved_bytes() {
+            lease.resize("rolling_shutter", required, yolo)?;
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        if e.contains("memory budget") {
+            e
+        } else {
+            format!("Could not read {}: {e}", settings.source)
+        }
+    })?;
     let PrecisionClip {
         width,
         height,
@@ -1741,7 +1835,8 @@ pub fn operation(input: &Value) -> R<Value> {
         None
     };
 
-    // Reconcile the lease if a legacy container's header frame count was an estimate.
+    // Reconcile the lease if a legacy container's header frame count or audio
+    // footprint differed from the header estimate.
     let workers = resolve_workers(settings.workers, frames.len(), mode);
     let actual_is_native_yuv = matches!(frames.first(), Some(PrecisionFrame::Yuv(_)));
     let mut actual_audio_bytes = 0u64;
@@ -1762,7 +1857,7 @@ pub fn operation(input: &Value) -> R<Value> {
         chroma,
         has_alpha,
         actual_is_native_yuv,
-        false,
+        DecodeFallbackOverhead::None,
         actual_audio_bytes.max(header_audio_bytes),
         source_file_bytes,
         &settings,
@@ -2220,6 +2315,7 @@ pub const SAVED_DEFAULT_FIELDS: [&str; 12] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::footage::read_precision;
     use crate::memory_budget::{apply_shared_config, shared_config, BudgetConfig, Ceiling};
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -2591,118 +2687,364 @@ mod tests {
         std::fs::write(path, ps).expect("write MPEG-2 program stream");
     }
 
+    fn write_rgb24_avi(path: &Path, width: usize, height: usize, frames: usize) {
+        fn avi_chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len() + 1);
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            if body.len() % 2 != 0 {
+                out.push(0);
+            }
+            out
+        }
+        fn avi_list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut content = kind.to_vec();
+            content.extend_from_slice(body);
+            avi_chunk(b"LIST", &content)
+        }
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"DIB ");
+        strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&(width as u32).to_le_bytes());
+        strf[8..12].copy_from_slice(&(height as u32).to_le_bytes());
+        strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+        let strl = avi_list(
+            b"strl",
+            &[avi_chunk(b"strh", &strh), avi_chunk(b"strf", &strf)].concat(),
+        );
+        let hdrl = avi_list(b"hdrl", &strl);
+        let stride = (width * 3 + 3) & !3;
+        let mut movi_frames = Vec::new();
+        for f in 0..frames {
+            let mut dib = vec![0u8; stride * height];
+            for y in 0..height {
+                for x in 0..width {
+                    let level = if (x + f + y / 8) % 32 < 16 { 220u8 } else { 32u8 };
+                    let off = y * stride + x * 3;
+                    dib[off] = level;
+                    dib[off + 1] = level;
+                    dib[off + 2] = level;
+                }
+            }
+            movi_frames.extend(avi_chunk(b"00db", &dib));
+        }
+        let movi = avi_list(b"movi", &movi_frames);
+        let mut avi = b"RIFF".to_vec();
+        let riff_body_len = (4 + hdrl.len() + movi.len()) as u32;
+        avi.extend_from_slice(&riff_body_len.to_le_bytes());
+        avi.extend_from_slice(b"AVI ");
+        avi.extend_from_slice(&hdrl);
+        avi.extend_from_slice(&movi);
+        std::fs::write(path, avi).expect("write 24-bit RGB AVI");
+    }
+
     #[test]
-    fn predecode_lease_covers_legacy_rgb24_copy_and_checked_overflow() {
-        use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    fn fallback_decode_enforces_memory_budget_before_overallocating() {
         let _guard = BudgetTestGuard::lock();
+        let dir = test_dir("fallback-decode-budget-guard");
+        let source = dir.join("short_pts_640x480.mpg");
+        // Real 640x480 MPEG-2 PS with 6 decoded frames and a 40ms PTS span, so
+        // probe_precision_header estimates frame_count == 1 while decode yields 6.
+        write_mpeg2_ps(&source, 640, 480, 6, 3600);
 
-        let dir = test_dir("legacy-predecode");
-        let source = dir.join("legacy.m2v");
-        let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
-            width: 128,
-            height: 128,
-            frame_count: 10,
-            aspect: VideoAspect::Ratio4x3,
-            telecined: false,
-            letterboxed: false,
-            luma_level: 180,
-        });
-        std::fs::write(&source, &es).expect("write real MPEG-2 elementary stream");
-
-        let header = probe_precision_header(&source).expect("probe MPEG-2 header");
+        let header = probe_precision_header(&source).expect("probe 640x480 MPEG-2 PS");
         assert!(
             !header.supports_streaming,
-            "MPEG-2 elementary stream must be probed as non-streaming fallback"
+            "MPEG-2 PS must be probed as non-streaming fallback"
         );
-        assert_eq!(header.width, 128);
-        assert_eq!(header.height, 128);
-        assert_eq!(header.frame_count, 10);
+        assert_eq!(header.width, 640);
+        assert_eq!(header.height, 480);
+        assert_eq!(
+            header.frame_count, 1,
+            "short PTS span must make header estimate 1 frame"
+        );
 
-        let file_bytes = std::fs::metadata(&source).unwrap().len();
         let settings = Settings {
             action: "analyze".into(),
             workers: 1,
-            analysis_height: 32,
+            analysis_height: 160,
             ..Settings::default()
         };
-        let without_legacy_copy = estimate_peak_bytes(
-            header.width,
-            header.height,
-            header.frame_count,
+        let file_bytes = std::fs::metadata(&source).unwrap().len();
+        let ceiling = 6_840_320u64;
+        let one_frame_est = estimate_peak_bytes(
+            640,
+            480,
+            1,
             header.bit_depth,
             header.chroma,
             header.has_alpha,
             header.is_native_yuv,
-            false,
+            DecodeFallbackOverhead::SequentialRgb24,
             0,
             file_bytes,
             &settings,
             1,
             ResourceMode::Standard,
         )
-        .expect("estimate without legacy copy");
-        let with_legacy_copy = estimate_peak_bytes(
-            header.width,
-            header.height,
-            header.frame_count,
-            header.bit_depth,
-            header.chroma,
-            header.has_alpha,
-            header.is_native_yuv,
-            true,
-            0,
-            file_bytes,
-            &settings,
-            1,
-            ResourceMode::Standard,
-        )
-        .expect("estimate with legacy copy");
-
-        let rgb24_copy_bytes = (128u64 * 128 * 3) * 10;
-        let rgb16_clip_bytes = (128u64 * 128 * 6) * 10;
-        assert!(
-            with_legacy_copy >= rgb16_clip_bytes + rgb24_copy_bytes + file_bytes,
-            "legacy predecode lease must cover RGB16 + RGB24 copy (9 bpp) + compressed input: got {with_legacy_copy}"
-        );
-        assert!(
-            with_legacy_copy > without_legacy_copy,
-            "legacy predecode estimate ({with_legacy_copy}) must exceed non-legacy ({without_legacy_copy})"
+        .expect("1-frame peak estimate");
+        assert_eq!(
+            one_frame_est, ceiling,
+            "1-frame 640x480 analyze peak must match the 6,840,320-byte ceiling"
         );
 
-        // Set a ceiling strictly above the old 6 bpp estimate and strictly below
-        // the true 9 bpp legacy decode peak: Standard mode must refuse before decode.
-        let mid_ceiling = without_legacy_copy + (with_legacy_copy - without_legacy_copy) / 2;
+        // Verify directly via read_precision_budgeted that fallback decode halts
+        // BEFORE allocating frame 2 (max 1 admitted frame, never 6 frames = 11.06 MB).
         apply_shared_config(BudgetConfig {
             mode: ResourceMode::Standard,
-            ceiling: Ceiling::Bytes(mid_ceiling),
+            ceiling: Ceiling::Bytes(ceiling),
             reserve: None,
         });
-        let err = operation(&json!({
+        let mut lease = BudgetLease::reserve("rolling_shutter", one_frame_est, false)
+            .expect("header lease fits ceiling");
+        let mut max_admitted_frames = 0usize;
+        let decode_err = read_precision_budgeted(&source, |progress| {
+            let mut required = progress.live_bytes;
+            if progress.width > 0 && progress.height > 0 && progress.frame_count > 0 {
+                let step_peak = estimate_peak_bytes(
+                    progress.width,
+                    progress.height,
+                    progress.frame_count,
+                    header.bit_depth,
+                    header.chroma,
+                    header.has_alpha,
+                    progress.is_native_yuv,
+                    DecodeFallbackOverhead::SequentialRgb24,
+                    progress.audio_bytes,
+                    file_bytes,
+                    &settings,
+                    1,
+                    ResourceMode::Standard,
+                )?;
+                required = required.max(step_peak);
+            }
+            if required > lease.reserved_bytes() {
+                lease.resize("rolling_shutter", required, false)?;
+            }
+            max_admitted_frames = max_admitted_frames.max(progress.frame_count);
+            Ok(())
+        })
+        .expect_err("fallback decode must refuse before allocating beyond ceiling");
+        assert!(
+            decode_err.contains("memory budget") && decode_err.contains("8683520"),
+            "expected refusal at frame 2 (8683520 bytes) before over-allocating, got: {decode_err}"
+        );
+        assert_eq!(
+            max_admitted_frames, 1,
+            "fallback decode must stop after 1 frame rather than decoding all 6 frames"
+        );
+        drop(lease);
+
+        // Operation path must return the same pre-over-allocation refusal (8,683,520,
+        // NOT post-decode 16,056,320) under Standard ceiling 6,840,320.
+        let op_err = operation(&json!({
             "action": "analyze",
             "source": source.to_string_lossy(),
             "workers": 1,
-            "analysis_height": 32,
+            "analysis_height": 160,
         }))
-        .expect_err("ceiling between 6 bpp and 9 bpp must refuse legacy clip before decode");
+        .expect_err("operation must refuse before over-allocating during fallback decode");
         assert!(
-            err.contains("memory budget"),
-            "expected memory budget refusal, got: {err}"
+            op_err.contains("memory budget") && op_err.contains("8683520"),
+            "expected in-decode refusal at 2 frames (8683520), not post-decode 16056320; got: {op_err}"
         );
 
-        // Raising the ceiling to cover the legacy decode peak succeeds.
+        // YOLO mode lifts the ceiling and analyzes all 6 frames cleanly.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(ceiling),
+            reserve: None,
+        });
+        let yolo_ok = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 160,
+        }))
+        .expect("YOLO mode must lift ceiling on 640x480 fallback MPEG-2 PS");
+        assert_eq!(yolo_ok["frames"], json!(6));
+
+        // Standard mode also succeeds once the ceiling covers the 6-frame plan peak.
         apply_shared_config(BudgetConfig {
             mode: ResourceMode::Standard,
-            ceiling: Ceiling::Bytes(with_legacy_copy),
+            ceiling: Ceiling::Bytes(16_500_000),
             reserve: None,
         });
         let ok = operation(&json!({
             "action": "analyze",
             "source": source.to_string_lossy(),
             "workers": 1,
+            "analysis_height": 160,
+        }))
+        .expect("Standard mode must succeed when ceiling covers 6-frame peak");
+        assert_eq!(ok["frames"], json!(6));
+    }
+
+    #[test]
+    fn sequential_fallback_omits_avi_retained_allowance_while_avi_keeps_9bpp() {
+        let _guard = BudgetTestGuard::lock();
+        let dir = test_dir("fallback-sequential-vs-avi");
+
+        // 1. Sequential fallback (real 128x128 25-frame MPEG-2 PS): must NOT
+        //    charge the AVI 9 B/px retained-RGB24 allowance, and must succeed
+        //    at the 2,630,000-byte ceiling where the 25-frame plan peak is 2,621,440.
+        let mpg_source = dir.join("seq_25.mpg");
+        write_mpeg2_ps(&mpg_source, 128, 128, 25, 20 * 3600);
+        let mpg_header = probe_precision_header(&mpg_source).expect("probe 128x128 MPEG-2 PS");
+        assert_eq!(
+            classify_decode_fallback(&mpg_source, &mpg_header),
+            DecodeFallbackOverhead::SequentialRgb24
+        );
+        let mpg_file_bytes = std::fs::metadata(&mpg_source).unwrap().len();
+        let settings = Settings {
+            action: "analyze".into(),
+            workers: 1,
+            analysis_height: 32,
+            ..Settings::default()
+        };
+        let seq_est = estimate_peak_bytes(
+            128,
+            128,
+            25,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            false,
+            DecodeFallbackOverhead::SequentialRgb24,
+            0,
+            mpg_file_bytes,
+            &settings,
+            1,
+            ResourceMode::Standard,
+        )
+        .expect("sequential 25-frame peak estimate");
+        assert_eq!(
+            seq_est, 2_621_440,
+            "sequential 25-frame 128x128 analyze peak must be 2,621,440 bytes"
+        );
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(2_630_000),
+            reserve: None,
+        });
+        let mpg_ok = operation(&json!({
+            "action": "analyze",
+            "source": mpg_source.to_string_lossy(),
+            "workers": 1,
             "analysis_height": 32,
         }))
-        .expect("legacy analyze must succeed when ceiling covers 9 bpp peak");
-        assert_eq!(ok["frames"], json!(10));
+        .expect("128x128 25-frame MPEG-2 PS must succeed at 2,630,000-byte ceiling");
+        assert_eq!(mpg_ok["frames"], json!(25));
+
+        // Below the true 2,621,440-byte peak, Standard mode still refuses cleanly.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(2_500_000),
+            reserve: None,
+        });
+        let mpg_err = operation(&json!({
+            "action": "analyze",
+            "source": mpg_source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect_err("ceiling below 2,621,440-byte sequential peak must refuse");
+        assert!(mpg_err.contains("memory budget"), "got: {mpg_err}");
+
+        // 2. Standard AVI fallback (real 128x128 10-frame 24-bit RGB AVI):
+        //    retains full RGB24 frame list alongside RGB16 output, so 9 B/px
+        //    video-buffer estimate remains enforced.
+        let avi_source = dir.join("retained_10.avi");
+        write_rgb24_avi(&avi_source, 128, 128, 10);
+        let avi_header = probe_precision_header(&avi_source).expect("probe 24-bit RGB AVI");
+        assert_eq!(avi_header.width, 128);
+        assert_eq!(avi_header.height, 128);
+        assert_eq!(avi_header.frame_count, 10);
+        assert_eq!(
+            classify_decode_fallback(&avi_source, &avi_header),
+            DecodeFallbackOverhead::AviRetainedRgb24
+        );
+        let avi_file_bytes = std::fs::metadata(&avi_source).unwrap().len();
+        let avi_without_retained = estimate_peak_bytes(
+            avi_header.width,
+            avi_header.height,
+            avi_header.frame_count,
+            avi_header.bit_depth,
+            avi_header.chroma,
+            avi_header.has_alpha,
+            avi_header.is_native_yuv,
+            DecodeFallbackOverhead::SequentialRgb24,
+            0,
+            avi_file_bytes,
+            &settings,
+            1,
+            ResourceMode::Standard,
+        )
+        .expect("estimate without AVI retained copy");
+        let avi_with_retained = estimate_peak_bytes(
+            avi_header.width,
+            avi_header.height,
+            avi_header.frame_count,
+            avi_header.bit_depth,
+            avi_header.chroma,
+            avi_header.has_alpha,
+            avi_header.is_native_yuv,
+            DecodeFallbackOverhead::AviRetainedRgb24,
+            0,
+            avi_file_bytes,
+            &settings,
+            1,
+            ResourceMode::Standard,
+        )
+        .expect("estimate with AVI retained copy");
+        let avi_9bpp_bytes = (128u64 * 128 * 9) * 10;
+        assert!(
+            avi_with_retained >= avi_9bpp_bytes + avi_file_bytes,
+            "AVI predecode lease must cover 9 B/px retained RGB24+RGB16 + file: got {avi_with_retained}"
+        );
+        assert!(
+            avi_with_retained > avi_without_retained,
+            "AVI retained estimate ({avi_with_retained}) must exceed sequential ({avi_without_retained})"
+        );
+
+        let mid_ceiling = avi_without_retained + (avi_with_retained - avi_without_retained) / 2;
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(mid_ceiling),
+            reserve: None,
+        });
+        let avi_err = operation(&json!({
+            "action": "analyze",
+            "source": avi_source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect_err("ceiling below 9 B/px AVI retained-frame peak must refuse before decode");
+        assert!(
+            avi_err.contains("memory budget"),
+            "expected memory budget refusal for AVI, got: {avi_err}"
+        );
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(avi_with_retained),
+            reserve: None,
+        });
+        let avi_ok = operation(&json!({
+            "action": "analyze",
+            "source": avi_source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect("AVI analyze must succeed when ceiling covers 9 B/px retained peak");
+        assert_eq!(avi_ok["frames"], json!(10));
 
         // Checked arithmetic must reject overflowing dimensions/counts/audio instead of saturating.
         assert!(
@@ -2721,7 +3063,7 @@ mod tests {
             ChromaSubsampling::Yuv420,
             false,
             false,
-            true,
+            DecodeFallbackOverhead::AviRetainedRgb24,
             0,
             0,
             &settings,
@@ -2729,7 +3071,7 @@ mod tests {
             ResourceMode::Standard,
         )
         .is_err());
-        let mut bad_header = header;
+        let mut bad_header = avi_header;
         bad_header.audio_track_decode_peak_bytes = vec![u64::MAX, 1];
         assert!(header_audio_peak_bytes(&bad_header).is_err());
     }
