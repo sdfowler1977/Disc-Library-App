@@ -12282,6 +12282,8 @@ pub(crate) fn save_runtime_settings_and_encode_device(
     if let Some(device) = encode_device {
         crate::overrides::save_encode_device(device)?;
     }
+    drop(lock);
+    crate::capture_scheduler::sync_runtime_settings(settings);
     Ok(())
 }
 

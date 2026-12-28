@@ -614,7 +614,7 @@ fn signal_text(signal: &StartSignal) -> String {
 }
 
 /// A recording the scheduler is running.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RunningCapture {
     /// The schedule the recording belongs to.
     pub schedule_id: String,
@@ -630,16 +630,34 @@ pub struct RunningCapture {
     pub stop: Arc<AtomicBool>,
     /// How the recording is doing.
     pub state: Arc<Mutex<CaptureState>>,
+    /// Shared live capture control holding the recorder's metrics timeline,
+    /// split metrics queue policy, and timeline-associated episode title.
+    pub control: Arc<Mutex<LiveCaptureControl>>,
     /// Live episode title shared between schedule updates and the capture
     /// worker loop.
     pub episode_title: Arc<Mutex<Option<String>>>,
     /// Live per-schedule split metrics queue override (`(capacity, yolo)`),
     /// shared between schedule updates and the capture worker loop.
     pub split_queue_override: Arc<Mutex<(Option<usize>, bool)>>,
+    /// Split boundaries observed on the metrics timeline during this capture.
+    pub boundaries: Arc<Mutex<Vec<auto_split::Boundary>>>,
     /// Output part paths written once the capture finishes.
     pub parts: Arc<Mutex<Vec<PathBuf>>>,
     /// Worker handle joined on stop so finalization and split errors surface.
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl std::fmt::Debug for RunningCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningCapture")
+            .field("schedule_id", &self.schedule_id)
+            .field("name", &self.name)
+            .field("folder", &self.folder)
+            .field("started_epoch_secs", &self.started_epoch_secs)
+            .field("duration_minutes", &self.duration_minutes)
+            .field("state", &self.state())
+            .finish()
+    }
 }
 
 impl RunningCapture {
@@ -654,6 +672,14 @@ impl RunningCapture {
     /// Output part files materialized by this recording, if finished.
     pub fn parts(&self) -> Vec<PathBuf> {
         self.parts
+            .lock()
+            .map(|held| held.clone())
+            .unwrap_or_default()
+    }
+
+    /// Split boundaries observed on the metrics timeline for this recording.
+    pub fn boundaries(&self) -> Vec<auto_split::Boundary> {
+        self.boundaries
             .lock()
             .map(|held| held.clone())
             .unwrap_or_default()
@@ -753,6 +779,8 @@ pub struct Scheduler {
     last_error: Option<String>,
     /// Output files written by the most recent finished capture.
     last_parts: Vec<PathBuf>,
+    /// Split boundaries observed during the most recent finished capture.
+    last_boundaries: Vec<auto_split::Boundary>,
 }
 
 impl Default for Scheduler {
@@ -784,6 +812,7 @@ impl Scheduler {
             fired_signal: BTreeMap::new(),
             last_error: None,
             last_parts: Vec::new(),
+            last_boundaries: Vec::new(),
         }
     }
 
@@ -842,6 +871,7 @@ impl Scheduler {
         }
         self.last_error = None;
         self.last_parts.clear();
+        self.last_boundaries.clear();
         match launch(schedule) {
             Ok(capture) => {
                 self.running.push(capture.clone());
@@ -871,7 +901,8 @@ impl Scheduler {
         self.begin_stop_all().len()
     }
 
-    /// Update the live episode title of a currently running schedule, if any.
+    /// Update the live episode title of a currently running schedule, if any,
+    /// tying the change directly onto that capture's shared metrics timeline.
     fn set_live_episode_title(&self, schedule_id: &str, title: Option<String>) {
         if let Some(capture) = self
             .running
@@ -879,7 +910,10 @@ impl Scheduler {
             .find(|capture| capture.schedule_id == schedule_id)
         {
             if let Ok(mut held) = capture.episode_title.lock() {
-                *held = title;
+                *held = title.clone();
+            }
+            if let Ok(mut ctrl) = capture.control.lock() {
+                ctrl.set_split_schedule_episode_title(title);
             }
         }
     }
@@ -898,6 +932,42 @@ impl Scheduler {
         {
             if let Ok(mut held) = capture.split_queue_override.lock() {
                 *held = (capacity, yolo);
+            }
+            let registry = crate::engine_cli::runtime_settings().ok();
+            let rules = registry
+                .as_ref()
+                .map(auto_split::SplitRules::from_registry)
+                .unwrap_or_default();
+            let (limit, effective_yolo) =
+                resolve_split_metrics_queue_policy(capacity, yolo, &rules, registry.as_ref());
+            if let Ok(mut ctrl) = capture.control.lock() {
+                ctrl.split_metrics_queue_limit = limit;
+                ctrl.split_metrics_yolo = effective_yolo;
+            }
+        }
+    }
+
+    /// Apply updated runtime settings (such as `capture_scheduler.episode_title`
+    /// and split metrics queue policy) immediately onto every running capture's
+    /// shared metrics timeline.
+    fn sync_runtime_settings(&self, registry: &disc_library::settings_registry::SettingsRegistry) {
+        if self.running.is_empty() {
+            return;
+        }
+        let settings_title = auto_split::episode_title(registry);
+        let rules = auto_split::SplitRules::from_registry(registry);
+        for capture in &self.running {
+            let (sched_cap, sched_yolo) = capture
+                .split_queue_override
+                .lock()
+                .map(|held| *held)
+                .unwrap_or((None, false));
+            let (limit, yolo) =
+                resolve_split_metrics_queue_policy(sched_cap, sched_yolo, &rules, Some(registry));
+            if let Ok(mut ctrl) = capture.control.lock() {
+                ctrl.set_split_settings_episode_title(settings_title.clone());
+                ctrl.split_metrics_queue_limit = limit;
+                ctrl.split_metrics_yolo = yolo;
             }
         }
     }
@@ -1024,6 +1094,7 @@ impl Scheduler {
                     CaptureState::Finished => {
                         self.last_error = None;
                         self.last_parts = capture.parts();
+                        self.last_boundaries = capture.boundaries();
                     }
                     _ => {}
                 }
@@ -1060,6 +1131,17 @@ impl Scheduler {
 fn scheduler() -> &'static Mutex<Scheduler> {
     static SCHEDULER: OnceLock<Mutex<Scheduler>> = OnceLock::new();
     SCHEDULER.get_or_init(|| Mutex::new(Scheduler::new()))
+}
+
+/// Immediately propagate persisted runtime settings (including
+/// `capture_scheduler.episode_title` and live split queue policy) onto any
+/// currently running scheduled captures' metrics timelines.
+pub(crate) fn sync_runtime_settings(
+    registry: &disc_library::settings_registry::SettingsRegistry,
+) {
+    if let Ok(held) = scheduler().lock() {
+        held.sync_runtime_settings(registry);
+    }
 }
 
 /// The loop the armed scheduler runs.
@@ -1166,6 +1248,106 @@ fn resolve_split_metrics_queue_policy(
     (limit, yolo)
 }
 
+/// Drain queued live split metrics samples from `control` (or fall back to
+/// `latest_metrics` if the queue is empty and a newer frame arrived) and feed
+/// each sample into `splitter` using the episode title stamped on that
+/// sample's `pts_ms` metrics-timeline position.
+fn drain_and_observe_split_metrics<F>(
+    control: &Arc<Mutex<LiveCaptureControl>>,
+    splitter: &mut LiveSplitter,
+    unit: SplitUnit,
+    last_metrics_pts: &mut Option<u64>,
+    initial_episode_title: &mut Option<String>,
+    mut on_boundary: F,
+) where
+    F: FnMut(&auto_split::Boundary),
+{
+    let (queued, fallback_sample) = match control.lock() {
+        Ok(mut held) => {
+            let drained: Vec<_> = held.split_metrics_queue.drain(..).collect();
+            let fallback = if drained.is_empty() {
+                held.latest_metrics.as_ref().map(|metrics| {
+                    crate::screen_capture::studio::recorder::SplitMetricsSample {
+                        pts_ms: metrics.pts_ms,
+                        audio_rms_dbfs_tenths: metrics.audio_rms_dbfs_tenths,
+                        motion_energy: metrics.motion_energy,
+                        window_title: held.window_title.clone(),
+                        episode_title: held.active_episode_title(),
+                    }
+                })
+            } else {
+                None
+            };
+            (drained, fallback)
+        }
+        Err(_) => (Vec::new(), None),
+    };
+
+    let mut feed_sample =
+        |sample: crate::screen_capture::studio::recorder::SplitMetricsSample| {
+            *last_metrics_pts = Some(sample.pts_ms);
+            let resolved_title = resolve_live_episode_title(
+                sample.episode_title.as_deref(),
+                None,
+                &sample.window_title,
+                unit,
+            );
+            let tick = SplitTick {
+                at_ms: sample.pts_ms,
+                audio_dbfs_tenths: Some(sample.audio_rms_dbfs_tenths),
+                motion_energy: sample.motion_energy,
+                episode_title: resolved_title.clone(),
+            };
+            let mut emitted = false;
+            while let Some(boundary) = splitter.observe(&tick) {
+                emitted = true;
+                on_boundary(&boundary);
+                // Only request one rotation per observed boundary; drain any
+                // additional boundary queued on the same tick cleanly.
+                break;
+            }
+            if !emitted && initial_episode_title.is_none() && splitter.boundaries().is_empty() {
+                if let Some(title) = resolved_title {
+                    *initial_episode_title = Some(title);
+                }
+            }
+        };
+
+    if !queued.is_empty() {
+        for sample in queued {
+            feed_sample(sample);
+        }
+    } else if let Some(sample) = fallback_sample {
+        drop(feed_sample);
+        if *last_metrics_pts != Some(sample.pts_ms) {
+            *last_metrics_pts = Some(sample.pts_ms);
+            let resolved_title = resolve_live_episode_title(
+                sample.episode_title.as_deref(),
+                None,
+                &sample.window_title,
+                unit,
+            );
+            let tick = SplitTick {
+                at_ms: sample.pts_ms,
+                audio_dbfs_tenths: Some(sample.audio_rms_dbfs_tenths),
+                motion_energy: sample.motion_energy,
+                episode_title: resolved_title.clone(),
+            };
+            let mut emitted = false;
+            while let Some(boundary) = splitter.observe(&tick) {
+                emitted = true;
+                on_boundary(&boundary);
+                break;
+            }
+            if !emitted && initial_episode_title.is_none() && splitter.boundaries().is_empty() {
+                if let Some(title) = resolved_title {
+                    *initial_episode_title = Some(title);
+                }
+            }
+        }
+    }
+}
+
 /// Open a recording for a schedule.
 ///
 /// The recording runs on the unified capture engine, and the automatic split
@@ -1187,11 +1369,35 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         schedule.split_metrics_queue_capacity,
         schedule.yolo,
     )));
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let rules = registry
+        .as_ref()
+        .map(auto_split::SplitRules::from_registry)
+        .unwrap_or_default();
+    let split = schedule.split && rules.enabled && schedule.can_split();
+    let (queue_limit, queue_yolo) = resolve_split_metrics_queue_policy(
+        schedule.split_metrics_queue_capacity,
+        schedule.yolo,
+        &rules,
+        registry.as_ref(),
+    );
+    let initial_settings_title = registry.as_ref().and_then(auto_split::episode_title);
+    let mut ctrl = LiveCaptureControl::default();
+    ctrl.split_metrics_enabled = split;
+    ctrl.split_metrics_queue_limit = queue_limit;
+    ctrl.split_metrics_yolo = queue_yolo;
+    ctrl.set_split_schedule_episode_title(schedule.episode_title.clone());
+    ctrl.set_split_settings_episode_title(initial_settings_title);
+    let initial_explicit_title = ctrl.active_episode_title();
+    let control = Arc::new(Mutex::new(ctrl));
+
+    let boundaries = Arc::new(Mutex::new(Vec::<auto_split::Boundary>::new()));
     let parts = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let worker_stop = stop.clone();
     let worker_state = state.clone();
-    let worker_episode_title = episode_title.clone();
+    let worker_control = control.clone();
     let worker_queue_override = split_queue_override.clone();
+    let worker_boundaries = boundaries.clone();
     let worker_parts = parts.clone();
     let worker_schedule = schedule.clone();
     let worker_folder = folder.clone();
@@ -1202,30 +1408,13 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let registry = crate::engine_cli::runtime_settings().ok();
-        let rules = registry
-            .as_ref()
-            .map(auto_split::SplitRules::from_registry)
-            .unwrap_or_default();
-        let split = worker_schedule.split && rules.enabled && worker_schedule.can_split();
-        let (queue_limit, queue_yolo) = resolve_split_metrics_queue_policy(
-            worker_schedule.split_metrics_queue_capacity,
-            worker_schedule.yolo,
-            &rules,
-            registry.as_ref(),
-        );
-        let mut ctrl = LiveCaptureControl::default();
-        ctrl.split_metrics_enabled = split;
-        ctrl.split_metrics_queue_limit = queue_limit;
-        ctrl.split_metrics_yolo = queue_yolo;
-        let control = Arc::new(Mutex::new(ctrl));
         let handle = match crate::screen_capture::engine::start_capture_with_replay(
             worker_schedule.engine_mode(),
             &settings,
             &worker_folder,
             &name,
             None,
-            Some(control.clone()),
+            Some(worker_control.clone()),
         ) {
             Ok(handle) => handle,
             Err(reason) => {
@@ -1240,59 +1429,41 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         }
         let mut splitter = LiveSplitter::new(rules.clone());
         let mut last_metrics_pts: Option<u64> = None;
-        let mut settings_episode_title = registry
-            .as_ref()
-            .and_then(auto_split::episode_title);
-        let mut initial_episode_title: Option<String> = None;
+        let mut initial_episode_title = initial_explicit_title;
+        if let Some(ref title) = initial_episode_title {
+            splitter.seed_episode_title(title);
+        }
         let mut split_errors: Vec<String> = Vec::new();
         let mut poll_count: u32 = 0;
 
-        let mut observe_sample = |pts_ms: u64,
-                                  audio_rms_dbfs_tenths: i32,
-                                  motion_energy: u32,
-                                  window_title: &str,
-                                  settings_title: Option<&str>| {
-            let schedule_title = worker_episode_title
-                .lock()
-                .ok()
-                .and_then(|held| held.clone());
-            let resolved_title = resolve_live_episode_title(
-                schedule_title.as_deref(),
-                settings_title,
-                window_title,
-                rules.unit,
-            );
-            if initial_episode_title.is_none() {
-                if let Some(ref title) = resolved_title {
-                    initial_episode_title = Some(title.clone());
-                }
-            }
-            let tick = SplitTick {
-                at_ms: pts_ms,
-                audio_dbfs_tenths: Some(audio_rms_dbfs_tenths),
-                motion_energy,
-                episode_title: resolved_title,
-            };
-            while let Some(boundary) = splitter.observe(&tick) {
-                if let Err(err) = request_split() {
-                    split_errors.push(format!(
-                        "Failed to request live split at {} ms ({}): {err}",
-                        boundary.at_ms,
-                        boundary.kind.as_str()
-                    ));
-                }
-                // Only request one rotation per observed boundary; drain any
-                // additional boundary queued on the same tick cleanly.
-                break;
-            }
-        };
-
         while !worker_stop.load(Ordering::Acquire) {
             if split {
+                // First drain samples already stamped on the metrics timeline so
+                // any out-of-process settings refresh below only applies to
+                // subsequent frames and never rewrites earlier timestamps.
+                drain_and_observe_split_metrics(
+                    &worker_control,
+                    &mut splitter,
+                    rules.unit,
+                    &mut last_metrics_pts,
+                    &mut initial_episode_title,
+                    |boundary| {
+                        if let Ok(mut held) = worker_boundaries.lock() {
+                            held.push(boundary.clone());
+                        }
+                        if let Err(err) = request_split() {
+                            split_errors.push(format!(
+                                "Failed to request live split at {} ms ({}): {err}",
+                                boundary.at_ms,
+                                boundary.kind.as_str()
+                            ));
+                        }
+                    },
+                );
                 poll_count = poll_count.wrapping_add(1);
                 if poll_count % SETTINGS_REFRESH_POLLS == 0 {
                     if let Ok(fresh) = crate::engine_cli::runtime_settings() {
-                        settings_episode_title = auto_split::episode_title(&fresh);
+                        let fresh_settings_title = auto_split::episode_title(&fresh);
                         let fresh_rules = auto_split::SplitRules::from_registry(&fresh);
                         let (sched_cap, sched_yolo) = worker_queue_override
                             .lock()
@@ -1307,46 +1478,11 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
                             &fresh_rules,
                             Some(&fresh),
                         );
-                        if let Ok(mut held) = control.lock() {
+                        if let Ok(mut held) = worker_control.lock() {
+                            held.set_split_settings_episode_title(fresh_settings_title);
                             held.split_metrics_queue_limit = fresh_limit;
                             held.split_metrics_yolo = fresh_yolo;
                         }
-                    }
-                }
-                let (queued, fallback_metrics, fallback_window) = match control.lock() {
-                    Ok(mut held) => {
-                        let drained: Vec<_> = held.split_metrics_queue.drain(..).collect();
-                        let fallback = if drained.is_empty() {
-                            held.latest_metrics.clone()
-                        } else {
-                            None
-                        };
-                        let win = held.window_title.clone();
-                        (drained, fallback, win)
-                    }
-                    Err(_) => (Vec::new(), None, String::new()),
-                };
-                if !queued.is_empty() {
-                    for sample in queued {
-                        last_metrics_pts = Some(sample.pts_ms);
-                        observe_sample(
-                            sample.pts_ms,
-                            sample.audio_rms_dbfs_tenths,
-                            sample.motion_energy,
-                            &sample.window_title,
-                            settings_episode_title.as_deref(),
-                        );
-                    }
-                } else if let Some(metrics) = fallback_metrics {
-                    if last_metrics_pts != Some(metrics.pts_ms) {
-                        last_metrics_pts = Some(metrics.pts_ms);
-                        observe_sample(
-                            metrics.pts_ms,
-                            metrics.audio_rms_dbfs_tenths,
-                            metrics.motion_energy,
-                            &fallback_window,
-                            settings_episode_title.as_deref(),
-                        );
                     }
                 }
             }
@@ -1407,8 +1543,10 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         duration_minutes: schedule.duration_minutes,
         stop,
         state,
+        control,
         episode_title,
         split_queue_override,
+        boundaries,
         parts,
         worker: Arc::new(Mutex::new(Some(handle))),
     })
@@ -1804,12 +1942,30 @@ fn status() -> R<Value> {
                 .lock()
                 .map(|held| held.to_value())
                 .unwrap_or(Value::Null);
+            let (latest_metrics_pts_ms, active_episode_title) = capture
+                .control
+                .lock()
+                .map(|ctrl| {
+                    (
+                        ctrl.latest_metrics.as_ref().map(|m| m.pts_ms),
+                        ctrl.active_episode_title(),
+                    )
+                })
+                .unwrap_or((None, None));
+            let boundaries: Vec<Value> = capture
+                .boundaries()
+                .iter()
+                .map(auto_split::Boundary::to_value)
+                .collect();
             json!({
                 "schedule_id": capture.schedule_id,
                 "name": capture.name,
                 "folder": capture.folder.to_string_lossy(),
                 "started_epoch_secs": capture.started_epoch_secs,
                 "state": state,
+                "episode_title": active_episode_title,
+                "latest_metrics_pts_ms": latest_metrics_pts_ms,
+                "boundaries": boundaries,
             })
         })
         .collect::<Vec<_>>();
@@ -1817,6 +1973,11 @@ fn status() -> R<Value> {
         .last_parts
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let last_boundaries: Vec<Value> = held
+        .last_boundaries
+        .iter()
+        .map(auto_split::Boundary::to_value)
         .collect();
     let last_error = held.last_error.clone().or_else(|| {
         held.running.iter().find_map(|capture| match capture.state() {
@@ -1841,6 +2002,7 @@ fn status() -> R<Value> {
         "running": running,
         "last_error": last_error,
         "last_parts": last_parts,
+        "last_boundaries": last_boundaries,
         "split_rules": rules.to_value(),
         "split_metrics_queue_uncapped": matches!(queue_limit, SplitMetricsQueueLimit::Uncapped),
         "yolo": queue_yolo,
@@ -1882,12 +2044,14 @@ fn stop() -> R<Value> {
     let stopped = captures.len();
     let mut errors = Vec::new();
     let mut all_parts = Vec::new();
+    let mut all_boundaries = Vec::new();
     for capture in &captures {
         capture.join_worker();
         match capture.state() {
             CaptureState::Failed(reason) => errors.push(reason),
             CaptureState::Finished => {
                 all_parts.extend(capture.parts());
+                all_boundaries.extend(capture.boundaries());
             }
             _ => {}
         }
@@ -1896,9 +2060,11 @@ fn stop() -> R<Value> {
         if errors.is_empty() {
             held.last_error = None;
             held.last_parts = all_parts.clone();
+            held.last_boundaries = all_boundaries.clone();
         } else {
             held.last_error = Some(errors.join("; "));
             held.last_parts.clear();
+            held.last_boundaries.clear();
         }
     }
     if !errors.is_empty() {
@@ -1908,10 +2074,15 @@ fn stop() -> R<Value> {
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
+    let boundaries_json: Vec<Value> = all_boundaries
+        .iter()
+        .map(auto_split::Boundary::to_value)
+        .collect();
     Ok(json!({
         "action": "stop",
         "stopped": stopped,
         "parts": parts_json,
+        "boundaries": boundaries_json,
     }))
 }
 
@@ -2974,6 +3145,7 @@ mod tests {
             audio_rms_dbfs_tenths: -200,
             motion_energy: 50,
             window_title: String::new(),
+            episode_title: None,
         };
 
         // 1. Custom small runtime capacity bounds the queue to the newest N samples.
@@ -3029,5 +3201,255 @@ mod tests {
             global_yolo.push_split_metrics_sample(sample(pts));
         }
         assert_eq!(global_yolo.split_metrics_queue.len(), 2_600);
+    }
+
+    #[test]
+    fn live_episode_title_changes_align_with_metrics_timeline_without_backdating_or_dropping() {
+        use crate::screen_capture::studio::recorder::SplitMetricsSample;
+
+        let mut rules = SplitRules::defaults();
+        rules.unit = SplitUnit::Episode;
+        rules.min_segment_ms = 1_000;
+        rules.pre_roll_ms = 200;
+        rules.post_roll_ms = 200;
+
+        let mut ctrl = LiveCaptureControl::default();
+        ctrl.split_metrics_enabled = true;
+        ctrl.set_split_schedule_episode_title(Some("Show S01E01".to_owned()));
+        let control = Arc::new(Mutex::new(ctrl));
+
+        let push_frame = |control: &Arc<Mutex<LiveCaptureControl>>, pts_ms: u64| {
+            let mut held = control.lock().unwrap();
+            let episode_title = held.active_episode_title();
+            held.push_split_metrics_sample(SplitMetricsSample {
+                pts_ms,
+                audio_rms_dbfs_tenths: -200,
+                motion_energy: 5,
+                window_title: String::new(),
+                episode_title,
+            });
+        };
+
+        // 1. Frames 0..1900ms captured under "Show S01E01" sit in the queue
+        //    before the split monitor drains them.
+        for step in 0..20u64 {
+            push_frame(&control, step * 100);
+        }
+
+        // 2. Live title changes to "Show S01E02" right before pts = 2000ms.
+        control
+            .lock()
+            .unwrap()
+            .set_split_schedule_episode_title(Some("Show S01E02".to_owned()));
+        for step in 20..40u64 {
+            push_frame(&control, step * 100);
+        }
+
+        // 3. Second live title change to "Show S01E03" right before pts = 4000ms,
+        //    still before the split monitor has drained the backlog.
+        control
+            .lock()
+            .unwrap()
+            .set_split_schedule_episode_title(Some("Show S01E03".to_owned()));
+        for step in 40..50u64 {
+            push_frame(&control, step * 100);
+        }
+
+        let mut splitter = LiveSplitter::new(rules.clone());
+        let mut last_metrics_pts = None;
+        let mut initial_episode_title = Some("Show S01E01".to_owned());
+        splitter.seed_episode_title("Show S01E01");
+        let mut split_points = Vec::new();
+
+        drain_and_observe_split_metrics(
+            &control,
+            &mut splitter,
+            rules.unit,
+            &mut last_metrics_pts,
+            &mut initial_episode_title,
+            |boundary| split_points.push((boundary.at_ms, boundary.kind, boundary.title.clone())),
+        );
+
+        assert_eq!(initial_episode_title.as_deref(), Some("Show S01E01"));
+        assert_eq!(last_metrics_pts, Some(4_900));
+        assert_eq!(
+            split_points,
+            vec![
+                (
+                    2_000,
+                    auto_split::BoundaryKind::Episode,
+                    Some("Show S01E02".to_owned()),
+                ),
+                (
+                    4_000,
+                    auto_split::BoundaryKind::Episode,
+                    Some("Show S01E03".to_owned()),
+                ),
+            ],
+            "each live episode-title change must split at its exact metrics-timeline pts_ms"
+        );
+    }
+
+    #[test]
+    fn live_settings_episode_title_sync_binds_to_metrics_timeline() {
+        use crate::screen_capture::studio::recorder::SplitMetricsSample;
+        use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
+
+        let mut rules = SplitRules::defaults();
+        rules.unit = SplitUnit::Episode;
+        rules.min_segment_ms = 1_000;
+
+        let mut reg = SettingsRegistry::new();
+        reg.set(
+            disc_library::settings_registry::EPISODE_TITLE_KEY,
+            SettingValue::Text("Settings Ep 1".to_owned()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+
+        let mut ctrl = LiveCaptureControl::default();
+        ctrl.split_metrics_enabled = true;
+        ctrl.set_split_settings_episode_title(auto_split::episode_title(&reg));
+        let control = Arc::new(Mutex::new(ctrl));
+
+        let mut sched = Scheduler::new();
+        sched.running.push(RunningCapture {
+            schedule_id: "live-settings-test".to_owned(),
+            name: "Live Settings".to_owned(),
+            folder: PathBuf::new(),
+            started_epoch_secs: 0,
+            duration_minutes: Some(10),
+            stop: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(CaptureState::Recording)),
+            control: control.clone(),
+            episode_title: Arc::new(Mutex::new(None)),
+            split_queue_override: Arc::new(Mutex::new((None, false))),
+            boundaries: Arc::new(Mutex::new(Vec::new())),
+            parts: Arc::new(Mutex::new(Vec::new())),
+            worker: Arc::new(Mutex::new(None)),
+        });
+
+        let push_frame = |control: &Arc<Mutex<LiveCaptureControl>>, pts_ms: u64| {
+            let mut held = control.lock().unwrap();
+            let episode_title = held.active_episode_title();
+            held.push_split_metrics_sample(SplitMetricsSample {
+                pts_ms,
+                audio_rms_dbfs_tenths: -200,
+                motion_energy: 5,
+                window_title: String::new(),
+                episode_title,
+            });
+        };
+
+        for pts in [0u64, 500, 1_000, 1_500] {
+            push_frame(&control, pts);
+        }
+
+        // Change runtime setting live and sync onto running captures.
+        reg.set(
+            disc_library::settings_registry::EPISODE_TITLE_KEY,
+            SettingValue::Text("Settings Ep 2".to_owned()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        sched.sync_runtime_settings(&reg);
+
+        for pts in [2_100u64, 2_600] {
+            push_frame(&control, pts);
+        }
+
+        let mut splitter = LiveSplitter::new(rules.clone());
+        let mut last_metrics_pts = None;
+        let mut initial_episode_title = Some("Settings Ep 1".to_owned());
+        splitter.seed_episode_title("Settings Ep 1");
+        let mut split_points = Vec::new();
+        drain_and_observe_split_metrics(
+            &control,
+            &mut splitter,
+            rules.unit,
+            &mut last_metrics_pts,
+            &mut initial_episode_title,
+            |boundary| split_points.push((boundary.at_ms, boundary.kind, boundary.title.clone())),
+        );
+
+        assert_eq!(
+            split_points,
+            vec![(
+                2_100,
+                auto_split::BoundaryKind::Episode,
+                Some("Settings Ep 2".to_owned()),
+            )],
+            "live settings episode_title update must split at exact metrics-timeline pts_ms"
+        );
+    }
+
+    #[test]
+    fn bounded_queue_eviction_still_splits_at_metrics_pts_with_seeded_initial_title() {
+        use crate::screen_capture::studio::recorder::SplitMetricsSample;
+        use disc_library::memory_budget::{self, BudgetConfig, ResourceMode};
+
+        let _lock = crate::overrides::test_env_lock();
+        struct RestoreBudget(BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = RestoreBudget(memory_budget::shared_config());
+        let _ = memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
+
+        let mut rules = SplitRules::defaults();
+        rules.unit = SplitUnit::Episode;
+        rules.min_segment_ms = 1_000;
+
+        let mut ctrl = LiveCaptureControl::default();
+        ctrl.split_metrics_enabled = true;
+        ctrl.split_metrics_queue_limit = SplitMetricsQueueLimit::Bounded(3);
+        ctrl.set_split_schedule_episode_title(Some("Seeded Ep 1".to_owned()));
+        let control = Arc::new(Mutex::new(ctrl));
+
+        let push_frame = |control: &Arc<Mutex<LiveCaptureControl>>, pts_ms: u64| {
+            let mut held = control.lock().unwrap();
+            let episode_title = held.active_episode_title();
+            held.push_split_metrics_sample(SplitMetricsSample {
+                pts_ms,
+                audio_rms_dbfs_tenths: -200,
+                motion_energy: 5,
+                window_title: String::new(),
+                episode_title,
+            });
+        };
+
+        // Push initial frames, change title at 1_800ms, and push enough new
+        // frames to evict all old "Seeded Ep 1" samples from the 3-slot queue.
+        for pts in [0u64, 600, 1_200] {
+            push_frame(&control, pts);
+        }
+        control
+            .lock()
+            .unwrap()
+            .set_split_schedule_episode_title(Some("Seeded Ep 2".to_owned()));
+        for pts in [1_800u64, 2_000, 2_200] {
+            push_frame(&control, pts);
+        }
+
+        let mut splitter = LiveSplitter::new(rules.clone());
+        splitter.seed_episode_title("Seeded Ep 1");
+        let mut last_metrics_pts = None;
+        let mut initial_episode_title = Some("Seeded Ep 1".to_owned());
+        let mut boundaries = Vec::new();
+        drain_and_observe_split_metrics(
+            &control,
+            &mut splitter,
+            rules.unit,
+            &mut last_metrics_pts,
+            &mut initial_episode_title,
+            |boundary| boundaries.push(boundary.clone()),
+        );
+
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(boundaries[0].kind, auto_split::BoundaryKind::Episode);
+        assert_eq!(boundaries[0].at_ms, 1_800);
+        assert_eq!(boundaries[0].title.as_deref(), Some("Seeded Ep 2"));
     }
 }

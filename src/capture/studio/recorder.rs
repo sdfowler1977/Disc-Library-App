@@ -403,14 +403,17 @@ impl SplitMetricsQueueLimit {
     }
 }
 
-/// Per-frame motion, audio, and window-title observation delivered to the
-/// automatic split detector without dropping single-frame hard scene cuts.
+/// Per-frame motion, audio, window-title, and episode-title observation
+/// delivered to the automatic split detector on the recording's `pts_ms`
+/// metrics timeline without dropping single-frame hard scene cuts or
+/// detaching live episode-title changes from frame timestamps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitMetricsSample {
     pub pts_ms: u64,
     pub audio_rms_dbfs_tenths: i32,
     pub motion_energy: u32,
     pub window_title: String,
+    pub episode_title: Option<String>,
 }
 
 #[derive(Default)]
@@ -430,6 +433,8 @@ pub struct LiveCaptureControl {
     pub split_metrics_queue: std::collections::VecDeque<SplitMetricsSample>,
     pub split_metrics_queue_limit: SplitMetricsQueueLimit,
     pub split_metrics_yolo: bool,
+    pub split_schedule_episode_title: Option<String>,
+    pub split_settings_episode_title: Option<String>,
     pub auto_switcher: Option<(disc_library::hotkey_macros::SceneSwitcher,
         fn(&super::scene::Scene, &str) -> R<super::PreparedTransition>)>,
     pub selected_transition: String,
@@ -446,6 +451,35 @@ pub struct LiveCaptureControl {
 }
 
 impl LiveCaptureControl {
+    fn normalize_episode_title(title: Option<&str>) -> Option<String> {
+        title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Resolve the explicit episode title currently active on this capture's
+    /// metrics timeline (schedule override taking precedence over the
+    /// `capture_scheduler.episode_title` runtime setting).
+    pub fn active_episode_title(&self) -> Option<String> {
+        Self::normalize_episode_title(self.split_schedule_episode_title.as_deref())
+            .or_else(|| Self::normalize_episode_title(self.split_settings_episode_title.as_deref()))
+    }
+
+    /// Update the live schedule episode title on this capture's metrics
+    /// timeline. Already-queued samples retain the title captured at their
+    /// `pts_ms`; subsequent frames carry the new title.
+    pub fn set_split_schedule_episode_title(&mut self, title: Option<String>) {
+        self.split_schedule_episode_title = Self::normalize_episode_title(title.as_deref());
+    }
+
+    /// Update the live runtime-setting episode title on this capture's metrics
+    /// timeline. Already-queued samples retain the title captured at their
+    /// `pts_ms`; subsequent frames carry the new title.
+    pub fn set_split_settings_episode_title(&mut self, title: Option<String>) {
+        self.split_settings_episode_title = Self::normalize_episode_title(title.as_deref());
+    }
+
     /// Push a live split metrics sample while honoring the runtime-configured
     /// queue capacity and lifting caps in YOLO mode (R16).
     pub fn push_split_metrics_sample(&mut self, sample: SplitMetricsSample) {
@@ -2696,11 +2730,13 @@ fn run(
                 let title = ctrl.window_title.clone();
                 let process = ctrl.window_process.clone();
                 if ctrl.split_metrics_enabled {
+                    let episode_title = ctrl.active_episode_title();
                     ctrl.push_split_metrics_sample(SplitMetricsSample {
                         pts_ms: pts,
                         audio_rms_dbfs_tenths: analysis.audio_rms_dbfs_tenths,
                         motion_energy: split_motion_energy,
                         window_title: title.clone(),
+                        episode_title,
                     });
                 }
                 let tod_ms = std::time::SystemTime::now()

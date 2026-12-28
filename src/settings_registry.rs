@@ -4271,7 +4271,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Split metrics queue capacity (0 = uncapped)",
             ValueType::Int,
             Unit::Count,
-            SettingValue::Int(DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY as i64),
+            SettingValue::Int(DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY as i128),
             Rule::NonNegative,
             BOTH_MODES,
             1,

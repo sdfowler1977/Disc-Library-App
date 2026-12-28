@@ -327,6 +327,7 @@ pub struct BoundaryDetector {
     scene_streak_frames: u32,
     scene_streak_since_ms: Option<u64>,
     episode_title: Option<String>,
+    observed_untitled_tick: bool,
 }
 
 impl BoundaryDetector {
@@ -343,6 +344,17 @@ impl BoundaryDetector {
             scene_streak_frames: 0,
             scene_streak_since_ms: None,
             episode_title: None,
+            observed_untitled_tick: false,
+        }
+    }
+
+    /// Seed the initial episode title active at the start of a recording so a
+    /// subsequent live title change splits reliably even if initial samples
+    /// were evicted from a bounded metrics queue before observation began.
+    pub fn seed_episode_title(&mut self, title: &str) {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() && self.episode_title.is_none() {
+            self.episode_title = Some(trimmed.to_owned());
         }
     }
 
@@ -367,6 +379,7 @@ impl BoundaryDetector {
         self.scene_streak_frames = 0;
         self.scene_streak_since_ms = None;
         self.episode_title = None;
+        self.observed_untitled_tick = false;
     }
 
     /// Feed one measurement in, and take the cut point it found if it found
@@ -491,10 +504,15 @@ impl BoundaryDetector {
 
     /// A cut point where the programme carries a new title.
     fn take_episode_boundary(&mut self, tick: &SplitTick) -> Option<Boundary> {
-        let title = tick.episode_title.as_deref()?.trim();
-        if title.is_empty() {
-            return None;
-        }
+        let title = match tick.episode_title.as_deref().map(str::trim) {
+            Some(title) if !title.is_empty() => title,
+            _ => {
+                if self.episode_title.is_none() {
+                    self.observed_untitled_tick = true;
+                }
+                return None;
+            }
+        };
         if let Some(previous) = self.episode_title.as_deref() {
             if previous == title {
                 return None;
@@ -505,9 +523,13 @@ impl BoundaryDetector {
                 // the minimum segment duration is satisfied.
                 return None;
             }
+        } else if self.observed_untitled_tick && self.far_enough(tick.at_ms) {
+            // The recording ran untitled past min_segment_ms and now received
+            // a live episode title: split at this point on the metrics timeline.
         } else {
-            // The very first title observed names the active segment rather
-            // than triggering a cut before a second episode starts.
+            // The very first title observed (or a title set before
+            // min_segment_ms) names the active segment rather than triggering
+            // a cut before a second episode starts.
             self.episode_title = Some(title.to_owned());
             return None;
         }
@@ -739,6 +761,11 @@ impl LiveSplitter {
     /// Every cut point the splitter has found.
     pub fn boundaries(&self) -> &[Boundary] {
         self.detector.boundaries()
+    }
+
+    /// Seed the initial episode title active at the start of the recording.
+    pub fn seed_episode_title(&mut self, title: &str) {
+        self.detector.seed_episode_title(title);
     }
 
     /// Hand one measurement in, and take the cut point it found if it found
@@ -1637,5 +1664,39 @@ mod tests {
         reg.set("capture_scheduler.split_metrics_queue_capacity", SettingValue::Int(0), Origin::UserOverride)
             .expect("0 (uncapped) split_metrics_queue_capacity accepted");
         assert_eq!(SplitRules::from_registry(&reg).split_metrics_queue_capacity, 0);
+    }
+
+    #[test]
+    fn seeded_episode_title_splits_on_first_observed_change_at_tick_pts() {
+        let mut splitter = LiveSplitter::new(rules());
+        splitter.seed_episode_title("Show S01E01");
+
+        // Even if early "Show S01E01" samples were evicted before observation,
+        // the first observed sample carrying "Show S01E02" past min_segment_ms
+        // splits at that exact metrics-timeline timestamp.
+        let mut changed = tick(2_500, Some(-200), 0);
+        changed.episode_title = Some("Show S01E02".into());
+        let boundary = splitter
+            .observe(&changed)
+            .expect("seeded episode title must split on first changed title past min_segment_ms");
+        assert_eq!(boundary.kind, BoundaryKind::Episode);
+        assert_eq!(boundary.at_ms, 2_500);
+        assert_eq!(boundary.title.as_deref(), Some("Show S01E02"));
+    }
+
+    #[test]
+    fn untitled_recording_splits_when_live_episode_title_arrives_past_min_segment() {
+        let mut detector = BoundaryDetector::new(rules());
+        assert!(detector.feed(&tick(0, Some(-200), 0)).is_none());
+        assert!(detector.feed(&tick(800, Some(-200), 0)).is_none());
+
+        let mut titled = tick(2_000, Some(-200), 0);
+        titled.episode_title = Some("Live Episode 2".into());
+        let boundary = detector
+            .feed(&titled)
+            .expect("live episode title after untitled run past min_segment_ms must split");
+        assert_eq!(boundary.kind, BoundaryKind::Episode);
+        assert_eq!(boundary.at_ms, 2_000);
+        assert_eq!(boundary.title.as_deref(), Some("Live Episode 2"));
     }
 }

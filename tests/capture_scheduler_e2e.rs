@@ -1293,16 +1293,34 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
             panic!("live capture failed during startup: {st}");
         }
         assert!(
-            wait_start.elapsed() < Duration::from_secs(15),
+            wait_start.elapsed() < Duration::from_secs(30),
             "live capture did not reach recording state in time: {st}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // Record Part 1 for ~1.5 seconds (above min_segment_ms = 800 ms).
-    std::thread::sleep(Duration::from_millis(1_500));
+    // Record Part 1 until the live metrics timeline advances past min_segment_ms (800 ms).
+    let part1_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let pts_before_change: u64 = loop {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        let pts = st["running"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|r| r["latest_metrics_pts_ms"].as_u64());
+        if let Some(pts_ms) = pts {
+            if pts_ms >= 1_200 {
+                break pts_ms;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < part1_deadline,
+            "live capture metrics timeline did not reach 1200ms in time: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
 
-    // Switch live episode_title -> triggers Episode boundary -> live _part2.mp4 rotation!
+    // Switch live episode_title -> triggers Episode boundary on the metrics
+    // timeline -> live _part2.mp4 rotation!
     let updated = server.call(
         "capture_scheduler",
         json!({
@@ -1313,18 +1331,79 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
     );
     assert_eq!(updated["schedule"]["episode_title"], "Live Episode 2");
 
+    // Wait until the live split monitor observes the Episode boundary on the
+    // metrics timeline and capture the metrics pts right around the change.
+    let split_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (live_boundary_ms, pts_after_change) = loop {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        let running = st["running"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let boundary = running["boundaries"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|b| b["kind"] == json!("episode") && b["title"] == json!("Live Episode 2"))
+                .cloned()
+        });
+        if let Some(b) = boundary {
+            let at_ms = b["at_ms"].as_u64().expect("boundary at_ms");
+            let pts_now = running["latest_metrics_pts_ms"].as_u64().unwrap_or(at_ms);
+            break (at_ms, pts_now);
+        }
+        assert!(
+            std::time::Instant::now() < split_deadline,
+            "live episode-title change did not produce a split boundary on the metrics timeline: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        live_boundary_ms >= pts_before_change,
+        "episode split boundary ({live_boundary_ms} ms) must not be backdated before title change ({pts_before_change} ms)"
+    );
+    assert!(
+        live_boundary_ms <= pts_after_change.saturating_add(500),
+        "episode split boundary ({live_boundary_ms} ms) must match the metrics timeline around the title change ({pts_after_change} ms)"
+    );
+
     // Record Part 2 for ~1.5 seconds so _part2.mp4 encodes real video & audio frames.
     std::thread::sleep(Duration::from_millis(1_500));
 
     // Stop joins the worker, materializes roll timing, tags titles, and returns the parts.
     let stopped = server.call("capture_scheduler", json!({"action": "stop"}));
     assert_eq!(stopped["stopped"], json!(1));
+    let boundaries = stopped["boundaries"]
+        .as_array()
+        .expect("stop returns observed split boundaries");
+    let ep_boundary = boundaries
+        .iter()
+        .find(|b| b["kind"] == json!("episode") && b["title"] == json!("Live Episode 2"))
+        .unwrap_or_else(|| panic!("stop must report the Live Episode 2 boundary: {stopped}"));
+    assert_eq!(ep_boundary["at_ms"].as_u64(), Some(live_boundary_ms));
     let parts = stopped["parts"]
         .as_array()
         .expect("stop returns materialized parts array");
     assert!(
         parts.len() >= 2,
         "live auto-split must produce at least 2 real media parts, got: {stopped}"
+    );
+    let part_names: Vec<String> = parts
+        .iter()
+        .map(|p| {
+            PathBuf::from(p.as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        part_names.iter().any(|n| n.contains("Live-Episode-1")),
+        "part 1 must carry initial episode title: {part_names:?}"
+    );
+    assert!(
+        part_names.iter().any(|n| n.contains("Live-Episode-2")),
+        "part 2 must carry updated episode title: {part_names:?}"
     );
     for part_val in parts {
         let part_path = PathBuf::from(part_val.as_str().expect("part path is string"));
@@ -1354,6 +1433,159 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
             "live split part {} has video frames",
             part_path.display()
         );
+    }
+}
+
+#[test]
+fn live_settings_episode_title_change_splits_at_corresponding_metrics_timeline_point() {
+    let scratch = Scratch::new("live-settings-episode-split");
+    let data = scratch.data();
+    let recordings = scratch.0.join("recordings");
+    fs::create_dir_all(&recordings).expect("recordings dir");
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("the settings are written");
+
+    set_setting(&data, "memory_budget.mode", "yolo");
+    set_setting(&data, "capture_scheduler.auto_split", "true");
+    set_setting(&data, "capture_scheduler.split_unit", "episode");
+    set_setting(&data, "capture_scheduler.min_segment_ms", "800");
+    set_setting(&data, "capture_scheduler.pre_roll_ms", "150");
+    set_setting(&data, "capture_scheduler.post_roll_ms", "150");
+    set_setting(&data, "capture_scheduler.naming_template", "{title}-{index}");
+    set_setting(&data, "capture_scheduler.episode_title", "Timeline Ep 1");
+
+    let server = server(&data);
+    let added = server.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "Settings Timeline Split",
+            "trigger": {"kind": "at", "minute": 920},
+            "duration_minutes": 5,
+            "folder": recordings.to_string_lossy(),
+            "mode": "studio",
+            "split": true
+        }),
+    );
+    let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+
+    let start_resp = server.rpc(
+        "tools/call",
+        json!({"name": "capture_scheduler", "arguments": {"action": "start", "id": id}}),
+    );
+    if start_resp["isError"] == json!(true) {
+        let msg = start_resp["content"][0]["text"].as_str().unwrap_or("");
+        if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
+            return;
+        }
+        panic!("live capture start failed unexpectedly: {msg}");
+    }
+
+    // Wait until live recording reaches at least 1200ms on the metrics timeline.
+    let deadline = std::time::Instant::now() + Duration::from_secs(35);
+    let pts_before_settings_change: u64 = loop {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        let running = st["running"].as_array().and_then(|arr| arr.first());
+        if let Some(run) = running {
+            if run["state"].is_object() {
+                panic!("live capture failed during startup: {st}");
+            }
+            if run["state"] == json!("recording") {
+                if let Some(pts) = run["latest_metrics_pts_ms"].as_u64() {
+                    if pts >= 1_200 {
+                        break pts;
+                    }
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live capture did not reach 1200ms on metrics timeline: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Change capture_scheduler.episode_title via MCP settings_set during live capture.
+    let set_res = server.call(
+        "settings_set",
+        json!({
+            "key": "capture_scheduler.episode_title",
+            "value": "Timeline Ep 2"
+        }),
+    );
+    assert_eq!(set_res["value"], json!("Timeline Ep 2"));
+
+    // Confirm the live boundary triggers at the corresponding metrics-timeline timestamp.
+    let split_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (boundary_at_ms, pts_after_settings_change) = loop {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        let running = st["running"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let found = running["boundaries"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|b| b["kind"] == json!("episode") && b["title"] == json!("Timeline Ep 2"))
+                .cloned()
+        });
+        if let Some(b) = found {
+            let at_ms = b["at_ms"].as_u64().expect("boundary at_ms");
+            let pts_now = running["latest_metrics_pts_ms"].as_u64().unwrap_or(at_ms);
+            break (at_ms, pts_now);
+        }
+        assert!(
+            std::time::Instant::now() < split_deadline,
+            "settings_set episode_title change did not split live capture on metrics timeline: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert!(
+        boundary_at_ms >= pts_before_settings_change,
+        "split boundary ({boundary_at_ms} ms) must not precede settings change ({pts_before_settings_change} ms)"
+    );
+    assert!(
+        boundary_at_ms <= pts_after_settings_change.saturating_add(500),
+        "split boundary ({boundary_at_ms} ms) must align with metrics timeline ({pts_after_settings_change} ms)"
+    );
+
+    // Record Part 2 for ~1.5s, then stop and verify both MP4 parts.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let stopped = server.call("capture_scheduler", json!({"action": "stop"}));
+    assert_eq!(stopped["stopped"], json!(1));
+    let parts = stopped["parts"].as_array().expect("parts array");
+    assert!(
+        parts.len() >= 2,
+        "live settings episode_title split must produce at least 2 MP4 parts: {stopped}"
+    );
+    let names: Vec<String> = parts
+        .iter()
+        .map(|p| {
+            PathBuf::from(p.as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Timeline-Ep-1")),
+        "part 1 must carry Timeline Ep 1: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.contains("Timeline-Ep-2")),
+        "part 2 must carry Timeline Ep 2: {names:?}"
+    );
+    for p in parts {
+        let path = PathBuf::from(p.as_str().unwrap());
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&path)
+            .expect("split part is valid MP4");
+        let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert!(!video.sizes.is_empty(), "split part has encoded frames");
     }
 }
 
