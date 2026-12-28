@@ -1742,6 +1742,12 @@ pub fn read_source_frame_with_chunk(
         return Ok(frame);
     }
 
+    if (head_len >= 10 && &magic[..10] == b"#?RADIANCE")
+        || (head_len >= 6 && &magic[..6] == b"#?RGBE")
+    {
+        return read_hdr(path, resident_bytes);
+    }
+
     // Specialized video / broadcast / VHS container magic signatures.
     if head_len >= 9 && &magic[0..9] == b"DISCTAPE1" {
         return crate::preview_av_codecs::read_disctape_frame(path, selector, resident_bytes);
@@ -3987,6 +3993,98 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
         resident,
     )?;
     frame.decode.workers = frame.decode.workers.max(conv_workers);
+    frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
+    Ok(frame)
+}
+
+/// Read a Radiance HDR picture as a still source. The decoded light values
+/// ride a 16-bit carrier: pictures that reach past 1.0 travel on the PQ curve
+/// against the 10000 nit reference, and pictures that stay at or below 1.0
+/// travel as linear light. Source CIE 1931 `PRIMARIES` are preserved when the
+/// header carries them.
+fn read_hdr(path: &Path, resident: usize) -> Result<FrameData, String> {
+    let bytes = reserve_file_within_budget(path, resident)?;
+    let decoded = crate::radiance_hdr::decode_with_resident(&bytes, resident)?;
+    let width = decoded.width as usize;
+    let height = decoded.height as usize;
+    let peak = decoded
+        .pixels
+        .iter()
+        .flat_map(|pixel| pixel.iter().copied())
+        .fold(0.0f64, f64::max);
+    let hdr = peak > 1.0;
+    let pixels = decoded.pixels.len();
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
+    for dst_row in 0..height {
+        let src_row = if decoded.top_down {
+            dst_row
+        } else {
+            height - 1 - dst_row
+        };
+        for col in 0..width {
+            let channels = decoded.pixels[src_row * width + col];
+            let base = (dst_row * width + col) * 4;
+            for c in 0..3 {
+                let light = channels[c].max(0.0);
+                let signal = if hdr {
+                    TransferFunction::PerceptualQuantiser
+                        .from_linear(light / crate::hdr_color::QUANTISER_PEAK)
+                } else {
+                    light.min(1.0)
+                };
+                rgba16[base + c] = (signal * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+            }
+            rgba16[base + 3] = 65_535;
+        }
+    }
+    let peak_with_file = bytes
+        .len()
+        .saturating_add(decoded.leased_bytes() as usize)
+        .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>()));
+    let decoded_width = decoded.width;
+    let decoded_height = decoded.height;
+    let decoded_primaries = decoded.primaries;
+    drop(decoded);
+    drop(bytes);
+    let primaries_name = decoded_primaries
+        .as_ref()
+        .and_then(crate::radiance_hdr::primaries_name)
+        .unwrap_or(if hdr { "bt2020" } else { "bt709" });
+    let space_name = if primaries_name == "bt709" && !hdr {
+        "srgb"
+    } else {
+        primaries_name
+    };
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "radiance_hdr".to_owned(),
+        codec: "rgbe".to_owned(),
+        bit_depth: 16,
+        channels: 3,
+        has_alpha: false,
+        ..Default::default()
+    };
+    let color = ColorMetadata {
+        primaries: primaries_name.to_owned(),
+        transfer: if hdr { "pq" } else { "linear" }.to_owned(),
+        matrix: "rgb".to_owned(),
+        range: "full".to_owned(),
+        space: space_name.to_owned(),
+        hdr: hdr || primaries_name == "bt2020",
+        content_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        display_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        ..Default::default()
+    };
+    let mut frame = FrameData::from_leased_rgba16(
+        decoded_width,
+        decoded_height,
+        rgba16,
+        16,
+        false,
+        color,
+        media,
+        resident,
+    )?;
     frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
     Ok(frame)
 }
