@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use disc_os_ffi::capture_devices::{self as devices, CaptureRect};
 
-use super::super::analysis::{analyze_frame, AudioChunk, FrameAnalysis, VisualKind};
+use super::super::analysis::{analyze_frame, AudioChunk, FloatAudioChunk, FrameAnalysis, VisualKind};
 use super::super::config::{EngineSettings, GuidedInput};
 use super::guidance;
 use super::super::frame::{Frame, R};
@@ -1062,6 +1062,9 @@ struct ExtraTrackBlock {
     /// track missing here was muted or inactive and must emit `frame_count`
     /// frames of silence so subsequent audio stays sample-accurate.
     tracks: std::collections::BTreeMap<u64, AudioChunk>,
+    /// Optional full-precision normalized floating-point samples (`-1.0..=1.0`)
+    /// per isolated track (`2..=N`) for 24-bit PCM / FLAC container sinks.
+    tracks_f32: std::collections::BTreeMap<u64, Vec<f32>>,
 }
 
 /// Shared queue passing isolated auxiliary audio tracks (Tracks 2..=N) from
@@ -1792,7 +1795,7 @@ fn run(
         } else {
             None
         };
-        let mixed = mix_scene_audio(
+        let mixed = mix_scene_audio_f64(
             &mut session,
             pts + input_offset,
             loopback_chunk,
@@ -1805,37 +1808,59 @@ fn run(
         )?;
         let mix_channels = audio_dsp.channel_count.clamp(1, 8);
         let mut aligned_extra_tracks = std::collections::BTreeMap::new();
+        let mut aligned_extra_tracks_f32 = std::collections::BTreeMap::new();
         let (
             aligned_program,
+            aligned_program_f32,
             aligned_stream,
             app_stream_override,
             chunk,
+            chunk_f32,
             stream_bytes,
             vod_replay_bytes,
         ) = if applications.is_some() {
             let chunk = mixed.program.filter(|_| app_frame.is_some());
+            let chunk_f32 = mixed
+                .program_f64
+                .filter(|_| app_frame.is_some())
+                .map(|c| c.to_f32());
             let stream_bytes = mixed
                 .stream_override
                 .as_ref()
                 .map(super::encoder::audio_packet_bytes);
-            (None, None, mixed.stream_override, chunk, stream_bytes, None)
+            (
+                None,
+                None,
+                None,
+                mixed.stream_override,
+                chunk,
+                chunk_f32,
+                stream_bytes,
+                None,
+            )
         } else {
             let raw_block_frames = mixed
-                .program
+                .program_f64
                 .as_ref()
                 .map_or(0, |c| c.samples.len() / mix_channels);
             if raw_block_frames > 0 && !extra_track_aligners.is_empty() {
                 for (&tid, aligner) in extra_track_aligners.iter_mut() {
-                    if let Some(aligned_chunk) =
-                        aligner.process_block(mixed.recorded_tracks.get(&tid), raw_block_frames)
-                    {
-                        aligned_extra_tracks.insert(tid, aligned_chunk);
+                    if let Some(aligned_chunk_f64) = aligner.process_block_f64(
+                        mixed.recorded_tracks_f64.get(&tid),
+                        raw_block_frames,
+                    ) {
+                        aligned_extra_tracks.insert(tid, aligned_chunk_f64.to_i16_chunk());
+                        aligned_extra_tracks_f32.insert(tid, aligned_chunk_f64.to_f32());
                     }
                 }
             }
-            let aligned_program = mixed
-                .program
-                .and_then(|c| program_aligner.align_chunk(c));
+            let aligned_program_f64 = mixed
+                .program_f64
+                .and_then(|c| program_aligner.align_chunk_f64(c));
+            let aligned_program = aligned_program_f64
+                .as_ref()
+                .map(|(apts, c)| (*apts, c.to_i16_chunk()));
+            let aligned_program_f32 = aligned_program_f64.map(|(_, c)| c.to_f32());
             let aligned_stream = mixed
                 .stream_override
                 .and_then(|c| stream_aligner.align_chunk(c));
@@ -1846,9 +1871,11 @@ fn run(
             let vod_replay_bytes = stream_bytes.clone();
             (
                 aligned_program,
+                aligned_program_f32,
                 aligned_stream,
                 None,
                 chunk,
+                None,
                 stream_bytes,
                 vod_replay_bytes,
             )
@@ -1912,7 +1939,12 @@ fn run(
         };
         let step_started = Instant::now();
         let frame = if applications.is_some() {
-            session.step_with_stems(pts, chunk.as_ref(), &stems)?
+            match (chunk.as_ref(), chunk_f32.as_deref()) {
+                (Some(c), Some(f32_samples)) => {
+                    session.step_with_audio_f32_and_stems(pts, Some((pts, c, f32_samples)), &stems)?
+                }
+                _ => session.step_with_stems(pts, chunk.as_ref(), &stems)?,
+            }
         } else {
             // Queue the paired isolated-track block BEFORE stepping sinks so that
             // active packets consume it in lockstep and paused / ad-gated packets
@@ -1927,14 +1959,20 @@ fn run(
                             frame_count,
                             channels: mix_channels,
                             tracks: aligned_extra_tracks,
+                            tracks_f32: aligned_extra_tracks_f32,
                         });
                     }
                 }
             }
-            session.step_with_audio_pts(
-                pts,
-                aligned_program.as_ref().map(|(apts, c)| (*apts, c)),
-            )?
+            match (aligned_program.as_ref(), aligned_program_f32.as_deref()) {
+                (Some((apts, c)), Some(f32_samples)) => {
+                    session.step_with_audio_f32_and_stems(pts, Some((*apts, c, f32_samples)), &[])?
+                }
+                _ => session.step_with_audio_pts(
+                    pts,
+                    aligned_program.as_ref().map(|(apts, c)| (*apts, c)),
+                )?,
+            }
         };
         let encode_ms = step_started.elapsed().as_millis() as u64;
         let budget_ms = (1000 / u64::from(settings.studio.fps.max(1))).max(1);
@@ -2264,12 +2302,19 @@ fn run(
     // audio is lost at stop and A/V timestamps stay aligned end-to-end.
     // Never flush held lookahead audio when stopping while paused or ad-gated.
     if !gated_at_stop && applications.is_none() {
-        if let Some((tail_pts_ms, tail_chunk, tail_stream_override)) = drain_audio_dsp_tail(
-            &mut audio_dsp_state,
-            &audio_dsp,
-            &mut program_aligner,
-            &mut stream_aligner,
-        ) {
+        if let Some((tail_pts_ms, tail_chunk_f64, tail_stream_override_f64)) =
+            drain_audio_dsp_tail_f64(
+                &mut audio_dsp_state,
+                &audio_dsp,
+                &mut program_aligner,
+                &mut stream_aligner,
+            )
+        {
+            let tail_chunk = tail_chunk_f64.to_i16_chunk();
+            let tail_f32 = tail_chunk_f64.to_f32();
+            let tail_stream_override = tail_stream_override_f64
+                .as_ref()
+                .map(FloatAudioChunk::to_i16_chunk);
             let vod_tail_bytes = tail_stream_override
                 .as_ref()
                 .map(super::encoder::audio_packet_bytes);
@@ -2277,23 +2322,25 @@ fn run(
                 *guard = vod_tail_bytes.clone();
             }
             let mut tail_tracks = std::collections::BTreeMap::new();
+            let mut tail_tracks_f32 = std::collections::BTreeMap::new();
             if extra_track_bus.is_some() || replay_aux.is_some() {
                 let ch = audio_dsp.channel_count.clamp(1, 8);
                 for (&tid, aligner) in extra_track_aligners.iter_mut() {
                     let is_vod_archive =
                         audio_dsp.vod_track_enabled && tid == audio_dsp.vod_track_index;
-                    let chunk = if is_vod_archive {
+                    let chunk_f64 = if is_vod_archive {
                         if audio_dsp.stream_audio_track > 1 {
-                            drain_limiter_tail(&mut audio_dsp_state.vod_limiter, &audio_dsp, ch)
-                                .and_then(|c| aligner.align_pre_delayed_tail(c))
+                            drain_limiter_tail_f64(&mut audio_dsp_state.vod_limiter, &audio_dsp, ch)
+                                .and_then(|c| aligner.align_pre_delayed_tail_f64(c))
                         } else {
-                            tail_stream_override.clone()
+                            tail_stream_override_f64.clone()
                         }
                     } else {
-                        aligner.drain_tail()
+                        aligner.drain_tail_f64()
                     };
-                    if let Some(c) = chunk {
-                        tail_tracks.insert(tid, c);
+                    if let Some(c) = chunk_f64 {
+                        tail_tracks.insert(tid, c.to_i16_chunk());
+                        tail_tracks_f32.insert(tid, c.to_f32());
                     }
                 }
                 if let Some(ref extra_bus) = extra_track_bus {
@@ -2304,12 +2351,13 @@ fn run(
                                 frame_count: tail_frames,
                                 channels: ch,
                                 tracks: tail_tracks.clone(),
+                                tracks_f32: tail_tracks_f32,
                             });
                         }
                     }
                 }
             }
-            session.flush_audio(tail_pts_ms, &tail_chunk)?;
+            session.flush_audio_f32(tail_pts_ms, &tail_chunk, &tail_f32)?;
             if let Some(ref replay_ring) = replay_aux {
                 let mut tail_replay_packets = Vec::new();
                 if let Some(ref vod_bytes) = vod_tail_bytes {
@@ -2866,22 +2914,23 @@ impl Default for SourceFilterChainState {
     }
 }
 
-fn apply_source_filter_chain(
-    chunk: AudioChunk,
+fn apply_source_filter_chain_f64(
+    buf: &mut [f64],
+    sample_rate: u32,
+    channels: usize,
     cfg: &SourceFilterChainConfig,
     state: &mut SourceFilterChainState,
-) -> AudioChunk {
-    let ch = usize::from(chunk.channels).clamp(1, 8);
-    if chunk.samples.len() < ch {
-        return chunk;
+) -> f64 {
+    let ch = channels.clamp(1, 8);
+    if buf.len() < ch {
+        return 32768.0;
     }
-    let mut buf: Vec<f64> = chunk.samples.iter().map(|&s| f64::from(s)).collect();
 
     // 1. Gain + Polarity Invert
     let gain_lin = 10.0_f64.powf(cfg.gain_db.clamp(-60.0, 30.0) / 20.0)
         * if cfg.invert_polarity { -1.0 } else { 1.0 };
     if (gain_lin - 1.0).abs() > 1e-9 {
-        for s in &mut buf {
+        for s in buf.iter_mut() {
             *s *= gain_lin;
         }
     }
@@ -2902,7 +2951,7 @@ fn apply_source_filter_chain(
         ns_cfg.noise_suppression_enabled = true;
         ns_cfg.noise_suppression_method = cfg.noise_suppression_method.clone();
         ns_cfg.noise_suppression_level_db = cfg.noise_suppression_level_db;
-        apply_live_noise_suppression(&mut buf, ch, &ns_cfg, &mut ns_state);
+        apply_live_noise_suppression(buf, ch, &ns_cfg, &mut ns_state);
         state.ns_band_floor = ns_state.ns_band_floor;
         state.ns_band_env = ns_state.ns_band_env;
         state.ns_band_gain = ns_state.ns_band_gain;
@@ -2986,9 +3035,9 @@ fn apply_source_filter_chain(
     // 5. Per-source multi-band parametric EQ
     if cfg.eq_enabled && !cfg.eq_bands.is_empty() {
         apply_parametric_eq(
-            &mut buf,
+            buf,
             ch,
-            f64::from(chunk.sample_rate.max(8_000)),
+            f64::from(sample_rate.max(8_000)),
             &cfg.eq_bands,
             &mut state.eq_state,
         );
@@ -3018,7 +3067,7 @@ fn apply_source_filter_chain(
     }
 
     // 7. Per-source brickwall peak limiter
-    let clamp_lim = if cfg.limiter_enabled {
+    if cfg.limiter_enabled {
         let ceiling_lin = limiter_ceiling(cfg.limiter_ceiling_db);
         let attack = one_pole_coefficient(cfg.limiter_attack_ms);
         let release = one_pole_coefficient(cfg.limiter_release_ms);
@@ -3036,11 +3085,27 @@ fn apply_source_filter_chain(
                 *s *= gain;
             }
         }
+        for s in buf.iter_mut() {
+            *s = s.clamp(-ceiling_lin, ceiling_lin);
+        }
         ceiling_lin
     } else {
-        f64::from(i16::MAX)
-    };
+        32768.0
+    }
+}
 
+fn apply_source_filter_chain(
+    chunk: AudioChunk,
+    cfg: &SourceFilterChainConfig,
+    state: &mut SourceFilterChainState,
+) -> AudioChunk {
+    let ch = usize::from(chunk.channels).clamp(1, 8);
+    if chunk.samples.len() < ch {
+        return chunk;
+    }
+    let mut buf: Vec<f64> = chunk.samples.iter().map(|&s| f64::from(s)).collect();
+    let clamp_lim = apply_source_filter_chain_f64(&mut buf, chunk.sample_rate, ch, cfg, state)
+        .min(f64::from(i16::MAX));
     AudioChunk {
         sample_rate: chunk.sample_rate,
         channels: chunk.channels,
@@ -3470,6 +3535,58 @@ impl LiveAudioTimelineAligner {
             },
         ))
     }
+
+    fn align_chunk_f64(&mut self, chunk: FloatAudioChunk) -> Option<(u64, FloatAudioChunk)> {
+        let ch = usize::from(chunk.channels).max(1);
+        self.channels = ch;
+        let total_frames = chunk.samples.len() / ch;
+        if total_frames == 0 {
+            return None;
+        }
+        let mut start_frame = 0usize;
+        if self.drop_frames > 0 {
+            let skip = self.drop_frames.min(total_frames);
+            self.drop_frames -= skip;
+            start_frame = skip;
+        }
+        let remaining = &chunk.samples[start_frame * ch..];
+        if remaining.is_empty() && self.prepend_frames == 0 {
+            return None;
+        }
+        let mut out_samples = if self.prepend_frames > 0 {
+            let lead = self.prepend_frames;
+            self.prepend_frames = 0;
+            let mut buf = vec![0.0f64; lead * ch + remaining.len()];
+            buf[lead * ch..].copy_from_slice(remaining);
+            buf
+        } else {
+            remaining.to_vec()
+        };
+        if out_samples.is_empty() {
+            return None;
+        }
+        let aligned_len = (out_samples.len() / ch) * ch;
+        out_samples.truncate(aligned_len);
+        let out_frames = out_samples.len() / ch;
+        if out_frames == 0 {
+            return None;
+        }
+        let raw_pts_ms = (self.emitted_frames.saturating_mul(1_000)) / u64::from(self.sample_rate);
+        let pts_ms = match self.last_pts_ms {
+            Some(prev) if raw_pts_ms <= prev => prev.saturating_add(1),
+            _ => raw_pts_ms,
+        };
+        self.last_pts_ms = Some(pts_ms);
+        self.emitted_frames = self.emitted_frames.saturating_add(out_frames as u64);
+        Some((
+            pts_ms,
+            FloatAudioChunk {
+                sample_rate: chunk.sample_rate,
+                channels: chunk.channels,
+                samples: out_samples,
+            },
+        ))
+    }
 }
 
 /// Lockstep delay + timeline aligner for isolated secondary tracks (`2..=N`) so
@@ -3479,7 +3596,7 @@ struct ExtraTrackTimelineAligner {
     channels: usize,
     sample_rate: u32,
     lookahead_frames: usize,
-    delay_buf: std::collections::VecDeque<i16>,
+    delay_buf: std::collections::VecDeque<f64>,
     aligner: LiveAudioTimelineAligner,
 }
 
@@ -3492,7 +3609,7 @@ impl ExtraTrackTimelineAligner {
     ) -> Self {
         let ch = channels.clamp(1, 8);
         let mut delay_buf = std::collections::VecDeque::with_capacity(lookahead_frames * ch);
-        delay_buf.resize(lookahead_frames * ch, 0);
+        delay_buf.resize(lookahead_frames * ch, 0.0);
         Self {
             channels: ch,
             sample_rate: sample_rate.max(1),
@@ -3521,56 +3638,75 @@ impl ExtraTrackTimelineAligner {
         }
     }
 
-    fn process_block(
+    fn process_block_f64(
         &mut self,
-        maybe_chunk: Option<&AudioChunk>,
+        maybe_chunk: Option<&FloatAudioChunk>,
         block_frames: usize,
-    ) -> Option<AudioChunk> {
+    ) -> Option<FloatAudioChunk> {
         if block_frames == 0 {
             return None;
         }
         let ch = self.channels;
         let needed = block_frames * ch;
-        let mut raw = vec![0i16; needed];
+        let mut raw = vec![0.0f64; needed];
         if let Some(chunk) = maybe_chunk {
-            if usize::from(chunk.channels) == ch {
+            let src_ch = usize::from(chunk.channels).max(1);
+            if src_ch == ch {
                 let copy_len = chunk.samples.len().min(needed);
                 raw[..copy_len].copy_from_slice(&chunk.samples[..copy_len]);
             } else {
-                let mapped = remap_pcm_chunk_channels(chunk, ch, 1.0);
-                let copy_len = mapped.samples.len().min(needed);
-                raw[..copy_len].copy_from_slice(&mapped.samples[..copy_len]);
+                let mapped = remap_f64_channels(&chunk.samples, src_ch, ch, 1.0);
+                let copy_len = mapped.len().min(needed);
+                raw[..copy_len].copy_from_slice(&mapped[..copy_len]);
             }
         }
         let delayed = if self.lookahead_frames > 0 {
             let mut out = Vec::with_capacity(needed);
             for sample in raw {
                 self.delay_buf.push_back(sample);
-                out.push(self.delay_buf.pop_front().unwrap_or(0));
+                out.push(self.delay_buf.pop_front().unwrap_or(0.0));
             }
             out
         } else {
             raw
         };
-        let chunk = AudioChunk {
+        let chunk = FloatAudioChunk {
             sample_rate: self.sample_rate,
             channels: ch as u16,
             samples: delayed,
         };
-        self.aligner.align_chunk(chunk).map(|(_, c)| c)
+        self.aligner.align_chunk_f64(chunk).map(|(_, c)| c)
     }
 
-    fn drain_tail(&mut self) -> Option<AudioChunk> {
+    fn process_block(
+        &mut self,
+        maybe_chunk: Option<&AudioChunk>,
+        block_frames: usize,
+    ) -> Option<AudioChunk> {
+        let converted = maybe_chunk.map(FloatAudioChunk::from_i16_chunk);
+        self.process_block_f64(converted.as_ref(), block_frames)
+            .map(|c| c.to_i16_chunk())
+    }
+
+    fn drain_tail_f64(&mut self) -> Option<FloatAudioChunk> {
         if self.delay_buf.is_empty() {
             return None;
         }
-        let samples: Vec<i16> = self.delay_buf.drain(..).collect();
-        let chunk = AudioChunk {
+        let samples: Vec<f64> = self.delay_buf.drain(..).collect();
+        let chunk = FloatAudioChunk {
             sample_rate: self.sample_rate,
             channels: self.channels as u16,
             samples,
         };
-        self.aligner.align_chunk(chunk).map(|(_, c)| c)
+        self.aligner.align_chunk_f64(chunk).map(|(_, c)| c)
+    }
+
+    fn drain_tail(&mut self) -> Option<AudioChunk> {
+        self.drain_tail_f64().map(|c| c.to_i16_chunk())
+    }
+
+    fn align_pre_delayed_tail_f64(&mut self, chunk: FloatAudioChunk) -> Option<FloatAudioChunk> {
+        self.aligner.align_chunk_f64(chunk).map(|(_, c)| c)
     }
 
     fn align_pre_delayed_tail(&mut self, chunk: AudioChunk) -> Option<AudioChunk> {
@@ -3593,6 +3729,44 @@ struct LimiterState {
     limiter_seq: u64,
     /// The limiter's current gain reduction in decibels (0 transparent).
     limiter_gain_db: f64,
+}
+
+fn measure_f64_meter(samples: &[f64], scale: f64, meter_type: &str) -> (f32, f32) {
+    if samples.is_empty() || scale <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut max_abs = 0.0f64;
+    let mut true_pk = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut prev = 0.0f64;
+    for &raw in samples {
+        let v = (raw * scale / 32768.0).clamp(-1.0, 1.0);
+        let av = v.abs();
+        if av > max_abs {
+            max_abs = av;
+        }
+        let mid = (0.5 * (prev + v)).abs();
+        let tp = av.max(mid);
+        if tp > true_pk {
+            true_pk = tp;
+        }
+        sum_sq += v * v;
+        prev = v;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    match meter_type {
+        "sample_peak" => (rms.clamp(0.0, 1.0) as f32, max_abs.clamp(0.0, 1.0) as f32),
+        "lufs_momentary" => {
+            let lufs_norm = if rms <= 1e-6 {
+                0.0
+            } else {
+                let db = 20.0 * rms.log10();
+                ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+            };
+            (lufs_norm as f32, true_pk.clamp(0.0, 1.0) as f32)
+        }
+        _ => (rms.clamp(0.0, 1.0) as f32, true_pk.clamp(0.0, 1.0) as f32),
+    }
 }
 
 fn measure_pcm_meter(samples: &[i16], scale: f64, meter_type: &str) -> (f32, f32) {
@@ -3860,6 +4034,8 @@ fn apply_live_noise_suppression(
 
 struct MixedSceneAudio {
     program: Option<AudioChunk>,
+    /// Full-precision normalized (`-1.0..=1.0`) program mix for 24-bit PCM / FLAC recording sinks.
+    program_f64: Option<FloatAudioChunk>,
     stream_override: Option<AudioChunk>,
     vod: Option<Vec<f32>>,
     isolated_mic: Option<AudioChunk>,
@@ -3868,7 +4044,88 @@ struct MixedSceneAudio {
     /// Multi-track isolated buses (Tracks 1..=N, uncapped) routed according to
     /// `output.record_audio_tracks` for multi-track containers and live replay.
     recorded_tracks: std::collections::BTreeMap<u64, AudioChunk>,
+    /// Full-precision normalized (`-1.0..=1.0`) multi-track isolated buses (Tracks 1..=N)
+    /// preserving S24 / S32 / F32 precision into 24-bit container sinks.
+    recorded_tracks_f64: std::collections::BTreeMap<u64, FloatAudioChunk>,
     measured: std::collections::BTreeMap<u64, (f32, f32)>,
+}
+
+fn remap_f64_channels(samples: &[f64], in_channels: usize, target_channels: usize, level: f64) -> Vec<f64> {
+    let in_ch = in_channels.max(1);
+    let out_ch = target_channels.clamp(1, 8);
+    let frames = samples.len() / in_ch;
+    let mut mapped = Vec::with_capacity(frames * out_ch);
+    for frame in samples.chunks_exact(in_ch) {
+        let mut out = [0.0f64; 8];
+        if in_ch == out_ch {
+            for c in 0..out_ch {
+                out[c] = frame[c] * level;
+            }
+        } else {
+            let l = frame[0] * level;
+            let r = if in_ch >= 2 { frame[1] * level } else { l };
+            let mid = (l + r) * 0.5;
+            match out_ch {
+                1 => {
+                    let sum: f64 = frame.iter().map(|&s| s * level).sum();
+                    out[0] = sum / in_ch as f64;
+                }
+                2 => {
+                    out[0] = l;
+                    out[1] = r;
+                    if in_ch >= 3 {
+                        let c_val = frame[2] * level * 0.7071;
+                        out[0] += c_val;
+                        out[1] += c_val;
+                    }
+                    if in_ch >= 6 {
+                        out[0] += frame[4] * level * 0.7071;
+                        out[1] += frame[5] * level * 0.7071;
+                    }
+                    if in_ch >= 8 {
+                        out[0] += frame[6] * level * 0.7071;
+                        out[1] += frame[7] * level * 0.7071;
+                    }
+                }
+                3 => {
+                    out[0] = l;
+                    out[1] = r;
+                    out[2] = mid * 0.5;
+                }
+                4 => {
+                    out[0] = l;
+                    out[1] = r;
+                    out[2] = l * 0.7071;
+                    out[3] = r * 0.7071;
+                }
+                6 => {
+                    out[0] = l;
+                    out[1] = r;
+                    out[2] = mid * 0.7071;
+                    out[3] = mid * 0.35;
+                    out[4] = l * 0.7071;
+                    out[5] = r * 0.7071;
+                }
+                8 => {
+                    out[0] = l;
+                    out[1] = r;
+                    out[2] = mid * 0.7071;
+                    out[3] = mid * 0.35;
+                    out[4] = l * 0.55;
+                    out[5] = r * 0.55;
+                    out[6] = l * 0.7071;
+                    out[7] = r * 0.7071;
+                }
+                n => {
+                    for c in 0..n {
+                        out[c] = frame[c % in_ch] * level;
+                    }
+                }
+            }
+        }
+        mapped.extend_from_slice(&out[..out_ch]);
+    }
+    mapped
 }
 
 fn remap_pcm_chunk_channels(audio: &AudioChunk, target_channels: usize, level: f64) -> AudioChunk {
@@ -3974,6 +4231,30 @@ fn mix_scene_audio(
     dsp_state: &mut AudioMixDspState,
     app: Option<&ApplicationFrame>,
 ) -> R<MixedSceneAudio> {
+    mix_scene_audio_f64(
+        session,
+        pts_ms,
+        loopback,
+        mic_input.as_ref().map(FloatAudioChunk::from_i16_chunk),
+        tracks,
+        solo_tracks,
+        dsp,
+        dsp_state,
+        app,
+    )
+}
+
+fn mix_scene_audio_f64(
+    session: &mut StudioSession,
+    pts_ms: u64,
+    loopback: Option<AudioChunk>,
+    mic_input: Option<FloatAudioChunk>,
+    tracks: &std::collections::BTreeMap<u64, (bool, f64)>,
+    solo_tracks: &std::collections::BTreeSet<u64>,
+    dsp: &AudioMixDspConfig,
+    dsp_state: &mut AudioMixDspState,
+    app: Option<&ApplicationFrame>,
+) -> R<MixedSceneAudio> {
     let out_channels = dsp.channel_count.clamp(1, 8);
     let any_solo = !solo_tracks.is_empty();
     let any_input_solo = solo_tracks.iter().any(|&t| t >= 2);
@@ -4034,6 +4315,31 @@ fn mix_scene_audio(
     }
     let mut isolated_sources: Vec<(u64, AudioChunk)> = Vec::new();
     let mut track_chunks: std::collections::BTreeMap<u64, AudioChunk> = Default::default();
+    let mut track_chunks_f64: std::collections::BTreeMap<u64, FloatAudioChunk> = Default::default();
+    let add_f64_to = |buf: &mut Vec<f64>,
+                      src: &[f64],
+                      in_ch: usize,
+                      sample_rate: u32,
+                      level: f64|
+     -> R<()> {
+        if sample_rate != 48_000 || !(1..=8).contains(&in_ch) {
+            return Err("Scene audio source must provide 1-8 channel PCM at 48 kHz".into());
+        }
+        let mapped_storage;
+        let samples_slice: &[f64] = if in_ch == out_channels {
+            src
+        } else {
+            mapped_storage = remap_f64_channels(src, in_ch, out_channels, 1.0);
+            &mapped_storage
+        };
+        if buf.len() < samples_slice.len() {
+            buf.resize(samples_slice.len(), 0.0);
+        }
+        for (dst, &s) in buf.iter_mut().zip(samples_slice.iter()) {
+            *dst += s * level;
+        }
+        Ok(())
+    };
     let add_to = |buf: &mut Vec<f64>,
                   audio: &AudioChunk,
                   level: f64,
@@ -4119,23 +4425,47 @@ fn mix_scene_audio(
         }
         if loop_gain > 0.0 {
             let scaled = remap_pcm_chunk_channels(&audio, out_channels, loop_gain);
+            track_chunks_f64.insert(3, FloatAudioChunk::from_i16_chunk(&scaled));
             track_chunks.insert(3, scaled.clone());
             isolated_desktop = Some(scaled);
         }
     }
     // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, PipeWire/ALSA on Linux).
     if let Some(raw_mic) = mic_input {
-        let mut mic_audio = apply_per_source(raw_mic, &["mic", "track:2"], dsp, dsp_state);
+        let in_ch = usize::from(raw_mic.channels).max(1);
+        let mut mic_buf: Vec<f64> = raw_mic.samples.iter().map(|&s| s * 32768.0).collect();
+        for &k in &["mic", "track:2"] {
+            if let Some(cfg) = dsp.source_filters.get(k) {
+                let st = dsp_state.source_states.entry(k.to_string()).or_default();
+                apply_source_filter_chain_f64(&mut mic_buf, raw_mic.sample_rate, in_ch, cfg, st);
+                break;
+            }
+        }
         if auto_levels {
-            dsp_state.microphone.balance(&mut mic_audio, -17.0);
+            dsp_state.microphone.balance_f64(
+                &mut mic_buf,
+                raw_mic.channels,
+                raw_mic.sample_rate,
+                -17.0,
+            );
         }
         let mic_gain = gain(2);
-        measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
-        add_to(&mut samples, &mic_audio, mic_gain, None)?;
+        measured.insert(2, measure_f64_meter(&mic_buf, mic_gain, &dsp.meter_type));
+        add_f64_to(&mut samples, &mic_buf, in_ch, raw_mic.sample_rate, mic_gain)?;
         if mic_gain > 0.0 {
-            let scaled = remap_pcm_chunk_channels(&mic_audio, out_channels, mic_gain);
-            track_chunks.insert(2, scaled.clone());
-            isolated_mic = Some(scaled);
+            let scaled_f64 = remap_f64_channels(&mic_buf, in_ch, out_channels, mic_gain);
+            let norm_chunk = FloatAudioChunk {
+                sample_rate: raw_mic.sample_rate,
+                channels: out_channels as u16,
+                samples: scaled_f64
+                    .iter()
+                    .map(|&v| (v / 32768.0).clamp(-1.0, 1.0))
+                    .collect(),
+            };
+            let scaled_i16 = norm_chunk.to_i16_chunk();
+            track_chunks_f64.insert(2, norm_chunk);
+            track_chunks.insert(2, scaled_i16.clone());
+            isolated_mic = Some(scaled_i16);
         }
         if need_separate_stream {
             let include_in_stream = if dsp.stream_audio_track > 1 {
@@ -4144,11 +4474,23 @@ fn mix_scene_audio(
                 !(dsp.vod_track_enabled && dsp.vod_track_index == 2)
             };
             if include_in_stream {
-                add_to(&mut stream_samples, &mic_audio, mic_gain, None)?;
+                add_f64_to(
+                    &mut stream_samples,
+                    &mic_buf,
+                    in_ch,
+                    raw_mic.sample_rate,
+                    mic_gain,
+                )?;
             }
         }
         if need_dedicated_vod_archive && dsp.vod_track_index != 2 {
-            add_to(&mut vod_archive_samples, &mic_audio, mic_gain, None)?;
+            add_f64_to(
+                &mut vod_archive_samples,
+                &mic_buf,
+                in_ch,
+                raw_mic.sample_rate,
+                mic_gain,
+            )?;
         }
     }
     // Tracks 4..=6+ follow the reserved layout (Track 1 = Program Mix,
@@ -4220,6 +4562,7 @@ fn mix_scene_audio(
         }
         if tr_gain > 0.0 {
             let scaled = remap_pcm_chunk_channels(&audio, out_channels, tr_gain);
+            track_chunks_f64.insert(track_id, FloatAudioChunk::from_i16_chunk(&scaled));
             track_chunks.insert(track_id, scaled.clone());
             isolated_sources.push((track_id, scaled));
         }
@@ -4240,12 +4583,14 @@ fn mix_scene_audio(
     if samples.is_empty() {
         return Ok(MixedSceneAudio {
             program: None,
+            program_f64: None,
             stream_override: None,
             vod: None,
             isolated_mic,
             isolated_desktop,
             isolated_sources,
             recorded_tracks: std::collections::BTreeMap::new(),
+            recorded_tracks_f64: std::collections::BTreeMap::new(),
             measured,
         });
     }
@@ -4412,7 +4757,7 @@ fn mix_scene_audio(
     }
 
     // Stage 6: Lookahead peak limiter (channel-linked across 1..=8 channels).
-    let ceiling = if dsp.limiter_enabled {
+    let ceiling_f64 = if dsp.limiter_enabled {
         limit_samples_with_lookahead_channels(
             &mut samples,
             out_channels,
@@ -4437,12 +4782,33 @@ fn mix_scene_audio(
         }
         limiter_ceiling(dsp.ceiling_db)
     } else {
+        32768.0
+    };
+    let ceiling = if dsp.limiter_enabled {
+        ceiling_f64
+    } else {
         f64::from(i16::MAX)
+    };
+    let program_f64 = FloatAudioChunk {
+        sample_rate: 48_000,
+        channels: out_channels as u16,
+        samples: samples
+            .iter()
+            .map(|&value| value.clamp(-ceiling_f64, ceiling_f64) / 32768.0)
+            .collect(),
     };
     let out_samples: Vec<i16> = samples
         .into_iter()
         .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
         .collect();
+    let stream_out_f64 = need_separate_stream.then(|| FloatAudioChunk {
+        sample_rate: 48_000,
+        channels: out_channels as u16,
+        samples: stream_samples
+            .iter()
+            .map(|&value| value.clamp(-ceiling_f64, ceiling_f64) / 32768.0)
+            .collect(),
+    });
     let stream_out = need_separate_stream.then(|| AudioChunk {
         sample_rate: 48_000,
         channels: out_channels as u16,
@@ -4451,6 +4817,20 @@ fn mix_scene_audio(
             .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
             .collect(),
     });
+    let vod_archive_out_f64 = if !dsp.vod_track_enabled {
+        None
+    } else if need_dedicated_vod_archive {
+        Some(FloatAudioChunk {
+            sample_rate: 48_000,
+            channels: out_channels as u16,
+            samples: vod_archive_samples
+                .iter()
+                .map(|&value| value.clamp(-ceiling_f64, ceiling_f64) / 32768.0)
+                .collect(),
+        })
+    } else {
+        stream_out_f64.clone()
+    };
     let vod_archive_out = if !dsp.vod_track_enabled {
         None
     } else if need_dedicated_vod_archive {
@@ -4474,6 +4854,7 @@ fn mix_scene_audio(
 
     // Assemble isolated output buses (Tracks 1..=N; uncapped).
     let mut recorded_tracks = std::collections::BTreeMap::new();
+    let mut recorded_tracks_f64 = std::collections::BTreeMap::new();
     let track_enabled = |id: u64| -> bool {
         dsp.enabled_tracks
             .as_ref()
@@ -4481,10 +4862,16 @@ fn mix_scene_audio(
     };
     if track_enabled(1) {
         recorded_tracks.insert(1, program_chunk.clone());
+        recorded_tracks_f64.insert(1, program_f64.clone());
     }
     for (tid, ch_chunk) in track_chunks {
         if tid >= 2 && track_enabled(tid) {
             recorded_tracks.insert(tid, ch_chunk);
+        }
+    }
+    for (tid, ch_chunk_f64) in track_chunks_f64 {
+        if tid >= 2 && track_enabled(tid) {
+            recorded_tracks_f64.insert(tid, ch_chunk_f64);
         }
     }
     // Only populate the archive track when `stream.vod_track_enabled` is true,
@@ -4496,18 +4883,25 @@ fn mix_scene_audio(
                 recorded_tracks.insert(dsp.vod_track_index, vod);
             }
         }
+        if let Some(vod_f64) = vod_archive_out_f64 {
+            if dsp.vod_track_index >= 2 {
+                recorded_tracks_f64.insert(dsp.vod_track_index, vod_f64);
+            }
+        }
     }
 
     Ok(MixedSceneAudio {
         program: Some(program_chunk),
+        program_f64: Some(program_f64),
         stream_override: stream_out,
         vod: vod.map(|bus| bus.into_iter().map(|v| {
-            ((v * master).clamp(-ceiling, ceiling) / 32768.0) as f32
+            ((v * master).clamp(-ceiling_f64, ceiling_f64) / 32768.0) as f32
         }).collect()),
         isolated_mic,
         isolated_desktop,
         isolated_sources,
         recorded_tracks,
+        recorded_tracks_f64,
         measured,
     })
 }
@@ -4621,11 +5015,11 @@ fn limit_samples_with_lookahead_channels(
 /// Drain every remaining sample held inside `dsp_state`'s lookahead delay line
 /// through the same peak envelope and ceiling clamp so capture stop never drops
 /// the final `lookahead_ms` of audio.
-fn drain_limiter_tail(
+fn drain_limiter_tail_f64(
     dsp_state: &mut LimiterState,
     dsp: &AudioMixDspConfig,
     channels: usize,
-) -> Option<AudioChunk> {
+) -> Option<FloatAudioChunk> {
     if !dsp.limiter_enabled || dsp_state.limiter_delay.is_empty() {
         return None;
     }
@@ -4641,15 +5035,40 @@ fn drain_limiter_tail(
     dsp_state.limiter_delay.clear();
     dsp_state.limiter_peaks.clear();
     let ceiling = limiter_ceiling(dsp.ceiling_db);
-    let out_samples: Vec<i16> = zeros
+    let out_samples: Vec<f64> = zeros
         .into_iter()
-        .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
+        .map(|value| value.clamp(-ceiling, ceiling) / 32768.0)
         .collect();
-    Some(AudioChunk {
+    Some(FloatAudioChunk {
         sample_rate: 48_000,
         channels: ch as u16,
         samples: out_samples,
     })
+}
+
+fn drain_limiter_tail(
+    dsp_state: &mut LimiterState,
+    dsp: &AudioMixDspConfig,
+    channels: usize,
+) -> Option<AudioChunk> {
+    drain_limiter_tail_f64(dsp_state, dsp, channels).map(|c| c.to_i16_chunk())
+}
+
+/// Drain both the program and separate stream/VOD lookahead limiters at stop
+/// in full `f64` precision and align them through their respective timeline aligners.
+fn drain_audio_dsp_tail_f64(
+    dsp_state: &mut AudioMixDspState,
+    dsp: &AudioMixDspConfig,
+    program_aligner: &mut LiveAudioTimelineAligner,
+    stream_aligner: &mut LiveAudioTimelineAligner,
+) -> Option<(u64, FloatAudioChunk, Option<FloatAudioChunk>)> {
+    let ch = dsp.channel_count.clamp(1, 8);
+    let prog_tail = drain_limiter_tail_f64(&mut dsp_state.program_limiter, dsp, ch)
+        .and_then(|chunk| program_aligner.align_chunk_f64(chunk));
+    let stream_tail = drain_limiter_tail_f64(&mut dsp_state.stream_limiter, dsp, ch)
+        .and_then(|chunk| stream_aligner.align_chunk_f64(chunk))
+        .map(|(_, chunk)| chunk);
+    prog_tail.map(|(pts_ms, chunk)| (pts_ms, chunk, stream_tail))
 }
 
 /// Drain both the program and separate stream/VOD lookahead limiters at stop
@@ -4660,13 +5079,8 @@ fn drain_audio_dsp_tail(
     program_aligner: &mut LiveAudioTimelineAligner,
     stream_aligner: &mut LiveAudioTimelineAligner,
 ) -> Option<(u64, AudioChunk, Option<AudioChunk>)> {
-    let ch = dsp.channel_count.clamp(1, 8);
-    let prog_tail = drain_limiter_tail(&mut dsp_state.program_limiter, dsp, ch)
-        .and_then(|chunk| program_aligner.align_chunk(chunk));
-    let stream_tail = drain_limiter_tail(&mut dsp_state.stream_limiter, dsp, ch)
-        .and_then(|chunk| stream_aligner.align_chunk(chunk))
-        .map(|(_, chunk)| chunk);
-    prog_tail.map(|(pts_ms, chunk)| (pts_ms, chunk, stream_tail))
+    drain_audio_dsp_tail_f64(dsp_state, dsp, program_aligner, stream_aligner)
+        .map(|(pts_ms, prog, stream)| (pts_ms, prog.to_i16_chunk(), stream.map(|s| s.to_i16_chunk())))
 }
 
 /// Record one frame's peak in the limiter's sliding window maximum. A
@@ -6575,6 +6989,21 @@ impl PacketSink for AdGateSink {
         self.inner.write_bundle(packet, stems)
     }
 
+    fn write_audio_f32(
+        &mut self,
+        packet: &Packet,
+        program_f32: &[f32],
+        stems: &[&[f32]],
+    ) -> R<()> {
+        if self.paused.load(Ordering::Acquire)
+            && !matches!(packet.kind, super::encoder::PacketKind::Config)
+        {
+            self.inner.discard_dropped_packet(packet.kind);
+            return Ok(());
+        }
+        self.inner.write_audio_f32(packet, program_f32, stems)
+    }
+
     fn finish(&mut self) -> R<()> {
         if self.paused.load(Ordering::Acquire) {
             self.inner
@@ -6720,8 +7149,9 @@ fn resolve_studio_mic_plan(
     }
 }
 
-/// Convert raw lossless `f64` device samples into a 48 kHz Studio `AudioChunk`,
-/// applying channel remapping, saved gain trim, and stateful lossless resampling.
+/// Convert raw lossless `f64` device samples into a full-precision 48 kHz
+/// Studio [`FloatAudioChunk`], applying channel remapping, saved gain trim,
+/// and stateful lossless resampling without truncating S24 / S32 / F32 bits.
 fn process_input_samples(
     raw: &[f64],
     src_channels: u16,
@@ -6729,7 +7159,7 @@ fn process_input_samples(
     src_rate: u32,
     gain_db: f64,
     resampler: &mut Option<disc_library::audio_input_capture::ResamplerF64>,
-) -> Option<AudioChunk> {
+) -> Option<FloatAudioChunk> {
     if raw.is_empty() {
         return None;
     }
@@ -6751,29 +7181,28 @@ fn process_input_samples(
     } else {
         f64_samples
     };
-    let samples = disc_os_ffi::audio_input::f64_to_i16_samples(&resampled);
-    if samples.len() < dst_ch {
+    if resampled.len() < dst_ch {
         return None;
     }
-    Some(AudioChunk {
+    Some(FloatAudioChunk {
         sample_rate: 48_000,
         channels: dst_ch as u16,
-        samples,
+        samples: resampled,
     })
 }
 
 /// The audio the input stream delivered, on the 48 kHz Studio pipeline rate.
 ///
 /// The device delivers the format it opened with, so the block is remapped,
-/// gain-trimmed, and resampled to the rate the studio mixes, records and
-/// monitors in before it reaches the mixer. The clock stays the video clock,
-/// so the sound stays in step with the picture it is recorded with.
+/// gain-trimmed, and resampled in full `f64` precision to the rate the studio
+/// mixes, records and monitors in before it reaches the mixer. The clock stays
+/// the video clock, so the sound stays in step with the picture it is recorded with.
 fn read_selected_input(
     input: &disc_os_ffi::audio_input::InputStream,
     target_channels: u16,
     gain_db: f64,
     resampler: &mut Option<disc_library::audio_input_capture::ResamplerF64>,
-) -> Option<AudioChunk> {
+) -> Option<FloatAudioChunk> {
     let raw = input.read_f64();
     process_input_samples(
         &raw,
@@ -6933,8 +7362,8 @@ impl AudioSource {
     }
 
     /// Whatever desktop loopback and microphone audio were captured since the last read,
-    /// preserving all native device channels end-to-end without stereo folding.
-    fn read_inputs(&mut self) -> (Option<AudioChunk>, Option<AudioChunk>) {
+    /// preserving all native device channels and S24 / S32 / F32 precision end-to-end.
+    fn read_inputs(&mut self) -> (Option<AudioChunk>, Option<FloatAudioChunk>) {
         #[cfg(any(windows, target_os = "linux"))]
         let decode_chunk = |channels: u16, bytes: Vec<u8>| -> Option<AudioChunk> {
             let ch = channels.clamp(1, 8);
@@ -7493,6 +7922,35 @@ impl PacketSink for PausingSink {
         self.inner.write_bundle(packet, stems)
     }
 
+    fn write_audio_f32(
+        &mut self,
+        packet: &Packet,
+        program_f32: &[f32],
+        stems: &[&[f32]],
+    ) -> R<()> {
+        let (paused, resume_keyframe, paused_ms) = {
+            let mut controller = self
+                .pause
+                .lock()
+                .map_err(|_| "The recording pause lock failed".to_string())?;
+            let status = controller.status();
+            if status.state == PauseState::Paused {
+                (true, false, status.paused_ms())
+            } else {
+                (false, controller.take_resume_keyframe(), status.paused_ms())
+            }
+        };
+        if paused {
+            self.inner.discard_dropped_packet(packet.kind);
+            return Ok(());
+        }
+        self.inner.set_paused_offset_ms(paused_ms);
+        if resume_keyframe {
+            self.inner.request_keyframe();
+        }
+        self.inner.write_audio_f32(packet, program_f32, stems)
+    }
+
     fn finish(&mut self) -> R<()> {
         if self
             .pause
@@ -7551,7 +8009,13 @@ impl OwnedContainerSink {
             .unwrap_or_else(|| self.audio_channels.clamp(1, 8));
         let needed_samples = primary_frames * ch;
         for (extra_idx, &tid) in self.extra_track_ids.iter().enumerate() {
-            if let Some(chunk) = block.as_ref().and_then(|b| b.tracks.get(&tid)) {
+            if let Some(f32_src) = block.as_ref().and_then(|b| b.tracks_f32.get(&tid)) {
+                let mut f32_samples: Vec<f32> = f32_src.iter().copied().take(needed_samples).collect();
+                if f32_samples.len() < needed_samples {
+                    f32_samples.resize(needed_samples, 0.0);
+                }
+                sink.push_extra_audio(extra_idx, &f32_samples)?;
+            } else if let Some(chunk) = block.as_ref().and_then(|b| b.tracks.get(&tid)) {
                 let normalized = if usize::from(chunk.channels) == ch {
                     chunk.samples.as_slice()
                 } else {
@@ -7586,6 +8050,40 @@ impl OwnedContainerSink {
 }
 
 impl PacketSink for OwnedContainerSink {
+    fn write_audio_f32(
+        &mut self,
+        packet: &Packet,
+        program_f32: &[f32],
+        stems: &[&[f32]],
+    ) -> R<()> {
+        if packet.kind != super::encoder::PacketKind::Audio {
+            return self.write_packet(packet);
+        }
+        if program_f32.is_empty() {
+            return self.write_bundle(packet, stems);
+        }
+        if stems.is_empty() {
+            let ch = self.audio_channels.clamp(1, 8);
+            let primary_frames = program_f32.len() / ch;
+            self.sink
+                .as_mut()
+                .ok_or("Recording already finished")?
+                .push_audio(program_f32)?;
+            self.write_extra_tracks_for_frames(primary_frames)?;
+            return Ok(());
+        }
+        let sink = self.sink.as_mut().ok_or("Recording already finished")?;
+        if stems.len() != sink.extra_audio_tracks_carried()
+            || stems.iter().any(|samples| samples.len() != program_f32.len())
+        {
+            return Err("Recorded audio does not match the configured track layout or clock".into());
+        }
+        sink.push_audio(program_f32)?;
+        for (index, samples) in stems.iter().enumerate() {
+            sink.push_extra_audio(index, samples)?;
+        }
+        Ok(())
+    }
     fn write_bundle(&mut self, packet: &Packet, stems: &[&[f32]]) -> R<()> {
         if packet.kind != super::encoder::PacketKind::Audio
             || (stems.is_empty() && !self.extra_track_ids.is_empty())
@@ -10144,6 +10642,7 @@ mod tests {
                         frame_count: prog.samples.len() / 2,
                         channels: 2,
                         tracks: aligned_extras,
+                        tracks_f32: Default::default(),
                     });
                     owned_sink
                         .write_packet(&Packet {
@@ -10173,6 +10672,7 @@ mod tests {
                     frame_count: tail_chunk.samples.len() / 2,
                     channels: 2,
                     tracks: tail_extras,
+                    tracks_f32: Default::default(),
                 });
                 owned_sink
                     .write_packet(&Packet {
@@ -10295,6 +10795,7 @@ mod tests {
                 frame_count: 960,
                 channels: 2,
                 tracks: map,
+                tracks_f32: Default::default(),
             });
             mp4_sink
                 .write_packet(&Packet {
@@ -10356,6 +10857,7 @@ mod tests {
                 frame_count: 960,
                 channels: 2,
                 tracks: map,
+                tracks_f32: Default::default(),
             });
             owned_sink
                 .write_packet(&Packet {
@@ -10436,6 +10938,7 @@ mod tests {
                     frame_count: block_frames,
                     channels: 2,
                     tracks: map,
+                    tracks_f32: Default::default(),
                 });
                 sink.write_packet(&Packet {
                     kind: if pts_ms == 0 {
@@ -10496,6 +10999,7 @@ mod tests {
             frame_count: block_frames,
             channels: 2,
             tracks: leaked_map,
+            tracks_f32: Default::default(),
         });
         gated_sink.finish().unwrap();
 
@@ -10955,7 +11459,7 @@ mod tests {
 
         for device_setting in ["", "default", "DEFAULT"] {
             let mut reg = SettingsRegistry::new();
-            reg.set_user("audio.channels", SettingValue::Text("5.1".into()))
+            reg.set_user("audio.channels", SettingValue::Text("surround_5_1".into()))
                 .unwrap();
             reg.set_user(
                 "capture.audio_input_device",
@@ -11030,13 +11534,355 @@ mod tests {
             (956..=962).contains(&total_out_frames),
             "expected ~960 resampled frames from 882 @ 44.1 kHz, got {total_out_frames}"
         );
-        let expected_i16 = (0.8 * 10.0_f64.powf(-12.0 / 20.0) * 32_768.0).round() as i32;
+        let expected_f64 = 0.8 * 10.0_f64.powf(-12.0 / 20.0);
         for &s in first.samples.iter().chain(second.samples.iter()) {
             assert!(
-                (i32::from(s) - expected_i16).abs() <= 4,
-                "expected gain-trimmed mono sample ~{expected_i16}, got {s}"
+                (s - expected_f64).abs() <= 4.0 / 32_768.0,
+                "expected gain-trimmed mono sample ~{expected_f64}, got {s}"
             );
         }
+    }
+
+    #[test]
+    fn studio_preserves_24bit_and_32bit_microphone_precision_end_to_end() {
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
+        };
+        use crate::media_pipeline::mkv::read_mkv_media;
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        use disc_library::studio_audio_mixer::{application_inputs, Block};
+        use disc_os_ffi::audio_input::{decode_samples_f64, SampleFormat};
+
+        // Construct S24LE, S32LE, and F32LE payloads containing sub-16-bit
+        // precision: both small amplitudes (< 0.5 LSB of 16-bit PCM, which
+        // would vanish completely to 0 if truncated to i16) and large values
+        // with non-zero lower 8 bits (0x5A / 0x37).
+        let exact_s24_values: [i32; 4] = [
+            0x0000_25,   // +37 / 8_388_608 (sub-16-bit: rounds to 0 in i16!)
+            -0x0000_4B,  // -75 / 8_388_608 (sub-16-bit: rounds to 0 in i16!)
+            0x1234_5A,   // large positive with low byte 0x5A
+            -0x2345_37,  // large negative with low byte 0xC9
+        ];
+        let mut s24_bytes = Vec::new();
+        for _ in 0..256 {
+            for &v in &exact_s24_values {
+                let le = v.to_le_bytes();
+                s24_bytes.extend_from_slice(&[le[0], le[1], le[2]]);
+            }
+        }
+        let mut s24_f64 = Vec::new();
+        decode_samples_f64(SampleFormat::S24Le, &s24_bytes, &mut s24_f64);
+        let mut resampler = None;
+        let processed = process_input_samples(&s24_f64, 2, 2, 48_000, 0.0, &mut resampler)
+            .expect("processed 48 kHz S24 chunk");
+        assert_eq!(processed.sample_rate, 48_000);
+        assert_eq!(processed.channels, 2);
+        // Verify process_input_samples kept the exact sub-16-bit values intact.
+        for (i, &expected_i24) in exact_s24_values.iter().enumerate() {
+            let recovered_i24 = (processed.samples[i] * 8_388_608.0).round() as i32;
+            assert_eq!(
+                recovered_i24, expected_i24,
+                "process_input_samples truncated S24 sample {i}"
+            );
+        }
+
+        // Also verify S32LE and F32LE inputs retain sub-16-bit precision through process_input_samples.
+        let s32_val: i32 = 37 << 8; // exact 24-bit +37 encoded in S32LE
+        let mut s32_f64 = Vec::new();
+        decode_samples_f64(
+            SampleFormat::S32Le,
+            &[s32_val.to_le_bytes(), (-s32_val).to_le_bytes()].concat(),
+            &mut s32_f64,
+        );
+        let mut r32 = None;
+        let p32 = process_input_samples(&s32_f64, 2, 2, 48_000, 0.0, &mut r32).unwrap();
+        assert_eq!((p32.samples[0] * 8_388_608.0).round() as i32, 37);
+        assert_eq!((p32.samples[1] * 8_388_608.0).round() as i32, -37);
+
+        let f32_val: f32 = 53.0 / 8_388_608.0;
+        let mut f32_f64 = Vec::new();
+        decode_samples_f64(
+            SampleFormat::F32Le,
+            &[f32_val.to_le_bytes(), (-f32_val).to_le_bytes()].concat(),
+            &mut f32_f64,
+        );
+        let mut rf32 = None;
+        let pf32 = process_input_samples(&f32_f64, 2, 2, 48_000, 0.0, &mut rf32).unwrap();
+        assert_eq!((pf32.samples[0] * 8_388_608.0).round() as i32, 53);
+        assert_eq!((pf32.samples[1] * 8_388_608.0).round() as i32, -53);
+
+        // 1. Standard Studio multi-track path (Program Mix + isolated Microphone Track 2)
+        //    through mix_scene_audio_f64 -> LiveAudioTimelineAligner -> ExtraTrackTimelineAligner
+        //    -> StudioSession::step_with_audio_f32_and_stems -> AdGateSink -> PausingSink
+        //    -> OwnedContainerSink -> 24-bit PCM Matroska file.
+        let dir = crate::media_pipeline::scratch_dir("studio-mic-24bit", "precision");
+        let mkv_path = dir.join("studio-standard-24bit.mkv");
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("audio.limiter_enabled", SettingValue::Bool(false))
+            .unwrap();
+        reg.set_user("audio.bit_depth", SettingValue::Int(24))
+            .unwrap();
+        reg.set_user("output.record_audio_tracks", SettingValue::Text("1,2".into()))
+            .unwrap();
+        let dsp = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+        let extra_ids = studio_extra_audio_track_ids(Some(&reg));
+        assert_eq!(extra_ids, vec![2]);
+
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            32,
+            32,
+            (30, 1),
+            512,
+            Some((48_000, 2)),
+        );
+        opts.audio_codec = RecordingAudioCodec::Pcm;
+        opts.audio_bit_depth = 24;
+        let extra_bus = configure_studio_extra_tracks(&mut opts, &extra_ids, 2, Some(&reg))
+            .expect("extra track bus");
+        let container_sink = ContainerMediaSink::create(&mkv_path, opts).unwrap();
+
+        let make_small_session = |mic_effects: bool| {
+            let mut settings = EngineSettings::default();
+            settings.studio.encoder = crate::screen_capture::config::EncoderPreference::Software;
+            settings.studio.mic_effects = mic_effects;
+            let mut scene = super::super::scene::Scene::new("Signal", 32, 32);
+            scene.layers.push(Layer::full_canvas(
+                "Color",
+                SourceSpec {
+                    kind: SourceKind::Color,
+                    id: "solid".into(),
+                },
+                32,
+                32,
+            ));
+            let mut s = StudioSession::new(
+                &settings,
+                super::super::scene::SceneSet {
+                    scenes: vec![scene],
+                    active: 0,
+                },
+            )
+            .unwrap();
+            s.registry_mut().register(
+                "solid",
+                Box::new(ColorSource {
+                    color: [23, 44, 66, 255],
+                    width: 32,
+                    height: 32,
+                    pts_ms: 0,
+                }),
+            );
+            s
+        };
+
+        let mut studio = make_small_session(false);
+        studio.add_sink(Box::new(AdGateSink {
+            paused: Arc::new(AtomicBool::new(false)),
+            inner: Box::new(PausingSink {
+                pause: Arc::new(Mutex::new(PauseController::new())),
+                inner: Box::new(OwnedContainerSink {
+                    sink: Some(container_sink),
+                    audio_channels: 2,
+                    extra_track_ids: extra_ids.clone(),
+                    extra_track_bus: Some(extra_bus.clone()),
+                }),
+            }),
+        }));
+
+        let mut dsp_state = AudioMixDspState::default();
+        let mut prog_aligner = LiveAudioTimelineAligner::new(dsp.lookahead_frames(), 0, 2, 48_000);
+        let mut mic_aligner = ExtraTrackTimelineAligner::new(dsp.lookahead_frames(), 0, 2, 48_000);
+        for blk in 0..4u64 {
+            let pts_ms = blk * 20;
+            let mixed = mix_scene_audio_f64(
+                &mut studio,
+                pts_ms,
+                None,
+                Some(processed.clone()),
+                &Default::default(),
+                &Default::default(),
+                &dsp,
+                &mut dsp_state,
+                None,
+            )
+            .unwrap();
+            let raw_frames = mixed.program_f64.as_ref().unwrap().samples.len() / 2;
+            let aligned_mic = mic_aligner
+                .process_block_f64(mixed.recorded_tracks_f64.get(&2), raw_frames)
+                .unwrap();
+            let (apts, aligned_prog) = prog_aligner
+                .align_chunk_f64(mixed.program_f64.unwrap())
+                .unwrap();
+            let prog_i16 = aligned_prog.to_i16_chunk();
+            let prog_f32 = aligned_prog.to_f32();
+            let mut tracks_i16 = std::collections::BTreeMap::new();
+            tracks_i16.insert(2, aligned_mic.to_i16_chunk());
+            let mut tracks_f32 = std::collections::BTreeMap::new();
+            tracks_f32.insert(2, aligned_mic.to_f32());
+            extra_bus.lock().unwrap().push_back(ExtraTrackBlock {
+                frame_count: prog_i16.samples.len() / 2,
+                channels: 2,
+                tracks: tracks_i16,
+                tracks_f32,
+            });
+            studio
+                .step_with_audio_f32_and_stems(pts_ms, Some((apts, &prog_i16, &prog_f32)), &[])
+                .unwrap();
+        }
+        studio.finish().unwrap();
+
+        let decode_mkv_i24 = |path: &Path, track_name: &str| -> Vec<i32> {
+            let doc = read_mkv_media(path).unwrap();
+            let track = doc
+                .tracks
+                .iter()
+                .find(|t| t.track_type == 2 && t.name == track_name)
+                .unwrap_or_else(|| panic!("missing 24-bit MKV track {track_name}"));
+            assert_eq!(track.codec_id, "A_PCM/INT/LIT");
+            doc.blocks
+                .iter()
+                .filter(|b| b.track_number == track.track_number)
+                .flat_map(|b| b.data.chunks_exact(3))
+                .map(|p| {
+                    let sign = if p[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                    i32::from_le_bytes([p[0], p[1], p[2], sign])
+                })
+                .collect()
+        };
+
+        for track_name in ["Sound", "Track 2 (Mic / Aux 1)"] {
+            let decoded = decode_mkv_i24(&mkv_path, track_name);
+            assert!(
+                decoded.len() >= exact_s24_values.len(),
+                "{track_name} missing 24-bit samples"
+            );
+            for (i, &expected_i24) in exact_s24_values.iter().enumerate() {
+                assert_eq!(
+                    decoded[i], expected_i24,
+                    "{track_name} sample {i} lost 24-bit precision (got {:#x}, want {:#x})",
+                    decoded[i], expected_i24
+                );
+            }
+        }
+
+        // 2. Application audio path (ApplicationDesk + mix_scene_audio_f64 + step_with_audio_f32_and_stems)
+        //    must preserve exact 24-bit precision on BOTH Program Mix AND Microphone stem!
+        let app_mkv_path = dir.join("studio-app-24bit.mkv");
+        let app_inputs = application_inputs(r#"[{"label":"Game","pid":99}]"#).unwrap();
+        let mut desk = application_audio::ApplicationDesk::new(&app_inputs, true, 1, None).unwrap();
+        let mut app_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            32,
+            32,
+            (30, 1),
+            512,
+            Some((48_000, 2)),
+        );
+        app_opts.audio_codec = RecordingAudioCodec::Pcm;
+        app_opts.audio_bit_depth = 24;
+        configure_application_recording(&mut app_opts, &desk.labels()).unwrap();
+        let app_container = ContainerMediaSink::create(&app_mkv_path, app_opts).unwrap();
+        let mut app_studio = make_small_session(false);
+        app_studio.add_sink(Box::new(OwnedContainerSink {
+            sink: Some(app_container),
+            audio_channels: 2,
+            extra_track_ids: Vec::new(),
+            extra_track_bus: None,
+        }));
+        let mic_block = Block::new(2, processed.to_f32()).unwrap();
+        let game_block = Block::new(2, vec![0.0f32; processed.samples.len()]).unwrap();
+        let mut app_dsp_state = AudioMixDspState::default();
+        for blk in 0..3u64 {
+            let pts_ms = blk * 20;
+            let signals = desk
+                .mix(&[mic_block.clone(), game_block.clone()], &Default::default(), &Default::default())
+                .unwrap();
+            let mixed = mix_scene_audio_f64(
+                &mut app_studio,
+                pts_ms,
+                None,
+                None,
+                &Default::default(),
+                &Default::default(),
+                &dsp,
+                &mut app_dsp_state,
+                Some(&signals),
+            )
+            .unwrap();
+            let stems = desk.stems(&signals);
+            let prog_i16 = mixed.program.unwrap();
+            let prog_f32 = mixed.program_f64.unwrap().to_f32();
+            app_studio
+                .step_with_audio_f32_and_stems(pts_ms, Some((pts_ms, &prog_i16, &prog_f32)), &stems)
+                .unwrap();
+        }
+        app_studio.finish().unwrap();
+
+        for track_name in ["Program Mix", "Microphone"] {
+            let decoded = decode_mkv_i24(&app_mkv_path, track_name);
+            assert!(decoded.len() >= exact_s24_values.len());
+            for (i, &expected_i24) in exact_s24_values.iter().enumerate() {
+                assert_eq!(
+                    decoded[i], expected_i24,
+                    "app-audio {track_name} sample {i} lost 24-bit precision (got {:#x}, want {:#x})",
+                    decoded[i], expected_i24
+                );
+            }
+        }
+
+        // 3. With default Studio mic_effects=true (noise gate at -40 dBFS, unity compressor/gain),
+        //    above-gate 24-bit samples must STILL pass through with exact lower 8 bits intact!
+        let fx_mkv_path = dir.join("studio-mic-fx-24bit.mkv");
+        let mut fx_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            32,
+            32,
+            (30, 1),
+            512,
+            Some((48_000, 2)),
+        );
+        fx_opts.audio_codec = RecordingAudioCodec::Pcm;
+        fx_opts.audio_bit_depth = 24;
+        let fx_container = ContainerMediaSink::create(&fx_mkv_path, fx_opts).unwrap();
+        let mut fx_studio = make_small_session(true);
+        fx_studio.add_sink(Box::new(OwnedContainerSink {
+            sink: Some(fx_container),
+            audio_channels: 2,
+            extra_track_ids: Vec::new(),
+            extra_track_bus: None,
+        }));
+        let mut fx_dsp_state = AudioMixDspState::default();
+        let mut fx_prog_aligner = LiveAudioTimelineAligner::new(dsp.lookahead_frames(), 0, 2, 48_000);
+        for blk in 0..3u64 {
+            let pts_ms = blk * 20;
+            let mixed = mix_scene_audio_f64(
+                &mut fx_studio,
+                pts_ms,
+                None,
+                Some(processed.clone()),
+                &Default::default(),
+                &Default::default(),
+                &dsp,
+                &mut fx_dsp_state,
+                None,
+            )
+            .unwrap();
+            let (apts, aligned_prog) = fx_prog_aligner
+                .align_chunk_f64(mixed.program_f64.unwrap())
+                .unwrap();
+            let prog_i16 = aligned_prog.to_i16_chunk();
+            let prog_f32 = aligned_prog.to_f32();
+            fx_studio
+                .step_with_audio_f32_and_stems(pts_ms, Some((apts, &prog_i16, &prog_f32)), &[])
+                .unwrap();
+        }
+        fx_studio.finish().unwrap();
+        let fx_decoded = decode_mkv_i24(&fx_mkv_path, "Sound");
+        assert!(fx_decoded.len() >= 4);
+        assert_eq!(fx_decoded[2], exact_s24_values[2], "above-gate +S24 sample lost LSBs under mic_effects");
+        assert_eq!(fx_decoded[3], exact_s24_values[3], "above-gate -S24 sample lost LSBs under mic_effects");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

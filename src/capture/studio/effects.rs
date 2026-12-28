@@ -202,6 +202,38 @@ pub fn apply_mic_effects(pcm: &mut [i16], fx: &MicEffects) {
     }
 }
 
+/// Floating-point counterpart to [`apply_mic_effects`] that preserves full
+/// 24-bit+ precision for high-bit-depth recording sinks.
+pub fn apply_mic_effects_f32(pcm: &mut [f32], fx: &MicEffects) {
+    let gate = fx.noise_gate_dbfs;
+    let threshold = fx.compressor_threshold_dbfs;
+    let ratio = fx.compressor_ratio.clamp(1.0, 20.0);
+    let transparent = ratio <= 1.0 && fx.gain_db_tenths == 0;
+    let gain_factor = 10f64.powf(f64::from(fx.gain_db_tenths.clamp(-200, 200)) / 200.0);
+    for sample in pcm.iter_mut() {
+        let level_lin = f64::from(*sample).abs();
+        let dbfs = if level_lin <= f64::EPSILON {
+            -1_000
+        } else {
+            (20.0 * level_lin.log10() * 10.0).round() as i32
+        };
+        if dbfs < gate {
+            *sample = 0.0;
+            continue;
+        }
+        if transparent {
+            continue;
+        }
+        let sign = if *sample < 0.0 { -1.0 } else { 1.0 };
+        let mut level = 200.0 * level_lin.log10();
+        if level > f64::from(threshold) && ratio > 1.0 {
+            level = f64::from(threshold) + (level - f64::from(threshold)) / f64::from(ratio);
+        }
+        let amplitude = 10f64.powf(level / 200.0) * gain_factor;
+        *sample = (sign * amplitude).clamp(-1.0, 1.0) as f32;
+    }
+}
+
 /// Ask the assist for effect suggestions and apply the ones it proposes to
 /// the camera and microphone parameters. With AI off (or the backend
 /// unreachable) the parameters stay exactly as they are: AI assists, it

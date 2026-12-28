@@ -706,16 +706,24 @@ fn a_device_the_machine_does_not_offer_is_refused_and_writes_nothing() {
     let _devices = DEVICES.lock().unwrap_or_else(|error| error.into_inner());
     let scratch = Scratch::new();
     let output = scratch.recordings.join("refused.wav");
+    let devices = scratch.devices();
     let error = scratch.operation_error(json!({
         "action": "capture",
         "device": "no-such-input-device",
         "duration_ms": 200,
         "output": output.display().to_string(),
     }));
-    assert!(
-        error.contains("no-such-input-device") && error.contains("not available"),
-        "the refusal names the device it could not open: {error}"
-    );
+    if devices.is_empty() {
+        assert!(
+            error.contains("No audio input device"),
+            "a device-less host reports no audio input device: {error}"
+        );
+    } else {
+        assert!(
+            error.contains("no-such-input-device") && error.contains("not available"),
+            "the refusal names the device it could not open: {error}"
+        );
+    }
     assert!(
         !output.exists(),
         "a refused capture writes no file: {}",

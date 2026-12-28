@@ -70,7 +70,7 @@ use std::collections::HashMap;
 
 use compositor::render_scene;
 use encoder::{audio_packet_bytes, EncoderConfig, EncoderProfile, Packet, Packetizer, PacketKind, PacketSink};
-use effects::{apply_camera_effects, apply_mic_effects, CameraEffects, MicEffects};
+use effects::{apply_camera_effects, apply_mic_effects, apply_mic_effects_f32, CameraEffects, MicEffects};
 use scene::{SceneSet, SourceSpec};
 use sdi::{SdiSurface, Timecode};
 use sources::{ColorSource, SourceKind, SourceRegistry};
@@ -510,10 +510,28 @@ impl StudioSession {
         self.step_with_audio_pts_and_stems(pts_ms, audio.map(|chunk| (pts_ms, chunk)), stems)
     }
 
+    pub(crate) fn step_with_audio_f32_and_stems(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<(u64, &AudioChunk, &[f32])>,
+        stems: &[&[f32]],
+    ) -> R<StudioStepResult> {
+        self.step_with_audio_internal(pts_ms, audio.map(|(t, c, f)| (t, c, Some(f))), stems)
+    }
+
     fn step_with_audio_pts_and_stems(
         &mut self,
         pts_ms: u64,
         audio: Option<(u64, &AudioChunk)>,
+        stems: &[&[f32]],
+    ) -> R<StudioStepResult> {
+        self.step_with_audio_internal(pts_ms, audio.map(|(t, c)| (t, c, None)), stems)
+    }
+
+    fn step_with_audio_internal(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<(u64, &AudioChunk, Option<&[f32]>)>,
         stems: &[&[f32]],
     ) -> R<StudioStepResult> {
         if self.scenes.active_scene().is_none() {
@@ -624,8 +642,8 @@ impl StudioSession {
         }
 
         let mut audio_scheduled = false;
-        if let Some((audio_pts_ms, chunk)) = audio {
-            sent += self.flush_audio_with_stems(audio_pts_ms, chunk, stems)?;
+        if let Some((audio_pts_ms, chunk, program_f32)) = audio {
+            sent += self.flush_audio_f32_with_stems(audio_pts_ms, chunk, program_f32, stems)?;
             audio_scheduled = true;
         }
         self.frames += 1;
@@ -640,22 +658,39 @@ impl StudioSession {
     /// Schedule and emit a standalone audio block (used both during `step` and
     /// when draining buffered lookahead DSP frames before `finish()`).
     pub fn flush_audio(&mut self, audio_pts_ms: u64, chunk: &AudioChunk) -> R<usize> {
-        self.flush_audio_with_stems(audio_pts_ms, chunk, &[])
+        self.flush_audio_f32_with_stems(audio_pts_ms, chunk, None, &[])
     }
 
-    fn flush_audio_with_stems(
+    pub(crate) fn flush_audio_f32(
         &mut self,
         audio_pts_ms: u64,
         chunk: &AudioChunk,
+        program_f32: &[f32],
+    ) -> R<usize> {
+        self.flush_audio_f32_with_stems(audio_pts_ms, chunk, Some(program_f32), &[])
+    }
+
+    fn flush_audio_f32_with_stems(
+        &mut self,
+        audio_pts_ms: u64,
+        chunk: &AudioChunk,
+        program_f32: Option<&[f32]>,
         stems: &[&[f32]],
     ) -> R<usize> {
         if chunk.samples.is_empty() {
             return Ok(0);
         }
         let mut chunk = chunk.clone();
+        let mut processed_f32 = None;
         if self.settings.studio.mic_effects {
             apply_mic_effects(&mut chunk.samples, &self.mic_fx);
+            if let Some(samples) = program_f32 {
+                let mut buf = samples.to_vec();
+                apply_mic_effects_f32(&mut buf, &self.mic_fx);
+                processed_f32 = Some(buf);
+            }
         }
+        let f32_slice = processed_f32.as_deref().or(program_f32);
         let monotonic_pts = match self.packetizer.last_audio_pts() {
             Some(prev) if audio_pts_ms <= prev => prev.saturating_add(1),
             _ => audio_pts_ms,
@@ -669,7 +704,9 @@ impl StudioSession {
         let mut sent = 0;
         let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
-            let result = if stems.is_empty() {
+            let result = if let Some(f32_samples) = f32_slice {
+                sink.write_audio_f32(&packet, f32_samples, stems)
+            } else if stems.is_empty() {
                 sink.write_packet(&packet)
             } else {
                 sink.write_bundle(&packet, stems)

@@ -585,6 +585,22 @@ pub trait PacketSink {
     fn write_bundle(&mut self, packet: &Packet, _stems: &[&[f32]]) -> R<()> {
         self.write_packet(packet)
     }
+    /// Write a scheduled audio packet together with full-precision normalized
+    /// floating-point program samples (`-1.0..=1.0`) and optional aligned float
+    /// stems. Recording sinks that support 24-bit PCM or FLAC consume
+    /// `program_f32` directly instead of the 16-bit `packet.bytes` fallback.
+    fn write_audio_f32(
+        &mut self,
+        packet: &Packet,
+        _program_f32: &[f32],
+        stems: &[&[f32]],
+    ) -> R<()> {
+        if stems.is_empty() {
+            self.write_packet(packet)
+        } else {
+            self.write_bundle(packet, stems)
+        }
+    }
     /// Flush and close. Idempotent.
     fn finish(&mut self) -> R<()>;
     /// Ask the next encoded picture to be a keyframe, where the sink encodes.

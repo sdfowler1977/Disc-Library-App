@@ -244,19 +244,36 @@ fn studio_selected_audio_input_device_records_and_honors_disable() {
             .blocks
             .iter()
             .filter(|b| b.track_number == track.track_number)
-            .flat_map(|b| b.data.chunks_exact(4))
-            .map(|p| f32::from(i16::from_le_bytes([p[0], p[1]])) / 32768.0)
+            .flat_map(|b| b.data.chunks_exact(6))
+            .map(|p| {
+                let raw = i32::from_le_bytes([p[0], p[1], p[2], if p[2] & 0x80 != 0 { 0xFF } else { 0x00 }]);
+                (raw as f32) / 8_388_608.0
+            })
             .collect::<Vec<_>>();
         mono.chunks_exact(4800)
             .map(|x| tone_magnitude(x, 48000, hz))
             .fold(0.0f32, f32::max)
+    };
+    let count_nonzero_24bit_lsb = |path: &Path, track_name: &str| -> usize {
+        let doc = mkv::read_mkv_media(path).unwrap();
+        let track = doc
+            .tracks
+            .iter()
+            .find(|t| t.track_type == 2 && t.name == track_name)
+            .unwrap_or_else(|| panic!("missing MKV audio track {track_name}"));
+        doc.blocks
+            .iter()
+            .filter(|b| b.track_number == track.track_number)
+            .flat_map(|b| b.data.chunks_exact(3))
+            .filter(|p| p[0] != 0)
+            .count()
     };
 
     let sources = json!([{"label": "Game", "pid": game.pid}]);
     set("capture.app_audio_inputs", &sources.to_string());
     set("output.container", "mkv");
     set("output.audio_encoder", "pcm");
-    set("audio.bit_depth", "16");
+    set("audio.bit_depth", "24");
     call(
         "encode_profile",
         json!({"codec": "h264", "preference": "software"}),
@@ -288,14 +305,19 @@ fn studio_selected_audio_input_device_records_and_honors_disable() {
         backend_0db.contains("1ch, 44100 Hz, s24le"),
         "selected input must open with saved format: {backend_0db}"
     );
-    let peak_0db = measure_mkv_track_tone(
-        Path::new(res_0db["output"].as_str().unwrap()),
-        "Microphone",
-        330.0,
-    );
+    let out_0db = Path::new(res_0db["output"].as_str().unwrap());
+    let peak_0db = measure_mkv_track_tone(out_0db, "Microphone", 330.0);
     assert!(
         peak_0db > 0.03,
         "selected capture.audio_input_device must record 330 Hz tone (got {peak_0db})"
+    );
+    assert!(
+        count_nonzero_24bit_lsb(out_0db, "Microphone") > 0,
+        "24-bit Studio Microphone track must preserve sub-16-bit LSB precision"
+    );
+    assert!(
+        count_nonzero_24bit_lsb(out_0db, "Program Mix") > 0,
+        "24-bit Studio Program Mix must preserve sub-16-bit LSB precision"
     );
 
     set("capture.audio_input_gain_db", "-12");
@@ -400,7 +422,7 @@ fn studio_default_device_applies_saved_input_settings_on_linux() {
 
     // Set DSP channel layout to 5.1 (6ch) so it clearly differs from saved
     // `capture.audio_input_channels = 1`.
-    set("audio.channels", "5.1");
+    set("audio.channels", "surround_5_1");
     set("audio.mic_device_1", "Default");
     set("capture.audio_input_sample_rate_hz", "44100");
     set("capture.audio_input_channels", "1");

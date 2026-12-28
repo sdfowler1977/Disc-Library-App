@@ -3,7 +3,7 @@
 //! clock defines the number of stereo frames on *every* bus for each tick.
 //! Keep a callback remainder across ticks, and advance silent inputs too.
 use crate::per_app_audio::AppStream;
-use crate::screen_capture::analysis::AudioChunk;
+use crate::screen_capture::analysis::FloatAudioChunk;
 use crate::screen_capture::frame::R;
 use disc_library::studio_audio_mixer::{
     ApplicationInput, Block, BusSettings, Mixer, Route, TrackSettings,
@@ -76,7 +76,7 @@ impl ApplicationSources {
     pub fn read(
         &mut self,
         pts_ms: u64,
-        mic: Option<AudioChunk>,
+        mic: Option<FloatAudioChunk>,
         faders: &BTreeMap<u64, (bool, f64)>,
         solo: &BTreeSet<u64>,
     ) -> R<Option<ApplicationFrame>> {
@@ -101,18 +101,9 @@ impl ApplicationSources {
             let samples = mic.map_or_else(Vec::new, |chunk| {
                 let src_ch = usize::from(chunk.channels.max(1));
                 if src_ch == 2 {
-                    chunk
-                        .samples
-                        .into_iter()
-                        .map(|x| f32::from(x) / 32768.0)
-                        .collect()
+                    chunk.samples.into_iter().map(|x| x as f32).collect()
                 } else {
-                    let f64_in: Vec<f64> = chunk
-                        .samples
-                        .into_iter()
-                        .map(|x| f64::from(x) / 32768.0)
-                        .collect();
-                    disc_library::audio_input_capture::remap_channels_f64(&f64_in, src_ch, 2)
+                    disc_library::audio_input_capture::remap_channels_f64(&chunk.samples, src_ch, 2)
                         .into_iter()
                         .map(|x| x as f32)
                         .collect()

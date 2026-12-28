@@ -268,6 +268,45 @@ impl Level {
         }
         self.gain = Some(gain);
     }
+
+    /// Floating-point counterpart to [`Level::balance`] for mixer-scale
+    /// (`[-32768.0, 32768.0]`) `f64` buffers, preserving full 24-bit+ precision.
+    pub(super) fn balance_f64(
+        &mut self,
+        samples: &mut [f64],
+        channels: u16,
+        sample_rate: u32,
+        target_db: f64,
+    ) {
+        if samples.is_empty() || channels == 0 || sample_rate == 0 {
+            return;
+        }
+        let sum_sq: f64 = samples.iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / samples.len() as f64).sqrt();
+        if rms < 0.5 {
+            return;
+        }
+        let db = 20.0 * (rms / 32768.0).log10();
+        if db < -48.0 {
+            return;
+        }
+        let peak = samples
+            .iter()
+            .fold(0.0f64, |m, &s| m.max(s.abs()))
+            .max(1.0);
+        let limit = 30000.0 / peak;
+        let target = 10.0f64.powf((target_db - db) / 20.0).min(8.0).min(limit);
+        let mut gain = self.gain.unwrap_or(target).min(limit);
+        let tau = if target < gain { 0.015 } else { 0.45 };
+        let alpha = 1.0 - (-1.0 / (tau * f64::from(sample_rate))).exp();
+        for frame in samples.chunks_mut(channels as usize) {
+            gain += (target - gain) * alpha;
+            for sample in frame {
+                *sample *= gain;
+            }
+        }
+        self.gain = Some(gain);
+    }
 }
 
 #[cfg(test)]

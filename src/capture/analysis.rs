@@ -54,6 +54,62 @@ impl AudioChunk {
     }
 }
 
+/// One chunk of interleaved full-precision normalized (`-1.0..=1.0`) `f64` PCM
+/// samples, preserving S24 / S32 / F32 input precision end-to-end through the
+/// Studio mixer and 24-bit container encoders.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FloatAudioChunk {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f64>,
+}
+
+impl FloatAudioChunk {
+    pub fn from_i16_chunk(chunk: &AudioChunk) -> Self {
+        Self {
+            sample_rate: chunk.sample_rate,
+            channels: chunk.channels,
+            samples: chunk
+                .samples
+                .iter()
+                .map(|&s| f64::from(s) / 32768.0)
+                .collect(),
+        }
+    }
+
+    pub fn to_i16_chunk(&self) -> AudioChunk {
+        AudioChunk {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            samples: disc_os_ffi::audio_input::f64_to_i16_samples(&self.samples),
+        }
+    }
+
+    pub fn to_f32(&self) -> Vec<f32> {
+        self.samples.iter().map(|&s| s as f32).collect()
+    }
+
+    /// Root-mean-square level in tenths of a dBFS relative to full scale;
+    /// -2000 means silence.
+    pub fn rms_dbfs_tenths(&self) -> i32 {
+        if self.samples.is_empty() {
+            return -2000;
+        }
+        let sum: f64 = self.samples.iter().map(|&s| s * s).sum();
+        let rms = (sum / self.samples.len() as f64).sqrt();
+        if rms < (0.5 / 32768.0) {
+            -2000
+        } else {
+            (200.0 * rms.log10()) as i32
+        }
+    }
+
+    /// True when the chunk carries audible programme sound above the threshold.
+    pub fn is_active(&self, threshold_dbfs_tenths: i32) -> bool {
+        self.rms_dbfs_tenths() > threshold_dbfs_tenths
+    }
+}
+
 /// What the camera is looking at, in the vocabulary the automation policy uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisualKind {
