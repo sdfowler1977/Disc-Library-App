@@ -144,19 +144,26 @@ fn measured_shear(frame: &[u8], width: usize, height: usize) -> f64 {
         top[x] = upper / band as f64;
         bottom[x] = lower / band as f64;
     }
+    let max_shift = ((width / 2) as i32).min(48);
     let mut best_shift = 0.0;
-    let mut best_sad = f64::MAX;
-    for shift in -48i32..=48 {
+    let mut best_mad = f64::MAX;
+    for shift in -max_shift..=max_shift {
         let mut sad = 0.0;
+        let mut count = 0usize;
         for x in 0..width {
             let source = x as i32 - shift;
             if source < 0 || source as usize >= width {
                 continue;
             }
             sad += (top[x] - bottom[source as usize]).abs();
+            count += 1;
         }
-        if sad < best_sad {
-            best_sad = sad;
+        if count == 0 {
+            continue;
+        }
+        let mad = sad / count as f64;
+        if mad < best_mad {
+            best_mad = mad;
             best_shift = shift as f64;
         }
     }
@@ -660,4 +667,310 @@ fn uncapped_search_radius_refinements_and_yolo_budget_lifting() {
     assert_eq!(report["search_radius"], json!(1024));
     assert_eq!(report["refinements"], json!(12));
     assert_eq!(report["effective_analysis_height"], json!(64));
+}
+
+/// Builds a real MPEG-2 Program Stream (`.mpg`, fallback/non-streaming format)
+/// with known within-frame shear and pan.
+fn sheared_mpeg2_ps_clip(path: &Path, width: usize, height: usize, frames: usize, shear: i32) {
+    let geq = format!(
+        "geq=lum='if(lt(mod(X + N + floor(Y*{shear}/{height}), 32), 16), 235, 16)':cb=128:cr=128"
+    );
+    ffmpeg(&[
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("nullsrc=s={width}x{height}:r={FPS}"),
+        "-frames:v",
+        &frames.to_string(),
+        "-vf",
+        &geq,
+        "-c:v",
+        "mpeg2video",
+        "-pix_fmt",
+        "yuv420p",
+        "-qscale:v",
+        "2",
+        "-f",
+        "mpeg",
+        "-y",
+        &path.to_string_lossy(),
+    ]);
+    assert!(path.is_file(), "the MPEG-2 program stream was not written");
+}
+
+/// Builds a real 8-bit H.264 MP4 clip at arbitrary even geometry and frame count.
+fn sheared_h264_clip(path: &Path, width: usize, height: usize, frames: usize, shear: i32) {
+    let geq = format!(
+        "geq=lum='if(lt(mod(X + N + floor(Y*{shear}/{height}), 32), 16), 235, 16)':cb=128:cr=128"
+    );
+    ffmpeg(&[
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("nullsrc=s={width}x{height}:r={FPS}"),
+        "-frames:v",
+        &frames.to_string(),
+        "-vf",
+        &geq,
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-b:v",
+        "4M",
+        "-y",
+        &path.to_string_lossy(),
+    ]);
+    assert!(path.is_file(), "the H.264 clip was not written");
+}
+
+/// Regression (P1): predecode memory lease for a real legacy MPEG-2 clip must
+/// reserve the 9 bpp RGB24+RGB16 decode peak + compressed input before decode,
+/// while YOLO mode lifts the ceiling.
+#[test]
+fn legacy_mpeg2_predecode_lease_refuses_below_9bpp_peak_and_yolo_lifts() {
+    let home = scratch_dir("legacy-predecode-lease");
+    let source = home.join("legacy.mpg");
+    sheared_mpeg2_ps_clip(&source, 128, 128, 25, 12);
+
+    // For 128x128 MPEG-2 PS (25 frames; header estimates ~20 frames from PTS span):
+    // - old 6 bpp estimate + 1-worker 32p analysis_scratch + file ~= 2.13 MB
+    // - true 9 bpp legacy decode peak (RGB16 + RGB24 copy) + file ~= 2.97 MB
+    // Setting ceiling = 2_500_000 sits strictly above the old 6 bpp estimate
+    // and strictly below the 9 bpp legacy decode peak.
+    settings_set(&home, "memory_budget.ceiling_bytes=2500000");
+    let refused = operation_raw(
+        &home,
+        &[],
+        &json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 32,
+        }),
+    );
+    assert!(
+        !refused.status.success(),
+        "ceiling below 9 bpp legacy decode peak must refuse before decode:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("memory budget"),
+        "expected memory budget refusal, got: {stderr}"
+    );
+
+    // YOLO lifts software memory budget caps on the same legacy clip.
+    let yolo = operation_raw(
+        &home,
+        &["--yolo"],
+        &json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 32,
+        }),
+    );
+    assert!(
+        yolo.status.success(),
+        "YOLO analyze on legacy MPEG-2 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&yolo.stdout),
+        String::from_utf8_lossy(&yolo.stderr)
+    );
+    let yolo_report: Value =
+        serde_json::from_str(String::from_utf8_lossy(&yolo.stdout).trim()).unwrap();
+    assert_eq!(yolo_report["frames"], json!(25));
+    assert_eq!(yolo_report["yolo_uncapped"], json!(true));
+
+    // Standard mode succeeds once the budget covers the full 9 bpp decode peak.
+    settings_set(&home, "memory_budget.ceiling_bytes=8000000");
+    let ok = operation(
+        &home,
+        &json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 32,
+        }),
+    );
+    assert_eq!(ok["frames"], json!(25));
+}
+
+/// Regression (P2): preview on a real fallback MPEG-2 Program Stream validates
+/// frame and timestamp bounds against the actual decoded frame count rather
+/// than rejecting valid frames past the estimated header frame count.
+#[test]
+fn preview_on_fallback_mpeg2_validates_against_decoded_frame_count() {
+    let home = scratch_dir("fallback-preview-bounds");
+    let source = home.join("ten_frames.mpg");
+    sheared_mpeg2_ps_clip(&source, 128, 128, 10, 12);
+
+    // MPEG-2 PS duration_ticks spans first PTS to last PTS = 9/25s => header
+    // estimates 9 frames, while decode yields all 10 frames (indices 0..=9).
+    let out_frame = home.join("last_frame.mp4");
+    let report_frame = operation(
+        &home,
+        &json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": out_frame.to_string_lossy(),
+            "frame": 9,
+        }),
+    );
+    assert_eq!(report_frame["frames"], json!(10));
+    let preview_frame = home.join("last_frame.preview.ppm");
+    assert!(preview_frame.is_file(), "last-frame preview was not written");
+    let bytes = std::fs::read(&preview_frame).expect("read last-frame preview");
+    assert!(bytes.starts_with(b"P6\n128 128\n255\n"));
+
+    let out_ts = home.join("last_ts.mp4");
+    let report_ts = operation(
+        &home,
+        &json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": out_ts.to_string_lossy(),
+            "timestamp_ms": 360.0,
+        }),
+    );
+    assert_eq!(report_ts["frames"], json!(10));
+    assert!(home.join("last_ts.preview.ppm").is_file());
+
+    // Truly out-of-range frame (10) and timestamp_ms (400ms => 10) still fail cleanly.
+    let out_oob = home.join("oob.mp4");
+    for req in [
+        json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": out_oob.to_string_lossy(),
+            "frame": 10,
+        }),
+        json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": out_oob.to_string_lossy(),
+            "timestamp_ms": 400.0,
+        }),
+    ] {
+        let out = operation_raw(&home, &[], &req);
+        assert!(!out.status.success(), "out-of-range preview must fail: {req}");
+        assert_ne!(out.status.code(), Some(101), "must not panic");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("out of range") && stderr.contains("10 picture(s)"),
+            "expected scoped decoded-count error, got: {stderr}"
+        );
+        assert!(!home.join("oob.preview.ppm").exists());
+    }
+}
+
+/// Regression (P2): preview memory accounting reserves live warped, RGB16,
+/// 8-bit RGB24, and PPM buffers before allocation on both 8-bit and 10-bit clips.
+#[test]
+fn preview_budget_reserves_conversion_buffers_before_allocation() {
+    let home = scratch_dir("preview-buffers-e2e");
+    let src8 = home.join("clip8.mp4");
+    let src10 = home.join("clip10.mp4");
+    sheared_h264_clip(&src8, 256, 256, 2, 16);
+    sheared_hevc10_clip(&src10, 256, 256, 2, 16);
+
+    // 256x256, 2 frames, workers=1, analysis_height=32:
+    // - 8-bit old under-counted preview estimate = 786,432 bytes;
+    //   true live preview peak (clip + warped + rgb16 + rgb24 + ppm8) = 1,376,271 bytes.
+    settings_set(&home, "memory_budget.ceiling_bytes=1000000");
+    let out8 = home.join("out8.mp4");
+    let refused8 = operation_raw(
+        &home,
+        &[],
+        &json!({
+            "action": "preview",
+            "source": src8.to_string_lossy(),
+            "output": out8.to_string_lossy(),
+            "frame": 0,
+            "workers": 1,
+            "analysis_height": 32,
+        }),
+    );
+    assert!(
+        !refused8.status.success(),
+        "8-bit preview must refuse when ceiling omits RGB16+RGB24 conversion buffers"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused8.stderr).contains("memory budget"),
+        "expected memory budget refusal for 8-bit preview: {}",
+        String::from_utf8_lossy(&refused8.stderr)
+    );
+    assert!(!home.join("out8.preview.ppm").exists());
+
+    // YOLO lifts the budget and writes the 8-bit P6 preview.
+    let yolo8 = operation_raw(
+        &home,
+        &["--yolo"],
+        &json!({
+            "action": "preview",
+            "source": src8.to_string_lossy(),
+            "output": out8.to_string_lossy(),
+            "frame": 0,
+            "workers": 1,
+            "analysis_height": 32,
+        }),
+    );
+    assert!(
+        yolo8.status.success(),
+        "YOLO 8-bit preview failed: {}",
+        String::from_utf8_lossy(&yolo8.stderr)
+    );
+    let ppm8 = std::fs::read(home.join("out8.preview.ppm")).expect("read 8-bit preview");
+    assert!(ppm8.starts_with(b"P6\n256 256\n255\n"));
+
+    // - 10-bit old under-counted preview estimate = 983,040 bytes;
+    //   true live preview peak (clip + warped + rgb16 + ppm16) = 1,376,273 bytes.
+    settings_set(&home, "memory_budget.ceiling_bytes=1100000");
+    let out10 = home.join("out10.mp4");
+    let refused10 = operation_raw(
+        &home,
+        &[],
+        &json!({
+            "action": "preview",
+            "source": src10.to_string_lossy(),
+            "output": out10.to_string_lossy(),
+            "frame": 0,
+            "workers": 1,
+            "analysis_height": 32,
+        }),
+    );
+    assert!(
+        !refused10.status.success(),
+        "10-bit preview must refuse when ceiling omits RGB16 conversion buffer"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused10.stderr).contains("memory budget"),
+        "expected memory budget refusal for 10-bit preview: {}",
+        String::from_utf8_lossy(&refused10.stderr)
+    );
+    assert!(!home.join("out10.preview.ppm").exists());
+
+    // Sufficient Standard ceiling allows the 10-bit preview to succeed.
+    settings_set(&home, "memory_budget.ceiling_bytes=1600000");
+    let ok10 = operation(
+        &home,
+        &json!({
+            "action": "preview",
+            "source": src10.to_string_lossy(),
+            "output": out10.to_string_lossy(),
+            "frame": 0,
+            "workers": 1,
+            "analysis_height": 32,
+        }),
+    );
+    assert_eq!(ok10["action"], json!("preview"));
+    let ppm10 = std::fs::read(home.join("out10.preview.ppm")).expect("read 16-bit preview");
+    assert!(ppm10.starts_with(b"P6\n256 256\n65535\n"));
 }

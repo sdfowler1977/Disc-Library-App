@@ -2837,24 +2837,30 @@ pub fn read_precision(path: &Path) -> Result<PrecisionClip, String> {
             _ => {}
         }
     }
-    let clip = read(path)?;
-    let mut frames = Vec::with_capacity(clip.frames.len());
-    for rgb in &clip.frames {
+    let Clip {
+        width,
+        height,
+        fps,
+        frames: rgb_frames,
+        audio,
+    } = read(path)?;
+    let mut frames = Vec::with_capacity(rgb_frames.len());
+    for rgb in rgb_frames {
         frames.push(PrecisionFrame::Rgb16(
-            disc_library::time_remap::Picture::from_rgb24(clip.width, clip.height, rgb)
+            disc_library::time_remap::Picture::from_rgb24(width, height, &rgb)
                 .map_err(|e| e.to_string())?,
         ));
     }
     Ok(PrecisionClip {
-        width: clip.width,
-        height: clip.height,
-        fps: clip.fps,
+        width,
+        height,
+        fps,
         bit_depth: 8,
         chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
         has_alpha: false,
         color: disc_library::time_remap::ColorMetadata::bt709(),
         frames,
-        audio: clip.audio,
+        audio,
     })
 }
 

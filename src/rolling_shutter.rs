@@ -384,11 +384,17 @@ fn estimate_precision_frame_bytes(
     has_alpha: bool,
     is_native_yuv: bool,
 ) -> R<u64> {
-    let pixels = (width as u64)
-        .checked_mul(height as u64)
+    let w_u64 = u64::try_from(width).map_err(|_| "Picture width overflows memory accounting")?;
+    let h_u64 = u64::try_from(height).map_err(|_| "Picture height overflows memory accounting")?;
+    let pixels = w_u64
+        .checked_mul(h_u64)
         .ok_or("Picture dimensions overflow memory accounting")?;
     if is_native_yuv {
-        let (cw, ch) = chroma.chroma_dimensions(width as u32, height as u32);
+        let w_u32 =
+            u32::try_from(width).map_err(|_| "Picture width overflows chroma dimensions")?;
+        let h_u32 =
+            u32::try_from(height).map_err(|_| "Picture height overflows chroma dimensions")?;
+        let (cw, ch) = chroma.chroma_dimensions(w_u32, h_u32);
         let chroma_pixels = u64::from(cw)
             .checked_mul(u64::from(ch))
             .ok_or("Chroma dimensions overflow memory accounting")?;
@@ -408,8 +414,67 @@ fn estimate_precision_frame_bytes(
     }
 }
 
+/// Computes the peak live buffers allocated during `preview` on top of the
+/// resident decoded clip and audio tracks:
+/// - the warped `PrecisionFrame` (`warped_bytes`),
+/// - the RGB16 `Picture` produced by `frame_as_rgb16` (`rgb16_bytes`),
+/// - for 8-bit previews, the RGB24 conversion (`rgb24_bytes`) held alive while
+///   `write_preview_ppm` builds the PPM byte buffer, and
+/// - the PPM byte buffer (`ppm_header_bytes + ppm_pixel_bytes`).
+fn estimate_preview_buffers_bytes(
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    chroma: ChromaSubsampling,
+    has_alpha: bool,
+    is_native_yuv: bool,
+) -> R<u64> {
+    let w_u64 =
+        u64::try_from(width).map_err(|_| "Preview width overflows memory accounting")?;
+    let h_u64 =
+        u64::try_from(height).map_err(|_| "Preview height overflows memory accounting")?;
+    let pixels = w_u64
+        .checked_mul(h_u64)
+        .ok_or("Preview picture dimensions overflow memory accounting")?;
+    let warped_bytes =
+        estimate_precision_frame_bytes(width, height, chroma, has_alpha, is_native_yuv)?;
+    let rgb16_per_px = if has_alpha { 8u64 } else { 6u64 };
+    let rgb16_bytes = pixels
+        .checked_mul(rgb16_per_px)
+        .ok_or("Preview RGB16 conversion buffer overflows memory accounting")?;
+    let max_val = if bit_depth > 8 { 65535u16 } else { 255u16 };
+    let ppm_header_bytes = format!("P6\n{width} {height}\n{max_val}\n").len() as u64;
+    let (rgb24_bytes, ppm_pixel_bytes) = if bit_depth > 8 {
+        let ppm_pixels = pixels
+            .checked_mul(6)
+            .ok_or("16-bit preview PPM buffer overflows memory accounting")?;
+        (0u64, ppm_pixels)
+    } else {
+        let rgb24 = pixels
+            .checked_mul(3)
+            .ok_or("8-bit preview RGB24 conversion buffer overflows memory accounting")?;
+        (rgb24, rgb24)
+    };
+    let ppm_bytes = ppm_header_bytes
+        .checked_add(ppm_pixel_bytes)
+        .ok_or("Preview PPM buffer overflows memory accounting")?;
+    let ppm_peak = warped_bytes
+        .checked_add(rgb16_bytes)
+        .and_then(|b| b.checked_add(rgb24_bytes))
+        .and_then(|b| b.checked_add(ppm_bytes))
+        .ok_or("Preview working set overflows memory accounting")?;
+    let luma_u16_bytes = pixels
+        .checked_mul(std::mem::size_of::<u16>() as u64)
+        .ok_or("Preview luma buffer overflows memory accounting")?;
+    let measure_peak = warped_bytes
+        .checked_add(luma_u16_bytes)
+        .ok_or("Preview measurement working set overflows memory accounting")?;
+    Ok(ppm_peak.max(measure_peak))
+}
+
 /// Computes the realistic peak resident memory footprint before decoding pixels
 /// so the R16 budget is acquired prior to the large allocation.
+#[allow(clippy::too_many_arguments)]
 fn estimate_peak_bytes(
     width: usize,
     height: usize,
@@ -418,17 +483,40 @@ fn estimate_peak_bytes(
     chroma: ChromaSubsampling,
     has_alpha: bool,
     is_native_yuv: bool,
+    legacy_rgb24_decode: bool,
     audio_peak_bytes: u64,
     source_file_bytes: u64,
     settings: &Settings,
     workers: usize,
     mode: ResourceMode,
 ) -> R<u64> {
+    let w_u64 = u64::try_from(width).map_err(|_| "Picture width overflows memory accounting")?;
+    let h_u64 = u64::try_from(height).map_err(|_| "Picture height overflows memory accounting")?;
+    let pixels = w_u64
+        .checked_mul(h_u64)
+        .ok_or("Picture dimensions overflow memory accounting")?;
+    let frame_count_u64 =
+        u64::try_from(frame_count).map_err(|_| "Frame count overflows memory accounting")?;
+    let workers_u64 =
+        u64::try_from(workers).map_err(|_| "Worker count overflows memory accounting")?;
+
     let frame_bytes =
         estimate_precision_frame_bytes(width, height, chroma, has_alpha, is_native_yuv)?;
     let clip_video_bytes = frame_bytes
-        .checked_mul(frame_count as u64)
-        .ok_or("Clip video memory footprint overflows")?;
+        .checked_mul(frame_count_u64)
+        .ok_or("Clip video memory footprint overflows memory accounting")?;
+
+    // Fallback/legacy decode (`read_precision` -> `footage::read` / `read_avi`)
+    // decodes RGB24 frames (3 bytes/px) alongside RGB16 frames (6 bytes/px),
+    // raising video decode peak to ~9 bytes/px plus the compressed input.
+    let legacy_rgb24_bytes = if legacy_rgb24_decode {
+        pixels
+            .checked_mul(3)
+            .and_then(|b| b.checked_mul(frame_count_u64))
+            .ok_or("Legacy RGB24 decode working set overflows memory accounting")?
+    } else {
+        0
+    };
 
     let target_h = effective_analysis_height(settings, height, mode);
     let scale = if target_h >= height {
@@ -436,59 +524,77 @@ fn estimate_peak_bytes(
     } else {
         height.div_ceil(target_h)
     };
-    let small_w = width.div_ceil(scale) as u64;
-    let small_h = height.div_ceil(scale) as u64;
-    let luma_scratch = (width as u64)
-        .saturating_mul(height as u64)
-        .saturating_mul(std::mem::size_of::<u16>() as u64);
+    let small_w = u64::try_from(width.div_ceil(scale))
+        .map_err(|_| "Analysis width overflows memory accounting")?;
+    let small_h = u64::try_from(height.div_ceil(scale))
+        .map_err(|_| "Analysis height overflows memory accounting")?;
+    let luma_scratch = pixels
+        .checked_mul(std::mem::size_of::<u16>() as u64)
+        .ok_or("Luma scratch buffer overflows memory accounting")?;
     // Two downscaled 16-bit pictures + pyramid + optical flow buffers per worker.
-    let motion_scratch = small_w.saturating_mul(small_h).saturating_mul(128);
-    let analysis_scratch = (workers as u64).saturating_mul(luma_scratch.saturating_add(motion_scratch));
+    let motion_scratch = small_w
+        .checked_mul(small_h)
+        .and_then(|n| n.checked_mul(128))
+        .ok_or("Motion scratch buffer overflows memory accounting")?;
+    let per_worker_scratch = luma_scratch
+        .checked_add(motion_scratch)
+        .ok_or("Per-worker analysis scratch overflows memory accounting")?;
+    let analysis_scratch = workers_u64
+        .checked_mul(per_worker_scratch)
+        .ok_or("Analysis scratch buffer overflows memory accounting")?;
 
     let decode_peak = clip_video_bytes
-        .saturating_add(source_file_bytes)
-        .saturating_add(audio_peak_bytes);
+        .checked_add(legacy_rgb24_bytes)
+        .and_then(|b| b.checked_add(source_file_bytes))
+        .and_then(|b| b.checked_add(audio_peak_bytes))
+        .ok_or("Decode peak memory footprint overflows memory accounting")?;
     let plan_peak = clip_video_bytes
-        .saturating_add(audio_peak_bytes)
-        .saturating_add(analysis_scratch);
+        .checked_add(audio_peak_bytes)
+        .and_then(|b| b.checked_add(analysis_scratch))
+        .ok_or("Analysis peak memory footprint overflows memory accounting")?;
 
     let action_peak = match settings.action.as_str() {
         "analyze" => plan_peak,
         "preview" => {
-            let ppm_bytes_per_px = if bit_depth > 8 { 6u64 } else { 3u64 };
-            let ppm_bytes = (width as u64)
-                .saturating_mul(height as u64)
-                .saturating_mul(ppm_bytes_per_px);
+            let preview_buffers = estimate_preview_buffers_bytes(
+                width,
+                height,
+                bit_depth,
+                chroma,
+                has_alpha,
+                is_native_yuv,
+            )?;
             clip_video_bytes
-                .saturating_add(frame_bytes)
-                .saturating_add(ppm_bytes)
-                .saturating_add(audio_peak_bytes)
+                .checked_add(preview_buffers)
+                .and_then(|b| b.checked_add(audio_peak_bytes))
+                .ok_or("Preview peak memory footprint overflows memory accounting")?
         }
         _ => {
             // Source frames + warped output frames coexist during parallel warp
             // (no third clone copy: source frames are dropped before encoding,
             // and warped frames are dropped before streaming re-read).
-            let encoder_state = (width as u64)
-                .saturating_mul(height as u64)
-                .saturating_mul(6);
+            let encoder_state = pixels
+                .checked_mul(6)
+                .ok_or("Encoder working set overflows memory accounting")?;
             clip_video_bytes
                 .checked_mul(2)
+                .and_then(|b| b.checked_add(audio_peak_bytes))
+                .and_then(|b| b.checked_add(encoder_state))
                 .ok_or("Correction working set overflows memory accounting")?
-                .saturating_add(audio_peak_bytes)
-                .saturating_add(encoder_state)
         }
     };
 
     Ok(decode_peak.max(plan_peak).max(action_peak))
 }
 
-fn header_audio_peak_bytes(header: &PrecisionHeader) -> u64 {
-    let per_track_sum = header
-        .audio_track_decode_peak_bytes
-        .iter()
-        .copied()
-        .fold(0u64, u64::saturating_add);
-    per_track_sum.max(header.estimated_audio_bytes)
+fn header_audio_peak_bytes(header: &PrecisionHeader) -> R<u64> {
+    let mut per_track_sum = 0u64;
+    for &bytes in &header.audio_track_decode_peak_bytes {
+        per_track_sum = per_track_sum
+            .checked_add(bytes)
+            .ok_or("Audio decode peak bytes overflow memory accounting")?;
+    }
+    Ok(per_track_sum.max(header.estimated_audio_bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -1578,13 +1684,20 @@ pub fn operation(input: &Value) -> R<Value> {
     if header.width == 0 || header.height == 0 || header.frame_count == 0 {
         return Err("The clip holds no pictures".into());
     }
-    if settings.action == "preview" {
+    // Only fail fast on preview bounds when the container header provides an
+    // exact frame count (`supports_streaming`). Fallback formats estimate
+    // `header.frame_count` from duration/FPS and must be checked against the
+    // decoded frame count instead.
+    if settings.action == "preview" && header.supports_streaming {
         let _ = preview_index(&settings, header.frame_count, header.fps)?;
     }
 
     // 2. Reserve the realistic peak working set BEFORE full decode (R16).
     let source_file_bytes = std::fs::metadata(source).map(|m| m.len()).unwrap_or(0);
     let planned_workers = resolve_workers(settings.workers, header.frame_count, mode);
+    let legacy_rgb24_decode = !header.supports_streaming
+        || (!header.is_native_yuv && header.bit_depth == 8 && !header.has_alpha);
+    let header_audio_bytes = header_audio_peak_bytes(&header)?;
     let est_peak = estimate_peak_bytes(
         header.width,
         header.height,
@@ -1593,7 +1706,8 @@ pub fn operation(input: &Value) -> R<Value> {
         header.chroma,
         header.has_alpha,
         header.is_native_yuv,
-        header_audio_peak_bytes(&header),
+        legacy_rgb24_decode,
+        header_audio_bytes,
         source_file_bytes,
         &settings,
         planned_workers,
@@ -1619,13 +1733,27 @@ pub fn operation(input: &Value) -> R<Value> {
         return Err("The clip holds no pictures".into());
     }
 
+    // Validate preview bounds against the exact decoded frame count before
+    // running motion analysis or allocating preview buffers.
+    let validated_preview_index = if settings.action == "preview" {
+        Some(preview_index(&settings, frames.len(), fps)?)
+    } else {
+        None
+    };
+
     // Reconcile the lease if a legacy container's header frame count was an estimate.
     let workers = resolve_workers(settings.workers, frames.len(), mode);
     let actual_is_native_yuv = matches!(frames.first(), Some(PrecisionFrame::Yuv(_)));
-    let actual_audio_bytes: u64 = audio
-        .iter()
-        .map(|s| (s.samples.len() * std::mem::size_of::<f32>()) as u64)
-        .sum();
+    let mut actual_audio_bytes = 0u64;
+    for sound in &audio {
+        let track_bytes = u64::try_from(sound.samples.len())
+            .ok()
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))
+            .ok_or("Decoded audio track size overflows memory accounting")?;
+        actual_audio_bytes = actual_audio_bytes
+            .checked_add(track_bytes)
+            .ok_or("Decoded audio footprint overflows memory accounting")?;
+    }
     let actual_peak = estimate_peak_bytes(
         width,
         height,
@@ -1634,13 +1762,14 @@ pub fn operation(input: &Value) -> R<Value> {
         chroma,
         has_alpha,
         actual_is_native_yuv,
-        actual_audio_bytes.max(header_audio_peak_bytes(&header)),
+        false,
+        actual_audio_bytes.max(header_audio_bytes),
         source_file_bytes,
         &settings,
         workers,
         mode,
     )?;
-    if actual_peak > est_peak {
+    if actual_peak > lease.reserved_bytes() {
         lease.resize("rolling_shutter", actual_peak, yolo)?;
     }
 
@@ -1674,7 +1803,10 @@ pub fn operation(input: &Value) -> R<Value> {
             Ok(report)
         }
         "preview" => {
-            let index = preview_index(&settings, frames.len(), fps)?;
+            let index = match validated_preview_index {
+                Some(idx) => idx,
+                None => preview_index(&settings, frames.len(), fps)?,
+            };
             let source_frame = frames.get(index).ok_or_else(|| {
                 format!(
                     "Preview picture {index} is out of range for a clip with {} picture(s)",
@@ -1687,6 +1819,36 @@ pub fn operation(input: &Value) -> R<Value> {
                     corrections.len()
                 )
             })?;
+            // Ensure the active memory budget covers all live preview buffers
+            // (warped frame + RGB16 + 8-bit RGB24 + PPM buffer) before allocating.
+            let frame_bytes = estimate_precision_frame_bytes(
+                width,
+                height,
+                chroma,
+                has_alpha,
+                actual_is_native_yuv,
+            )?;
+            let clip_video_bytes = frame_bytes
+                .checked_mul(
+                    u64::try_from(frames.len())
+                        .map_err(|_| "Frame count overflows memory accounting")?,
+                )
+                .ok_or("Clip video memory footprint overflows memory accounting")?;
+            let preview_buffers = estimate_preview_buffers_bytes(
+                width,
+                height,
+                bit_depth,
+                chroma,
+                has_alpha,
+                actual_is_native_yuv,
+            )?;
+            let preview_peak = clip_video_bytes
+                .checked_add(preview_buffers)
+                .and_then(|b| b.checked_add(actual_audio_bytes))
+                .ok_or("Preview peak memory footprint overflows memory accounting")?;
+            if preview_peak > lease.reserved_bytes() {
+                lease.resize("rolling_shutter", preview_peak, yolo)?;
+            }
             let warped = warp_precision_frame(
                 source_frame,
                 &correction.row_dx,
@@ -1889,9 +2051,20 @@ fn write_preview_ppm(path: &Path, frame: &PrecisionFrame, bit_depth: u8) -> R<()
     let pic = frame_as_rgb16(frame);
     let width = pic.width() as usize;
     let height = pic.height() as usize;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("Preview picture dimensions overflow")?;
     if bit_depth > 8 {
-        let mut bytes = format!("P6\n{width} {height}\n65535\n").into_bytes();
-        bytes.reserve(width * height * 6);
+        let payload_len = pixels
+            .checked_mul(6)
+            .ok_or("16-bit preview PPM buffer overflows")?;
+        let header = format!("P6\n{width} {height}\n65535\n");
+        let total_len = header
+            .len()
+            .checked_add(payload_len)
+            .ok_or("16-bit preview PPM buffer overflows")?;
+        let mut bytes = Vec::with_capacity(total_len);
+        bytes.extend_from_slice(header.as_bytes());
         for c in pic.pixels() {
             bytes.extend_from_slice(&c.r.to_be_bytes());
             bytes.extend_from_slice(&c.g.to_be_bytes());
@@ -1901,8 +2074,17 @@ fn write_preview_ppm(path: &Path, frame: &PrecisionFrame, bit_depth: u8) -> R<()
             .map_err(|e| format!("Could not write {}: {e}", path.display()))
     } else {
         let rgb = pic.to_rgb24();
-        let end = rgb.len().min(width * height * 3);
-        let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+        let payload_len = pixels
+            .checked_mul(3)
+            .ok_or("8-bit preview PPM buffer overflows")?;
+        let end = rgb.len().min(payload_len);
+        let header = format!("P6\n{width} {height}\n255\n");
+        let total_len = header
+            .len()
+            .checked_add(end)
+            .ok_or("8-bit preview PPM buffer overflows")?;
+        let mut bytes = Vec::with_capacity(total_len);
+        bytes.extend_from_slice(header.as_bytes());
         bytes.extend_from_slice(&rgb[..end]);
         std::fs::write(path, bytes)
             .map_err(|e| format!("Could not write {}: {e}", path.display()))
@@ -2044,6 +2226,25 @@ mod tests {
 
     static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    struct BudgetTestGuard {
+        saved: BudgetConfig,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl BudgetTestGuard {
+        fn lock() -> Self {
+            let lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = shared_config();
+            Self { saved, _lock: lock }
+        }
+    }
+
+    impl Drop for BudgetTestGuard {
+        fn drop(&mut self) {
+            apply_shared_config(self.saved);
+        }
+    }
+
     fn test_dir(label: &str) -> PathBuf {
         let base = std::env::var_os("CARGO_TARGET_TMPDIR")
             .or_else(|| std::env::var_os("TMPDIR"))
@@ -2132,6 +2333,7 @@ mod tests {
 
     #[test]
     fn preview_out_of_range_timestamp_and_frame_return_scoped_errors() {
+        let _guard = BudgetTestGuard::lock();
         let dir = test_dir("preview-oob");
         let source = dir.join("two_frames.mp4");
         write_sheared_hevc10_mp4(&source, 32, 32, 2, 4.0);
@@ -2169,6 +2371,7 @@ mod tests {
 
     #[test]
     fn correction_preserves_10bit_hevc_precision_and_reduces_shear() {
+        let _guard = BudgetTestGuard::lock();
         let dir = test_dir("hevc10-precision");
         let source = dir.join("in10.mp4");
         let output = dir.join("out10.mp4");
@@ -2215,6 +2418,7 @@ mod tests {
 
     #[test]
     fn small_32x32_clip_correction_reduces_shear_instead_of_reversing() {
+        let _guard = BudgetTestGuard::lock();
         let dir = test_dir("small-32x32");
         let source = dir.join("small32.mp4");
         let output = dir.join("small32_out.mp4");
@@ -2241,8 +2445,7 @@ mod tests {
 
     #[test]
     fn budget_acquired_before_decode_and_yolo_lifts_limits() {
-        let _guard = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_cfg = shared_config();
+        let _guard = BudgetTestGuard::lock();
 
         let dir = test_dir("budget-yolo");
         let source = dir.join("clip.mp4");
@@ -2285,9 +2488,6 @@ mod tests {
         assert_eq!(yolo_report["search_radius"], json!(1024));
         assert_eq!(yolo_report["refinements"], json!(12));
         assert_eq!(yolo_report["effective_analysis_height"], json!(64));
-
-        // Restore previous shared config.
-        apply_shared_config(saved_cfg);
     }
 
     #[test]
@@ -2313,5 +2513,432 @@ mod tests {
         }))
         .expect_err("refinements=0 must be refused");
         assert!(err.contains("at least 1"));
+    }
+
+    fn write_h264_mp4(path: &Path, width: usize, height: usize, frames: usize) {
+        let mut enc = RealH264Encoder::new(width, height, 25, 8_000);
+        let topology = crate::media_pipeline::active_topology(false);
+        let mut writer =
+            Mp4Writer::create(path, width as u32, height as u32, 25, &MediaTags::default(), &[])
+                .expect("create mp4 writer");
+        writer.set_picture_rate(25, 1).unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let (cw, ch) = ChromaSubsampling::Yuv420.chroma_dimensions(width as u32, height as u32);
+        for f in 0..frames {
+            let mut y = vec![32u8; width * height];
+            for row in 0..height {
+                for col in 0..width {
+                    if (col + f + row / 16) % 32 < 16 {
+                        y[row * width + col] = 220;
+                    }
+                }
+            }
+            let u = vec![128u8; (cw * ch) as usize];
+            let v = vec![128u8; (cw * ch) as usize];
+            let pts = (f as u64) * 40_000;
+            let (sample, _) = enc.encode_yuv420p(&topology, &y, &u, &v, pts, f == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        writer.finish().expect("finish H.264 MP4");
+    }
+
+    fn encode_pts_90k(pts: u64) -> [u8; 5] {
+        [
+            (2u8 << 4) | (((pts >> 30) as u8 & 7) << 1) | 1,
+            ((pts >> 22) & 0xFF) as u8,
+            ((((pts >> 15) & 0x7F) as u8) << 1) | 1,
+            ((pts >> 7) & 0xFF) as u8,
+            (((pts & 0x7F) as u8) << 1) | 1,
+        ]
+    }
+
+    fn pes_video_with_pts(pts: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 0, 1, 0xE0];
+        let pes_len = (payload.len() + 8) as u16;
+        out.extend_from_slice(&pes_len.to_be_bytes());
+        out.extend_from_slice(&[0x80, 0x80, 0x05]);
+        out.extend_from_slice(&encode_pts_90k(pts));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn write_mpeg2_ps(path: &Path, width: usize, height: usize, frames: usize, end_pts_90k: u64) {
+        use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+        let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: width as u16,
+            height: height as u16,
+            frame_count: frames as u32,
+            aspect: VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 160,
+        });
+        let split = (es.len() / 2).max(1);
+        let mut ps = Vec::new();
+        // MPEG-2 pack header (14 bytes).
+        ps.extend_from_slice(&[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8]);
+        let mut offset = 0usize;
+        let max_chunk = 32 * 1024;
+        while offset < es.len() {
+            let end = (offset + max_chunk).min(es.len());
+            let pts = if offset < split { 0 } else { end_pts_90k };
+            ps.extend(pes_video_with_pts(pts, &es[offset..end]));
+            offset = end;
+        }
+        ps.extend_from_slice(&[0, 0, 1, 0xB9]);
+        std::fs::write(path, ps).expect("write MPEG-2 program stream");
+    }
+
+    #[test]
+    fn predecode_lease_covers_legacy_rgb24_copy_and_checked_overflow() {
+        use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+        let _guard = BudgetTestGuard::lock();
+
+        let dir = test_dir("legacy-predecode");
+        let source = dir.join("legacy.m2v");
+        let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 128,
+            height: 128,
+            frame_count: 10,
+            aspect: VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 180,
+        });
+        std::fs::write(&source, &es).expect("write real MPEG-2 elementary stream");
+
+        let header = probe_precision_header(&source).expect("probe MPEG-2 header");
+        assert!(
+            !header.supports_streaming,
+            "MPEG-2 elementary stream must be probed as non-streaming fallback"
+        );
+        assert_eq!(header.width, 128);
+        assert_eq!(header.height, 128);
+        assert_eq!(header.frame_count, 10);
+
+        let file_bytes = std::fs::metadata(&source).unwrap().len();
+        let settings = Settings {
+            action: "analyze".into(),
+            workers: 1,
+            analysis_height: 32,
+            ..Settings::default()
+        };
+        let without_legacy_copy = estimate_peak_bytes(
+            header.width,
+            header.height,
+            header.frame_count,
+            header.bit_depth,
+            header.chroma,
+            header.has_alpha,
+            header.is_native_yuv,
+            false,
+            0,
+            file_bytes,
+            &settings,
+            1,
+            ResourceMode::Standard,
+        )
+        .expect("estimate without legacy copy");
+        let with_legacy_copy = estimate_peak_bytes(
+            header.width,
+            header.height,
+            header.frame_count,
+            header.bit_depth,
+            header.chroma,
+            header.has_alpha,
+            header.is_native_yuv,
+            true,
+            0,
+            file_bytes,
+            &settings,
+            1,
+            ResourceMode::Standard,
+        )
+        .expect("estimate with legacy copy");
+
+        let rgb24_copy_bytes = (128u64 * 128 * 3) * 10;
+        let rgb16_clip_bytes = (128u64 * 128 * 6) * 10;
+        assert!(
+            with_legacy_copy >= rgb16_clip_bytes + rgb24_copy_bytes + file_bytes,
+            "legacy predecode lease must cover RGB16 + RGB24 copy (9 bpp) + compressed input: got {with_legacy_copy}"
+        );
+        assert!(
+            with_legacy_copy > without_legacy_copy,
+            "legacy predecode estimate ({with_legacy_copy}) must exceed non-legacy ({without_legacy_copy})"
+        );
+
+        // Set a ceiling strictly above the old 6 bpp estimate and strictly below
+        // the true 9 bpp legacy decode peak: Standard mode must refuse before decode.
+        let mid_ceiling = without_legacy_copy + (with_legacy_copy - without_legacy_copy) / 2;
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(mid_ceiling),
+            reserve: None,
+        });
+        let err = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect_err("ceiling between 6 bpp and 9 bpp must refuse legacy clip before decode");
+        assert!(
+            err.contains("memory budget"),
+            "expected memory budget refusal, got: {err}"
+        );
+
+        // Raising the ceiling to cover the legacy decode peak succeeds.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(with_legacy_copy),
+            reserve: None,
+        });
+        let ok = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect("legacy analyze must succeed when ceiling covers 9 bpp peak");
+        assert_eq!(ok["frames"], json!(10));
+
+        // Checked arithmetic must reject overflowing dimensions/counts/audio instead of saturating.
+        assert!(
+            estimate_precision_frame_bytes(usize::MAX, 2, ChromaSubsampling::Yuv420, false, false)
+                .is_err()
+        );
+        assert!(
+            estimate_preview_buffers_bytes(usize::MAX, 2, 8, ChromaSubsampling::Yuv420, false, true)
+                .is_err()
+        );
+        assert!(estimate_peak_bytes(
+            128,
+            128,
+            usize::MAX,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            false,
+            true,
+            0,
+            0,
+            &settings,
+            1,
+            ResourceMode::Standard,
+        )
+        .is_err());
+        let mut bad_header = header;
+        bad_header.audio_track_decode_peak_bytes = vec![u64::MAX, 1];
+        assert!(header_audio_peak_bytes(&bad_header).is_err());
+    }
+
+    #[test]
+    fn preview_bounds_validate_against_decoded_count_for_estimated_headers() {
+        let _guard = BudgetTestGuard::lock();
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Uncapped,
+            reserve: None,
+        });
+
+        let dir = test_dir("preview-estimated-header");
+        let source = dir.join("estimated.mpg");
+        // 6 real MPEG-2 frames at 25 fps, with PES PTS spanning only 40ms (1 frame),
+        // so probe_precision_header estimates frame_count = 1 while decode yields 6 frames.
+        write_mpeg2_ps(&source, 64, 48, 6, 3600);
+
+        let header = probe_precision_header(&source).expect("probe MPEG-2 PS header");
+        assert!(
+            !header.supports_streaming,
+            "MPEG-2 PS must be probed as non-streaming fallback"
+        );
+        assert!(
+            header.frame_count < 6,
+            "expected estimated header frame_count < 6, got {}",
+            header.frame_count
+        );
+
+        // Requesting valid decoded frame 5 (exceeding estimated header count) must succeed.
+        let out_frame = dir.join("by_frame.mp4");
+        let report_frame = operation(&json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": out_frame.to_string_lossy(),
+            "frame": 5,
+        }))
+        .expect("valid decoded frame exceeding estimated header count must succeed");
+        assert_eq!(report_frame["frames"], json!(6));
+        assert!(dir.join("by_frame.preview.ppm").is_file());
+
+        // Requesting valid decoded timestamp_ms for the last frame (exceeding estimated header count) must succeed.
+        let fps_hz = f64::from(header.fps.0) / f64::from(header.fps.1);
+        let last_ts_ms = (5.0 / fps_hz) * 1000.0;
+        let oob_ts_ms = (6.0 / fps_hz) * 1000.0;
+        let out_ts = dir.join("by_ts.mp4");
+        let report_ts = operation(&json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": out_ts.to_string_lossy(),
+            "timestamp_ms": last_ts_ms,
+        }))
+        .expect("valid decoded timestamp_ms exceeding estimated header count must succeed");
+        assert_eq!(report_ts["frames"], json!(6));
+        assert!(dir.join("by_ts.preview.ppm").is_file());
+
+        // Requesting a frame past the actual decoded count (6) must still fail cleanly.
+        let out_oob = dir.join("oob.mp4");
+        let err_frame = operation(&json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": out_oob.to_string_lossy(),
+            "frame": 6,
+        }))
+        .expect_err("frame past actual decoded count must return scoped error");
+        assert!(
+            err_frame.contains("out of range") && err_frame.contains("6 picture(s)"),
+            "expected exact decoded count in error, got: {err_frame}"
+        );
+        assert!(!dir.join("oob.preview.ppm").exists());
+
+        let err_ts = operation(&json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": out_oob.to_string_lossy(),
+            "timestamp_ms": oob_ts_ms,
+        }))
+        .expect_err("timestamp_ms past actual decoded count must return scoped error");
+        assert!(
+            err_ts.contains("out of range") && err_ts.contains("6 picture(s)"),
+            "expected exact decoded count in timestamp error, got: {err_ts}"
+        );
+        assert!(!dir.join("oob.preview.ppm").exists());
+    }
+
+    #[test]
+    fn preview_budget_covers_live_rgb16_rgb24_and_ppm_buffers_8bit_and_10bit() {
+        let _guard = BudgetTestGuard::lock();
+
+        let dir = test_dir("preview-buffers-budget");
+        let src8 = dir.join("clip8.mp4");
+        let src10 = dir.join("clip10.mp4");
+        write_h264_mp4(&src8, 256, 256, 2);
+        write_sheared_hevc10_mp4(&src10, 256, 256, 2, 8.0);
+
+        let pixels = 256u64 * 256;
+        let yuv420_frame = pixels * 3;
+        let clip_bytes = yuv420_frame * 2;
+        let rgb16_bytes = pixels * 6;
+        let rgb24_bytes = pixels * 3;
+        let ppm8_bytes = "P6\n256 256\n255\n".len() as u64 + pixels * 3;
+        let ppm16_bytes = "P6\n256 256\n65535\n".len() as u64 + pixels * 6;
+
+        // 8-bit preview: warped + rgb16 + rgb24 + ppm8 must all be accounted for.
+        let preview_bufs_8 = estimate_preview_buffers_bytes(
+            256,
+            256,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            true,
+        )
+        .expect("8-bit preview buffer estimate");
+        assert_eq!(
+            preview_bufs_8,
+            yuv420_frame + rgb16_bytes + rgb24_bytes + ppm8_bytes
+        );
+
+        let old_undercount_8 = clip_bytes + yuv420_frame + pixels * 3;
+        let true_peak_8 = clip_bytes + preview_bufs_8;
+        let ceiling_between_8 = old_undercount_8 + (true_peak_8 - old_undercount_8) / 2;
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(ceiling_between_8),
+            reserve: None,
+        });
+        let out8 = dir.join("out8.mp4");
+        let err8 = operation(&json!({
+            "action": "preview",
+            "source": src8.to_string_lossy(),
+            "output": out8.to_string_lossy(),
+            "frame": 0,
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect_err("ceiling below full 8-bit preview buffer peak must refuse");
+        assert!(err8.contains("memory budget"), "got: {err8}");
+        assert!(!dir.join("out8.preview.ppm").exists());
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(true_peak_8),
+            reserve: None,
+        });
+        let ok8 = operation(&json!({
+            "action": "preview",
+            "source": src8.to_string_lossy(),
+            "output": out8.to_string_lossy(),
+            "frame": 0,
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect("8-bit preview must succeed when ceiling covers full preview peak");
+        assert_eq!(ok8["action"], json!("preview"));
+        let ppm8 = std::fs::read(dir.join("out8.preview.ppm")).expect("read 8-bit preview");
+        assert!(ppm8.starts_with(b"P6\n256 256\n255\n"));
+
+        // 10-bit preview: warped + rgb16 + ppm16 must all be accounted for.
+        let preview_bufs_10 = estimate_preview_buffers_bytes(
+            256,
+            256,
+            10,
+            ChromaSubsampling::Yuv420,
+            false,
+            true,
+        )
+        .expect("10-bit preview buffer estimate");
+        assert_eq!(preview_bufs_10, yuv420_frame + rgb16_bytes + ppm16_bytes);
+
+        let old_undercount_10 = clip_bytes + yuv420_frame + pixels * 6;
+        let true_peak_10 = clip_bytes + preview_bufs_10;
+        let ceiling_between_10 = old_undercount_10 + (true_peak_10 - old_undercount_10) / 2;
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(ceiling_between_10),
+            reserve: None,
+        });
+        let out10 = dir.join("out10.mp4");
+        let err10 = operation(&json!({
+            "action": "preview",
+            "source": src10.to_string_lossy(),
+            "output": out10.to_string_lossy(),
+            "frame": 0,
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect_err("ceiling below full 10-bit preview buffer peak must refuse");
+        assert!(err10.contains("memory budget"), "got: {err10}");
+        assert!(!dir.join("out10.preview.ppm").exists());
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(true_peak_10),
+            reserve: None,
+        });
+        let ok10 = operation(&json!({
+            "action": "preview",
+            "source": src10.to_string_lossy(),
+            "output": out10.to_string_lossy(),
+            "frame": 0,
+            "workers": 1,
+            "analysis_height": 32,
+        }))
+        .expect("10-bit preview must succeed when ceiling covers full preview peak");
+        assert_eq!(ok10["action"], json!("preview"));
+        let ppm10 = std::fs::read(dir.join("out10.preview.ppm")).expect("read 16-bit preview");
+        assert!(ppm10.starts_with(b"P6\n256 256\n65535\n"));
     }
 }

@@ -4274,15 +4274,56 @@ pub fn decode_hvcc_precision(
     let (width, height, yuv_frames) = decode_hvcc_samples_yuv420p(configuration, samples)?;
     let frames = yuv_frames
         .into_iter()
-        .map(|frame| HevcPrecisionFrame {
-            width: frame.width,
-            height: frame.height,
-            bit_depth: 8,
-            chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
-            color,
-            y: frame.y.into_iter().map(u16::from).collect(),
-            cb: frame.u.into_iter().map(u16::from).collect(),
-            cr: frame.v.into_iter().map(u16::from).collect(),
+        .map(|frame| {
+            let frame_color = if frame.color_primaries.is_some()
+                || frame.transfer_characteristics.is_some()
+                || frame.matrix_coefficients.is_some()
+            {
+                disc_library::time_remap::ColorMetadata {
+                    primaries: frame.color_primaries.map(u16::from).unwrap_or(color.primaries),
+                    transfer_characteristics: frame
+                        .transfer_characteristics
+                        .map(u16::from)
+                        .unwrap_or(color.transfer_characteristics),
+                    matrix_coefficients: frame
+                        .matrix_coefficients
+                        .map(u16::from)
+                        .unwrap_or(color.matrix_coefficients),
+                    full_range: frame.full_range,
+                }
+            } else {
+                color
+            };
+            let (bit_depth, y, cb, cr) =
+                if frame.bit_depth_luma > 8
+                    && frame.y16.is_some()
+                    && frame.u16.is_some()
+                    && frame.v16.is_some()
+                {
+                    (
+                        frame.bit_depth_luma,
+                        frame.y16.unwrap(),
+                        frame.u16.unwrap(),
+                        frame.v16.unwrap(),
+                    )
+                } else {
+                    (
+                        8,
+                        frame.y.into_iter().map(u16::from).collect(),
+                        frame.u.into_iter().map(u16::from).collect(),
+                        frame.v.into_iter().map(u16::from).collect(),
+                    )
+                };
+            HevcPrecisionFrame {
+                width: frame.width,
+                height: frame.height,
+                bit_depth,
+                chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+                color: frame_color,
+                y,
+                cb,
+                cr,
+            }
         })
         .collect();
     Ok((width, height, frames))
