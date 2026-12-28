@@ -48,6 +48,37 @@ const SCENE_FRAME_LIMIT: usize = 600;
 // ---------------------------------------------------------------------------
 
 /// Reject non-object inputs and any keys outside an operation's declared schema.
+fn targets_radio_recorder_store(fields: &serde_json::Map<String, Value>) -> bool {
+    let action = fields.get("action").and_then(Value::as_str).unwrap_or("status");
+    if matches!(
+        action,
+        "record" | "schedule_due" | "scheduler_status" | "scheduler_start" | "scheduler_stop"
+    ) {
+        return true;
+    }
+    if [
+        "store_path",
+        "stream_url",
+        "station_name",
+        "duration_secs",
+        "max_tracks",
+        "split_songs",
+        "wishlist_only",
+        "max_concurrent",
+        "poll_interval_ms",
+        "start_epoch_secs",
+        "now_epoch_secs",
+        "repeat",
+        "stations",
+    ]
+    .iter()
+    .any(|k| fields.contains_key(*k))
+    {
+        return true;
+    }
+    fields.get("id").is_some_and(Value::is_number)
+}
+
 fn reject_unknown_fields(input: &Value, operation: &str, allowed: &[&str]) -> R<()> {
     let map = input
         .as_object()
@@ -1413,6 +1444,64 @@ fn validate_strict_operation_fields(
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
+        "midi_control" => {
+            // The list below is the mapping module's own per-action field
+            // set: a field the operation reads but this list refuses would be
+            // unreachable from the command line, and one listed here but not
+            // read would pass the gate and then be refused deeper in.
+            let action = match fields.get("action") {
+                None => "state",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The MIDI control action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "devices" | "state" | "profiles" | "actions" => &["action"],
+                "learn_cancel" => &["action", "output_device", "feedback_enabled", "active_profile"],
+                "profile_save" => &["action", "name", "profile", "bindings", "active_profile"],
+                "profile_delete" | "profile_activate" => &["action", "name", "active_profile"],
+                "profile_export" => &["action", "name", "path"],
+                "profile_import" => &["action", "path", "active_profile"],
+                "bind" => &["action", "profile", "trigger", "target", "active_profile"],
+                "unbind" => &["action", "profile", "trigger", "active_profile"],
+                "learn_start" => &[
+                    "action",
+                    "profile",
+                    "target",
+                    "learn_timeout_ms",
+                    "output_device",
+                    "feedback_enabled",
+                    "active_profile",
+                ],
+                "feedback" => &["action", "enabled", "lights", "note_hold_ms", "colors"],
+                "run" => &[
+                    "action",
+                    "bytes",
+                    "message",
+                    "path",
+                    "output_device",
+                    "feedback_enabled",
+                    "note_hold_ms",
+                    "active_profile",
+                ],
+                "listen" => &[
+                    "action",
+                    "duration_ms",
+                    "learn_timeout_ms",
+                    "input_device",
+                    "output_device",
+                    "feedback_enabled",
+                    "note_hold_ms",
+                    "active_profile",
+                ],
+                other => return Err(format!("Unknown midi_control action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown midi_control field {key:?}"));
+                }
+            }
+        }
         "memory_budget" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
@@ -2059,78 +2148,120 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     .as_str()
                     .ok_or("The radio_recorder action must be text")?,
             };
-            let allowed: &[&str] = match action {
-                "status" => &["action", "store_path", "now_epoch_secs"],
-                "scheduler_status" | "scheduler_stop" | "wishlist_list" | "schedule_list" => {
-                    &["action", "store_path"]
-                }
-                "scheduler_start" => &[
+            if targets_radio_recorder_store(fields) {
+                let allowed: &[&str] = match action {
+                    "status" => &["action", "store_path", "now_epoch_secs"],
+                    "scheduler_status" | "scheduler_stop" | "wishlist_list" | "schedule_list" => {
+                        &["action", "store_path"]
+                    }
+                    "scheduler_start" => &[
+                        "action",
+                        "store_path",
+                        "poll_interval_ms",
+                        "max_concurrent",
+                    ],
+                    "wishlist_add" => &[
+                        "action",
+                        "store_path",
+                        "artist",
+                        "title",
+                        "genre",
+                        "enabled",
+                    ],
+                    "wishlist_remove" | "schedule_remove" => &["action", "store_path", "id"],
+                    "schedule_add" => &[
+                        "action",
+                        "store_path",
+                        "station_name",
+                        "stream_url",
+                        "start_epoch_secs",
+                        "duration_secs",
+                        "repeat",
+                        "output_dir",
+                        "output_format",
+                        "split_songs",
+                        "wishlist_only",
+                        "enabled",
+                    ],
+                    "schedule_due" => &["action", "store_path", "now_epoch_secs"],
+                    "schedule_run_due" => &[
+                        "action",
+                        "store_path",
+                        "now_epoch_secs",
+                        "max_concurrent",
+                    ],
+                    "record" => &[
+                        "action",
+                        "store_path",
+                        "stream_url",
+                        "station_name",
+                        "output_dir",
+                        "output_format",
+                        "duration_secs",
+                        "max_bytes",
+                        "max_tracks",
+                        "split_songs",
+                        "wishlist_only",
+                        "write_tags",
+                        "bitrate_kbps",
+                    ],
+                    "record_multi" => &[
+                        "action",
+                        "store_path",
+                        "stations",
+                        "output_dir",
+                        "output_format",
+                        "duration_secs",
+                        "split_songs",
+                        "wishlist_only",
+                        "write_tags",
+                        "bitrate_kbps",
+                        "max_concurrent",
+                    ],
+                    other => return Err(format!("Unknown radio_recorder action {other}")),
+                };
+                reject_unknown_fields(&Value::Object(fields.clone()), "radio_recorder", allowed)?;
+            } else if !crate::radio_podcast::RADIO_ALL_ACTIONS.contains(&action) {
+                return Err(format!("radio_recorder: unknown action {action:?}"));
+            } else {
+                const ALLOWED_PODCAST_RADIO: &[&str] = &[
                     "action",
-                    "store_path",
-                    "poll_interval_ms",
-                    "max_concurrent",
-                ],
-                "wishlist_add" => &[
-                    "action",
-                    "store_path",
+                    "id",
+                    "station_id",
+                    "station_ids",
+                    "name",
+                    "url",
+                    "genre",
+                    "country",
+                    "language",
+                    "bitrate_kbps",
+                    "codec",
+                    "notes",
+                    "query",
                     "artist",
                     "title",
-                    "genre",
-                    "enabled",
-                ],
-                "wishlist_remove" | "schedule_remove" => &["action", "store_path", "id"],
-                "schedule_add" => &[
-                    "action",
-                    "store_path",
-                    "station_name",
-                    "stream_url",
-                    "start_epoch_secs",
-                    "duration_secs",
-                    "repeat",
                     "output_dir",
                     "output_format",
-                    "split_songs",
-                    "wishlist_only",
-                    "enabled",
-                ],
-                "schedule_due" => &["action", "store_path", "now_epoch_secs"],
-                "schedule_run_due" => &[
-                    "action",
-                    "store_path",
-                    "now_epoch_secs",
-                    "max_concurrent",
-                ],
-                "record" => &[
-                    "action",
-                    "store_path",
-                    "stream_url",
-                    "station_name",
-                    "output_dir",
-                    "output_format",
-                    "duration_secs",
+                    "duration_seconds",
                     "max_bytes",
-                    "max_tracks",
-                    "split_songs",
-                    "wishlist_only",
+                    "split_on_metadata",
+                    "split_on_silence",
                     "write_tags",
-                    "bitrate_kbps",
-                ],
-                "record_multi" => &[
-                    "action",
-                    "store_path",
-                    "stations",
-                    "output_dir",
-                    "output_format",
-                    "duration_secs",
-                    "split_songs",
-                    "wishlist_only",
-                    "write_tags",
-                    "bitrate_kbps",
-                    "max_concurrent",
-                ],
-                other => return Err(format!("Unknown radio_recorder action {other}")),
-            };
-            reject_unknown_fields(&Value::Object(fields.clone()), "radio_recorder", allowed)?;
+                    "max_parallel_stations",
+                    "start_utc",
+                    "now_utc",
+                    "recurrence",
+                    "days_of_week",
+                    "enabled",
+                    "limit",
+                    "resource_mode",
+                ];
+                reject_unknown_fields(
+                    &Value::Object(fields.clone()),
+                    "radio_recorder",
+                    ALLOWED_PODCAST_RADIO,
+                )?;
+            }
         }
         "per_app_audio" => {
             let action = match fields.get("action") {
@@ -5431,6 +5562,21 @@ Time remap settings include time_remap.speed, time_remap.direction, time_remap.r
 --preview-viewport scopes '{"source":"clip.mp4","frame":0}'
 Preview settings: preview_viewport.default_fit_mode, preview_viewport.show_safe_guides, preview_viewport.split_compare_ratio, preview_viewport.zoom_step_percent, preview_viewport.checkerboard_alpha, preview_viewport.resampler, preview_viewport.tone_map, preview_viewport.accelerator, preview_viewport.cache_max_frames, preview_viewport.cache_max_bytes, preview_viewport.decode_chunk_bytes.
 --render-queue cancel   '{"id":1}'
+--recording-recovery-prompt list
+--recording-recovery-prompt recover '{"path":"recording.mp4"}'
+--recording-recovery-prompt keep_partial '{"path":"recording.mp4"}'
+--recording-recovery-prompt discard '{"path":"recording.mp4"}'
+--recording-recovery-prompt restore '{"path":"review/recording.mp4"}'
+Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_dirs, recording.recovery_review_dir.
+--radio-recorder status
+--radio-recorder station_add '{"name":"Jazz FM","url":"http://stream.example/jazz","genre":"Jazz"}'
+--radio-recorder record_station '{"station_id":"jazz-fm","duration_seconds":30,"output_format":"flac"}'
+--radio-recorder schedule_add '{"name":"Morning Jazz","station_id":"jazz-fm","start_utc":"2026-12-27T08:00:00Z","duration_seconds":1800,"recurrence":"daily"}'
+--radio-recorder schedule_run_due '{"now_utc":"2026-12-27T08:00:00Z"}'
+--podcast-manager status
+--podcast-manager subscribe '{"feed_url":"https://feeds.example/show.xml"}'
+--podcast-manager download_episode '{"subscription_id":"show","episode_index":0,"output_format":"source"}'
+--podcast-manager schedule_run_due '{"now_utc":"2026-12-27T09:00:00Z"}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
@@ -5512,6 +5658,8 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
+            | "recording_recovery_prompt"
+            | "podcast_manager"
             | "color_scopes"
             | "captions"
             | "timecode_slate"
@@ -5523,6 +5671,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_cut"
             | "disc_mastering"
             | "whep_studio"
+            | "midi_control"
             | "premiere_ingest"
             | "per_app_audio"
             | "broadcast_capture"
@@ -6005,6 +6154,16 @@ fn operation_defaults_inner(
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
+    if name == "recording_recovery_prompt" {
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "recording_recovery_prompt",
+            &["path"],
+        )?;
+        if values.get("path").is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
+            return Err("recording_recovery_prompt: path must be nonempty text".into());
+        }
+    }
     if name == "network_delivery" {
         for key in values.keys() {
             if !matches!(
@@ -6467,6 +6626,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "midi_control"
             | "premiere_ingest"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
@@ -6550,8 +6710,17 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     // the request map before the settings merge: for an operation whose
     // saved settings are defaults rather than redirects, a field the panel
     // names itself must survive the merge.
-    let named_request_keys: Vec<String> = if gui && matches!(name, "restore_presets" | "premiere_ingest")
-    {
+    let midi_control_action = if name == "midi_control" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("state")
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let named_request_keys: Vec<String> =
+        if gui && matches!(name, "restore_presets" | "midi_control" | "premiere_ingest") {
         explicit.keys().cloned().collect()
     } else {
         Vec::new()
@@ -6582,7 +6751,22 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
+    if gui
+        && !matches!(
+            name,
+            "dvd_nav"
+                | "dvd_remote"
+                | "color_scopes"
+                | "timecode_slate"
+                | "disc_mastering"
+                | "legacy_intake"
+                | "preview_viewport"
+                | "photo_slideshow"
+                | "recording_recovery_prompt"
+                | "time_remap"
+                | "interchange_atoms"
+        )
+    {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6592,11 +6776,18 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if matches!(name, "scene_collections" | "audio_track_splitter" | "scene_cut") {
-            // These three keep the panel's request alongside the built
-            // fields instead of moving it into them, so the saved settings
-            // below only fill what the panel left out and the panel's own
-            // values are re-applied over them at the end of the merge.
+        } else if matches!(
+            name,
+            "scene_collections"
+                | "audio_track_splitter"
+                | "scene_cut"
+                | "radio_recorder"
+                | "podcast_manager"
+        ) {
+            // Keep the panel's request alongside the built fields instead of
+            // moving it into them, so the saved settings below only fill what
+            // the panel left out and the panel's own values are re-applied
+            // over them at the end of the merge.
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -6744,12 +6935,18 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        // The control-surface settings carry the ports the surface sends
+        // from and receives on, the feedback switch and the profile the
+        // surface starts on.
+        "midi_control" => Some("midi."),
         "broadcast_capture" => Some("broadcast_capture."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
+        "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
         _ => None,
     } {
@@ -6790,6 +6987,30 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     continue;
                 }
             }
+            if prefix == "radio." && name == "radio_recorder" {
+                const CONSUMED: &[&str] = &[
+                    "output_dir",
+                    "output_format",
+                    "split_on_metadata",
+                    "max_parallel_stations",
+                    "write_tags",
+                ];
+                if !CONSUMED.contains(&field) {
+                    continue;
+                }
+            }
+            if prefix == "podcast." && name == "podcast_manager" {
+                const CONSUMED: &[&str] = &[
+                    "output_dir",
+                    "output_format",
+                    "poll_interval_minutes",
+                    "auto_download",
+                    "max_episodes_retained",
+                ];
+                if !CONSUMED.contains(&field) {
+                    continue;
+                }
+            }
             // A field the request names itself is left alone. On the GUI path
             // the request has already been merged into `fields`, so a field the
             // panel carries is recognised there instead.
@@ -6797,6 +7018,12 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 || named_request_keys.iter().any(|named| named == field)
                 || field == "passphrase_file"
                 || (name == "output_projector" && fields.contains_key(field))
+            {
+                continue;
+            }
+            if name == "midi_control"
+                && midi_control_action == "feedback"
+                && field == "note_hold_ms"
             {
                 continue;
             }
@@ -6882,6 +7109,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                         || name == "broadcast_capture"
                         || (name == "network_delivery" && field == "chunk_bytes")
                         || (name == "timecode_slate" && field == "quality")
+                        || (name == "midi_control"
+                            && matches!(field, "note_hold_ms" | "learn_timeout_ms"))
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
                     continue
@@ -7381,7 +7610,11 @@ pub(crate) fn run_operation(
         "cd_rip" => crate::cd_rip::operation(&x),
         "radio_recorder" => {
             sync_memory_budget_settings()?;
-            crate::radio_recorder::operation(&x)
+            if x.as_object().is_some_and(targets_radio_recorder_store) {
+                crate::radio_recorder::operation(&x)
+            } else {
+                radio_podcast::radio_operation(&x)
+            }
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
@@ -7397,7 +7630,16 @@ pub(crate) fn run_operation(
             let mode = effective_memory_budget_policy()?.mode;
             crate::broadcast_capture::operation_in(&x, &crate::queue::home(), mode)
         }
-        "crash_safe_recover" => crash_safe_mp4::operation(&x),
+        "crash_safe_recover" => crash_safe_mp4::operation_with_reconciler(
+            &x,
+            recording_recovery_prompt::is_active_recording,
+            recording_recovery_prompt::verify_and_reconcile_iso_recovery,
+        ),
+        "recording_recovery_prompt" => recording_recovery_prompt::operation(&x),
+        "podcast_manager" => {
+            sync_memory_budget_settings()?;
+            radio_podcast::podcast_operation(&x)
+        }
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
@@ -7427,6 +7669,7 @@ pub(crate) fn run_operation(
             color_scopes::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
+        "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
@@ -7438,6 +7681,7 @@ pub(crate) fn run_operation(
                     return Ok(None);
                 }
                 let recovered = crate::crash_safe_mp4::recover(path)?;
+                let _ = crate::recording_recovery_prompt::verify_and_reconcile_iso_recovery(path);
                 let duration_ms = recovered
                     .tracks
                     .iter()
@@ -8018,6 +8262,26 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
 /// plaintext stream keys never enter `studio.json`.
 fn streaming_outputs_operation(input: &Value) -> R<Value> {
     streaming_outputs_operation_with_studio(input, None)
+}
+
+/// Run one control-surface action.
+///
+/// The mapping lives in the library crate; the host's settings reach it
+/// here. No studio is running in this path, so a studio action is reported
+/// rather than carried out.
+pub(crate) fn midi_control_operation(input: &Value) -> R<Value> {
+    crate::midi_control_operation::operation(input)
+}
+
+/// Run one control-surface action against the live studio.
+///
+/// A pad that fires a studio action reaches the same scene switch, mute and
+/// recording controls a keystroke reaches.
+pub(crate) fn midi_control_operation_with_studio(
+    input: &Value,
+    live_studio: Option<&dyn disc_library::midi_control::StudioActions>,
+) -> R<Value> {
+    crate::midi_control_operation::operation_with_studio(input, live_studio)
 }
 
 pub(crate) fn streaming_outputs_operation_with_studio(
