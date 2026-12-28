@@ -81,7 +81,7 @@ impl Drop for Scratch {
 fn write_levels(path: &Path, levels: &[u8]) {
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, FPS, 4_000);
-    config.rate_control = RateControlMode::Cqp { qp: 0 };
+    config.rate_control = RateControlMode::Lossless;
     config.keyframe_interval = 1;
     config.b_frames = 0;
     let mut encoder = RealH264Encoder::with_config(config);
