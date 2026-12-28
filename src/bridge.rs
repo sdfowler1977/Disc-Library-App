@@ -4169,18 +4169,35 @@ impl Studio {
         layer_name: Option<&str>,
         scene: Option<&str>,
     ) -> R<V> {
+        self.source_switch_with_options(kind, id, layer_name, scene, false)
+    }
+
+    fn source_switch_with_options(
+        &self,
+        kind: &str,
+        id: Option<&str>,
+        layer_name: Option<&str>,
+        scene: Option<&str>,
+        hide_existing_layers: bool,
+    ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, audio_output, app_audio, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, audio_output, app_audio, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi, color or web_page"
             )
         })?;
         let (result, event) = {
             let mut st = self.lock();
-            let scenes = st.scene_set_mut()?;
-            let index = match scene {
-                Some(target) => find_scene(scenes, target)
-                    .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
-                None => scenes.active,
+            let (index, canvas, scene_name, is_active) = {
+                let scenes = st.scene_set_mut()?;
+                let index = match scene {
+                    Some(target) => find_scene(scenes, target)
+                        .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+                    None => scenes.active,
+                };
+                let canvas = (scenes.scenes[index].width, scenes.scenes[index].height);
+                let scene_name = scenes.scenes[index].name.clone();
+                let is_active = index == scenes.active;
+                (index, canvas, scene_name, is_active)
             };
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
@@ -4223,6 +4240,47 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::WebPage, Some(spec)) => {
+                    let trimmed = spec.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("web_page") {
+                        let fallback = st.limits.get_text("web_page.url").unwrap_or_default();
+                        if fallback.trim().is_empty() {
+                            return Err(
+                                "Web page source requires a URL or local document path".into(),
+                            );
+                        }
+                        crate::web_page::scene_source_request(
+                            fallback.trim(),
+                            canvas.0,
+                            canvas.1,
+                            Some(&st.limits),
+                        )?;
+                        fallback.trim().to_string()
+                    } else {
+                        crate::web_page::scene_source_request(
+                            trimmed,
+                            canvas.0,
+                            canvas.1,
+                            Some(&st.limits),
+                        )?;
+                        trimmed.to_string()
+                    }
+                }
+                (SourceKind::WebPage, None) => {
+                    let fallback = st.limits.get_text("web_page.url").unwrap_or_default();
+                    if fallback.trim().is_empty() {
+                        return Err(
+                            "Web page source requires a URL or local document path".into(),
+                        );
+                    }
+                    crate::web_page::scene_source_request(
+                        fallback.trim(),
+                        canvas.0,
+                        canvas.1,
+                        Some(&st.limits),
+                    )?;
+                    fallback.trim().to_string()
+                }
                 (SourceKind::ApplicationAudio, None) => {
                     return Err("Application audio needs a process identifier or application name".into());
                 }
@@ -4250,21 +4308,32 @@ impl Studio {
                 Some(name) => sanitize_name(name)?,
                 None => kind.name().to_string(),
             };
-            let canvas = (scenes.scenes[index].width, scenes.scenes[index].height);
-            let scene_name = scenes.scenes[index].name.clone();
-            scenes.scenes[index].layers.push(Layer::full_canvas(
-                &layer_name,
-                SourceSpec {
-                    kind,
-                    id: id.clone(),
-                },
-                canvas.0,
-                canvas.1,
-            ));
-            scenes.save()?;
+            let published_scenes = {
+                let scenes = st.scene_set_mut()?;
+                if hide_existing_layers {
+                    for layer in &mut scenes.scenes[index].layers {
+                        layer.visible = false;
+                    }
+                }
+                scenes.scenes[index].layers.push(Layer::full_canvas(
+                    &layer_name,
+                    SourceSpec {
+                        kind,
+                        id: id.clone(),
+                    },
+                    canvas.0,
+                    canvas.1,
+                ));
+                scenes.save()?;
+                if is_active {
+                    Some(scenes.clone())
+                } else {
+                    None
+                }
+            };
             crate::output_projector::notify_live_refresh();
             // Preview and pinned camera feeds can use a non-program scene.
-            let published = scenes.clone();
+            let published = st.scene_set()?.clone();
             st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
             let event = self.log(
                 &mut st,
@@ -6056,7 +6125,12 @@ impl Studio {
         Ok(json!({"count": sources.len(), "sources": sources}))
     }
 
-    fn select_widget_source(&self, kind: &str, name: &str) -> R<V> {
+    fn select_widget_source_with_target(
+        &self,
+        kind: &str,
+        name: &str,
+        target: Option<&str>,
+    ) -> R<V> {
         let id_arg = if kind == "media" {
             if Path::new(name).is_file() {
                 Some(name.to_owned())
@@ -6065,22 +6139,19 @@ impl Studio {
             }
         } else if kind == "srt" || kind == "rist" {
             Some(name.to_owned())
+        } else if kind == "web_page" {
+            let chosen = target
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            chosen.or_else(|| Some(safe_source_token(name, kind)))
         } else {
             Some(safe_source_token(name, kind))
         };
         let layer_arg = Some(safe_source_token(name, kind));
-        {
-            // Hide previously active layers on the scene so cycling through
-            // widget sources (e.g. Screen -> Media -> Color) leaves only the
-            // newly selected source active for the studio capture session.
-            let mut st = self.lock();
-            if let Some(scene) = st.scene_set_mut()?.active_scene_mut() {
-                for layer in &mut scene.layers {
-                    layer.visible = false;
-                }
-            }
-        }
-        self.source_switch(kind, id_arg.as_deref(), layer_arg.as_deref(), None)
+        // Hide previously active layers only after source validation succeeds so a
+        // scoped failure (such as web_page without a URL) never mutates the scene.
+        self.source_switch_with_options(kind, id_arg.as_deref(), layer_arg.as_deref(), None, true)
     }
 
     fn select_playbook(&self, name: &str) -> R<V> {
@@ -6237,7 +6308,30 @@ impl Studio {
                 let (kind, id) = widget_source(state, source).ok_or_else(|| {
                     format!("the widget carries no source named {source:?}")
                 })?;
-                self.select_widget_source(&kind, &id)
+                let target = (kind == "web_page")
+                    .then(|| state.get("web_page_url").and_then(|v| v.as_str()))
+                    .flatten();
+                self.select_widget_source_with_target(&kind, &id, target)
+            }
+            "web_page_url_set" => {
+                let url = outcome["url"].as_str().unwrap_or_default();
+                if !url.trim().is_empty() {
+                    let source = state
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Web Page");
+                    if widget_source(state, source)
+                        .is_some_and(|(kind, _)| kind == "web_page")
+                    {
+                        return self.select_widget_source_with_target("web_page", source, Some(url));
+                    }
+                }
+                Ok(json!({"web_page_url": url}))
+            }
+            "web_page_configured" => {
+                let source = outcome["source"].as_str().unwrap_or("Web Page");
+                let url = outcome["url"].as_str().unwrap_or_default();
+                self.select_widget_source_with_target("web_page", source, Some(url))
             }
             "sources_rescanned" => self.rescan_sources(),
             "codec_selected" => {
@@ -6285,7 +6379,10 @@ impl Studio {
                         let (kind, id) = widget_source(state, source).ok_or_else(|| {
                             format!("the widget carries no source named {source:?}")
                         })?;
-                        self.select_widget_source(&kind, &id)
+                        let target = (kind == "web_page")
+                            .then(|| state.get("web_page_url").and_then(|v| v.as_str()))
+                            .flatten();
+                        self.select_widget_source_with_target(&kind, &id, target)
                     }
                     "rescan_sources" => self.rescan_sources(),
                     "select_codec" => {
@@ -6982,9 +7079,16 @@ impl State {
     ) -> R<()> {
         self.shared.studio.apply_widget_settings(studio)
     }
-    pub(crate) fn studio_select_widget_source(&self, kind: &str, name: &str) -> R<V> {
+    pub(crate) fn studio_select_widget_source_with_target(
+        &self,
+        kind: &str,
+        name: &str,
+        target: Option<&str>,
+    ) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        self.shared.studio.select_widget_source(kind, name)
+        self.shared
+            .studio
+            .select_widget_source_with_target(kind, name, target)
     }
     pub(crate) fn studio_scenes_snapshot(
         &self,
@@ -7845,7 +7949,7 @@ impl Desktop {
  tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
  tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture or audio source. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|audio_output|app_audio|media|image|slideshow|text|browser|srt|rist|network_stream|whep_stream|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture or audio source. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|audio_output|app_audio|media|image|slideshow|text|browser|srt|rist|network_stream|whep_stream|sdi|color|web_page id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -10362,6 +10466,11 @@ impl App for Desktop {
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if k == "tiff_sequence_export" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::tiff_sequence::operation_with_cancel(&merged, Some(cancel));
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());

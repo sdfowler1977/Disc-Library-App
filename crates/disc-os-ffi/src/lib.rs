@@ -21,6 +21,8 @@ pub mod simd;
 pub mod simd_kernels;
 pub mod stop_signal;
 pub mod tls_http;
+#[cfg(target_os = "linux")]
+pub(crate) mod tls_rust;
 pub mod tray_win;
 pub mod umask;
 #[cfg(windows)]
