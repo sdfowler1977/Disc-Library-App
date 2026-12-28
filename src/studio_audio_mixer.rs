@@ -410,6 +410,9 @@ pub struct SidechainSettings {
     pub attack_ms: f64,
     /// How fast the duck opens again, in milliseconds.
     pub release_ms: f64,
+    /// How long the duck stays closed after the key falls below the
+    /// threshold, in milliseconds.
+    pub hold_ms: f64,
 }
 
 impl Default for SidechainSettings {
@@ -421,6 +424,7 @@ impl Default for SidechainSettings {
             depth_db: 12.0,
             attack_ms: 1.0,
             release_ms: 150.0,
+            hold_ms: 0.0,
         }
     }
 }
@@ -1808,6 +1812,9 @@ struct SidechainState {
     threshold_db: f64,
     ratio: f64,
     depth_db: f64,
+    hold_frames: usize,
+    hold_remaining: usize,
+    hold_reduction_db: f64,
 }
 
 impl SidechainState {
@@ -1819,6 +1826,10 @@ impl SidechainState {
             threshold_db: settings.threshold_db,
             ratio: settings.ratio.max(1.0),
             depth_db: settings.depth_db.abs(),
+            hold_frames: ((settings.hold_ms.max(0.0).min(5000.0) / 1000.0)
+                * f64::from(sample_rate.max(1))) as usize,
+            hold_remaining: 0,
+            hold_reduction_db: 0.0,
         }
     }
 
@@ -1833,17 +1844,44 @@ impl SidechainState {
             };
             let over = key_db - self.threshold_db;
             let slope = 1.0 - 1.0 / self.ratio;
-            let target = if over > 0.0 {
-                -(over * slope).min(self.depth_db)
+            if over > 0.0 {
+                // The key speaks: the duck follows it, the hold stays
+                // charged, and the episode floor remembers the deepest
+                // reduction this episode reaches. A fresh episode that
+                // starts from an open duck resets the floor.
+                if self.hold_remaining == 0 && self.reduction_db.abs() < 0.01 {
+                    self.hold_reduction_db = 0.0;
+                }
+                let target = -(over * slope).min(self.depth_db);
+                if target < self.hold_reduction_db {
+                    self.hold_reduction_db = target;
+                }
+                self.hold_remaining = self.hold_frames;
+                let coefficient = if target < self.reduction_db {
+                    self.attack
+                } else {
+                    self.release
+                };
+                self.reduction_db += (target - self.reduction_db) * coefficient;
+            } else if self.hold_remaining > 0 {
+                // The key has fallen quiet: the hold freezes the duck at
+                // the episode floor until the hold runs out, so the decay
+                // of the key detector never reopens the duck mid-hold.
+                self.hold_remaining -= 1;
+                let target = self.hold_reduction_db;
+                let coefficient = if target < self.reduction_db {
+                    self.attack
+                } else {
+                    self.release
+                };
+                self.reduction_db += (target - self.reduction_db) * coefficient;
             } else {
-                0.0
-            };
-            let coefficient = if target < self.reduction_db {
-                self.attack
-            } else {
-                self.release
-            };
-            self.reduction_db += (target - self.reduction_db) * coefficient;
+                // The hold has run out: the duck opens again.
+                self.reduction_db += (0.0 - self.reduction_db) * self.release;
+                if self.reduction_db.abs() < 0.01 {
+                    self.hold_reduction_db = 0.0;
+                }
+            }
             if self.reduction_db < 0.0 {
                 let gain = db_to_gain(self.reduction_db);
                 for channel in 0..signal.len() {

@@ -1045,6 +1045,16 @@ fn the_served_surface_lists_and_runs_playback_gain() {
     assert_eq!(bounded("bitrate_kbps")["maximum"], json!(2304));
     assert_eq!(bounded("group_album")["type"], json!("boolean"));
     assert_eq!(bounded("preview_only")["type"], json!("boolean"));
+    assert_eq!(bounded("track")["type"], json!("integer"));
+    assert_eq!(bounded("track")["minimum"], json!(0));
+    let track_desc = bounded("track")["description"]
+        .as_str()
+        .expect("track has a schema description")
+        .to_ascii_lowercase();
+    assert!(
+        track_desc.contains("zero-based") && !track_desc.contains("stereo"),
+        "track schema must accurately describe zero-based stream indexing: {track_desc}"
+    );
 
     // The served run measures the album and answers with the same document.
     let run = server.call(
@@ -1081,4 +1091,360 @@ fn the_served_surface_lists_and_runs_playback_gain() {
             .contains("does not exist"),
         "the error names the missing source"
     );
+}
+
+#[test]
+fn report_collisions_with_source_or_output_are_rejected_without_touching_audio() {
+    let scratch = Scratch::new("report-collision");
+    let data = scratch.data();
+    let wav = scratch.path().join("collision.wav");
+    write_wav(&wav, &tone(0.25, 440.0));
+    let original = fs::read(&wav).expect("original wav bytes");
+
+    // Direct report == source collision must fail and preserve RIFF bytes.
+    let err = cli_fails(
+        &data,
+        &[
+            "--playback-gain",
+            &json!({
+                "source": wav.display().to_string(),
+                "report": wav.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(err.contains("report"), "error explains collision: {err}");
+    assert_eq!(
+        fs::read(&wav).unwrap(),
+        original,
+        "source WAV must remain byte-for-byte untouched"
+    );
+
+    // Equivalent path via parent traversal (`sub/../collision.wav`) must fail.
+    let sub = scratch.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let equiv_source = sub.join("..").join("collision.wav");
+    let err = cli_fails(
+        &data,
+        &[
+            "--playback-gain",
+            &json!({
+                "source": wav.display().to_string(),
+                "report": equiv_source.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(err.contains("report"), "error explains equivalent collision: {err}");
+    assert_eq!(fs::read(&wav).unwrap(), original);
+
+    // Symlink pointing to the source must also be rejected on Unix.
+    #[cfg(unix)]
+    {
+        let link = scratch.path().join("link-to-collision.wav");
+        std::os::unix::fs::symlink(&wav, &link).expect("create symlink");
+        let err = cli_fails(
+            &data,
+            &[
+                "--playback-gain",
+                &json!({
+                    "source": wav.display().to_string(),
+                    "report": link.display().to_string(),
+                })
+                .to_string(),
+            ],
+            &[],
+        );
+        assert!(err.contains("report"), "error explains symlink collision: {err}");
+        assert_eq!(fs::read(&wav).unwrap(), original);
+    }
+
+    // Folder source with report pointing at a source file inside the folder must fail
+    // before tagging any file in the folder.
+    let folder = scratch.path().join("folder-src");
+    fs::create_dir_all(&folder).unwrap();
+    let track_a = folder.join("a.wav");
+    let track_b = folder.join("b.wav");
+    write_wav(&track_a, &tone(0.10, 440.0));
+    write_wav(&track_b, &tone(0.50, 880.0));
+    let orig_a = fs::read(&track_a).unwrap();
+    let orig_b = fs::read(&track_b).unwrap();
+    let err = cli_fails(
+        &data,
+        &[
+            "--playback-gain",
+            &json!({
+                "source": folder.display().to_string(),
+                "report": folder.join(".").join("a.wav").display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(err.contains("report"), "error explains folder-member collision: {err}");
+    assert_eq!(fs::read(&track_a).unwrap(), orig_a, "track_a untouched");
+    assert_eq!(fs::read(&track_b).unwrap(), orig_b, "track_b untouched");
+
+    // Report == output (exact and equivalent) must fail before writing anything.
+    let out_file = scratch.path().join("converted.flac");
+    let equiv_out = sub.join("..").join("converted.flac");
+    let err = cli_fails(
+        &data,
+        &[
+            "--playback-gain",
+            &json!({
+                "source": wav.display().to_string(),
+                "output": out_file.display().to_string(),
+                "report": equiv_out.display().to_string(),
+                "apply_gain": true,
+                "format": "flac",
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(err.contains("report"), "error explains report==output collision: {err}");
+    assert!(!out_file.exists(), "output file must not be created");
+    assert_eq!(fs::read(&wav).unwrap(), original, "source untouched on output collision");
+
+    // Report pointing to a planned converted output inside an output directory must fail.
+    let out_dir = scratch.path().join("out-dir");
+    fs::create_dir_all(&out_dir).unwrap();
+    let planned_converted = out_dir.join("collision.gain.flac");
+    let err = cli_fails(
+        &data,
+        &[
+            "--playback-gain",
+            &json!({
+                "source": wav.display().to_string(),
+                "output": out_dir.display().to_string(),
+                "report": planned_converted.display().to_string(),
+                "apply_gain": true,
+                "format": "flac",
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(err.contains("report"), "error explains planned output collision: {err}");
+    assert!(!planned_converted.exists(), "converted file must not be written");
+    assert_eq!(fs::read(&wav).unwrap(), original, "source untouched");
+}
+
+#[test]
+fn group_album_false_computes_and_applies_per_track_gain() {
+    let scratch = Scratch::new("per-track");
+    let data = scratch.data();
+    let folder = scratch.path().join("album");
+    let out_dir = scratch.path().join("converted");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let quiet = folder.join("01-quiet.wav");
+    let loud = folder.join("02-loud.wav");
+    write_wav(&quiet, &tone(0.10, 440.0));
+    write_wav(&loud, &tone(0.50, 880.0));
+
+    let report_path = scratch.path().join("report.json");
+    let answer = gain_request(
+        &data,
+        &json!({
+            "source": folder.display().to_string(),
+            "output": out_dir.display().to_string(),
+            "report": report_path.display().to_string(),
+            "format": "flac",
+            "reference_lufs": -18.0,
+            "peak_ceiling_db": -1.0,
+            "apply_gain": true,
+            "group_album": false,
+        }),
+    );
+
+    assert_eq!(answer["summary"]["sources"], json!(2));
+    assert_eq!(answer["summary"]["tagged"], json!(2));
+    assert_eq!(answer["summary"]["converted"], json!(2));
+    assert_eq!(answer["summary"]["albums"], json!(0));
+    assert!(
+        answer["albums"].as_array().expect("albums array").is_empty(),
+        "group_album=false must not emit any album aggregate"
+    );
+
+    let files = answer["files"].as_array().expect("two files");
+    assert_eq!(files.len(), 2);
+    let quiet_row = files
+        .iter()
+        .find(|row| row["source"].as_str().unwrap().ends_with("01-quiet.wav"))
+        .expect("quiet row");
+    let loud_row = files
+        .iter()
+        .find(|row| row["source"].as_str().unwrap().ends_with("02-loud.wav"))
+        .expect("loud row");
+
+    assert!(quiet_row["album_gain_db"].is_null());
+    assert!(loud_row["album_gain_db"].is_null());
+    let quiet_track_gain = quiet_row["track_gain_db"].as_f64().unwrap();
+    let loud_track_gain = loud_row["track_gain_db"].as_f64().unwrap();
+    let quiet_applied = quiet_row["applied_gain_db"].as_f64().unwrap();
+    let loud_applied = loud_row["applied_gain_db"].as_f64().unwrap();
+
+    assert!(quiet_track_gain > 0.0, "quiet track needs positive gain: {quiet_track_gain}");
+    assert!(loud_track_gain < 0.0, "loud track needs negative gain: {loud_track_gain}");
+    assert!(
+        (quiet_applied - quiet_track_gain).abs() < 0.01,
+        "quiet applied gain matches per-track gain: {quiet_applied} vs {quiet_track_gain}"
+    );
+    assert!(
+        (loud_applied - loud_track_gain).abs() < 0.01,
+        "loud applied gain matches per-track gain: {loud_applied} vs {loud_track_gain}"
+    );
+
+    // Re-measure both converted FLAC files to confirm both independently reach -18 LUFS.
+    for row in [quiet_row, loud_row] {
+        let converted = Path::new(row["output"].as_str().unwrap());
+        let check = gain_request(
+            &data,
+            &json!({
+                "source": converted.display().to_string(),
+                "preview_only": true,
+                "reference_lufs": -18.0,
+            }),
+        );
+        let lufs = check["files"][0]["integrated_lufs"].as_f64().unwrap();
+        assert!(
+            (lufs - (-18.0)).abs() < 0.6,
+            "per-track converted file {} sits at -18 LUFS: {lufs}",
+            converted.display()
+        );
+        let tags = gain_tags_of(converted);
+        assert!(tags.iter().any(|(k, _)| k == "REPLAYGAIN_TRACK_GAIN"));
+        assert!(tags.iter().any(|(k, _)| k == "REPLAYGAIN_TRACK_PEAK"));
+        assert!(tags.iter().any(|(k, _)| k == "REPLAYGAIN_REFERENCE_LOUDNESS"));
+        assert!(
+            !tags.iter().any(|(k, _)| k == "REPLAYGAIN_ALBUM_GAIN"),
+            "per-track mode must not write album gain tag: {tags:?}"
+        );
+        assert!(
+            !tags.iter().any(|(k, _)| k == "REPLAYGAIN_ALBUM_PEAK"),
+            "per-track mode must not write album peak tag: {tags:?}"
+        );
+    }
+
+    // Source WAV tags also carry track gain/peak/reference and no album tags.
+    for src in [&quiet, &loud] {
+        let tags = gain_tags_of(src);
+        assert!(tags.iter().any(|(k, _)| k == "REPLAYGAIN_TRACK_GAIN"));
+        assert!(!tags.iter().any(|(k, _)| k == "REPLAYGAIN_ALBUM_GAIN"));
+    }
+}
+
+#[test]
+fn multi_stream_track_selection_matches_zero_based_schema_on_cli_and_rpc() {
+    use disc_library::audio_track_splitter::audio_codecs::{ogg::encode_ogg_vorbis, PcmTrack};
+
+    let scratch = Scratch::new("multi-stream");
+    let data = scratch.data();
+
+    // Stream 0: mono quiet (440 Hz, amplitude 0.10)
+    // Stream 1: stereo loud (880 Hz, amplitude 0.50)
+    let frames = (SECONDS * RATE).round() as usize;
+    let mono_samples: Vec<f32> = (0..frames)
+        .map(|i| {
+            let t = i as f64 / RATE;
+            ((std::f64::consts::TAU * 440.0 * t).sin() * 0.10) as f32
+        })
+        .collect();
+    let stereo_samples: Vec<f32> = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / RATE;
+            let s = ((std::f64::consts::TAU * 880.0 * t).sin() * 0.50) as f32;
+            [s, s]
+        })
+        .collect();
+    let mut track0 = PcmTrack::new(RATE as u32, 1, mono_samples);
+    track0.name = "MonoQuiet".to_owned();
+    let mut track1 = PcmTrack::new(RATE as u32, 2, stereo_samples);
+    track1.name = "StereoLoud".to_owned();
+
+    let ogg_bytes = encode_ogg_vorbis(&[track0, track1], 128).expect("encode 2-stream ogg");
+    let multi_path = scratch.path().join("multi.ogg");
+    fs::write(&multi_path, ogg_bytes).expect("write multi-stream ogg");
+
+    // Default (omitted track) and explicit track=0 both select stream 0 (mono quiet).
+    let default_run = gain_request(
+        &data,
+        &json!({
+            "source": multi_path.display().to_string(),
+            "preview_only": true,
+        }),
+    );
+    let track0_run = gain_request(
+        &data,
+        &json!({
+            "source": multi_path.display().to_string(),
+            "track": 0,
+            "preview_only": true,
+        }),
+    );
+    assert_eq!(default_run["files"][0]["track"], json!(0));
+    assert_eq!(default_run["files"][0]["channels"], json!(1));
+    assert_eq!(track0_run["files"][0]["track"], json!(0));
+    assert_eq!(track0_run["files"][0]["channels"], json!(1));
+
+    // Explicit track=1 selects stream 1 (stereo loud).
+    let track1_run = gain_request(
+        &data,
+        &json!({
+            "source": multi_path.display().to_string(),
+            "track": 1,
+            "preview_only": true,
+        }),
+    );
+    assert_eq!(track1_run["files"][0]["track"], json!(1));
+    assert_eq!(track1_run["files"][0]["channels"], json!(2));
+
+    let lufs0 = track0_run["files"][0]["integrated_lufs"].as_f64().unwrap();
+    let lufs1 = track1_run["files"][0]["integrated_lufs"].as_f64().unwrap();
+    assert!(
+        lufs1 - lufs0 > 8.0,
+        "stream 1 (loud stereo) must measure much louder than stream 0 (quiet mono): {lufs0} vs {lufs1}"
+    );
+
+    // Out-of-range track=2 fails cleanly with a scoped error.
+    let err = cli_fails(
+        &data,
+        &[
+            "--playback-gain",
+            &json!({
+                "source": multi_path.display().to_string(),
+                "track": 2,
+                "preview_only": true,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        err.contains("track 2 does not exist"),
+        "out-of-range track reports exact error: {err}"
+    );
+
+    // Served RPC also honors track=0 (mono) and track=1 (stereo) consistently.
+    let server = Server::start(&data);
+    let rpc0 = server.call(
+        "playback_gain",
+        json!({"source": multi_path.display().to_string(), "track": 0, "preview_only": true}),
+    );
+    assert_eq!(rpc0["isError"], json!(false), "{rpc0}");
+    assert_eq!(rpc0["structuredContent"]["files"][0]["track"], json!(0));
+    assert_eq!(rpc0["structuredContent"]["files"][0]["channels"], json!(1));
+
+    let rpc1 = server.call(
+        "playback_gain",
+        json!({"source": multi_path.display().to_string(), "track": 1, "preview_only": true}),
+    );
+    assert_eq!(rpc1["isError"], json!(false), "{rpc1}");
+    assert_eq!(rpc1["structuredContent"]["files"][0]["track"], json!(1));
+    assert_eq!(rpc1["structuredContent"]["files"][0]["channels"], json!(2));
 }

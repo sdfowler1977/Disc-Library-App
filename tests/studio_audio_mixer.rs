@@ -329,6 +329,75 @@ fn a_sidechain_key_ducks_the_track_it_drives() {
     );
 }
 
+#[test]
+fn the_sidechain_hold_keeps_the_duck_closed_after_the_key_goes_quiet() {
+    let frames = RATE as usize;
+    let half = frames / 2;
+    // The key speaks for the first half second and falls silent for the
+    // second. The voice plays throughout.
+    let mut key_samples = tone(half, 50.0, 0.5, 0.0);
+    key_samples.extend(std::iter::repeat(0.0).take(half));
+    let key = stereo_of(&key_samples);
+    let voice = stereo_of(&tone(frames, 1000.0, 0.5, 0.0));
+
+    // The level of the voice during the silent half of the program, under a
+    // duck with the given hold. The fast envelope release opens the duck
+    // again the moment the hold runs out, so the two cases must separate.
+    let silent_tail_level = |hold_ms: f64| -> f64 {
+        let mut mixer = Mixer::new(RATE);
+        let bus = mixer.add_bus(BusSettings::default()).expect("a bus");
+        let mut key_track = TrackSettings::default();
+        key_track.name = "Key".to_string();
+        mixer.add_track(key_track).expect("the key track");
+        let mut voice_track = TrackSettings::default();
+        voice_track.name = "Voice".to_string();
+        voice_track.routes = vec![Route::post_fader(bus, 0.0)];
+        voice_track.compressor = Some(CompressorSettings {
+            threshold_db: 0.0,
+            ratio: 4.0,
+            knee_db: 0.0,
+            attack_ms: 5.0,
+            release_ms: 120.0,
+            makeup_db: 0.0,
+            sidechain: Some(SidechainSettings {
+                source_track: 0,
+                threshold_db: -20.0,
+                ratio: 4.0,
+                depth_db: 12.0,
+                attack_ms: 1.0,
+                release_ms: 50.0,
+                hold_ms,
+            }),
+        });
+        mixer.add_track(voice_track).expect("the voice track");
+        let report = mixer.mix(&[key.clone(), voice.clone()]).expect("a mix of two tracks");
+        let samples = report.output.samples();
+        // Measure the last quarter of the block: by then the key has been
+        // silent for three quarters of a second.
+        let start = samples.len() * 3 / 4;
+        level_db(&samples[start..])
+    };
+
+    let held = silent_tail_level(2000.0);
+    let released = silent_tail_level(0.0);
+    // The key sits six decibels above the twenty-decibel threshold at a
+    // ratio of four, so the duck closes (20 - 6) * (1 - 1/4) = 10.5
+    // decibels. The held tail stays well below the voice alone, while the
+    // released tail reopens to the voice itself.
+    assert!(
+        held < -12.0,
+        "the held tail stays ducked, found {held} decibels"
+    );
+    assert!(
+        released > -12.0,
+        "the released tail reopens to the voice, found {released} decibels"
+    );
+    assert!(
+        released - held > 5.0,
+        "the hold keeps the duck closed: held {held} dB, released {released} dB"
+    );
+}
+
 /// The level of the ducked track, with or without a key driving it.
 fn ducked_level(key: &Block, voice: &Block, with_key: bool) -> f64 {
     let mut mixer = Mixer::new(RATE);
@@ -356,6 +425,7 @@ fn ducked_level(key: &Block, voice: &Block, with_key: bool) -> f64 {
                 depth_db: 12.0,
                 attack_ms: 1.0,
                 release_ms: 500.0,
+                hold_ms: 0.0,
             })
         } else {
             None

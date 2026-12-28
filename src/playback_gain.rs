@@ -19,11 +19,11 @@
 //! bitrate, and each of the switches. Nothing is fixed in the code.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::audio_io::{read_media, write_media};
+use crate::audio_io::{read_media, read_media_container_order, write_media};
 use crate::audio_mastering::Soundtrack;
 use disc_library::audio_codecs::AudioFormat;
 use disc_library::audio_track_splitter::audio_codecs::aiff;
@@ -93,7 +93,7 @@ pub struct GainRequest {
     pub reference_lufs: f64,
     /// The true-peak ceiling a gained track is held under, in decibels.
     pub peak_ceiling_db: f64,
-    /// Which audio track of a file is measured; zero picks the stereo track.
+    /// Zero-based audio stream index to measure (0 selects the first audio stream).
     pub track: usize,
     /// The encoding of a converted copy.
     pub format: Option<String>,
@@ -207,6 +207,8 @@ pub fn operation(input: &Value) -> R<Value> {
             SUPPORTED_EXTENSIONS.join(", ")
         ));
     }
+    let multi_file = files.len() > 1 || request.source.is_dir();
+    let planned_outputs = validate_batch_paths(&request, &files, multi_file)?;
     let albums = group(&request, &files);
 
     let mut measured: Vec<TrackGain> = Vec::with_capacity(files.len());
@@ -214,17 +216,30 @@ pub fn operation(input: &Value) -> R<Value> {
         let album = albums.get(path).cloned();
         measured.push(measure(path, request.track, album, request.reference_lufs)?);
     }
-    let album_gains = measure_album_gains(&measured, &albums, request.reference_lufs);
+    let album_gains = if request.group_album {
+        measure_album_gains(&measured, &albums, request.reference_lufs)
+    } else {
+        BTreeMap::new()
+    };
 
-    for (album, gain) in &album_gains {
-        for entry in measured.iter_mut() {
-            if entry.album.as_deref() == Some(album.as_str()) {
+    for entry in measured.iter_mut() {
+        if request.group_album {
+            if let Some(gain) = entry
+                .album
+                .as_deref()
+                .and_then(|name| album_gains.get(name))
+            {
                 entry.album_gain_db = gain.gain_db;
-                entry.headroom_db = gain.gain_db.map(|gain_db| {
-                    (request.peak_ceiling_db - entry.true_peak_db - gain_db).max(-99.0)
-                });
             }
         }
+        let target_gain = if request.group_album {
+            entry.album_gain_db.or(entry.track_gain_db)
+        } else {
+            entry.track_gain_db
+        };
+        entry.headroom_db = target_gain.map(|gain_db| {
+            (request.peak_ceiling_db - entry.true_peak_db - gain_db).max(-99.0)
+        });
     }
 
     if !request.preview_only {
@@ -238,14 +253,28 @@ pub fn operation(input: &Value) -> R<Value> {
     let mut outputs = Vec::new();
     if request.output.is_some() && request.apply_gain {
         for (index, entry) in measured.iter_mut().enumerate() {
-            let gain = entry.album_gain_db.or(entry.track_gain_db).unwrap_or(0.0);
+            let gain = if request.group_album {
+                entry.album_gain_db.or(entry.track_gain_db).unwrap_or(0.0)
+            } else {
+                entry.track_gain_db.unwrap_or(0.0)
+            };
             let applied = (request.peak_ceiling_db - entry.true_peak_db).min(gain);
-            let gain_album = album_gains
-                .get(entry.album.as_deref().unwrap_or_default())
-                .cloned()
-                .unwrap_or_default();
+            let gain_album = if request.group_album {
+                entry
+                    .album
+                    .as_deref()
+                    .and_then(|name| album_gains.get(name))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                AlbumGain::default()
+            };
             let additions = gain_entries(entry, &gain_album, request.reference_lufs);
-            let output = convert(entry, applied, &additions, index as u32, &request)?;
+            let destination = planned_outputs
+                .get(index)
+                .cloned()
+                .ok_or("Missing planned output path")?;
+            let output = convert(entry, &destination, applied, &additions, index as u32, &request)?;
             entry.applied_gain_db = Some(applied);
             entry.output = Some(output.clone());
             entry.written = true;
@@ -314,9 +343,13 @@ fn request_of(input: &Value) -> R<GainRequest> {
         }
     };
     let count = |key: &str| -> R<usize> {
-        match input[key].as_u64() {
-            Some(value) => Ok(value as usize),
-            None => Ok(0),
+        match &input[key] {
+            Value::Null => Ok(0),
+            Value::Number(num) => num
+                .as_u64()
+                .map(|value| value as usize)
+                .ok_or_else(|| format!("{key} must be a non-negative integer")),
+            _ => Ok(0),
         }
     };
     let flag = |key: &str, fallback: bool| -> R<bool> {
@@ -342,15 +375,39 @@ fn request_of(input: &Value) -> R<GainRequest> {
         return Err(format!("bitrate_kbps {bitrate_kbps} is outside the codec range"));
     }
     let output = text("output").map(PathBuf::from);
-    if let Some(path) = &output {
-        if path == &source {
-            return Err("The output is the source itself".to_string());
+    let report = text("report").map(PathBuf::from);
+    let norm_source = normalize_path(&source)?;
+    let norm_output = match &output {
+        Some(path) => {
+            let normalized = normalize_path(path)?;
+            if normalized == norm_source {
+                return Err("The output path must not match the source path".to_string());
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    if let Some(path) = &report {
+        if path.is_dir() {
+            return Err(format!(
+                "The report path {} is a directory",
+                path.display()
+            ));
+        }
+        let norm_report = normalize_path(path)?;
+        if norm_report == norm_source {
+            return Err("The report path must not match the source path".to_string());
+        }
+        if let Some(norm_out) = &norm_output {
+            if &norm_report == norm_out {
+                return Err("The report path must not match the output path".to_string());
+            }
         }
     }
     Ok(GainRequest {
         source,
         output,
-        report: text("report").map(PathBuf::from),
+        report,
         album: text("album").map(str::to_owned),
         reference_lufs,
         peak_ceiling_db,
@@ -412,37 +469,174 @@ fn supported(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Resolve a path to a comparable normalized form, handling relative segments,
+/// `.` / `..`, symlinks, and not-yet-existing leaf paths.
+fn normalize_path(path: &Path) -> R<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Cannot resolve current directory: {e}"))?
+            .join(path)
+    };
+    if let Ok(canonical) = std::fs::canonicalize(&abs) {
+        return Ok(canonical);
+    }
+    let lexical = lexical_normalize(&abs);
+    if let Ok(canonical) = std::fs::canonicalize(&lexical) {
+        return Ok(canonical);
+    }
+    let mut existing = lexical.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut base = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
+/// Collapse `.` and `..` components without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Compute planned converted output paths and reject any collision between
+/// source files, planned converted outputs, and the report path before
+/// writing a single byte to disk.
+fn validate_batch_paths(
+    request: &GainRequest,
+    files: &[PathBuf],
+    multi_file: bool,
+) -> R<Vec<PathBuf>> {
+    let norm_report = match &request.report {
+        Some(path) => Some(normalize_path(path)?),
+        None => None,
+    };
+    let mut norm_sources = Vec::with_capacity(files.len());
+    for file in files {
+        let norm = normalize_path(file)?;
+        if norm_report.as_ref().is_some_and(|rep| rep == &norm) {
+            return Err(format!(
+                "The report path {} must not overwrite source {}",
+                request
+                    .report
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                file.display()
+            ));
+        }
+        norm_sources.push(norm);
+    }
+
+    let mut planned = Vec::new();
+    if request.output.is_some() && request.apply_gain {
+        let extension = converted_extension(request)?;
+        if let Some(out) = &request.output {
+            if multi_file && out.is_file() {
+                return Err(format!(
+                    "The output path {} must be a directory when converting multiple files",
+                    out.display()
+                ));
+            }
+        }
+        let mut seen_outputs: Vec<PathBuf> = Vec::with_capacity(files.len());
+        for file in files {
+            let dest = planned_output_path(file, &extension, request, multi_file);
+            let norm_dest = normalize_path(&dest)?;
+            if norm_sources.iter().any(|src| src == &norm_dest) {
+                return Err(format!(
+                    "The output path {} must not overwrite a source file",
+                    dest.display()
+                ));
+            }
+            if norm_report.as_ref().is_some_and(|rep| rep == &norm_dest) {
+                return Err(format!(
+                    "The report path must not overwrite converted output {}",
+                    dest.display()
+                ));
+            }
+            if seen_outputs.iter().any(|prev| prev == &norm_dest) {
+                return Err(format!(
+                    "Multiple inputs would write to the same output path {}",
+                    dest.display()
+                ));
+            }
+            if dest.exists() {
+                return Err(format!("{} already exists", dest.display()));
+            }
+            seen_outputs.push(norm_dest);
+            planned.push(dest);
+        }
+    }
+    Ok(planned)
+}
+
+/// The destination path of one converted file.
+fn planned_output_path(
+    entry_path: &Path,
+    extension: &str,
+    request: &GainRequest,
+    multi_file: bool,
+) -> PathBuf {
+    match &request.output {
+        Some(path) if path.is_dir() || (multi_file && !path.is_file()) => {
+            path.join(converted_name(entry_path, extension))
+        }
+        Some(path) => path.clone(),
+        None => entry_path.with_extension(format!("gain.{extension}")),
+    }
+}
+
 /// The album each measured file belongs to.
 ///
-/// A named album puts every file into that album. Otherwise each folder is one
-/// album, which is how a ripped album sits on disk.
+/// When album grouping is enabled, a named album puts every file into that
+/// album and otherwise each folder is one album. When `group_album` is false,
+/// no album grouping is created and each file is measured and gained as an
+/// independent track.
 fn group(request: &GainRequest, files: &[PathBuf]) -> BTreeMap<PathBuf, String> {
     let mut albums = BTreeMap::new();
+    if !request.group_album {
+        return albums;
+    }
     if let Some(name) = &request.album {
         for path in files {
             albums.insert(path.clone(), name.clone());
         }
         return albums;
     }
-    if request.group_album {
-        let mut by_folder: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-        for path in files {
-            let folder = path
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .to_path_buf();
-            by_folder.entry(folder).or_default().push(path.clone());
-        }
-        for (folder, members) in by_folder {
-            let name = album_name(&members, &folder);
-            for path in members {
-                albums.insert(path, name.clone());
-            }
-        }
-        return albums;
-    }
+    let mut by_folder: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for path in files {
-        albums.insert(path.clone(), String::new());
+        let folder = path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        by_folder.entry(folder).or_default().push(path.clone());
+    }
+    for (folder, members) in by_folder {
+        let name = album_name(&members, &folder);
+        for path in members {
+            albums.insert(path, name.clone());
+        }
     }
     albums
 }
@@ -467,11 +661,11 @@ fn album_name(members: &[PathBuf], folder: &Path) -> String {
 /// Measure one audio track of one file. The track gain is the gain that
 /// carries the track from its measured loudness to the reference.
 fn measure(path: &Path, track: usize, album: Option<String>, reference_lufs: f64) -> R<TrackGain> {
-    let program = read_media(path)?;
+    let (program, _) = read_media_container_order(path)?;
     if program.audio.is_empty() {
         return Err(format!("{} carries no audio", path.display()));
     }
-    let index = select_track(&program.audio, track);
+    let index = select_track(path, &program.audio, track)?;
     let sound = &program.audio[index];
     let channels = sound.channels.max(1);
     let samples: Vec<f64> = sound.samples.iter().map(|v| f64::from(*v)).collect();
@@ -497,16 +691,18 @@ fn measure(path: &Path, track: usize, album: Option<String>, reference_lufs: f64
     })
 }
 
-/// Pick the audio track a request measures: the named one, else the first
-/// stereo track, else the first track.
-fn select_track(audio: &[Soundtrack], requested: usize) -> usize {
+/// Pick the zero-based audio stream index a request asks to measure.
+fn select_track(path: &Path, audio: &[Soundtrack], requested: usize) -> R<usize> {
     if requested < audio.len() {
-        return requested;
+        Ok(requested)
+    } else {
+        Err(format!(
+            "{} carries {} audio track(s), so track {} does not exist",
+            path.display(),
+            audio.len(),
+            requested
+        ))
     }
-    if let Some(index) = audio.iter().position(|s| s.channels == 2) {
-        return index;
-    }
-    0
 }
 
 /// Work out the album loudness and the album gain of every album.
@@ -579,6 +775,8 @@ fn gain_entries(entry: &TrackGain, gain: &AlbumGain, reference_lufs: f64) -> Vec
     if let (Some(_name), Some(value)) = (&gain.name, gain.gain_db) {
         entries.push((ALBUM_GAIN_TAG.to_owned(), format_gain(value)));
         entries.push((ALBUM_PEAK_TAG.to_owned(), format_peak(gain.true_peak_db)));
+    }
+    if entry.track_gain_db.is_some() || gain.gain_db.is_some() {
         entries.push((REFERENCE_TAG.to_owned(), format!("{reference_lufs:.1} LUFS")));
     }
     entries
@@ -797,10 +995,16 @@ fn write_tags(
     request: &GainRequest,
 ) -> R<()> {
     for entry in measured {
-        let gain = albums
-            .get(entry.album.as_deref().unwrap_or_default())
-            .cloned()
-            .unwrap_or_default();
+        let gain = if request.group_album {
+            entry
+                .album
+                .as_deref()
+                .and_then(|name| albums.get(name))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            AlbumGain::default()
+        };
         let additions = gain_entries(entry, &gain, request.reference_lufs);
         let tags = tags_for(entry, &gain);
         let bytes = std::fs::read(&entry.path)
@@ -997,17 +1201,13 @@ fn converted_extension(request: &GainRequest) -> R<String> {
 /// Convert one measured file, applying the gain to its samples.
 fn convert(
     entry: &TrackGain,
+    destination: &Path,
     gain_db: f64,
     additions: &[(String, String)],
     counter: u32,
     request: &GainRequest,
 ) -> R<PathBuf> {
-    let extension = converted_extension(request)?;
-    let output = match &request.output {
-        Some(path) if path.is_dir() => path.join(converted_name(&entry.path, &extension)),
-        Some(path) => path.clone(),
-        None => entry.path.with_extension(format!("gain.{extension}")),
-    };
+    let output = destination.to_path_buf();
     if output.exists() {
         return Err(format!("{} already exists", output.display()));
     }
@@ -1036,4 +1236,176 @@ fn convert(
     let updated = retag(&output, &tagged, &TrackTags::default(), additions, request)?;
     publish(&output, &updated, counter)?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio_io::{write_media_preserving_order, MediaProgram};
+
+    fn make_tone(sample_rate: u32, channels: usize, seconds: f64, amplitude: f64, freq: f64) -> Soundtrack {
+        let frames = (seconds * sample_rate as f64).round() as usize;
+        let mut samples = Vec::with_capacity(frames * channels);
+        for index in 0..frames {
+            let t = index as f64 / sample_rate as f64;
+            let sample = ((std::f64::consts::TAU * freq * t).sin() * amplitude) as f32;
+            for _ in 0..channels {
+                samples.push(sample);
+            }
+        }
+        Soundtrack::new(sample_rate, channels, samples)
+    }
+
+    #[test]
+    fn report_path_collisions_are_rejected_before_writing() {
+        let dir = crate::overrides::TestDataDir::new("playback-gain-report-collision");
+        let wav = dir.path.join("collision.wav");
+        let program = MediaProgram::audio_only(vec![make_tone(44_100, 2, 1.0, 0.25, 440.0)]);
+        write_media(&wav, &program, Some("wav"), 0).expect("write wav");
+        let original = std::fs::read(&wav).expect("read original wav");
+
+        // Exact report == source
+        let err = operation(&json!({
+            "source": wav.display().to_string(),
+            "report": wav.display().to_string(),
+        }))
+        .expect_err("report == source must fail");
+        assert!(err.contains("report"), "{err}");
+        assert_eq!(std::fs::read(&wav).unwrap(), original, "source bytes untouched");
+
+        // Equivalent path via nested `sub/..`
+        let sub = dir.path.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let equiv = sub.join("..").join("collision.wav");
+        let err = operation(&json!({
+            "source": wav.display().to_string(),
+            "report": equiv.display().to_string(),
+        }))
+        .expect_err("equivalent report == source must fail");
+        assert!(err.contains("report"), "{err}");
+        assert_eq!(std::fs::read(&wav).unwrap(), original, "source bytes untouched");
+
+        // Equivalent report == output (non-existent paths with ..)
+        let out = dir.path.join("out.flac");
+        let equiv_out = sub.join("..").join("out.flac");
+        let err = operation(&json!({
+            "source": wav.display().to_string(),
+            "output": out.display().to_string(),
+            "report": equiv_out.display().to_string(),
+            "apply_gain": true,
+            "format": "flac",
+        }))
+        .expect_err("equivalent report == output must fail");
+        assert!(err.contains("report"), "{err}");
+        assert!(!out.exists(), "output must not be created");
+        assert_eq!(std::fs::read(&wav).unwrap(), original, "source bytes untouched");
+    }
+
+    #[test]
+    fn group_album_false_computes_and_applies_independent_track_gains() {
+        let dir = crate::overrides::TestDataDir::new("playback-gain-per-track");
+        let album_dir = dir.path.join("tracks");
+        let out_dir = dir.path.join("converted");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let quiet = album_dir.join("01_quiet.wav");
+        let loud = album_dir.join("02_loud.wav");
+        write_media(
+            &quiet,
+            &MediaProgram::audio_only(vec![make_tone(44_100, 2, 1.2, 0.10, 440.0)]),
+            Some("wav"),
+            0,
+        )
+        .unwrap();
+        write_media(
+            &loud,
+            &MediaProgram::audio_only(vec![make_tone(44_100, 2, 1.2, 0.50, 880.0)]),
+            Some("wav"),
+            0,
+        )
+        .unwrap();
+
+        let doc = operation(&json!({
+            "source": album_dir.display().to_string(),
+            "output": out_dir.display().to_string(),
+            "format": "flac",
+            "reference_lufs": -18.0,
+            "peak_ceiling_db": -1.0,
+            "apply_gain": true,
+            "group_album": false,
+        }))
+        .expect("per-track playback gain succeeds");
+
+        assert_eq!(doc["summary"]["albums"], json!(0));
+        assert!(doc["albums"].as_array().unwrap().is_empty());
+        let files = doc["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+
+        let quiet_row = &files[0];
+        let loud_row = &files[1];
+        assert!(quiet_row["album_gain_db"].is_null());
+        assert!(loud_row["album_gain_db"].is_null());
+        let quiet_track = quiet_row["track_gain_db"].as_f64().unwrap();
+        let loud_track = loud_row["track_gain_db"].as_f64().unwrap();
+        let quiet_applied = quiet_row["applied_gain_db"].as_f64().unwrap();
+        let loud_applied = loud_row["applied_gain_db"].as_f64().unwrap();
+        assert!(quiet_applied > 0.0, "quiet track gained up: {quiet_applied}");
+        assert!(loud_applied < 0.0, "loud track gained down: {loud_applied}");
+        assert!((quiet_applied - quiet_track).abs() < 0.01);
+        assert!((loud_applied - loud_track).abs() < 0.01);
+    }
+
+    #[test]
+    fn select_track_uses_zero_based_stream_index_on_multistream_mp4() {
+        let dir = crate::overrides::TestDataDir::new("playback-gain-multistream");
+        let mp4 = dir.path.join("multi.mp4");
+        let mut mono_quiet = make_tone(48_000, 1, 1.2, 0.10, 440.0);
+        mono_quiet.language = *b"eng";
+        mono_quiet.name = "Mono".to_owned();
+        let mut stereo_loud = make_tone(48_000, 2, 1.2, 0.50, 880.0);
+        stereo_loud.language = *b"eng";
+        stereo_loud.name = "Stereo".to_owned();
+        write_media_preserving_order(
+            &mp4,
+            &MediaProgram::audio_only(vec![mono_quiet, stereo_loud]),
+            &[true, false],
+            Some("mp4"),
+            0,
+        )
+        .expect("write 2-stream mp4");
+
+        let t0 = operation(&json!({
+            "source": mp4.display().to_string(),
+            "track": 0,
+            "preview_only": true,
+        }))
+        .expect("track 0 measures stream 0");
+        assert_eq!(t0["files"][0]["track"], json!(0));
+        assert_eq!(t0["files"][0]["channels"], json!(1));
+
+        let t1 = operation(&json!({
+            "source": mp4.display().to_string(),
+            "track": 1,
+            "preview_only": true,
+        }))
+        .expect("track 1 measures stream 1");
+        assert_eq!(t1["files"][0]["track"], json!(1));
+        assert_eq!(t1["files"][0]["channels"], json!(2));
+
+        let lufs0 = t0["files"][0]["integrated_lufs"].as_f64().unwrap();
+        let lufs1 = t1["files"][0]["integrated_lufs"].as_f64().unwrap();
+        assert!(
+            lufs1 - lufs0 > 8.0,
+            "stream 1 (loud stereo) must be much louder than stream 0 (quiet mono): {lufs0} vs {lufs1}"
+        );
+
+        let err = operation(&json!({
+            "source": mp4.display().to_string(),
+            "track": 2,
+            "preview_only": true,
+        }))
+        .expect_err("out-of-range track must fail");
+        assert!(err.contains("track 2 does not exist"), "{err}");
+    }
 }
