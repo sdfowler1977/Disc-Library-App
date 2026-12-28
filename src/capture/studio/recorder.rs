@@ -669,36 +669,105 @@ type Clock = Arc<AtomicU64>;
 /// region, so the compositor works on the pixels the user sees.
 pub struct DisplaySource {
     rect: CaptureRect,
-    #[cfg(windows)]
-    window: Option<isize>,
+    options: devices::WindowCaptureOptions,
+    window: Option<u64>,
     pts_ms: Clock,
+    #[cfg(windows)]
+    wgc: Option<disc_os_ffi::capture_win::WgcSession>,
+    #[cfg(windows)]
+    wgc_primed: bool,
+    #[cfg(windows)]
+    wgc_unavailable: bool,
     #[cfg(target_os = "linux")]
     session: Option<devices::LinuxDisplaySession>,
 }
 
 impl DisplaySource {
     pub fn new(rect: CaptureRect, pts_ms: Clock) -> Self {
+        Self::with_options(rect, pts_ms, devices::WindowCaptureOptions::default(), None)
+    }
+
+    pub fn with_options(
+        rect: CaptureRect,
+        pts_ms: Clock,
+        options: devices::WindowCaptureOptions,
+        window: Option<u64>,
+    ) -> Self {
         Self {
             rect,
+            options,
+            window,
             pts_ms,
             #[cfg(windows)]
-            window: None,
+            wgc: None,
+            #[cfg(windows)]
+            wgc_primed: false,
+            #[cfg(windows)]
+            wgc_unavailable: false,
             #[cfg(target_os = "linux")]
             session: None,
         }
     }
 
     fn for_session(rect: CaptureRect, clock: Clock, settings: &EngineSettings) -> Self {
-        let source = Self::new(rect, clock);
-        #[cfg(windows)]
-        if settings.automation.grab || matches!(settings.guided, Some(GuidedInput::Tape)) {
-            if let super::super::config::MonitorFocus::Window(id) = settings.basic.focus {
-                return Self { window: Some(id as isize), ..source };
+        let options = devices::WindowCaptureOptions {
+            method: devices::WindowCaptureMethod::parse(&settings.basic.window_method)
+                .unwrap_or_default(),
+            capture_cursor: settings.basic.capture_cursor,
+        };
+        let window = match settings.basic.focus {
+            super::super::config::MonitorFocus::Window(id)
+                if settings.basic.capture_region.is_none()
+                    || settings.automation.grab
+                    || matches!(settings.guided, Some(GuidedInput::Tape)) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        Self::with_options(rect, clock, options, window)
+    }
+
+    fn for_scene_layer(
+        kind: SourceKind,
+        id: &str,
+        fallback_rect: CaptureRect,
+        clock: Clock,
+        settings: &EngineSettings,
+    ) -> Self {
+        let options = devices::WindowCaptureOptions {
+            method: devices::WindowCaptureMethod::parse(&settings.basic.window_method)
+                .unwrap_or_default(),
+            capture_cursor: settings.basic.capture_cursor,
+        };
+        if kind == SourceKind::Window {
+            let trimmed = id.trim();
+            let needle = trimmed.strip_prefix("window:").unwrap_or(trimmed).trim();
+            if !needle.is_empty() && !needle.eq_ignore_ascii_case("window") && id != DISPLAY_SOURCE_ID {
+                let parsed_id = needle
+                    .strip_prefix("0x")
+                    .or_else(|| needle.strip_prefix("0X"))
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .or_else(|| needle.parse::<u64>().ok());
+                let windows = devices::enumerate_windows();
+                let needle_lower = needle.to_ascii_lowercase();
+                if let Some(matched) = parsed_id
+                    .and_then(|wid| windows.iter().find(|w| w.id == wid))
+                    .or_else(|| windows.iter().find(|w| w.title.eq_ignore_ascii_case(needle)))
+                    .or_else(|| {
+                        windows
+                            .iter()
+                            .find(|w| w.title.to_ascii_lowercase().contains(&needle_lower))
+                    })
+                {
+                    let win_rect = matched.bounds.even();
+                    if win_rect.width >= 2 && win_rect.height >= 2 {
+                        return Self::with_options(win_rect, clock, options, Some(matched.id));
+                    }
+                }
             }
         }
-        #[cfg(not(windows))]
-        let _ = settings;
-        source
+        Self::for_session(fallback_rect, clock, settings)
     }
 
     /// The region the studio records: honors saved `capture.source`,
@@ -797,27 +866,93 @@ impl FrameSource for DisplaySource {
         #[cfg(target_os = "linux")]
         let (w, h, mut bgra) = {
             if self.session.is_none() {
-                self.session = devices::LinuxDisplaySession::open().ok();
+                self.session = devices::LinuxDisplaySession::open_with_options(self.options).ok();
             }
-            if let Some(ref mut sess) = self.session {
+            if let Some(win_id) = self.window {
+                let win_frame = if let Some(ref mut sess) = self.session {
+                    sess.capture_window_bgra(win_id, Some(self.rect))
+                } else {
+                    devices::capture_window_bgra_with_options(win_id, Some(self.rect), self.options)
+                };
+                match win_frame {
+                    Ok(frame) => (frame.width, frame.height, frame.bgra),
+                    Err(_) => {
+                        if let Some(ref mut sess) = self.session {
+                            sess.capture_region_bgra(self.rect)?
+                        } else {
+                            devices::capture_region_bgra(self.rect)?
+                        }
+                    }
+                }
+            } else if let Some(ref mut sess) = self.session {
                 sess.capture_region_bgra(self.rect)?
             } else {
                 devices::capture_region_bgra(self.rect)?
             }
         };
         #[cfg(windows)]
-        let (w, h, mut bgra) = if let Some(hwnd) = self.window {
-            // Bind the selected app instead of capturing whatever happens
-            // to cover its original desktop rectangle.
+        let (w, h, mut bgra) = if let Some(win_id) = self.window {
+            // Bind the selected app using the configured capture method & cursor setting.
+            let hwnd = win_id as isize;
             let (w, h) = (self.rect.width as i32, self.rect.height as i32);
             if hwnd <= 0 || w <= 0 || h <= 0 {
                 return Err("The selected window is unavailable.".into());
             }
             let mut pixels = vec![0; w as usize * h as usize * 4];
-            disc_os_ffi::capture_win::capture_window_bgra(hwnd, w, h, &mut pixels)?;
+            let allow_wgc = matches!(
+                self.options.method,
+                devices::WindowCaptureMethod::Auto | devices::WindowCaptureMethod::Wgc
+            );
+            let mut got_wgc = false;
+            if allow_wgc {
+                if self.wgc.is_none() && !self.wgc_unavailable {
+                    match disc_os_ffi::capture_win::WgcSession::open_with_cursor(
+                        hwnd,
+                        self.options.capture_cursor,
+                    ) {
+                        Ok(session) => self.wgc = Some(session),
+                        Err(_) => self.wgc_unavailable = true,
+                    }
+                }
+                if let Some(ref mut wgc) = self.wgc {
+                    let wait_ms = if self.wgc_primed { 16 } else { 400 };
+                    match wgc.next_bgra_wait(wait_ms, w as usize, h as usize, &mut pixels) {
+                        Ok(true) => {
+                            if self.options.capture_cursor && !wgc.cursor_control_supported() {
+                                let (ox, oy) = disc_os_ffi::capture_win::window_bounds(hwnd)
+                                    .map(|r| (r.x, r.y))
+                                    .unwrap_or((self.rect.x, self.rect.y));
+                                let _ = disc_os_ffi::capture_win::composite_cursor_on_bgra(
+                                    &mut pixels,
+                                    w as usize,
+                                    h as usize,
+                                    ox,
+                                    oy,
+                                );
+                            }
+                            self.wgc_primed = true;
+                            got_wgc = true;
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            self.wgc = None;
+                        }
+                    }
+                }
+            }
+            if !got_wgc {
+                disc_os_ffi::capture_win::capture_window_bgra_with_options(
+                    hwnd,
+                    w,
+                    h,
+                    &mut pixels,
+                    self.options,
+                )?;
+            }
             (w as usize, h as usize, pixels)
         } else {
-            devices::capture_region_bgra(self.rect)?
+            let frame = devices::capture_region_bgra_with_options(self.rect, self.options)?;
+            (frame.width, frame.height, frame.bgra)
         };
         #[cfg(not(any(windows, target_os = "linux")))]
         let (w, h, mut bgra) = devices::capture_region_bgra(self.rect)?;
@@ -2834,6 +2969,7 @@ struct AudioMixDspConfig {
     restoration_preset: String,
     meter_type: String,
     meter_decay_factor: f32,
+    duck: Option<disc_library::audio_ducking::DuckSettings>,
     /// The live voice chain, once the user has chosen a voice setting. The
     /// chain is off until then, so the default mix keeps the output it has
     /// always had.
@@ -3541,6 +3677,7 @@ impl AudioMixDspConfig {
                 restoration_preset: "off".into(),
                 meter_type: "true_peak".into(),
                 meter_decay_factor: 0.72,
+                duck: None,
                 voice_chain: None,
             });
         };
@@ -3635,6 +3772,37 @@ impl AudioMixDspConfig {
             "medium" => 0.82,
             _ => 0.70,
         };
+        let duck = r
+            .get_bool("audio_ducking.enabled")
+            .unwrap_or(false)
+            .then(|| {
+                let base = disc_library::audio_ducking::DuckSettings::default();
+                let settings = disc_library::audio_ducking::DuckSettings {
+                    threshold_db: r
+                        .get_float("audio_ducking.threshold_db")
+                        .unwrap_or(base.threshold_db),
+                    ratio: r.get_float("audio_ducking.ratio").unwrap_or(base.ratio),
+                    amount_db: r
+                        .get_float("audio_ducking.amount_db")
+                        .unwrap_or(base.amount_db),
+                    attack_ms: r
+                        .get_float("audio_ducking.attack_ms")
+                        .unwrap_or(base.attack_ms),
+                    release_ms: r
+                        .get_float("audio_ducking.release_ms")
+                        .unwrap_or(base.release_ms),
+                    hold_ms: r
+                        .get_float("audio_ducking.hold_ms")
+                        .unwrap_or(base.hold_ms),
+                    max_output_tracks: r
+                        .get_int("audio_ducking.max_output_tracks")
+                        .ok()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(base.max_output_tracks),
+                };
+                settings.validate().is_ok().then_some(settings)
+            })
+            .flatten();
         let voice = disc_library::live_voice_chain::VoiceChainSettings::from_registry(r);
         let voice_chain = voice.active().then_some(voice);
         let eq_bands_raw = r.get_text("audio.eq_bands_json").unwrap_or_default();
@@ -3742,6 +3910,7 @@ impl AudioMixDspConfig {
                 .unwrap_or_else(|_| "off".into()),
             meter_type: r.get_text("audio.meter_type").unwrap_or_else(|_| "true_peak".into()),
             meter_decay_factor: decay_factor,
+            duck,
             voice_chain,
         })
     }
@@ -3782,6 +3951,12 @@ struct AudioMixDspState {
     /// the stream is carried separately from the programme.
     voice_stream_chain: Option<disc_library::live_voice_chain::VoiceChain>,
     voice_vod_chain: Option<disc_library::live_voice_chain::VoiceChain>,
+    /// Live broadcast sidechain ducking detector and gain trace state.
+    duck: Option<(
+        disc_library::audio_ducking::DuckSettings,
+        u32,
+        disc_library::audio_ducking::DuckEngine,
+    )>,
 }
 
 impl Default for AudioMixDspState {
@@ -3811,6 +3986,7 @@ impl Default for AudioMixDspState {
             voice_chain: None,
             voice_stream_chain: None,
             voice_vod_chain: None,
+            duck: None,
         }
     }
 }
@@ -4003,6 +4179,30 @@ impl ExtraTrackTimelineAligner {
 
     fn align_pre_delayed_tail(&mut self, chunk: AudioChunk) -> Option<AudioChunk> {
         self.aligner.align_chunk(chunk).map(|(_, c)| c)
+    }
+}
+
+/// Duck one interleaved audio chunk with the gains the last `advance`
+/// recorded. The detector runs over the microphone key once per block; the
+/// chunk carries the program the voice ducks.
+fn duck_audio_chunk(
+    audio: &AudioChunk,
+    engine: &mut disc_library::audio_ducking::DuckEngine,
+) -> AudioChunk {
+    let channels = usize::from(audio.channels).max(1);
+    let mut floats: Vec<f32> = audio
+        .samples
+        .iter()
+        .map(|&s| f32::from(s) / 32768.0)
+        .collect();
+    engine.apply(&mut floats, channels);
+    AudioChunk {
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+        samples: floats
+            .iter()
+            .map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect(),
     }
 }
 
@@ -4583,11 +4783,53 @@ fn mix_scene_audio(
         }
         chunk
     };
+    // Broadcast sidechain ducking: the microphone is the key and every
+    // other source is ducked while the voice speaks. The detector runs once
+    // per block over the key; with no microphone the key is silence, so the
+    // hold runs down and the duck opens again.
+    if let Some(settings) = &dsp.duck {
+        let rate = out_sample_rate.max(1);
+        let rebuild = dsp_state
+            .duck
+            .as_ref()
+            .map_or(true, |(current, current_rate, _)| {
+                current != settings || *current_rate != rate
+            });
+        if rebuild {
+            dsp_state.duck = Some((
+                *settings,
+                rate,
+                disc_library::audio_ducking::DuckEngine::new(settings, rate),
+            ));
+        }
+    } else {
+        dsp_state.duck = None;
+    }
+    if let Some((_, _, engine)) = dsp_state.duck.as_mut() {
+        let block_frames = loopback
+            .as_ref()
+            .map(|audio| audio.samples.len() / usize::from(audio.channels).max(1))
+            .unwrap_or(0);
+        let (key, key_channels): (Vec<f32>, usize) = match &mic_input {
+            Some(mic) => {
+                let ch = usize::from(mic.channels).max(1);
+                (
+                    mic.samples.iter().map(|&s| f32::from(s) / 32768.0).collect(),
+                    ch,
+                )
+            }
+            None => (vec![0.0; block_frames * out_channels.max(1)], out_channels.max(1)),
+        };
+        engine.advance(&key, key_channels);
+    }
     let auto_levels = session.settings().automation.levels;
     if let Some(raw_audio) = loopback {
         let mut audio = apply_per_source(raw_audio, &["desktop", "track:1", "track:3"], dsp, dsp_state);
         if auto_levels {
             dsp_state.desktop.balance(&mut audio, -22.0);
+        }
+        if let Some((_, _, engine)) = dsp_state.duck.as_mut() {
+            audio = duck_audio_chunk(&audio, engine);
         }
         let track3_gain = match tracks.get(&3) {
             Some((true, _)) => 0.0,
@@ -4707,6 +4949,9 @@ fn mix_scene_audio(
         let mut audio = apply_per_source(raw_audio, &[id.as_str(), track_key.as_str()], dsp, dsp_state);
         if auto_levels {
             dsp_state.sources.entry(id.clone()).or_default().balance(&mut audio, -22.0);
+        }
+        if let Some((_, _, engine)) = dsp_state.duck.as_mut() {
+            audio = duck_audio_chunk(&audio, engine);
         }
         let envelope = active_envelope
             .filter(|_| !incoming || !previous.contains(&id))
@@ -5455,9 +5700,16 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
             attach_display(&mut session, rect, clock.clone());
             for (kind, id) in &target_layers {
                 if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
-                    session
-                        .registry_mut()
-                        .register(id, Box::new(DisplaySource::for_session(rect, clock.clone(), settings)));
+                    session.registry_mut().register(
+                        id,
+                        Box::new(DisplaySource::for_scene_layer(
+                            *kind,
+                            id,
+                            rect,
+                            clock.clone(),
+                            settings,
+                        )),
+                    );
                 }
             }
         }
@@ -5613,9 +5865,16 @@ pub(crate) fn register_scene_sources(
                     if matches!(*kind, SourceKind::Screen | SourceKind::Window)
                         && id != DISPLAY_SOURCE_ID
                     {
-                        session
-                            .registry_mut()
-                            .register(id, Box::new(DisplaySource::for_session(rect, clock.clone(), settings)));
+                        session.registry_mut().register(
+                            id,
+                            Box::new(DisplaySource::for_scene_layer(
+                                *kind,
+                                id,
+                                rect,
+                                clock.clone(),
+                                settings,
+                            )),
+                        );
                     }
                 }
             }
@@ -8698,7 +8957,7 @@ impl PacketSink for OwnedContainerSink {
             return self.write_packet(packet);
         }
         let sink = self.sink.as_mut().ok_or("Recording already finished")?;
-        if stems.len() != sink.extra_audio_tracks_carried()
+        if stems.len() != sink.external_extra_audio_tracks_carried()
             || stems.iter().any(|samples| samples.len() != packet.bytes.len() / 2)
         {
             return Err("Recorded audio does not match the configured track layout or clock".into());
@@ -10350,6 +10609,113 @@ mod tests {
                 .as_ref()
                 .is_some_and(|chain| chain.report().noise_reduction_db > 0.0),
             "the stream chain must hold the noise down as well"
+        );
+    }
+
+    #[test]
+    fn the_live_sidechain_ducks_the_desktop_while_the_mic_speaks() {
+        let frames = 48_000;
+        let tone = |frequency_hz: f64| -> Vec<i16> {
+            (0..frames)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * frequency_hz * i as f64
+                        / 48_000.0)
+                        .sin()
+                        * 16_384.0;
+                    [v as i16, v as i16]
+                })
+                .collect()
+        };
+        let desktop = || AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: tone(1_000.0),
+        };
+        let voice = || AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: tone(440.0),
+        };
+        let level = |chunk: &AudioChunk| -> f64 {
+            let sum: f64 = chunk
+                .samples
+                .iter()
+                .map(|&s| {
+                    let v = f64::from(s) / 32768.0;
+                    v * v
+                })
+                .sum();
+            20.0 * (sum / chunk.samples.len() as f64)
+                .sqrt()
+                .max(1e-9)
+                .log10()
+        };
+
+        let mut duck_settings = disc_library::audio_ducking::DuckSettings::default();
+        duck_settings.threshold_db = -20.0;
+        duck_settings.ratio = 4.0;
+        duck_settings.amount_db = 18.0;
+        duck_settings.attack_ms = 1.0;
+        duck_settings.release_ms = 50.0;
+        duck_settings.hold_ms = 0.0;
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.duck = Some(duck_settings);
+
+        // The microphone speaks: the sidechain closes the duck on the
+        // desktop while the voice is up.
+        let mut speaking = AudioMixDspState::default();
+        let ducked = mix_scene_audio(
+            &mut session(),
+            0,
+            Some(desktop()),
+            Some(voice()),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut speaking,
+            None,
+        )
+        .expect("a mix of desktop and voice");
+        let ducked_level = level(
+            ducked
+                .isolated_desktop
+                .as_ref()
+                .expect("the ducked desktop is captured"),
+        );
+
+        // The microphone is silent: the key never engages, so the desktop
+        // plays through at its own level.
+        let mut quiet = AudioMixDspState::default();
+        let plain = mix_scene_audio(
+            &mut session(),
+            0,
+            Some(desktop()),
+            Some(AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0; frames * 2],
+            }),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut quiet,
+            None,
+        )
+        .expect("a mix of desktop and silence");
+        let plain_level = level(
+            plain
+                .isolated_desktop
+                .as_ref()
+                .expect("the plain desktop is captured"),
+        );
+
+        assert!(
+            plain_level < -3.0,
+            "a silent key leaves the desktop alone, found {plain_level} dB"
+        );
+        assert!(
+            ducked_level < plain_level - 5.0,
+            "a speaking key ducks the desktop: ducked {ducked_level} dB, plain {plain_level} dB"
         );
     }
 
@@ -12805,6 +13171,195 @@ mod tests {
             .set_user("stream.vod_track_index", SettingValue::Int(8))
             .unwrap();
         assert_eq!(studio_extra_audio_track_ids(Some(&vod_reg)), vec![8]);
+    }
+
+    #[test]
+    fn owned_container_sink_write_bundle_preserves_derived_speech_boost_and_stems() {
+        use crate::caption_burn_in::CaptionBurnInPacketSink;
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingContainer,
+        };
+        use disc_library::settings_registry::SettingsRegistry;
+
+        let dir = std::env::temp_dir().join(format!(
+            "disc-owned-sink-speech-boost-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rate = 48_000usize;
+        let frames_per_packet = 1_600usize; // 1/30 s at 48 kHz
+        let make_speech_i16_bytes = |block_idx: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(frames_per_packet * 2 * 2);
+            for n in 0..frames_per_packet {
+                let t = (block_idx * frames_per_packet + n) as f64 / rate as f64;
+                let env = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * 4.0 * t).sin();
+                let carrier = 0.35 * (2.0 * std::f64::consts::PI * 1_400.0 * t).sin();
+                let s = (env * carrier * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+                out.extend_from_slice(&s.to_le_bytes());
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out
+        };
+        let video_bytes = vec![96u8; 64 * 48 * 4];
+
+        // 1. Default registry enables speech_boost with zero caller-fed extra tracks.
+        //    Through AdGateSink -> PausingSink -> CaptionBurnInPacketSink -> OwnedContainerSink,
+        //    write_packet/write_bundle(&pkt, &[]) must succeed and write Primary + Speech Boost.
+        let plain_path = dir.join("studio-speech-boost.mp4");
+        let reg = SettingsRegistry::new();
+        let mut plain_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((rate as u32, 2)),
+        );
+        plain_opts.apply_registry(&reg).unwrap();
+        let plain_container = ContainerMediaSink::create(&plain_path, plain_opts).unwrap();
+        assert_eq!(plain_container.extra_audio_tracks_carried(), 1);
+        assert_eq!(plain_container.external_extra_audio_tracks_carried(), 0);
+        let pause = Arc::new(Mutex::new(PauseController::new()));
+        let ad_gate = Arc::new(AtomicBool::new(false));
+        let mut plain_stack = AdGateSink {
+            inner: Box::new(PausingSink {
+                inner: Box::new(CaptionBurnInPacketSink::live(
+                    Box::new(OwnedContainerSink {
+                        sink: Some(plain_container),
+                        audio_channels: 2,
+                        extra_track_ids: Vec::new(),
+                        extra_track_bus: None,
+                    }),
+                    64,
+                    48,
+                    None,
+                )),
+                pause: pause.clone(),
+            }),
+            paused: ad_gate.clone(),
+        };
+        let spurious_stem = vec![0.1f32; frames_per_packet * 2];
+        for i in 0..8usize {
+            let pts_ms = (i as u64) * 33;
+            plain_stack
+                .write_packet(&Packet {
+                    kind: if i == 0 {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms,
+                    bytes: video_bytes.clone(),
+                })
+                .unwrap();
+            let audio_pkt = Packet {
+                kind: PacketKind::Audio,
+                pts_ms,
+                bytes: make_speech_i16_bytes(i),
+            };
+            if i == 0 {
+                let err = plain_stack
+                    .write_bundle(&audio_pkt, &[&spurious_stem])
+                    .unwrap_err();
+                assert!(
+                    err.contains("track layout or clock"),
+                    "unexpected layout mismatch error: {err}"
+                );
+            }
+            plain_stack.write_packet(&audio_pkt).unwrap();
+        }
+        plain_stack.finish().unwrap();
+        let plain_tracks = disc_library::media_pipeline::mp4::read_tracks(&plain_path).unwrap();
+        let plain_audio: Vec<_> = plain_tracks.iter().filter(|t| t.is_audio()).collect();
+        assert_eq!(
+            plain_audio.len(),
+            2,
+            "expected primary + derived Speech Boost audio tracks, got {}",
+            plain_audio.len()
+        );
+        assert_eq!(plain_audio[1].name, "Speech Boost");
+        assert!(plain_audio.iter().all(|t| !t.sizes.is_empty()));
+
+        // 2. Per-app labelled stems + default speech_boost through CaptionBurnInPacketSink:
+        //    both application stems and the derived Speech Boost track must survive end to end.
+        let app_path = dir.join("studio-app-stems-speech-boost.mp4");
+        let labels = vec!["Game".to_owned(), "Voice".to_owned()];
+        let mut app_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((rate as u32, 2)),
+        );
+        app_opts.apply_registry(&reg).unwrap();
+        configure_application_recording(&mut app_opts, &labels).unwrap();
+        let app_container = ContainerMediaSink::create(&app_path, app_opts).unwrap();
+        assert_eq!(app_container.extra_audio_tracks_carried(), 3);
+        assert_eq!(app_container.external_extra_audio_tracks_carried(), 2);
+        let mut app_stack = AdGateSink {
+            inner: Box::new(PausingSink {
+                inner: Box::new(CaptionBurnInPacketSink::live(
+                    Box::new(OwnedContainerSink {
+                        sink: Some(app_container),
+                        audio_channels: 2,
+                        extra_track_ids: Vec::new(),
+                        extra_track_bus: None,
+                    }),
+                    64,
+                    48,
+                    None,
+                )),
+                pause,
+            }),
+            paused: ad_gate,
+        };
+        let game_stem = vec![0.2f32; frames_per_packet * 2];
+        let voice_stem = vec![0.35f32; frames_per_packet * 2];
+        for i in 0..8usize {
+            let pts_ms = (i as u64) * 33;
+            app_stack
+                .write_packet(&Packet {
+                    kind: if i == 0 {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms,
+                    bytes: video_bytes.clone(),
+                })
+                .unwrap();
+            let audio_pkt = Packet {
+                kind: PacketKind::Audio,
+                pts_ms,
+                bytes: make_speech_i16_bytes(i),
+            };
+            if i == 0 {
+                let wrong_count = app_stack
+                    .write_bundle(&audio_pkt, &[&game_stem])
+                    .unwrap_err();
+                assert!(wrong_count.contains("track layout or clock"), "{wrong_count}");
+                let wrong_len = app_stack
+                    .write_bundle(&audio_pkt, &[&game_stem[..16], &voice_stem])
+                    .unwrap_err();
+                assert!(wrong_len.contains("track layout or clock"), "{wrong_len}");
+            }
+            app_stack
+                .write_bundle(&audio_pkt, &[&game_stem, &voice_stem])
+                .unwrap();
+        }
+        app_stack.finish().unwrap();
+        let app_tracks = disc_library::media_pipeline::mp4::read_tracks(&app_path).unwrap();
+        let app_audio: Vec<_> = app_tracks.iter().filter(|t| t.is_audio()).collect();
+        assert_eq!(
+            app_audio.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["Program Mix", "Game", "Voice", "Speech Boost"]
+        );
+        assert!(app_audio.iter().all(|t| !t.sizes.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

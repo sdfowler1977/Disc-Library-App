@@ -1944,6 +1944,8 @@ impl App {
                     crate::capture_select::REGION_KEY,
                     crate::capture_select::REGION_MODE_KEY,
                     crate::capture_select::DPI_FRAMING_KEY,
+                    crate::capture_select::WINDOW_METHOD_KEY,
+                    crate::capture_select::CAPTURE_CURSOR_KEY,
                 ] {
                     self.studio_settings
                         .clear_layer(crate::settings_registry::Origin::Profile, cap_key);

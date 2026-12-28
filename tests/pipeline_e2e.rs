@@ -3785,9 +3785,13 @@ mod queue {
 #[path = "../src/queue_device.rs"]
 mod queue_device;
 
-pub use disc_library::{
-    layout_scaling, live_chapter_markers, settings_registry, stream_ingest, web_page,
-};
+pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry, web_page};
+// The browser source resolves a redirect with the product's own URL rules,
+// and a camera layer registers the capture device behind it. The capture
+// studio sources are shared with the product, so the test build carries the
+// same two modules the product carries.
+pub use disc_library::stream_ingest;
+#[cfg(windows)]
 #[path = "../src/video_capture_device.rs"]
 mod video_capture_device;
 #[cfg(windows)]
@@ -3806,9 +3810,14 @@ mod caption_burn_in;
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
-#[cfg(windows)]
+// The recording sink derives an extra speech-boost track from the primary
+// audio, so the derivation ships with the container on every platform.
+#[allow(dead_code)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
+#[allow(dead_code)]
+#[path = "../src/speech_boost.rs"]
+mod speech_boost;
 
 #[path = "../src/output_audit.rs"]
 mod output_audit;

@@ -5118,6 +5118,13 @@ impl PacketSink for CaptionBurnInPacketSink {
         }
     }
 
+    fn write_bundle(&mut self, packet: &CapturePacket, stems: &[&[f32]]) -> R<()> {
+        match packet.kind {
+            CapturePacketKind::Audio => self.inner.write_bundle(packet, stems),
+            _ => self.write_packet(packet),
+        }
+    }
+
     fn finish(&mut self) -> R<()> {
         self.inner.finish()?;
         let Some(session) = active_or_persisted_live_session() else {
