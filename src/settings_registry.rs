@@ -5137,6 +5137,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"target_lufs":-23,"ceiling_db":-1,"dialogue":true,"limit":true,"format":"auto"}"#,
     ),
     (
+        "loudness_normalizer",
+        "Two-pass broadcast loudness and true-peak normalization to EBU R128 or ATSC A/85 with ITU-R BS.1770-4 K-weighted integrated, momentary and short-term gating, EBU Tech 3342 loudness range, an oversampled true-peak brickwall limiter and a JSON audit report, for one file or a whole batch (source, sources, output, output_directory, report, name_template, profile, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, workers, yolo, target_lufs, target_range_lu, ceiling_db, tolerance_lu, max_passes, oversample, peak_kernel_half, peak_kernel_window, momentary_ms, short_term_ms, hop_ms, absolute_gate_lu, relative_gate_lu, range_relative_gate_lu, range_low_percentile, range_high_percentile, limit, attack_ms, release_ms, lookahead_ms, shape_range, dynamics_ratio)",
+        r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
+    ),
+    (
         "audio_mastering",
         "Mastering EQ, loudness normalization, arrangement folding and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, limit, arrangement, low_frequency, cleanup, format, bitrate_kbps)",
         r#"{"target_lufs":-16,"ceiling_db":-1,"limit":true,"arrangement":"source","low_frequency":"drop","cleanup":true,"format":"auto"}"#,
@@ -5190,6 +5195,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
+    ),
+    (
+        "desktop_audio_loopback",
+        "Desktop audio loopback capture (list, select, start, stop, status; device, device_name, kind, enabled, output, native_format, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, queue_limit_ms, chunk_frames, write_buffer_bytes, poll_interval_ms, resource_mode, wav_format, label)",
+        r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
     ),
     (
         "scene_cut",
