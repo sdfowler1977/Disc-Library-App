@@ -1347,6 +1347,10 @@ impl BasicHandle {
         self.frames.load(Ordering::Relaxed)
     }
 
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// The pause controller shared with the recording loop.
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         self.pause.clone()

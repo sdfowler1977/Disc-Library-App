@@ -279,6 +279,9 @@ impl CaptureHandle {
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         self.pause.clone()
     }
@@ -294,6 +297,22 @@ impl CaptureHandle {
         match self.worker.take() {
             Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())?,
             None => Err("Capture already stopped".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_worker_for_test(
+        output: PathBuf,
+        frames: u64,
+        worker: JoinHandle<R<CaptureSummary>>,
+    ) -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            frames: Arc::new(AtomicU64::new(frames)),
+            pause: Arc::new(Mutex::new(PauseController::new())),
+            _output: output,
+            worker: Some(worker),
         }
     }
 }
@@ -364,6 +383,14 @@ impl ActiveCapture {
         }
     }
 
+    /// Whether the capture worker has exited.
+    pub fn finished(&self) -> bool {
+        match self {
+            ActiveCapture::Window(handle) => handle.finished(),
+            ActiveCapture::Engine(handle) => handle.finished(),
+        }
+    }
+
     /// The pause controller shared with this capture's recording sink.
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         match self {
@@ -377,6 +404,29 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.pause_status(),
             ActiveCapture::Engine(handle) => handle.pause_status(),
+        }
+    }
+
+    /// Whether this active capture runs through the capture engine rather than direct window capture.
+    pub fn is_engine(&self) -> bool {
+        matches!(self, ActiveCapture::Engine(_))
+    }
+
+    /// Stop the capture and collect what it produced.
+    pub fn stop(self) -> R<crate::screen_capture::engine::CaptureSummary> {
+        match self {
+            ActiveCapture::Window(handle) => handle.stop().map(|summary| {
+                crate::screen_capture::engine::CaptureSummary {
+                    mode: crate::screen_capture::engine::EngineMode::Standard,
+                    output: summary.output,
+                    frames: summary.frames,
+                    duration_ms: summary.duration_ms,
+                    backend: summary.backend,
+                    chapters_sidecar: None,
+                    warnings: Vec::new(),
+                }
+            }),
+            ActiveCapture::Engine(handle) => handle.stop(),
         }
     }
 }

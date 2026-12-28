@@ -3453,6 +3453,46 @@ fn format_scene_cut_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// One line of the audit report the loudness normalizer writes, for one file.
+fn format_loudness_file_lines(file: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let source = file["source"].as_str().unwrap_or("?");
+    push_wrapped(&mut lines, format!("Source: {source}"));
+    if let Some(error) = file["error"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("  failed: {error}"));
+        return lines;
+    }
+    if let Some(output) = file["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let before = file["measured_lufs"].as_f64();
+    let after = file["output_lufs"].as_f64();
+    let gain = file["applied_gain_db"].as_f64().unwrap_or(0.0);
+    let head = match (before, after) {
+        (Some(before), Some(after)) => format!(
+            "  {} LUFS -> {} LUFS  ·  gain {gain:+.2} dB  ·  {} pass(es)",
+            short_num(before.into()),
+            short_num(after.into()),
+            file["passes"].as_u64().unwrap_or(0),
+        ),
+        _ => format!("  no loudness reached  ·  gain {gain:+.2} dB"),
+    };
+    push_wrapped(&mut lines, head);
+    let peak = file["true_peak_after_dbtp"].as_f64().unwrap_or(0.0);
+    let range = file["range_after_lu"].as_f64();
+    let mut tail = format!("  true peak {peak:.2} dBTP");
+    if let Some(range) = range {
+        tail.push_str(&format!("  ·  range {range:.2} LU"));
+    }
+    push_wrapped(&mut lines, tail);
+    for warning in file["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = warning.as_str() {
+            push_wrapped(&mut lines, format!("  {text}"));
+        }
+    }
+    lines
+}
+
 fn spectral_selection_text(selection: &OperationValue) -> String {
     let start = selection["start_ms"].as_f64().unwrap_or(0.0);
     let end = selection["end_ms"].as_f64().unwrap_or(0.0);
@@ -3718,6 +3758,38 @@ fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> 
     lines
 }
 
+/// The loudness normalizer answers with one document per request, so the panel
+/// reads the summary first and then one block per file.
+fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let profile = response["profile"].as_str().unwrap_or("?");
+    let target = response["target_lufs"].as_f64().unwrap_or(0.0);
+    let ceiling = response["ceiling_db"].as_f64().unwrap_or(0.0);
+    let mode = response["resource_mode"].as_str().unwrap_or("standard");
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Loudness normalizer: {profile}  ·  target {target:.1} LUFS  ·  ceiling {ceiling:.1} dBTP  ·  {}x oversampled  ·  {mode} ({workers} workers)",
+            response["oversample"].as_u64().unwrap_or(0),
+        ),
+    );
+    if let Some(summary) = response["summary"].as_object() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} source(s)  ·  {} written  ·  {} failed",
+                summary.get("sources").and_then(OperationValue::as_u64).unwrap_or(0),
+                summary.get("written").and_then(OperationValue::as_u64).unwrap_or(0),
+                summary.get("failed").and_then(OperationValue::as_u64).unwrap_or(0),
+            ),
+        );
+    }
+    for file in response["files"].as_array().into_iter().flatten() {
+        lines.extend(format_loudness_file_lines(file));
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -4248,6 +4320,57 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     }
     if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
+fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("export");
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let bit_depth = response["bit_depth"].as_u64().unwrap_or(10);
+    if action == "probe" {
+        let version = response["version"].as_str().unwrap_or("V4.5");
+        let orientation = response["orientation_name"]
+            .as_str()
+            .unwrap_or("unknown");
+        let packing = response["packing"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "{width} x {height} · {bit_depth}-bit Cineon {version}"
+        ));
+        lines.push(format!("Orientation {orientation} · packing {packing}"));
+        if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("File: {path}"));
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let encoding = response["encoding"].as_str().unwrap_or("log");
+    let orientation = response["orientation"]
+        .as_str()
+        .unwrap_or("left_to_right_top_to_bottom");
+    lines.push(format!(
+        "{width} x {height} · {frames} frames · {bit_depth}-bit {encoding} Cineon"
+    ));
+    let mut details = format!("Orientation {orientation}");
+    if let Some(workers) = response["workers"].as_u64() {
+        details.push_str(&format!(" · workers {workers}"));
+    }
+    lines.push(details);
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    push_wrapped(&mut lines, format!("File: {first}"));
+                } else {
+                    push_wrapped(&mut lines, format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
     }
     lines
 }
@@ -7703,6 +7826,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "cineon_sequence_export" {
+            let lines = format_cineon_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Cineon"));
+            }
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -7884,6 +8013,12 @@ fn operation_result_lines(
             let lines = format_audio_track_splitter_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
+            }
+        }
+        if kind == "loudness_normalizer" {
+            let lines = format_loudness_normalizer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
             }
         }
         if kind == "spectral_audio_editor" {
@@ -8197,6 +8332,7 @@ fn operation_result_lines(
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "loudness_normalizer"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
@@ -9526,6 +9662,7 @@ impl OperationPanel {
                 | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
+                | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
         ) || self.kind == "legacy_intake"
@@ -10011,8 +10148,11 @@ impl OperationPanel {
             if self.kind == "scene_collections" && (self.action != "relink" || key != "replacements") {
                 continue;
             }
+            if self.kind == "cineon_sequence_export" && self.action != "export" && key == "sources" {
+                continue;
+            }
             if !rows.is_empty() {
-                if (self.kind == "timeline_edl" || self.kind == "qoi_sequence") && key == "sources" {
+                if matches!(self.kind, "timeline_edl" | "qoi_sequence" | "cineon_sequence_export") && key == "sources" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
@@ -10031,6 +10171,12 @@ impl OperationPanel {
                         })
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(markers));
+                } else if self.kind == "loudness_normalizer" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -11160,6 +11306,8 @@ impl App {
                 "master_iso"
             } else if value == "scene_cut" {
                 "analyze"
+            } else if value == "cineon_sequence_export" {
+                "export"
             } else if value == "midi_control" {
                 "devices"
             } else {
@@ -11356,6 +11504,30 @@ impl App {
                         self.operation.configured_bools.insert(key.into());
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "loudness_normalizer" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", true),
+                    ("yolo", false),
+                    ("limit", true),
+                    ("shape_range", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
                 }
             }
             if value == "chroma_key" {
@@ -13837,6 +14009,8 @@ impl App {
                     "Photos in order".into()
                 } else if self.operation.kind == "clip_color_match" {
                     "Target clips or pictures".into()
+                } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
+                    "Reel sources".into()
                 } else {
                     key.replace('_', " ")
                 };
@@ -26376,6 +26550,116 @@ mod operation_tests {
         let picture = disc_library::preview_stills::decode_webp_bytes(&bytes, 0).unwrap();
         assert!(!picture.has_alpha);
         assert!(picture.rgba16.chunks_exact(4).all(|px| px[3] == u16::MAX));
+    }
+
+    #[test]
+    fn cineon_sequence_export_gui_exports_timeline_with_reel_sources_and_formats_result() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("cineon-sequence-gui");
+
+        let write_reel = |path: &std::path::Path, r: u16, g: u16, b: u16| {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                path,
+                4,
+                2,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            let mut sample = Vec::with_capacity(4 * 2 * 8);
+            for _ in 0..8 {
+                sample.extend_from_slice(&65_535u16.to_be_bytes());
+                sample.extend_from_slice(&r.to_be_bytes());
+                sample.extend_from_slice(&g.to_be_bytes());
+                sample.extend_from_slice(&b.to_be_bytes());
+            }
+            writer.write_video_sample(&sample, true).unwrap();
+            writer.write_video_sample(&sample, true).unwrap();
+            writer.finish().unwrap();
+        };
+
+        let reel_a = data.path.join("reel_a.mov");
+        let reel_b = data.path.join("reel_b.mov");
+        write_reel(&reel_a, 60_000, 10_000, 20_000);
+        write_reel(&reel_b, 10_000, 50_000, 40_000);
+        let edl = data.path.join("cineon.edl");
+        std::fs::write(
+            &edl,
+            "TITLE: GUI CINEON\nFCM: NON-DROP FRAME\n001  REELA    V     C        01:00:00:00 01:00:00:01 00:00:00:00 00:00:00:01\n002  REELB    V     C        01:00:00:00 01:00:00:01 00:00:00:01 00:00:00:02\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:cineon_sequence_export").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output_dir"),
+            "Cineon panel page 0 must expose output_dir"
+        );
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "Cineon panel page 2 must expose the timeline reel sources list"
+        );
+
+        // Populate the reel sources list via the native popup.
+        app.action("op:list:sources").unwrap();
+        for (reel, path) in [("REELA", &reel_a), ("REELB", &reel_b)] {
+            app.action("op:cell:reel").unwrap();
+            app.input(reel);
+            app.action("op:cell:path").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+
+        let output = data.path.join("cineon-gui-out");
+        app.action("op:field:output_dir").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:text_file").unwrap();
+        app.input(edl.to_str().unwrap());
+        app.action("op:choice:bit_depth:16").unwrap();
+        app.action("op:choice:encoding:linear").unwrap();
+
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["sources"]["REELA"], reel_a.to_str().unwrap());
+        assert_eq!(payload["sources"]["REELB"], reel_b.to_str().unwrap());
+        assert!(payload["text"].as_str().unwrap().contains("REELA"));
+
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("Cineon GUI export records response");
+        assert_eq!(response["frames"], 2);
+        assert_eq!(response["bit_depth"], 16);
+        let files = response["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        let first = crate::cineon_sequence::read(std::path::Path::new(
+            files[0].as_str().unwrap(),
+        ))
+        .unwrap();
+        let second = crate::cineon_sequence::read(std::path::Path::new(
+            files[1].as_str().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(&first.samples[0..3], &[60_000, 10_000, 20_000]);
+        assert_eq!(&second.samples[0..3], &[10_000, 50_000, 40_000]);
+
+        let (lines, label) = operation_result_lines("cineon_sequence_export", Some(response), "")
+            .expect("Cineon GUI result formats");
+        assert_eq!(label, "Cineon");
+        assert!(lines[0].contains("2 frames"), "{lines:?}");
+        assert!(lines[0].contains("16-bit linear Cineon"), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')));
     }
 
     #[test]

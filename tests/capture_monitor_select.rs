@@ -2291,7 +2291,8 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
     }
 
     // 3. Studio recording of "all" (manual and ai modes) MUST refuse honestly
-    // on capture_stop with zero .mp4 written instead of writing 3840x1080 black bars.
+    // at capture_start with studio_status consistent (running=false) and zero
+    // .mp4 written instead of writing 3840x1080 black bars.
     for mode in ["manual", "ai"] {
         server.ok(
             "settings_set",
@@ -2299,12 +2300,15 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
         );
         server.ok("capture_select_source", json!({"source": "all"}));
         let rec_name = format!("studio-all-{mode}-refused");
-        let _ = server.ok("capture_start", json!({"name": rec_name}));
-        std::thread::sleep(Duration::from_millis(250));
-        let studio_err = server.err("capture_stop", json!({}));
+        let studio_err = server.err("capture_start", json!({"name": rec_name}));
         assert!(
             studio_err.contains("outside the live framebuffer"),
             "Studio recording of 'all' ({mode}) must report framebuffer refusal: {studio_err}"
+        );
+        assert_eq!(
+            server.ok("studio_status", json!({}))["capture"]["running"],
+            json!(false),
+            "studio_status must stay running=false after refused capture_start"
         );
         assert!(
             !data.join("captures").join(format!("{rec_name}.mp4")).exists(),
@@ -2799,16 +2803,19 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
     }
 
     // 4. Honest refusal when the X display cannot be read: Studio recording
-    // must report `isError: true` on `capture_stop` and never leave a solid-black
-    // `.mp4` on disk.
+    // must report `isError: true` on `capture_start`, keep `studio_status`
+    // consistent (`running: false`), and never leave a solid-black `.mp4` on disk.
     let unbacked_data = scratch("g2-unbacked-display-refusal");
     let unbacked_server = Server::start(&unbacked_data, &[("DISPLAY", ":253")]);
-    let _ = unbacked_server.ok("capture_start", json!({"name": "unbacked-should-fail"}));
-    std::thread::sleep(Duration::from_millis(250));
-    let unbacked_err = unbacked_server.err("capture_stop", json!({}));
+    let unbacked_err = unbacked_server.err("capture_start", json!({"name": "unbacked-should-fail"}));
     assert!(
         !unbacked_err.is_empty(),
-        "unreadable display must return an error on capture_stop"
+        "unreadable display must return an error on capture_start"
+    );
+    assert_eq!(
+        unbacked_server.ok("studio_status", json!({}))["capture"]["running"],
+        json!(false),
+        "studio_status must stay running=false after unreadable display refusal"
     );
     assert!(
         !unbacked_data
