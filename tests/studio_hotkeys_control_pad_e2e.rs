@@ -918,3 +918,214 @@ fn studio_cli_allowlist_routes_all_five_operations_to_live_server() {
     let status = scratch.cli(&["--studio", conn_str, "studio_status", "{}"]);
     assert!(status.is_object(), "studio_status stayed healthy: {status}");
 }
+
+#[test]
+fn repeated_push_to_talk_starts_restore_original_mute_state_across_entry_paths() {
+    let scratch = Scratch::new("ptt-repeated-starts");
+
+    // 1. Direct CLI standalone path (persisted across invocations):
+    //    Initially muted -> repeated --push-to-talk -> --push-to-talk-end restores muted=true.
+    let muted = scratch.cli(&["--mute-source", "1"]);
+    assert_eq!(muted["track"], json!(1));
+    assert_eq!(muted["muted"], json!(true));
+    let ptt1 = scratch.cli(&["--push-to-talk", "1"]);
+    assert_eq!(ptt1["muted"], json!(false));
+    let ptt2 = scratch.cli(&["--push-to-talk", "1"]);
+    assert_eq!(ptt2["muted"], json!(false));
+    let ended = scratch.cli(&["--push-to-talk-end", "1"]);
+    assert_eq!(
+        ended["muted"],
+        json!(true),
+        "CLI repeated push-to-talk must restore initially muted source: {ended}"
+    );
+
+    //    Initially unmuted -> repeated --push-to-talk -> --push-to-talk-end restores muted=false.
+    let unmuted = scratch.cli(&["--unmute-source", "1"]);
+    assert_eq!(unmuted["muted"], json!(false));
+    let ptt1 = scratch.cli(&["--push-to-talk", "1"]);
+    assert_eq!(ptt1["muted"], json!(false));
+    let ptt2 = scratch.cli(&["--push-to-talk", "1"]);
+    assert_eq!(ptt2["muted"], json!(false));
+    let ended = scratch.cli(&["--push-to-talk-end", "1"]);
+    assert_eq!(
+        ended["muted"],
+        json!(false),
+        "CLI repeated push-to-talk must restore initially unmuted source: {ended}"
+    );
+
+    // 2. Served RPC path (both initially muted and initially unmuted sources):
+    let media_path = write_real_media_mp4(&scratch);
+    let media_str = media_path.to_str().unwrap();
+    let server = LiveServer::start(scratch.path());
+
+    let conn = scratch.path().join("studio.conn");
+    fs::write(
+        &conn,
+        format!("http://127.0.0.1:{}/mcp\n{}\n", server.port, server.key),
+    )
+    .unwrap();
+    let conn_str = conn.to_str().unwrap();
+
+    let switched = server.ok(
+        "source_switch",
+        json!({"kind": "media", "id": media_str, "layer": "ptt_repeat_media"}),
+    );
+    assert!(switched["layers"].is_array());
+
+    // RPC initially muted on track 1.
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    assert_eq!(server.ok("push_to_talk", json!({"source": "1"}))["muted"], json!(false));
+    assert_eq!(server.ok("push_to_talk", json!({"source": "1"}))["muted"], json!(false));
+    let ended = server.ok("push_to_talk_end", json!({"source": "1"}));
+    assert_eq!(
+        ended["muted"],
+        json!(true),
+        "RPC repeated push-to-talk must restore initially muted source: {ended}"
+    );
+
+    // RPC initially unmuted on track 1.
+    assert_eq!(server.ok("unmute_source", json!({"source": "1"}))["muted"], json!(false));
+    assert_eq!(server.ok("push_to_talk", json!({"source": "1"}))["muted"], json!(false));
+    assert_eq!(server.ok("push_to_talk", json!({"source": "1"}))["muted"], json!(false));
+    let ended = server.ok("push_to_talk_end", json!({"source": "1"}));
+    assert_eq!(
+        ended["muted"],
+        json!(false),
+        "RPC repeated push-to-talk must restore initially unmuted source: {ended}"
+    );
+
+    // 3. --studio allowlist on real media source (track 2), both muted and unmuted.
+    let arg = json!({"source": media_str}).to_string();
+    assert_eq!(
+        scratch.cli(&["--studio", conn_str, "mute_source", &arg])["muted"],
+        json!(true)
+    );
+    assert_eq!(
+        scratch.cli(&["--studio", conn_str, "push_to_talk", &arg])["muted"],
+        json!(false)
+    );
+    assert_eq!(
+        scratch.cli(&["--studio", conn_str, "push_to_talk", &arg])["muted"],
+        json!(false)
+    );
+    let ended = scratch.cli(&["--studio", conn_str, "push_to_talk_end", &arg]);
+    assert_eq!(ended["track"], json!(2));
+    assert_eq!(
+        ended["muted"],
+        json!(true),
+        "--studio repeated push-to-talk must restore initially muted media source: {ended}"
+    );
+
+    assert_eq!(
+        scratch.cli(&["--studio", conn_str, "unmute_source", &arg])["muted"],
+        json!(false)
+    );
+    assert_eq!(
+        scratch.cli(&["--studio", conn_str, "push_to_talk", &arg])["muted"],
+        json!(false)
+    );
+    assert_eq!(
+        scratch.cli(&["--studio", conn_str, "push_to_talk", &arg])["muted"],
+        json!(false)
+    );
+    let ended = scratch.cli(&["--studio", conn_str, "push_to_talk_end", &arg]);
+    assert_eq!(ended["track"], json!(2));
+    assert_eq!(
+        ended["muted"],
+        json!(false),
+        "--studio repeated push-to-talk must restore initially unmuted media source: {ended}"
+    );
+
+    // 4. Built-in hotkeys.push_to_talk repeated press (auto-repeat) -> release.
+    let set = scratch.cli(&["--settings-set", "hotkeys.push_to_talk=f13"]);
+    assert_eq!(set["value"], json!("f13"));
+
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}))["results"][0]["muted"],
+        json!(false)
+    );
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}))["results"][0]["muted"],
+        json!(false)
+    );
+    let released = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(
+        released["results"][0]["muted"],
+        json!(true),
+        "built-in repeated push-to-talk press must restore initially muted source: {released}"
+    );
+
+    assert_eq!(server.ok("unmute_source", json!({"source": "1"}))["muted"], json!(false));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}))["results"][0]["muted"],
+        json!(false)
+    );
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}))["results"][0]["muted"],
+        json!(false)
+    );
+    let released = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(
+        released["results"][0]["muted"],
+        json!(false),
+        "built-in repeated push-to-talk press must restore initially unmuted source: {released}"
+    );
+
+    // 5. Loaded hotkey profile binding repeated press -> release.
+    let profile = scratch.path().join("ptt-repeat-profile.json");
+    fs::write(
+        &profile,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "f14", "operation": {"kind": "push_to_talk", "source": "2"}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        server.ok(
+            "hotkey_profile_load",
+            json!({"path": profile.to_str().unwrap(), "persist": false})
+        )["loaded"],
+        json!(true)
+    );
+
+    assert_eq!(server.ok("mute_source", json!({"source": "2"}))["muted"], json!(true));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f14", "pressed": true}))["results"][0]["muted"],
+        json!(false)
+    );
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f14", "pressed": true}))["results"][0]["muted"],
+        json!(false)
+    );
+    let released = server.ok("hotkey_macros", json!({"stroke": "f14", "pressed": false}));
+    assert_eq!(
+        released["results"][0]["muted"],
+        json!(true),
+        "profile hotkey repeated push-to-talk press must restore initially muted source: {released}"
+    );
+
+    assert_eq!(server.ok("unmute_source", json!({"source": "2"}))["muted"], json!(false));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f14", "pressed": true}))["results"][0]["muted"],
+        json!(false)
+    );
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f14", "pressed": true}))["results"][0]["muted"],
+        json!(false)
+    );
+    let released = server.ok("hotkey_macros", json!({"stroke": "f14", "pressed": false}));
+    assert_eq!(
+        released["results"][0]["muted"],
+        json!(false),
+        "profile hotkey repeated push-to-talk press must restore initially unmuted source: {released}"
+    );
+}

@@ -4576,20 +4576,82 @@ impl Studio {
         }))
     }
 
+    fn apply_audio_mute_locked(
+        &self,
+        st: &mut StudioState,
+        track: u64,
+        mute: Option<bool>,
+    ) -> R<(V, StudioEvent)> {
+        let state = audio_track(st, track)?;
+        state.muted = mute.unwrap_or(!state.muted);
+        let (muted, gain_db, solo) = (state.muted, state.gain_db, state.solo);
+        st.control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tracks
+            .insert(track, (muted, gain_db));
+        persist_studio_audio_state(st);
+        let event = self.log(
+            st,
+            "audio_track_changed",
+            &format!("track={track} muted={muted} solo={solo} gain_db={gain_db}"),
+        );
+        Ok((
+            json!({"track": track, "muted": muted, "solo": solo, "gain_db": gain_db}),
+            event,
+        ))
+    }
+
     fn audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
-            let state = audio_track(&mut st, track)?;
-            state.muted = mute.unwrap_or(!state.muted);
-            let (muted, gain_db, solo) = (state.muted, state.gain_db, state.solo);
-            st.control.lock().unwrap_or_else(|p| p.into_inner()).tracks.insert(track, (muted, gain_db));
-            persist_studio_audio_state(&st);
-            let event = self.log(
-                &mut st,
-                "audio_track_changed",
-                &format!("track={track} muted={muted} solo={solo} gain_db={gain_db}"),
-            );
-            (json!({"track": track, "muted": muted, "solo": solo, "gain_db": gain_db}), event)
+            let _ = audio_track(&mut st, track)?;
+            st.ptt_mute_before.remove(&track);
+            self.apply_audio_mute_locked(&mut st, track, mute)?
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn push_to_talk_start(&self, source: Option<&str>) -> R<V> {
+        let source = source.unwrap_or("1");
+        let (result, event) = {
+            let mut st = self.lock();
+            let track = resolve_audio_source_track(&st, source)?;
+            let prior = audio_track(&mut st, track)?.muted;
+            st.ptt_mute_before.entry(track).or_insert(prior);
+            self.apply_audio_mute_locked(&mut st, track, Some(false))?
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn push_to_talk_end(&self, source: Option<&str>) -> R<V> {
+        let source = source.unwrap_or("1");
+        let (result, event) = {
+            let mut st = self.lock();
+            let track = resolve_audio_source_track(&st, source)?;
+            let _ = audio_track(&mut st, track)?;
+            let restore = st.ptt_mute_before.remove(&track).unwrap_or(true);
+            self.apply_audio_mute_locked(&mut st, track, Some(restore))?
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn push_to_talk_toggle(&self, source: Option<&str>) -> R<V> {
+        let source = source.unwrap_or("1");
+        let (result, event) = {
+            let mut st = self.lock();
+            let track = resolve_audio_source_track(&st, source)?;
+            let current_muted = audio_track(&mut st, track)?.muted;
+            let next_muted = if let Some(prior) = st.ptt_mute_before.remove(&track) {
+                prior
+            } else {
+                st.ptt_mute_before.insert(track, current_muted);
+                false
+            };
+            self.apply_audio_mute_locked(&mut st, track, Some(next_muted))?
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
@@ -5552,25 +5614,8 @@ impl Studio {
                 let track = resolve_audio_source_track(&self.lock(), &source)?;
                 self.audio_mute(track, Some(false))
             }
-            Operation::PushToTalk { source } => {
-                let track =
-                    resolve_audio_source_track(&self.lock(), source.as_deref().unwrap_or("1"))?;
-                {
-                    let mut st = self.lock();
-                    let prior = st.audio.get(&track).is_some_and(|track| track.muted);
-                    st.ptt_mute_before.insert(track, prior);
-                }
-                self.audio_mute(track, Some(false))
-            }
-            Operation::PushToTalkEnd { source } => {
-                let track =
-                    resolve_audio_source_track(&self.lock(), source.as_deref().unwrap_or("1"))?;
-                let prior = {
-                    let mut st = self.lock();
-                    st.ptt_mute_before.remove(&track)
-                };
-                self.audio_mute(track, Some(prior.unwrap_or(true)))
-            }
+            Operation::PushToTalk { source } => self.push_to_talk_start(source.as_deref()),
+            Operation::PushToTalkEnd { source } => self.push_to_talk_end(source.as_deref()),
         }
     }
 
@@ -6828,45 +6873,9 @@ impl Studio {
                 };
                 self.audio_mute(track, Some(false))
             }
-            "push_to_talk" => {
-                let source = find("source").unwrap_or("1");
-                let track = {
-                    let mut st = self.lock();
-                    let track = resolve_audio_source_track(&st, source)?;
-                    let prior = st.audio.get(&track).is_some_and(|track| track.muted);
-                    st.ptt_mute_before.insert(track, prior);
-                    track
-                };
-                self.audio_mute(track, Some(false))
-            }
-            "push_to_talk_end" => {
-                let source = find("source").unwrap_or("1");
-                let track = {
-                    let st = self.lock();
-                    resolve_audio_source_track(&st, source)?
-                };
-                let prior = {
-                    let mut st = self.lock();
-                    st.ptt_mute_before.remove(&track)
-                };
-                self.audio_mute(track, Some(prior.unwrap_or(true)))
-            }
-            "push_to_talk_toggle" => {
-                let source = find("source").unwrap_or("1");
-                let track = {
-                    let st = self.lock();
-                    resolve_audio_source_track(&st, source)?
-                };
-                let talking = {
-                    let st = self.lock();
-                    st.ptt_mute_before.contains_key(&track)
-                };
-                if talking {
-                    self.command("push_to_talk_end", &[("source".to_string(), source.to_string())])
-                } else {
-                    self.command("push_to_talk", &[("source".to_string(), source.to_string())])
-                }
-            }
+            "push_to_talk" => self.push_to_talk_start(find("source")),
+            "push_to_talk_end" => self.push_to_talk_end(find("source")),
+            "push_to_talk_toggle" => self.push_to_talk_toggle(find("source")),
             "run_macro" => {
                 let name = required("name")?;
                 self.run_macro(name, None, &json!({}))
@@ -7015,13 +7024,17 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                 }
             }
             HotkeyAction::PushToTalk => {
-                let muted = phase != DispatchPhase::Pressed;
-                let res = self.audio_mute(1, Some(muted))?;
+                let pressed = phase == DispatchPhase::Pressed;
+                let res = if pressed {
+                    self.push_to_talk_start(None)?
+                } else {
+                    self.push_to_talk_end(None)?
+                };
                 Ok(Some((
-                    if muted {
-                        "Live studio push-to-talk released".into()
-                    } else {
+                    if pressed {
                         "Live studio push-to-talk engaged".into()
+                    } else {
+                        "Live studio push-to-talk released".into()
                     },
                     res,
                 )))

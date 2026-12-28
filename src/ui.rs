@@ -9258,6 +9258,92 @@ audio_mute track=3 mute=true
             );
         }
     }
+
+    #[test]
+    fn gui_repeated_push_to_talk_hotkey_restores_original_mute_state() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-ptt-repeated-starts");
+        let mut app = App::try_new(start(true)).unwrap();
+        app.hk_enabled = true;
+        app.hk_focus_policy = "always".to_owned();
+
+        let profile_path = home().join("gui-ptt-repeat-profile.json");
+        fs::write(
+            &profile_path,
+            serde_json::to_string(&serde_json::json!({
+                "format": "hotkey-macro-profile",
+                "bindings": [
+                    {"stroke": "f13", "operation": {"kind": "push_to_talk", "source": "1"}}
+                ],
+                "macros": [],
+                "rules": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = app
+            .mcp
+            .load_studio_hotkey_profile(&serde_json::json!({
+                "path": profile_path.to_str().unwrap(),
+                "persist": false
+            }))
+            .unwrap();
+        assert_eq!(loaded["loaded"], serde_json::json!(true));
+
+        let stroke = crate::hotkey_macros::KeyStroke::parse("f13").unwrap();
+        let press = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke: stroke.clone(),
+        };
+        let release = crate::hotkey_macros::KeyEvent {
+            pressed: false,
+            stroke,
+        };
+        let track1_muted = |app: &App| -> bool {
+            let status = app
+                .mcp
+                .studio_audio_source_command("studio_status", &serde_json::json!({}))
+                .unwrap();
+            status["audio_tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["track"] == serde_json::json!(1))
+                .unwrap()["muted"]
+                .as_bool()
+                .unwrap()
+        };
+
+        // Initially muted: repeated GUI hotkey press -> release restores muted=true.
+        app.mcp
+            .studio_audio_source_command("mute_source", &serde_json::json!({"source": "1"}))
+            .unwrap();
+        assert!(track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&release, true));
+        assert!(
+            track1_muted(&app),
+            "GUI repeated push-to-talk hotkey press must restore initially muted track"
+        );
+
+        // Initially unmuted: repeated GUI hotkey press -> release restores muted=false.
+        app.mcp
+            .studio_audio_source_command("unmute_source", &serde_json::json!({"source": "1"}))
+            .unwrap();
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&release, true));
+        assert!(
+            !track1_muted(&app),
+            "GUI repeated push-to-talk hotkey press must restore initially unmuted track"
+        );
+    }
 }
 
 include!("conversion_controls.rs");
