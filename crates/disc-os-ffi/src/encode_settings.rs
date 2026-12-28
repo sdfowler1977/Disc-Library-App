@@ -106,6 +106,10 @@ pub enum EncodeVideoCodec {
     ProRes422,
     /// SMPTE RDD 36 422 HQ (10-bit 4:2:2 intraframe mezzanine, `apch`).
     ProRes422Hq,
+    /// SMPTE RDD 36 4444 (10-bit 4:4:4 intraframe mezzanine, `ap4h`).
+    ProRes4444,
+    /// SMPTE RDD 36 4444 XQ (10-bit 4:4:4 intraframe mezzanine, `ap4x`).
+    ProRes4444Xq,
 }
 
 impl EncodeVideoCodec {
@@ -119,6 +123,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => u32::from_le_bytes(*b"apcs"),
             Self::ProRes422 => u32::from_le_bytes(*b"apcn"),
             Self::ProRes422Hq => u32::from_le_bytes(*b"apch"),
+            Self::ProRes4444 => u32::from_le_bytes(*b"ap4h"),
+            Self::ProRes4444Xq => u32::from_le_bytes(*b"ap4x"),
         }
     }
 
@@ -133,6 +139,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => "SMPTE RDD 36 422 LT",
             Self::ProRes422 => "SMPTE RDD 36 422",
             Self::ProRes422Hq => "SMPTE RDD 36 422 HQ",
+            Self::ProRes4444 => "SMPTE RDD 36 4444",
+            Self::ProRes4444Xq => "SMPTE RDD 36 4444 XQ",
         }
     }
 
@@ -147,6 +155,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => "prores_lt",
             Self::ProRes422 => "prores_422",
             Self::ProRes422Hq => "prores_422_hq",
+            Self::ProRes4444 => "prores_4444",
+            Self::ProRes4444Xq => "prores_4444_xq",
         }
     }
 
@@ -165,16 +175,22 @@ impl EncodeVideoCodec {
             "prores_422_hq" | "prores-422-hq" | "prores_hq" | "prores-hq" | "apch" => {
                 Some(Self::ProRes422Hq)
             }
+            "prores_4444" | "prores-4444" | "prores4444" | "ap4h" => Some(Self::ProRes4444),
+            "prores_4444_xq" | "prores-4444-xq" | "prores4444xq" | "ap4x" => {
+                Some(Self::ProRes4444Xq)
+            }
             _ => None,
         }
     }
 
     /// Every codec, in the order the product prefers them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Hevc,
         Self::Av1,
         Self::H264,
         Self::H264Intra,
+        Self::ProRes4444Xq,
+        Self::ProRes4444,
         Self::ProRes422Hq,
         Self::ProRes422,
         Self::ProResLt,

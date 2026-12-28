@@ -6195,6 +6195,10 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--conversion-profiles list
+--conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
+--convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
+--conversion-profiles export '{"source":"movie.mov","markers":[{"kind":"cut","frame":42,"label":"Take"}]}'
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
@@ -6252,6 +6256,12 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --disc-mastering verify '{"path":"archive.iso"}'
 --disc-mastering burn_disc '{"image":"archive.iso","device":"/dev/sr0"}'
 --disc-mastering burn_audio_cd '{"image":"album.cue","device":"/dev/sr0"}'
+--iso-archive dump      '{"source":"/dev/sr0","output_dir":"archive"}'
+--iso-archive dump      '{"source":"disc.img","output":"archive/disc.bin"}'
+--iso-archive manifest  '{"source":"disc.img","output_dir":"archive","sector_stride":4}'
+--iso-archive verify    '{"source":"disc.img","manifest":"archive/disc.manifest.json"}'
+--iso-archive browse    '{"source":"disc.iso"}'
+--iso-archive extract   '{"source":"disc.iso","destination":"files","paths":["/NOTES.TXT"]}'
 --broadcast-capture radio_discover '{"directory_url":"https://example.org/stations.json","genre":"jazz"}'
 --broadcast-capture radio_record '{"stream_url":"https://example.org/stream","output_dir":"captures","duration_seconds":30,"auto_split":true,"write_tags":true}'
 --broadcast-capture radio_record_parallel '{"station_ids":["rad-1","rad-2"],"output_dir":"captures","duration_seconds":30}'
@@ -6263,7 +6273,7 @@ Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, iso_archive.layout, iso_archive.sector_stride, iso_archive.retry_count, iso_archive.retry_backoff_ms, iso_archive.fill_policy, iso_archive.fill_pattern, iso_archive.workers, iso_archive.chunk_sectors, iso_archive.overwrite, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -6330,11 +6340,13 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_delay"
             | "streaming_outputs"
             | "stream_health"
+            | "conversion_profiles"
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "iso_archive"
             | "midi_control"
             | "premiere_ingest"
             | "per_app_audio"
@@ -6741,6 +6753,10 @@ fn operation_defaults_inner(
     }
     if name == "streaming_outputs" {
         let _ = crate::streaming_outputs::OperationState::from_text(text)?;
+        return Ok(values);
+    }
+    if name == "conversion_profiles" {
+        crate::conversion_profiles::validate_defaults(&values)?;
         return Ok(values);
     }
     for field in [
@@ -7205,6 +7221,14 @@ pub fn gui_disc_mastering(
     crate::disc_mastering::operation_with_progress(&x, on_progress)
 }
 
+pub fn gui_iso_archive(
+    input: &str,
+    on_progress: &mut dyn FnMut(crate::iso_archive::Progress),
+) -> R<Value> {
+    let x = operation_input("iso_archive", input, true)?;
+    crate::iso_archive::operation_with_progress(&x, on_progress)
+}
+
 fn request_value(name: &str, input: &str) -> R<Value> {
     reject_duplicate_json_keys(input)?;
     let request = serde_json::from_str(input).map_err(|e| e.to_string())?;
@@ -7581,6 +7605,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "scene_collections"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "conversion_profiles"
                 | "radio_recorder"
                 | "podcast_manager"
         ) {
@@ -7728,6 +7753,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "webp_sequence" => Some("webp_sequence."),
+        "qoi_sequence" => Some("qoi_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
@@ -7754,6 +7780,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
         "disc_mastering" => Some("burn."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
+        "iso_archive" => Some("iso_archive."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
@@ -8404,6 +8431,7 @@ pub(crate) fn run_operation(
         "render_queue" => render::operation(&x),
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
+        "iso_archive" => iso_archive::operation(&x),
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
@@ -8412,6 +8440,7 @@ pub(crate) fn run_operation(
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
+        "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
@@ -8512,6 +8541,7 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
         }
+        "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
@@ -9194,6 +9224,13 @@ pub(crate) fn streaming_outputs_operation_with_studio(
     input: &Value,
     live_studio: Option<&dyn crate::streaming_backend::LiveStudioBridge>,
 ) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let global_yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    let configured_max_frames = runtime_settings()
+        .ok()
+        .and_then(|reg| reg.get_int("stream.fanout_max_frames").ok())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
     let action = input
         .as_object()
         .and_then(|obj| obj.get("action"))
@@ -9209,16 +9246,28 @@ pub(crate) fn streaming_outputs_operation_with_studio(
             state.hydrate_secrets(&secrets);
             let mut health = load_stream_health_state_unlocked()?;
             apply_stream_health_settings(&mut health)?;
-            crate::streaming_outputs::prepare_fanout_with_health(input, &state, &health)?
+            crate::streaming_outputs::prepare_fanout_with_policy(
+                input,
+                &state,
+                &health,
+                configured_max_frames,
+                global_yolo,
+            )?
         };
         // 2. Execute parallel network connects + parallel multicore encode/send
         //    with live transport telemetry -> ABR ladder -> live encoder bitrate
-        //    adaptation without holding studio.lock.
-        let runtime =
-            crate::streaming_backend::ProductStreamingRuntime::new(live_studio, plan.targets.len());
-        let execution = crate::streaming_outputs::execute_fanout(&plan, &runtime)?;
+        //    adaptation without holding studio.lock. Always collect per-target
+        //    failover refusal counts even when 0 frames deliver.
+        let runtime = crate::streaming_backend::ProductStreamingRuntime::new_with_yolo(
+            live_studio,
+            plan.targets.len(),
+            plan.yolo,
+        );
+        let execution = crate::streaming_outputs::execute_fanout_all(&plan, &runtime)?;
         // 3. Re-acquire studio.lock, reload latest studio.json, merge streaming
-        //    outputs AND stream_health telemetry/ABR deltas atomically.
+        //    outputs AND stream_health telemetry/ABR deltas atomically BEFORE
+        //    surfacing any zero-frame delivery error so refusal counts persist
+        //    on every path.
         let _lock = lock_studio_settings()?;
         let mut latest = load_streaming_outputs_state_unlocked()?;
         let secrets = load_streaming_outputs_secrets()?;
@@ -9229,6 +9278,9 @@ pub(crate) fn streaming_outputs_operation_with_studio(
         let response = crate::streaming_outputs::commit_fanout(&mut latest, &execution);
         persist_streaming_outputs_state_unlocked(&latest, false)?;
         persist_stream_health_state_unlocked(&latest_health)?;
+        if let Some(err) = execution.delivery_error {
+            return Err(err);
+        }
         return Ok(response);
     }
 
@@ -9238,7 +9290,16 @@ pub(crate) fn streaming_outputs_operation_with_studio(
     let mut state = load_streaming_outputs_state_unlocked()?;
     let mut secrets = load_streaming_outputs_secrets()?;
     state.hydrate_secrets(&secrets);
-    let runtime = crate::streaming_backend::ProductStreamingRuntime::new(live_studio, 1);
+    let request_yolo = input
+        .as_object()
+        .and_then(|obj| obj.get("yolo"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let runtime = crate::streaming_backend::ProductStreamingRuntime::new_with_yolo(
+        live_studio,
+        1,
+        request_yolo || global_yolo,
+    );
     let output = crate::streaming_outputs::operation_with_runtime(input, &state, &runtime)?;
     let vcam_published = action == Some("vcam")
         && input
@@ -9650,6 +9711,11 @@ fn apply_stream_health_settings(state: &mut crate::stream_health::StreamHealthSt
 
 fn streaming_outputs_secrets_path() -> PathBuf {
     streaming_outputs_secrets_dir().join("streaming_outputs.keys")
+}
+
+pub(crate) fn load_streaming_outputs_secrets_snapshot(
+) -> R<std::collections::BTreeMap<String, String>> {
+    load_streaming_outputs_secrets()
 }
 
 fn load_streaming_outputs_secrets() -> R<std::collections::BTreeMap<String, String>> {

@@ -388,6 +388,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
+                | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
@@ -405,6 +406,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "loudness_normalizer"
                 | "library_export"
                 | "live_voice_chain"
+                | "iso_archive"
                 | "premiere_ingest"
                 | "per_app_audio"
         ) {
@@ -506,6 +508,12 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             "timeline_edl" => {
                 props["source_path"] = json!({"type":"string"});
                 props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+            }
+            "qoi_sequence" => {
+                props["sources"] = json!({"type":["object","array"]});
+                // An edit decision list spans lines, so the timeline text is
+                // a multiline string rather than a single one.
                 props["text"] = json!({"type":"string","format":"multiline"});
             }
             "video_filters" => {
