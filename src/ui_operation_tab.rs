@@ -1397,7 +1397,26 @@ fn format_sdi_input_lines(response: &OperationValue) -> Vec<String> {
     }
     if let (Some(w), Some(h)) = (response["width"].as_u64(), response["height"].as_u64()) {
         let kf = response["key_fill_mode"].as_str().unwrap_or("auto");
-        push_wrapped(&mut lines, format!("Frame: {w}x{h}  ·  Key/Fill: {kf}"));
+        let bpc = response["processing_bit_depth"].as_u64().unwrap_or(8);
+        push_wrapped(
+            &mut lines,
+            format!("Frame: {w}x{h} ({bpc}-bit)  ·  Key/Fill: {kf}"),
+        );
+    }
+    if let Some(workers) = response["workers_used"].as_u64().filter(|&w| w > 0) {
+        let mode = response["resource_mode"].as_str().unwrap_or("standard");
+        push_wrapped(
+            &mut lines,
+            format!("Workers: {workers}  ·  Mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if let Some(delta_us) = response["key_fill_sync_delta_us"].as_i64() {
+        let df = response["key_fill_dropped_fill"].as_u64().unwrap_or(0);
+        let dk = response["key_fill_dropped_key"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Key/Fill sync: {delta_us} us (dropped fill: {df}, key: {dk})"),
+        );
     }
     if let Some(ch) = response["audio_channels"].as_u64().filter(|&c| c > 0) {
         push_wrapped(&mut lines, format!("Embedded audio: {ch} channel(s)"));
@@ -9323,6 +9342,10 @@ impl OperationPanel {
                             | "timecode_drop_frame"
                             | "fixture_path"
                             | "key_fixture_path"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
                     ),
                     "capture_frame" => matches!(
                         key,
@@ -9339,6 +9362,10 @@ impl OperationPanel {
                             | "backdrop_color"
                             | "output"
                             | "audio_output"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
                     ),
                     "record" => matches!(
                         key,
@@ -9358,6 +9385,10 @@ impl OperationPanel {
                             | "audio_output"
                             | "frames"
                             | "bitrate_kbps"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
                     ),
                     "create_fixture" => matches!(
                         key,
@@ -9372,6 +9403,8 @@ impl OperationPanel {
                             | "include_key"
                             | "embedded_audio_channels"
                             | "start_timecode"
+                            | "key_pts_offset_ms"
+                            | "key_pts_drift_ms_per_frame"
                     ),
                     "register_scene" => matches!(
                         key,
@@ -9387,6 +9420,10 @@ impl OperationPanel {
                             | "timecode_drop_frame"
                             | "fixture_path"
                             | "key_fixture_path"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
                     ),
                     _ => false,
                 }

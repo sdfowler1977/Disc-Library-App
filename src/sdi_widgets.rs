@@ -570,10 +570,10 @@ mod tests {
         let mut reg = SettingsRegistry::new();
         let mut surface = SdiInputWidgetSurface::from_registry(&reg);
         surface
-            .dispatch("select_sdi_device", Some(&json!("DeckLink Duo 2")), None)
+            .dispatch("select_sdi_device", Some(&json!("SDI Capture 1")), None)
             .unwrap();
         surface
-            .dispatch("select_sdi_key_device", Some(&json!("DeckLink Duo 2 (2)")), None)
+            .dispatch("select_sdi_key_device", Some(&json!("SDI Capture 2")), None)
             .unwrap();
         surface
             .dispatch("select_sdi_input_format", Some(&json!("1080p59.94")), None)
@@ -596,8 +596,8 @@ mod tests {
         assert_eq!(state["sdi.input.format"], "1080p59.94");
         assert_eq!(state["sdi.input.key_fill_mode"], "premultiplied_key_fill");
         assert_eq!(state["sdi.input.audio_channels"], "3+4");
-        assert_eq!(reg.get_text("cap.pro.sdi_device").unwrap(), "DeckLink Duo 2");
-        assert_eq!(reg.get_text("cap.pro.sdi_key_device").unwrap(), "DeckLink Duo 2 (2)");
+        assert_eq!(reg.get_text("cap.pro.sdi_device").unwrap(), "SDI Capture 1");
+        assert_eq!(reg.get_text("cap.pro.sdi_key_device").unwrap(), "SDI Capture 2");
         assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "1080p59.94");
         assert_eq!(
             reg.get_text("cap.pro.sdi_key_fill_mode").unwrap(),

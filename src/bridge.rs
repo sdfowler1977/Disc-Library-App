@@ -8770,7 +8770,16 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "embedded_audio_channels": {"type": "integer", "minimum": 1, "maximum": 16},
                     "scene": {"type": "string"},
                     "layer": {"type": "string"},
-                    "source_id": {"type": "string"}
+                    "source_id": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"},
+                    "key_fill_max_skew_ms": {"type": "integer", "minimum": 0},
+                    "key_fill_sync_policy": {
+                        "type": "string",
+                        "enum": ["align", "strict", "nearest"]
+                    },
+                    "key_pts_offset_ms": {"type": "integer"},
+                    "key_pts_drift_ms_per_frame": {"type": "integer"}
                 });
             } else if name == crate::chroma_key::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

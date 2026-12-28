@@ -312,6 +312,42 @@ impl SdiKeyFillMode {
     }
 }
 
+/// Timestamp synchronization policy for dual-link key/fill SDI streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SdiKeyFillSyncPolicy {
+    /// Advance whichever input lags until `|fill_pts - key_pts| <= max_skew`.
+    #[default]
+    Align,
+    /// Require fill and key timestamps to align within `max_skew` or return a
+    /// scoped synchronization error.
+    Strict,
+    /// Select the nearest-timestamped key frame within a bounded lookahead window.
+    Nearest,
+}
+
+impl SdiKeyFillSyncPolicy {
+    pub const KEYS: &'static [&'static str] = &["align", "strict", "nearest"];
+
+    pub fn parse(raw: &str) -> R<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "align" | "auto" => Ok(Self::Align),
+            "strict" => Ok(Self::Strict),
+            "nearest" => Ok(Self::Nearest),
+            other => Err(format!(
+                "Unsupported SDI key/fill sync policy '{other}'; expected align, strict or nearest"
+            )),
+        }
+    }
+
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Align => "align",
+            Self::Strict => "strict",
+            Self::Nearest => "nearest",
+        }
+    }
+}
+
 /// Embedded SDI audio channel selection (SMPTE 272M / SMPTE 299M 1..=16 channels).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SdiAudioChannelSelection {

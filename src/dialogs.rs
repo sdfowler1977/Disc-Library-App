@@ -4170,6 +4170,16 @@ fn capture_engine_settings_from(
             "cap.adv.sdi_audio_channels" => out.studio.sdi_audio_channels = v.to_owned(),
             "cap.adv.sdi_fixture_path" => out.studio.sdi_fixture_path = v.to_owned(),
             "cap.adv.sdi_key_fixture_path" => out.studio.sdi_key_fixture_path = v.to_owned(),
+            "cap.adv.sdi_workers" => {
+                out.studio.sdi_workers = v.parse().unwrap_or(out.studio.sdi_workers)
+            }
+            "cap.adv.sdi_key_fill_max_skew_ms" => {
+                out.studio.sdi_key_fill_max_skew_ms =
+                    v.parse().unwrap_or(out.studio.sdi_key_fill_max_skew_ms)
+            }
+            "cap.adv.sdi_key_fill_sync_policy" => {
+                out.studio.sdi_key_fill_sync_policy = v.to_owned()
+            }
             _ => {}
         }
     }

@@ -237,7 +237,7 @@ fn sdi_cli_settings_key_fill_timecode_audio_and_clean_recordings_e2e() {
             &dir,
             &[
                 "--sdi-input",
-                r#"{"action":"capture_frame","device":"DeckLink-Missing"}"#,
+                r#"{"action":"capture_frame","device":"SDI-Missing"}"#,
             ],
         );
         assert!(!cap_ok, "must refuse live SDI capture when hardware is absent");
@@ -256,21 +256,27 @@ fn sdi_cli_settings_key_fill_timecode_audio_and_clean_recordings_e2e() {
             "--sdi-input",
             &json!({
                 "action": "configure",
-                "device": "DeckLink Duo 2",
-                "key_device": "DeckLink Duo 2 (2)",
+                "device": "SDI Capture 1",
+                "key_device": "SDI Capture 2",
                 "input_format": "1080p29.97",
                 "key_fill_mode": "external_key_fill",
                 "audio_channels": "3+4",
                 "timecode_source": "rp188_vitc",
                 "timecode_drop_frame": "drop_frame",
                 "fixture_path": fill_fix.display().to_string(),
-                "key_fixture_path": key_fix.display().to_string()
+                "key_fixture_path": key_fix.display().to_string(),
+                "workers": 4,
+                "key_fill_max_skew_ms": 15,
+                "key_fill_sync_policy": "align"
             })
             .to_string(),
         ],
     );
-    assert_eq!(cfg_res["config"]["device"], "DeckLink Duo 2");
-    assert_eq!(cfg_res["config"]["key_device"], "DeckLink Duo 2 (2)");
+    assert_eq!(cfg_res["config"]["device"], "SDI Capture 1");
+    assert_eq!(cfg_res["config"]["key_device"], "SDI Capture 2");
+    assert_eq!(cfg_res["config"]["workers"], 4);
+    assert_eq!(cfg_res["config"]["key_fill_max_skew_ms"], 15);
+    assert_eq!(cfg_res["config"]["key_fill_sync_policy"], "align");
     assert_eq!(cfg_res["config"]["input_format"], "1080p29.97");
     assert_eq!(cfg_res["config"]["key_fill_mode"], "external_key_fill");
     assert_eq!(cfg_res["config"]["audio_channels"], "3+4");
@@ -753,6 +759,121 @@ fn sdi_regression_mixed_formats_eof_clear_config_and_strict_validation_e2e() {
     );
     assert!(!bad_w_ok, "odd width must be rejected");
     assert!(bad_w_err.contains("width"), "{bad_w_err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sdi_10bit_mov_16bit_png_key_fill_timestamp_sync_and_yolo_parallelism_e2e() {
+    let dir = scratch("precision-sync-yolo");
+    let fill_fix = dir.join("offset_fill_v210.sdifix");
+    let key_fix = dir.join("offset_key_v210.sdifix");
+
+    // Create 10-bit V210 dual-link fixture where key starts 66 ms (~2 frames) late!
+    cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "create_fixture",
+                "output": fill_fix.display().to_string(),
+                "key_output": key_fix.display().to_string(),
+                "width": 64,
+                "height": 32,
+                "fps_num": 30,
+                "fps_den": 1,
+                "frames": 8,
+                "pixel_format": "v210",
+                "include_key": false,
+                "embedded_audio_channels": 4,
+                "start_timecode": "01:00:00.00",
+                "key_pts_offset_ms": 66
+            })
+            .to_string(),
+        ],
+    );
+
+    // 1. Align mode must drop the 2 lagging fill frames and align fill & key at ~66ms,
+    //    preserve 10-bit precision into a 16-bit RGBA PNG, and honor uncapped YOLO workers!
+    let snap16 = dir.join("sdi_10bit_aligned.png");
+    let cap = cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "capture_frame",
+                "key_fill_mode": "external_key_fill",
+                "key_fill_sync_policy": "align",
+                "key_fill_max_skew_ms": 10,
+                "workers": 6,
+                "yolo": true,
+                "fixture_path": fill_fix.display().to_string(),
+                "key_fixture_path": key_fix.display().to_string(),
+                "backdrop_color": "#00FF00",
+                "output": snap16.display().to_string()
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(cap["processing_bit_depth"], 10);
+    assert_eq!(cap["output_bit_depth"], 10);
+    assert_eq!(cap["workers_used"], 6);
+    assert_eq!(cap["yolo_mode"], true);
+    assert_eq!(cap["key_fill_dropped_fill"], 2);
+    assert_eq!(cap["key_fill_sync_delta_us"].as_i64().unwrap().abs() <= 10_000, true);
+    assert_eq!(cap["top_right_bgra"], json!([0, 255, 0, 255]));
+    // Verify PNG IHDR bit depth is 16 (byte 24 in PNG file = IHDR bit depth)!
+    let png_bytes = fs::read(&snap16).unwrap();
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(png_bytes[24], 16, "10-bit V210 capture_frame must write a 16-bit PNG");
+
+    // 2. Strict sync mode must refuse the 66 ms offset instead of pairing wrong instants!
+    let (strict_ok, _, strict_err) = run_cli(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "capture_frame",
+                "key_fill_mode": "external_key_fill",
+                "key_fill_sync_policy": "strict",
+                "key_fill_max_skew_ms": 10,
+                "fixture_path": fill_fix.display().to_string(),
+                "key_fixture_path": key_fix.display().to_string()
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!strict_ok, "strict sync mode must reject 66 ms offset");
+    assert!(strict_err.contains("skew") && strict_err.contains("strict"), "{strict_err}");
+
+    // 3. Record 10-bit V210 end-to-end into a QuickTime ProRes 4444 (.mov) container!
+    let mov_out = dir.join("sdi_10bit_master.mov");
+    let rec_mov = cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "record",
+                "output": mov_out.display().to_string(),
+                "frames": 6,
+                "key_fill_mode": "external_key_fill",
+                "key_fill_sync_policy": "align",
+                "key_fill_max_skew_ms": 10,
+                "workers": 4,
+                "yolo": true,
+                "fixture_path": fill_fix.display().to_string(),
+                "key_fixture_path": key_fix.display().to_string()
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(rec_mov["processing_bit_depth"], 10);
+    assert_eq!(rec_mov["output_bit_depth"], 10);
+    assert_eq!(rec_mov["video_codec"], "prores_4444");
+    assert_eq!(rec_mov["metadata_clean"], true);
+    assert!(rec_mov["frames_recorded"].as_u64().unwrap() >= 4);
+    assert!(fs::metadata(&mov_out).unwrap().len() > 512);
+    assert_no_forbidden_metadata(&mov_out);
 
     let _ = fs::remove_dir_all(&dir);
 }

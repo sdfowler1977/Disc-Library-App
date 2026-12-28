@@ -2461,6 +2461,10 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "timecode_drop_frame",
                     "fixture_path",
                     "key_fixture_path",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
                 ],
                 "capture_frame" => &[
                     "action",
@@ -2477,6 +2481,10 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "backdrop_color",
                     "output",
                     "audio_output",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
                 ],
                 "record" => &[
                     "action",
@@ -2496,6 +2504,10 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "audio_output",
                     "frames",
                     "bitrate_kbps",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
                 ],
                 "create_fixture" => &[
                     "action",
@@ -2510,6 +2522,8 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "include_key",
                     "embedded_audio_channels",
                     "start_timecode",
+                    "key_pts_offset_ms",
+                    "key_pts_drift_ms_per_frame",
                 ],
                 "register_scene" => &[
                     "action",
@@ -2525,6 +2539,10 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "timecode_drop_frame",
                     "fixture_path",
                     "key_fixture_path",
+                    "workers",
+                    "yolo",
+                    "key_fill_max_skew_ms",
+                    "key_fill_sync_policy",
                 ],
                 _ => {
                     return Err(format!(
@@ -2538,6 +2556,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             }
             if let Some(v) = fields.get("key_fill_mode").and_then(Value::as_str) {
                 disc_library::sdi_config::SdiKeyFillMode::parse(v)?;
+            }
+            if let Some(v) = fields.get("key_fill_sync_policy").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiKeyFillSyncPolicy::parse(v)?;
             }
             if let Some(v) = fields.get("audio_channels").and_then(Value::as_str) {
                 disc_library::sdi_config::SdiAudioChannelSelection::parse(v)?;
