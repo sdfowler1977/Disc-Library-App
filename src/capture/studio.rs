@@ -53,6 +53,8 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+#[path = "studio/program_camera.rs"]
+pub mod program_camera;
 #[path = "studio/guidance.rs"]
 pub mod guidance;
 #[cfg(windows)]
@@ -373,6 +375,10 @@ impl StudioSession {
 
     pub fn scenes_mut(&mut self) -> &mut SceneSet {
         &mut self.scenes
+    }
+
+    pub fn in_transition(&self) -> bool {
+        self.active_transition.is_some()
     }
 
     pub fn registry_mut(&mut self) -> &mut SourceRegistry {
