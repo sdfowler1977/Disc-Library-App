@@ -31,6 +31,8 @@ pub mod x11_wire;
 #[cfg(target_os = "linux")]
 pub mod wayland_client;
 
+#[cfg(target_os = "linux")]
+pub mod audio_desktop;
 pub mod audio_linux;
 pub mod audio_out;
 pub mod h264_annexb;
