@@ -1,0 +1,671 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "The wavelet kernel, decomposition depth, progression order and tiling are listed.",
+        "A motion stream reports frame count and frame rate."
+      ],
+      "id": "acceptance.widget.jpeg2000-codec.structure_is_reported",
+      "statement": "The widget reports the wavelet coding structure of the picture or motion stream."
+    },
+    {
+      "expected": [
+        "Every component bit depth, signedness, colour space and alpha role is listed.",
+        "High bit depth streams preserve their declared precision."
+      ],
+      "id": "acceptance.widget.jpeg2000-codec.precision_is_reported",
+      "statement": "The widget reports the component precision and alpha roles."
+    },
+    {
+      "expected": [
+        "The container family and playback-only metadata cleanliness verdict are listed.",
+        "Provenance markers are reported truthfully when present."
+      ],
+      "id": "acceptance.widget.jpeg2000-codec.cleanliness_is_reported",
+      "statement": "The widget reports container cleanliness."
+    },
+    {
+      "expected": [
+        "Every control of the widget is reachable by keyboard.",
+        "The focus order is the order the controls appear in the declaration.",
+        "No control traps the keyboard."
+      ],
+      "id": "acceptance.widget.jpeg2000-codec.keyboard_focus_order",
+      "statement": "Every control of the widget is reachable by keyboard."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.jpeg2000-codec"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "data_contracts": [
+      "codec.jpeg2000.structure",
+      "codec.jpeg2000.precision",
+      "codec.jpeg2000.cleanliness"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "remote_web": {
+      "authorized_projection": "prohibited"
+    },
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "content_digest": "sha256:2a909ec097434e8b8c32bf01a7fede8b17507e88e8c92615bfccf32a8223772b",
+  "declaration_kind": "widget",
+  "description": "The wavelet coding structure, component precision and container cleanliness reported for a picture or motion stream.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.jpeg2000-codec"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.jpeg2000-codec",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false,
+    "web_policy": "policy_required"
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.jpeg2000-codec.content.structure",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "codec.jpeg2000.structure",
+              "enabled": true,
+              "label": "Codestream Structure",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Codestream Structure",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The wavelet kernel, decomposition depth, progression order, tiling and frame rate.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Codestream Structure",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "4a8e91c2-3b7d-4f10-a25e-81c9d0f2b311",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.jpeg2000-codec.content.precision",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "codec.jpeg2000.precision",
+              "enabled": true,
+              "label": "Component Precision",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Component Precision",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The component count, bit depths, signedness, colour space and alpha roles.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Component Precision",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "7b2f50e1-9c4a-4e88-b103-6d4e2a8c9f44",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.jpeg2000-codec.content.cleanliness",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "codec.jpeg2000.cleanliness",
+              "enabled": true,
+              "label": "Container Cleanliness",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Container Cleanliness",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The container kind, byte size and playback-only metadata verdict.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Container Cleanliness",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "9e1c73a4-2d6b-4c55-8f21-3a7b5e0d4c77",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          }
+        ],
+        "id": "widget.disc-library.jpeg2000-codec.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 320,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "Codec Readout",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The wavelet structure, component precision and container cleanliness of the picture or motion stream.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Codec Readout",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "c41d2e80-7b5f-4a12-8e4c-11b0f9a3d620",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.jpeg2000-codec.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 220,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "bounded_collection": true,
+          "data_contract": "codec.jpeg2000.cleanliness",
+          "empty_state": "No picture or motion stream has been probed.",
+          "enabled": true,
+          "error_state": "The picture or motion stream could not be read.",
+          "offline_state": "The picture or motion stream is not reachable.",
+          "precision_policy": "preserve_source_precision",
+          "provenance": "required_for_displayed_values",
+          "state_source": "authoritative_host_binding",
+          "title": "Codec Report State",
+          "unmeasured_state": "The coding parameters have not been measured.",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The state of the wavelet codec readout: unprobed, lossless, lossy or unavailable.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Codec Report State",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "5d3a82f9-1e4c-4b77-9a60-2f8c4d1e7b99",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.jpeg2000-codec.actions.probe_media",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "probe_media",
+          "icon": "controls",
+          "label": "Probe Media"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Inspects the picture or motion stream headers and refreshes the readout.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Probe Media",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "3c7e19b5-8a2f-4d61-b408-9e5a1c3f6d22",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.jpeg2000-codec.actions.verify_roundtrip",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "verify_roundtrip",
+          "icon": "controls",
+          "label": "Verify Precision"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Verifies precision and playback-only metadata cleanliness on the active media.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Verify Precision",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "6f4b28d1-5e9a-4c33-a712-8b3d0e4f9a55",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.jpeg2000-codec",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 200,
+      "minimum_width_dip": 320,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Wavelet Picture and Motion Codec",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The wavelet coding structure, component precision and container cleanliness reported for a picture or motion stream.",
+      "focusable": false,
+      "keyboard_operation": "not_applicable",
+      "name": "Wavelet Picture and Motion Codec",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "8f2b14a7-6c4e-4d19-9a3b-2e7f5c10d842",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "schema_version": 2,
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "8f2b14a7-6c4e-4d19-9a3b-2e7f5c10d842",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "unprobed",
+    "lossless",
+    "lossy",
+    "unavailable"
+  ],
+  "surface_class": "widget",
+  "surface_identity": "Disc Library",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "backdrop": "0x03070c",
+    "inactive": "line",
+    "selected": "foreground",
+    "status": "foreground"
+  },
+  "title": "Wavelet Picture and Motion Codec"
+}

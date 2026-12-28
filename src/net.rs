@@ -170,7 +170,20 @@ pub trait App: Send + Sync + 'static {
     fn tools_for_command(&self, _method: &str, _args: &V) -> Vec<V> {
         self.tools()
     }
+    /// Add operation-specific detail to a rejected request without dispatch.
+    fn operation_error(&self, _name: &str, _request: &V, error: String) -> String {
+        error
+    }
     fn dispatch(&self, method: &str, args: &V) -> R<V>;
+    /// Cancellable variant of [`App::dispatch`]. Long-running operations such as
+    /// `watch_folder_auto_convert` observe `cancel` so MCP
+    /// `notifications/cancelled` terminates in-flight tool calls promptly.
+    fn dispatch_cancellable(&self, method: &str, args: &V, cancel: &AtomicBool) -> R<V> {
+        if cancel.load(Relaxed) {
+            return Err("Cancelled".into());
+        }
+        self.dispatch(method, args)
+    }
     fn output(&self, job: &str) -> R<PathBuf>;
     /// Which interoperability endpoints this app serves, in MCP, ACP and A2A
     /// order. The listener checks this per request, so an endpoint that is
@@ -230,13 +243,126 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
  tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
  ];
     t.extend(app_tools);
+    for entry in &mut t {
+        if !entry["inputSchema"]["oneOf"].is_array() {
+            enrich_tool(entry);
+        }
+    }
+    t
+}
+
+pub(crate) const INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS: &[&str] = &["horizontal", "vertical"];
+pub(crate) const INTERCHANGE_FLAT_TIMECODE_FIELDS: &[&str] = &[
+    "timecode_rate",
+    "timecode_hours",
+    "timecode_minutes",
+    "timecode_seconds",
+    "timecode_frames",
+    "timecode_drop_frame",
+    "rate",
+    "drop_frame",
+];
+
+pub(crate) fn interchange_atoms_constraints() -> V {
+    let any_of = |keys: &[&str]| -> Vec<V> {
+        keys.iter()
+            .map(|key| json!({"type":"object","required":[key]}))
+            .collect()
+    };
+    json!([
+        {
+            "description": "Use either pixel_aspect_ratio or flat spacing fields",
+            "not": {
+                "type": "object",
+                "required": ["pixel_aspect_ratio"],
+                "anyOf": any_of(INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS)
+            }
+        },
+        {
+            "description": "Use either timecode or flat timecode fields",
+            "not": {
+                "type": "object",
+                "required": ["timecode"],
+                "anyOf": any_of(INTERCHANGE_FLAT_TIMECODE_FIELDS)
+            }
+        }
+    ])
+}
+
+pub(crate) fn enrich_time_remap_properties(props: &mut V) {
+    props["speed"] = json!({"type":"number","exclusiveMinimum":0,
+        "description":"Output duration divided by source duration. A speed curve or segment list takes precedence."});
+    props["interpolation"] = json!({"type":"string","enum":["motion","blend"]});
+    props["direction"] = json!({"type":"string","enum":["forward","reverse"]});
+    props["ramp_shape"] = json!({"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]});
+    props["speed_points"] = json!({"type":"array","minItems":1,
+        "description":"Source times start at zero and increase strictly.",
+        "items":{"type":"object","additionalProperties":false,
+            "required":["at_seconds","speed"],"properties":{
+                "at_seconds":{"type":"number","minimum":0},
+                "speed":{"type":"number","exclusiveMinimum":0},
+                "direction":{"type":"string","enum":["forward","reverse"]},
+                "shape":{"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]},
+                "hold_seconds":{"type":"number","minimum":0},
+                "bezier_first":{"type":"number","exclusiveMinimum":0},
+                "bezier_second":{"type":"number","exclusiveMinimum":0}
+            }}});
+    props["segments"] = json!({"type":"array","minItems":1,
+        "description":"Explicit timeline segments (play with forward/reverse/ramps, or hold freeze-frames).",
+        "items":{"oneOf":[
+            {"type":"object","additionalProperties":false,
+                "required":["kind","start","end"],"properties":{
+                    "kind":{"const":"play"},
+                    "start":{"type":"number","minimum":0},
+                    "end":{"type":"number","exclusiveMinimum":0},
+                    "speed":{"type":"number","exclusiveMinimum":0},
+                    "from_speed":{"type":"number","exclusiveMinimum":0},
+                    "to_speed":{"type":"number","exclusiveMinimum":0},
+                    "direction":{"type":"string","enum":["forward","reverse"]},
+                    "shape":{"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]},
+                    "bezier_first":{"type":"number","exclusiveMinimum":0},
+                    "bezier_second":{"type":"number","exclusiveMinimum":0}
+                }},
+            {"type":"object","additionalProperties":false,
+                "required":["kind","at","duration"],"properties":{
+                    "kind":{"const":"hold"},
+                    "at":{"type":"number","minimum":0},
+                    "duration":{"type":"number","exclusiveMinimum":0}
+                }}
+        ]}});
+    for field in ["refinements", "search_radius", "window_radius", "max_bitrate_kbps", "keyframe_interval", "audio_bitrate_kbps", "target_fps_num", "target_fps_den"] {
+        props[field] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    }
+    props["container"] = json!({"type":"string","enum":["auto","mp4","hybrid_mp4","fmp4","mov","mkv","webm","avi","ts","flv"]});
+    props["video_codec"] = json!({"type":"string","enum":["auto","h264","h264_intra","hevc_intra","v210","yuv16","rgba16","vp8"]});
+    props["audio_codec"] = json!({"type":"string","enum":["auto","aac","pcm","flac","alac","ac3","vorbis"]});
+    props["rate_control"] = json!({"type":"string","enum":["vbr_1pass","vbr","vbr_2pass","cbr","cqp","crf","lossless"]});
+    props["qp"] = json!({"type":"integer","minimum":0,"maximum":51});
+    props["crf"] = json!({"type":"number","minimum":0,"maximum":51});
+    props["passes"] = json!({"type":"integer","enum":[1,2]});
+    props["target_fps"] = json!({"type":["number","string","null"],"minLength":0});
+    props["cfr"] = json!({"type":"boolean"});
+    props["bit_depth"] = json!({"type":["integer","string"],"enum":[0,8,10,12,16,"auto","8","10","12","16"]});
+    props["chroma"] = json!({"type":"string","enum":["auto","420","422","444"]});
+    props["preserve_alpha"] = json!({"type":"boolean"});
+    props["audio_mode"] = json!({"type":"string","enum":["phase","wsola","resample"]});
+    props["audio_resync"] = json!({"type":"string","enum":["exact","auto","none"]});
+    props["audio_sync_offset_ms"] = json!({"type":"integer"});
+    props["audio_sync_max_offset_ms"] = json!({"type":"integer","minimum":0});
+    props["audio_resync_horizon_ms"] = json!({"type":"integer","minimum":0});
+    props["sync_reference"] = json!({"type":"string","minLength":0});
+    props["audio_bit_depth"] = json!({"type":["integer","string"],"enum":[0,16,24,"auto"]});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","cpu"]});
+}
+
+pub(crate) fn enrich_tool(entry: &mut V) {
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
     let form = FORM.get_or_init(|| serde_json::from_str(
         include_str!("../design/widgets/widget.disc-library.operations.dzv3")
     ).expect("Operations form"));
-    for entry in &mut t {
+    {
         let name = entry["name"].as_str().unwrap_or_default().to_owned();
         let fields = &form["controls"][&name];
         let props = &mut entry["inputSchema"]["properties"];
@@ -250,6 +376,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             "network_delivery"
                 | "memory_budget"
                 | "library_catalog"
+                | "ab_compare"
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "output_projector"
@@ -257,19 +384,32 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "restore_presets"
                 | "recording_pause"
                 | "color_scopes"
+                | "clip_color_match"
                 | "streaming_outputs"
+                | "transport_rist"
+                | "stream_health"
+                | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
+                | "spectral_audio_editor"
+                | "radio_recorder"
+                | "podcast_manager"
+                | "recording_recovery_prompt"
                 | "disc_mastering"
                 | "whep_studio"
+                | "broadcast_capture"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "library_export"
+                | "live_voice_chain"
+                | "premiere_ingest"
+                | "per_app_audio"
         ) {
-            continue;
+            return;
         }
-        if props.get("input").is_none() { continue; }
+        if props.get("input").is_none() { return; }
         for (key, options) in [("action","actions"), ("role","roles")] {
             if let Some(choices) = fields[options].as_array() {
                 props[key] = json!({"type":"string","enum":choices});
@@ -309,6 +449,29 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
         }
         match name.as_str() {
+            "preview_viewport" => {
+                for key in ["width", "height"] {
+                    props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
+                }
+                props["default_fit_mode"] = props["fit"].clone();
+                props["show_safe_guides"] = json!({"type":"boolean"});
+                props["checkerboard_alpha"] = json!({"type":"boolean"});
+                props["zoom_step_percent"] = json!({"type":"integer","minimum":1});
+                props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
+                props["display_peak_nits"] = json!({"type":"number","minimum":10,"maximum":10000});
+                for key in ["split_ratio", "split_compare_ratio"] {
+                    props[key] = json!({"type":"number","minimum":0,"maximum":1});
+                }
+                for key in ["cache_max_frames", "cache_max_bytes"] {
+                    props[key] = json!({"type":"integer","minimum":0});
+                }
+                props["decode_chunk_bytes"] = json!({
+                    "anyOf": [
+                        {"type":"integer","const":0},
+                        {"type":"integer","minimum":disc_library::preview_media_io::MIN_PREVIEW_DECODE_CHUNK_BYTES}
+                    ]
+                });
+            }
             "dvd_remote" => {
                 props["button"]["description"] = json!(format!(
                     "A saved alias, one of {}, or extended buttons {}",
@@ -348,6 +511,13 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 props["source_path"] = json!({"type":"string"});
                 props["effects"] = json!({"type":"array","items":{"type":"object"}});
             }
+            "chroma_key" => {
+                // The panel carries the further key colours as one column of
+                // text rows, and the wire form is the same list of strings.
+                props["key_colors"] =
+                    json!({"type":"array","items":{"type":"string","minLength":1}});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+            }
             "capture_playbooks" => {
                 props["source_path"] = json!({"type":"string"});
                 props["limits"] = json!({"type":"object"});
@@ -358,10 +528,34 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
             }
             "multicam_sync" | "scene_transitions" | "time_remap" => {
+                if name == "time_remap" {
+                    enrich_time_remap_properties(props);
+                }
                 props["source_path"] = json!({"type":"string"});
                 props["media"] = json!({"type":"boolean"});
                 props["format"] = json!({"type":"string"});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+            }
+            "spherical_video" => {
+                props["source_path"] = json!({"type":"string"});
+                props["source_projection"] = json!({"type":"string","enum":["auto","equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["projection"] = json!({"type":"string","enum":["equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["view_keyframes"] = json!({"type":"array","items":{
+                    "type":"object",
+                    "additionalProperties":false,
+                    "properties":{
+                        "millis":{"type":"number","minimum":0},
+                        "yaw":{"type":"number"},
+                        "pitch":{"type":"number"},
+                        "roll":{"type":"number"},
+                        "fov":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":180},
+                        "easing":{"type":"string","enum":["smooth","hold","linear","bezier"]},
+                        "bezier_x1":{"type":"number"},
+                        "bezier_y1":{"type":"number"},
+                        "bezier_x2":{"type":"number"},
+                        "bezier_y2":{"type":"number"}
+                    }
+                }});
             }
             "studio_audio_mixer" | "mixer_widgets" => {
                 props["source_path"] = json!({"type":"string"});
@@ -396,6 +590,12 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
             "proxy_smartrender" | "keyframe_motion" => {
                 props["source_path"] = json!({"type":"string"});
+            }
+            "timecode_slate" => {
+                props["bitrate_kbps"] =
+                    json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
+                props["gop"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
             }
             "interchange_atoms" => {
                 props["source_path"] = json!({"type":"string"});
@@ -483,8 +683,10 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
             _ => {}
         }
+        if name == "interchange_atoms" {
+            entry["inputSchema"]["allOf"] = interchange_atoms_constraints();
+        }
     }
-    t
 }
 pub fn input(root: &Path, id: &str) -> R<PathBuf> {
     let dir = root.join("uploads").join(uid(id)?);
@@ -760,11 +962,100 @@ pub(crate) fn check_no_duplicate_keys(raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[path = "operation_contract/validation.rs"]
+pub(crate) mod validation;
+
+/// The splitter and audiobook reader accept path-valued input. JSON envelopes
+/// must stand alone, and the decoded value is never unwrapped recursively.
+pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
+    let mut request = operation_payload(name, args)?;
+    let folded: &[&str] = match name {
+        "vhs_restore" => &["field_order", "deinterlace"],
+        "vhs_calibration" => &["levels"],
+        "library_catalog" | "whep_studio" => &["action"],
+        "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
+        _ => &[],
+    };
+    for &key in folded {
+        if let Some(text) = request[key].as_str() {
+            request[key] = V::String(text.trim().to_ascii_lowercase());
+        }
+    }
+    if name == "hotkey_macros" {
+        if let Some(encoded) = request["bindings"].as_str() {
+            check_no_duplicate_keys(encoded.as_bytes())?;
+            let bindings: V = serde_json::from_str(encoded)
+                .map_err(|e| format!("Invalid hotkey_macros.bindings: {e}"))?;
+            if !(bindings.is_object() || bindings.is_array()) {
+                return Err("Expected an object or array in hotkey_macros.bindings".into());
+            }
+            request["bindings"] = bindings;
+        }
+    }
+    Ok(request)
+}
+
+fn operation_payload(name: &str, args: &V) -> R<V> {
+    let object = args.as_object().ok_or("Expected an argument object")?;
+    if name == "premiere_ingest" {
+        if let Some(req) = object.get("request") {
+            if object.len() != 1 {
+                return Err("Use either request or direct operation arguments".into());
+            }
+            let inner = match req {
+                V::Object(_) => req.clone(),
+                V::String(text) => {
+                    check_no_duplicate_keys(text.as_bytes())?;
+                    serde_json::from_str::<serde_json::Map<String, V>>(text)
+                        .map(V::Object)
+                        .map_err(|e| format!("Invalid {name} request: {e}"))?
+                }
+                _ => return Err("Operation request must be a JSON object or JSON text".into()),
+            };
+            if inner.get("request").is_some() {
+                return Err("Nested request wrappers are not supported".into());
+            }
+            return Ok(inner);
+        }
+    }
+    let Some(input) = object.get("input") else { return Ok(args.clone()) };
+    if matches!(name, "audio_track_splitter" | "audiobook_hub" | "premiere_ingest")
+        && input.as_str().is_some_and(|s| !s.trim_start().starts_with('{'))
+    {
+        return Ok(args.clone());
+    }
+    if object.len() != 1 {
+        return Err("Use either input or direct operation arguments".into());
+    }
+    match input {
+        V::Object(_) => Ok(input.clone()),
+        V::String(text) => {
+            check_no_duplicate_keys(text.as_bytes())?;
+            serde_json::from_str::<serde_json::Map<String,V>>(text)
+                .map(V::Object).map_err(|e| format!("Invalid {name} input: {e}"))
+        }
+        _ => Err("Operation input must be a JSON object or JSON text".into()),
+    }
+}
+
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
-    command_checked(a, k, x).map_err(|(_, message)| message)
+    command_checked_with_cancel(a, k, x, None).map_err(|(_, message)| message)
+}
+
+fn command_with_cancel(a: &dyn App, k: &str, x: &V, cancel: Option<&AtomicBool>) -> R<V> {
+    command_checked_with_cancel(a, k, x, cancel).map_err(|(_, message)| message)
 }
 
 fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
+    command_checked_with_cancel(a, k, x, None)
+}
+
+fn command_checked_with_cancel(
+    a: &dyn App,
+    k: &str,
+    x: &V,
+    cancel: Option<&AtomicBool>,
+) -> Result<V, (i64, String)> {
     let schema_name = match k {
         "settings.get" => "settings_get",
         "settings.set" => "settings_set",
@@ -782,60 +1073,29 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
     let is_operation = disc_library::settings_registry::OPERATIONS
         .iter()
         .any(|(name, _, _)| *name == k);
-    let wrapped_strict_op = is_operation && args.contains_key("input");
-    if !wrapped_strict_op {
-        for r in schema["required"].as_array().unwrap() {
-            if x[r.as_str().unwrap()].is_null() {
-                return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
-            }
+    if is_operation {
+        let request = normalize_operation(k, x).map_err(|e| (-32602, e))?;
+        let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+        let contract = if direct.is_object() { direct } else { schema };
+        validation::validate(contract, &request, k)
+            .map_err(|e| (-32602, a.operation_error(k, &request, e)))?;
+        let result = match cancel {
+            Some(flag) => a.dispatch_cancellable(k, &request, flag),
+            None => a.dispatch(k, &request),
+        };
+        return result.map_err(|e| (-32603, e));
+    }
+    for r in schema["required"].as_array().unwrap() {
+        if x[r.as_str().unwrap()].is_null() {
+            return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
         }
     }
     for (key, v) in args {
         let d = &schema["properties"][key];
-        // File operations accept either their native argument object or a
-        // single wrapped input. Their engines validate the operation fields.
         if schema["additionalProperties"] == true {
-            // The audio track splitter carries its own `input` field - the
-            // audio file it reads - so the envelope rule would refuse the
-            // direct form this operation is named by. Every other operation
-            // has no `input` field of its own, so `input` there is always
-            // the envelope and must stand alone.
-            if key == "input"
-                && k != "audio_track_splitter"
-                && (args.len() != 1 || !(v.is_string() || v.is_object()))
-            {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
             continue;
         }
-        let strict_vhs_op = matches!(
-            k,
-            "vhs_calibration" | "vhs_restore" | "legacy_intake"
-        );
-        if k == "audio_track_splitter" && key == "input" {
-            let is_envelope = v.is_object()
-                || v.as_str()
-                    .is_some_and(|s| s.trim_start().starts_with('{'));
-            if !(v.is_string() || v.is_object()) || (is_envelope && args.len() != 1) {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
-        } else if is_operation && key == "input" {
-            if args.len() != 1 || !(v.is_string() || v.is_object()) {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
-            continue;
-        }
-        if strict_vhs_op && key != "input" {
-            if d.is_null() {
-                return Err((-32602, format!("Unknown {k} field {key:?}")));
-            }
-            if v.is_null() {
-                return Err((-32602, format!("{key} must not be null")));
-            }
-            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
-                return Err((-32602, format!("{key} must not be empty")));
-            }
-        } else if d.is_null() {
+        if d.is_null() {
             return Err((-32602, format!("Unknown {k} field '{key}'")));
         }
         let ok = matches_schema_type(d, v);
@@ -848,16 +1108,6 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
                         .is_some())
         });
         if !ok || !enum_ok {
-            if k == "dvd_remote" && ok && !enum_ok {
-                let field = if key == "keymap" {
-                    "keymap mode"
-                } else if key == "window" {
-                    "window mode"
-                } else {
-                    "dvd_remote action"
-                };
-                return Err((-32602, format!("Unknown {field} {v}")));
-            }
             if d["enum"].is_array() {
                 let shown: String = v.to_string().chars().take(80).collect();
                 return Err((-32602, format!("Invalid {key}: {shown}")));
@@ -920,16 +1170,34 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
                 .cloned()
                 .ok_or((-32602, "Unknown job".to_owned()));
         }
-        _ => a.dispatch(k, x),
+        _ => match cancel {
+            Some(flag) => a.dispatch_cancellable(k, x, flag),
+            None => a.dispatch(k, x),
+        },
     };
     exec.map_err(|message| (-32603, message))
 }
 fn rpc(a: &dyn App, b: &V) -> Option<V> {
+    rpc_with_state(a, None, b)
+}
+fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> {
     let id = &b["id"];
     let err =
         |code: i64, m: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":m}});
     if b["jsonrpc"] != "2.0" || !b["method"].is_string() {
         return Some(err(-32600, "Invalid JSON-RPC request"));
+    }
+    if b["method"] == "notifications/cancelled" {
+        if let Some(state) = state {
+            if let Some(request_id) = b
+                .get("params")
+                .and_then(|params| params.get("requestId"))
+                .filter(|value| !value.is_null())
+            {
+                state.mcp_cancel_request(request_id);
+            }
+        }
+        return None;
     }
     if b.get("id").is_none() {
         return None;
@@ -992,9 +1260,18 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({}),
         "tools/call" => {
             let args = p.get("arguments").cloned().unwrap_or(json!({}));
-            match command(a, p["name"].as_str().unwrap_or(""), &args) {
+            let inflight = state.map(|st| st.mcp_begin_request(id));
+            match command_with_cancel(
+                a,
+                p["name"].as_str().unwrap_or(""),
+                &args,
+                inflight.as_ref().map(|guard| guard.flag()),
+            ) {
                 Ok(result) => {
-                    json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":false})
+                    // Preserve per-item results when a library batch has scoped I/O failures.
+                    let failed = p["name"] == "library_export"
+                        && result["errors"].as_array().is_some_and(|errors| !errors.is_empty());
+                    json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":failed})
                 }
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
@@ -1007,7 +1284,8 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                     .iter()
                     .any(|tool| tool["name"] == method) =>
         {
-            match command(a, method, p) {
+            let inflight = state.map(|st| st.mcp_begin_request(id));
+            match command_with_cancel(a, method, p, inflight.as_ref().map(|guard| guard.flag())) {
                 Ok(result) => result,
                 Err(reason) => return Some(err(-32602, &reason)),
             }
@@ -1087,6 +1365,31 @@ impl A2aTask {
     }
 }
 
+/// One in-flight MCP request tracked for `notifications/cancelled`.
+struct McpInflight {
+    request_id: V,
+    cancel: Arc<AtomicBool>,
+}
+
+/// RAII guard guaranteeing an in-flight MCP request's cancellation token is
+/// always unregistered when the request returns.
+struct McpRequestGuard<'a> {
+    state: &'a ServerState,
+    token: Arc<AtomicBool>,
+}
+
+impl McpRequestGuard<'_> {
+    fn flag(&self) -> &AtomicBool {
+        &self.token
+    }
+}
+
+impl Drop for McpRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.state.mcp_finish_request(&self.token);
+    }
+}
+
 /// Per-server interoperability session and task state. Scoped to one
 /// [`Server`] so sessions and tasks never bleed across server instances and
 /// are released when the listener drops.
@@ -1094,6 +1397,7 @@ impl A2aTask {
 struct ServerState {
     sessions: Mutex<Vec<AcpSession>>,
     tasks: Mutex<Vec<A2aTask>>,
+    mcp_requests: Mutex<Vec<McpInflight>>,
 }
 
 /// The largest number of ACP sessions one server keeps open.
@@ -1113,6 +1417,57 @@ fn millis() -> u128 {
 }
 
 impl ServerState {
+    /// Register an in-flight MCP request and return an RAII guard carrying its
+    /// cancellation token for `notifications/cancelled`.
+    fn mcp_begin_request(&self, request_id: &V) -> McpRequestGuard<'_> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut inflight = self
+            .mcp_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inflight.push(McpInflight {
+            request_id: request_id.clone(),
+            cancel: cancel.clone(),
+        });
+        McpRequestGuard {
+            state: self,
+            token: cancel,
+        }
+    }
+
+    fn mcp_finish_request(&self, token: &Arc<AtomicBool>) {
+        let mut inflight = self
+            .mcp_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inflight.retain(|entry| !Arc::ptr_eq(&entry.cancel, token));
+    }
+
+    fn mcp_cancel_request(&self, request_id: &V) -> bool {
+        let inflight = self
+            .mcp_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut matched = false;
+        for entry in inflight.iter() {
+            if entry.request_id == *request_id {
+                entry.cancel.store(true, Relaxed);
+                matched = true;
+            }
+        }
+        matched
+    }
+
+    fn mcp_cancel_all(&self) {
+        let inflight = self
+            .mcp_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in inflight.iter() {
+            entry.cancel.store(true, Relaxed);
+        }
+    }
+
     fn prune_sessions(sessions: &mut Vec<AcpSession>, now: u128) {
         sessions.retain(|session| now.saturating_sub(session.last_used) <= SESSION_TTL_MS);
     }
@@ -2109,6 +2464,31 @@ fn a2a_tasks_cancel(state: &ServerState, p: &V) -> Result<V, (i64, String)> {
     state.a2a_cancel_task(id)
 }
 
+thread_local! {
+    static OPERATION_STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn operation_token() -> Option<Arc<AtomicBool>> {
+    OPERATION_STOP.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn operation_cancelled() -> bool {
+    OPERATION_STOP.with(|slot| slot.borrow().as_ref().is_some_and(|stop| stop.load(Relaxed)))
+}
+
+// The token follows only this synchronous dispatch. Never leak cancellation
+// to a later request on the same server thread, including after unwinding.
+pub(crate) fn with_operation_token<T>(token: &Arc<AtomicBool>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPERATION_STOP.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(OPERATION_STOP.with(|slot| slot.replace(Some(token.clone()))));
+    run()
+}
+
 /// Run one interop task on the product's engine.
 ///
 /// The text is either a structured operation command, which the product's
@@ -2120,7 +2500,7 @@ fn interop_run(
     text: &str,
     context: &str,
     image: Option<&str>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<String, (i64, String)> {
     if cancel.load(Relaxed) {
         return Err((-32603, "Cancelled".into()));
@@ -2160,7 +2540,7 @@ fn interop_run(
                         "The arguments of an operation command must be a JSON object".into(),
                     ));
                 }
-                return command_checked(a, operation, &arguments)
+                return with_operation_token(cancel, || command_checked(a, operation, &arguments))
                     .map(|result| result.to_string());
             }
             if goal.starts_with('{') {
@@ -2195,6 +2575,28 @@ fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
     Ok(())
 }
 type Subs = Mutex<std::collections::HashSet<String>>;
+
+// A library scan or a folder of NFO documents may exceed a transfer chunk.
+// Grow only as bytes arrive. Never allocate from a peer's length alone.
+fn read_rpc_bytes(mut reader: impl Read, prefix: &[u8]) -> R<Vec<u8>> {
+    let mut budget = disc_library::parse_budget::ParseBudget::system();
+    let mut bytes = Vec::new();
+    budget.reserve(&mut bytes, prefix.len())?;
+    bytes.extend_from_slice(prefix);
+    let mut buffer = [0u8; 16384];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => {
+                budget.reserve(&mut bytes, n)?;
+                bytes.extend_from_slice(&buffer[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 /// Whether an endpoint is served right now.
 ///
 /// The app's own switch and the live listener mask must both have the endpoint
@@ -2260,7 +2662,8 @@ fn serve(
         return reply(&mut s, "403 Forbidden", "", b"Access denied");
     }
     let len = get("Content-Length").parse::<usize>().unwrap_or(0);
-    if len > 6 * 1024 * 1024 || !get("Transfer-Encoding").is_empty() {
+    let rpc_body = matches!(req.path, Some("/mcp" | "/acp" | "/a2a")) && req.method == Some("POST");
+    if (!rpc_body && len > 6 * 1024 * 1024) || !get("Transfer-Encoding").is_empty() {
         return reply(
             &mut s,
             "413 Payload Too Large",
@@ -2271,10 +2674,22 @@ fn serve(
     if get("Expect").eq_ignore_ascii_case("100-continue") {
         s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").s()?
     }
-    let mut b = vec![0; len];
     let have = len.min(data.len() - start);
-    b[..have].copy_from_slice(&data[start..start + have]);
-    s.read_exact(&mut b[have..]).s()?;
+    let b = if rpc_body {
+        if disc_library::parse_budget::ParseBudget::system().check(len).is_err() {
+            return reply(&mut s, "413 Payload Too Large", "", b"Request exceeds available memory");
+        }
+        let body = read_rpc_bytes((&mut s).take((len - have) as u64), &data[start..start + have])?;
+        if body.len() != len {
+            return Err("Incomplete request body".into());
+        }
+        body
+    } else {
+        let mut body = vec![0; len];
+        body[..have].copy_from_slice(&data[start..start + have]);
+        s.read_exact(&mut body[have..]).s()?;
+        body
+    };
     if !live.load(Relaxed) {
         return Err("Listener disabled".into());
     }
@@ -2423,7 +2838,7 @@ fn serve(
                 _ => {}
             }
         }
-        return match rpc(a, &call) {
+        return match rpc_with_state(a, Some(state), &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
             Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
         };
@@ -2649,6 +3064,7 @@ fn serve(
 }
 pub struct Server {
     live: Arc<AtomicBool>,
+    state: Arc<ServerState>,
     threads: Vec<thread::JoinHandle<()>>,
     mdns: Option<mdns_sd::ServiceDaemon>,
     fullname: String,
@@ -2698,6 +3114,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.live.store(false, Relaxed);
+        self.state.mcp_cancel_all();
         if let Some(d) = self.mdns.take() {
             let _ = d.unregister(&self.fullname);
             let _ = d.shutdown();
@@ -2781,9 +3198,11 @@ pub fn listen_with_endpoints(
     endpoints: Arc<AtomicU8>,
 ) -> R<Server> {
     let live = Arc::new(AtomicBool::new(true));
+    let server_state = Arc::new(ServerState::default());
     let _ = ENGINE.set(a.clone());
     let mut server = Server {
         live: live.clone(),
+        state: server_state.clone(),
         threads: vec![],
         mdns: None,
         fullname: String::new(),
@@ -2801,7 +3220,6 @@ pub fn listen_with_endpoints(
         }
     }
     let subs = Arc::new(Subs::default());
-    let server_state = Arc::new(ServerState::default());
     let count = Arc::new(AtomicUsize::new(0));
     let mut bound_port = port;
     for host in addresses {
@@ -2929,8 +3347,13 @@ impl Client {
         };
         write!(s,"{verb} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n{session}{headers}\r\n",self.addr,self.key,b.len()).s()?;
         s.write_all(b).s()?;
-        let mut v = vec![];
-        s.take(8 * 1024 * 1024).read_to_end(&mut v).s()?;
+        let mut v = if matches!(path, "/mcp" | "/acp" | "/a2a") {
+            read_rpc_bytes(s, &[])?
+        } else {
+            let mut bytes = Vec::new();
+            s.take(8 * 1024 * 1024).read_to_end(&mut bytes).s()?;
+            bytes
+        };
         let mut h = [httparse::EMPTY_HEADER; 32];
         let mut resp = httparse::Response::new(&mut h);
         let httparse::Status::Complete(off) = resp.parse(&v).s()? else {
@@ -2958,7 +3381,8 @@ impl Client {
                 *self.session.lock().unwrap() = id.to_owned()
             }
         }
-        Ok(v[off..].to_vec())
+        v.drain(..off);
+        Ok(v)
     }
     pub fn rpc(&self, method: &str, p: V) -> R<V> {
         let mut m = json!({"jsonrpc":"2.0","method":method,"params":p});
@@ -4063,13 +4487,27 @@ mod checks {
             json!([])
         }
         fn tools(&self) -> Vec<V> {
-            vec![]
+            vec![tool("slow_watch", "Slow cancellable test tool.", "")]
         }
         fn endpoints(&self) -> [bool; 3] {
             [self.mcp_on.load(Relaxed), true, true]
         }
         fn dispatch(&self, _: &str, _: &V) -> R<V> {
             Err("Rejected".into())
+        }
+        fn dispatch_cancellable(&self, method: &str, _: &V, cancel: &AtomicBool) -> R<V> {
+            if method != "slow_watch" {
+                return Err("Rejected".into());
+            }
+            self.started.store(true, Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if cancel.load(Relaxed) {
+                    return Ok(json!({"stopped": true, "cancelled": true}));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Ok(json!({"stopped": false, "cancelled": false}))
         }
         fn output(&self, id: &str) -> R<PathBuf> {
             input(&self.root, id)
@@ -4245,5 +4683,84 @@ mod checks {
         assert!(state.acp_cancel_session(&sid));
         assert!(turn3.load(Relaxed));
         state.acp_finish_turn(&sid, &turn3);
+    }
+
+    #[test]
+    fn mcp_cancel_notification_aborts_inflight_tool_call() {
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let started = Arc::new(AtomicBool::new(false));
+        let mcp_on = Arc::new(AtomicBool::new(true));
+        let server = listen(
+            Arc::new(SlowCancelAgent {
+                root: root.clone(),
+                started: started.clone(),
+                mcp_on,
+            }),
+            &key,
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let port = server.port();
+        let peer_path = root.join("mcp-cancel.peer");
+        fs::write(&peer_path, format!("127.0.0.1:{port}\n{key}")).unwrap();
+        let peer = Client::load(&peer_path).unwrap();
+
+        let call_peer = peer.clone();
+        let handle = thread::spawn(move || {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {"name": "slow_watch", "arguments": {}}
+            });
+            let raw = call_peer
+                .http(
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    body.to_string().as_bytes(),
+                )
+                .unwrap();
+            serde_json::from_slice::<V>(&raw).unwrap()
+        });
+
+        let wait = Instant::now();
+        while !started.load(Relaxed) && wait.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.load(Relaxed), "in-flight MCP tool call should start");
+
+        let cancel_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 77, "reason": "user requested stop"}
+        });
+        let reply = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                cancel_notif.to_string().as_bytes(),
+            )
+            .unwrap();
+        assert!(reply.is_empty(), "notifications/cancelled returns 202 empty body");
+
+        let response = handle.join().unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["cancelled"],
+            json!(true),
+            "{response}"
+        );
+        assert_eq!(
+            response["result"]["structuredContent"]["stopped"],
+            json!(true),
+            "{response}"
+        );
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
     }
 }

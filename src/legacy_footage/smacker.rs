@@ -252,7 +252,12 @@ fn put(
         index[py * width + px] = v;
     }
 }
-pub(super) fn decode(data: &[u8]) -> R<Clip> {
+fn decode_inner(
+    data: &[u8],
+    collect_audio: bool,
+    mut load: impl FnMut(usize, usize) -> R<Vec<u8>>,
+    mut emit: impl FnMut(usize, usize, (u32, u32), usize, &[u8]) -> R<()>,
+) -> R<Clip> {
     if data.len() < 104 || !matches!(&data[..4], b"SMK2" | b"SMK4") {
         return Err(bad());
     }
@@ -266,10 +271,12 @@ pub(super) fn decode(data: &[u8]) -> R<Clip> {
         .checked_add(usize::from(flags & 1 != 0))
         .ok_or_else(bad)?;
     let pixels = width.checked_mul(height).ok_or_else(bad)?;
-    let output = pixels
-        .checked_mul(3)
-        .and_then(|v| v.checked_mul(count))
-        .ok_or_else(bad)?;
+    let picture_bytes = pixels.checked_mul(3).ok_or_else(bad)?;
+    let output = if collect_audio {
+        picture_bytes.checked_mul(count).ok_or_else(bad)?
+    } else {
+        picture_bytes
+    };
     if width == 0 || height == 0 || count == 0 || output > isize::MAX as usize {
         return Err(bad());
     }
@@ -292,14 +299,20 @@ pub(super) fn decode(data: &[u8]) -> R<Clip> {
         BigTree::read(&mut trees_bits)?,
     ];
     let mut position = tree_end;
-    let mut indexed = vec![0; pixels];
+    let mut indexed = Vec::new();
+    indexed.try_reserve_exact(pixels).map_err(|_| bad())?;
+    indexed.resize(pixels, 0);
     let mut pal = [[0; 3]; 256];
     let mut frames = Vec::new();
     let mut tracks: [Vec<f32>; 7] = std::array::from_fn(|_| Vec::new());
     for frame in 0..physical {
         let length = (word(data, 104 + frame * 4)? & !3) as usize;
         let end = position.checked_add(length).ok_or_else(bad)?;
-        let packet = data.get(position..end).ok_or_else(bad)?;
+        let packet_bytes = load(position, length)?;
+        if packet_bytes.len() != length {
+            return Err(bad());
+        }
+        let packet = packet_bytes.as_slice();
         position = end;
         let mut at = 0;
         if types[frame] & 1 != 0 {
@@ -323,7 +336,9 @@ pub(super) fn decode(data: &[u8]) -> R<Clip> {
             if config & (1 << 30) == 0 || config & 0x00ff_ffff == 0 {
                 return Err(bad());
             }
-            tracks[track].extend(audio_chunk(&packet[at + 4..end], config)?);
+            if collect_audio {
+                tracks[track].extend(audio_chunk(&packet[at + 4..end], config)?);
+            }
             at = end;
         }
         let bw = width.div_ceil(4);
@@ -469,7 +484,12 @@ pub(super) fn decode(data: &[u8]) -> R<Clip> {
             for &color in &indexed {
                 rgb.extend_from_slice(&pal[color as usize]);
             }
-            frames.push(rgb);
+            let fps = frame_rate(timing);
+            emit(width, height, fps, frame, &rgb)?;
+            if collect_audio {
+                frames.try_reserve(1).map_err(|_| bad())?;
+                frames.push(rgb);
+            }
         }
     }
     let audio = tracks
@@ -482,13 +502,7 @@ pub(super) fn decode(data: &[u8]) -> R<Clip> {
             })
         })
         .collect();
-    let fps = if timing > 0 {
-        (1000, timing as u32)
-    } else if timing < 0 {
-        (100000, timing.unsigned_abs())
-    } else {
-        (10, 1)
-    };
+    let fps = frame_rate(timing);
     Ok(Clip {
         width,
         height,
@@ -496,6 +510,125 @@ pub(super) fn decode(data: &[u8]) -> R<Clip> {
         frames,
         audio,
     })
+}
+
+fn frame_rate(timing: i32) -> (u32, u32) {
+    if timing > 0 {
+        (1000, timing as u32)
+    } else if timing < 0 {
+        (100000, timing.unsigned_abs())
+    } else {
+        (10, 1)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stream_pictures(
+    data: &[u8],
+    emit: impl FnMut(usize, usize, (u32, u32), usize, &[u8]) -> R<()>,
+) -> R<()> {
+    decode_inner(
+        data,
+        false,
+        |at, length| {
+            let source = data
+                .get(at..at.checked_add(length).ok_or_else(bad)?)
+                .ok_or_else(bad)?;
+            let mut packet = Vec::new();
+            packet.try_reserve_exact(length).map_err(|_| bad())?;
+            packet.extend_from_slice(source);
+            Ok(packet)
+        },
+        emit,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn stream_file<Rd: std::io::Read + std::io::Seek>(
+    file: &mut Rd,
+    file_len: u64,
+    mut admit: impl FnMut(usize, usize) -> R<()>,
+    mut poll: impl FnMut() -> R<()>,
+    mut emit: impl FnMut(usize, usize, (u32, u32), usize, &[u8], usize) -> R<()>,
+) -> R<()> {
+    use std::io::SeekFrom;
+    let mut head = [0u8; 104];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.read_exact(&mut head).map_err(|e| e.to_string())?;
+    if !matches!(&head[..4], b"SMK2" | b"SMK4") {
+        return Err(bad());
+    }
+    let count = word(&head, 12)? as usize;
+    let physical = count
+        .checked_add(usize::from(word(&head, 20)? & 1 != 0))
+        .ok_or_else(bad)?;
+    let prefix_len = 104usize
+        .checked_add(physical.checked_mul(5).ok_or_else(bad)?)
+        .and_then(|n| n.checked_add(word(&head, 52).ok()? as usize))
+        .ok_or_else(bad)?;
+    if prefix_len as u64 > file_len {
+        return Err(bad());
+    }
+    admit(prefix_len, 0)?;
+    let mut prefix = Vec::new();
+    prefix.try_reserve_exact(prefix_len).map_err(|_| bad())?;
+    prefix.resize(prefix_len, 0);
+    prefix[..104].copy_from_slice(&head);
+    file.read_exact(&mut prefix[104..])
+        .map_err(|e| e.to_string())?;
+    let max_packet = (0..physical)
+        .map(|i| word(&prefix, 104 + i * 4).map(|v| (v & !3) as usize))
+        .try_fold(0usize, |max, n| n.map(|n| max.max(n)))?;
+    admit(prefix_len, max_packet)?;
+    let current = std::cell::Cell::new(0usize);
+    decode_inner(
+        &prefix,
+        false,
+        |at, length| {
+            poll()?;
+            let end = at.checked_add(length).ok_or_else(bad)?;
+            if end as u64 > file_len {
+                return Err(bad());
+            }
+            admit(prefix_len, length)?;
+            current.set(length);
+            let mut packet = Vec::new();
+            packet.try_reserve_exact(length).map_err(|_| bad())?;
+            packet.resize(length, 0);
+            file.seek(SeekFrom::Start(at as u64))
+                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut packet).map_err(|e| e.to_string())?;
+            Ok(packet)
+        },
+        |w, h, fps, index, rgb| {
+            emit(
+                w,
+                h,
+                fps,
+                index,
+                rgb,
+                prefix_len.saturating_mul(64).saturating_add(current.get()),
+            )
+        },
+    )
+    .map(|_| ())
+}
+
+pub(super) fn decode(data: &[u8]) -> R<Clip> {
+    decode_inner(
+        data,
+        true,
+        |at, length| {
+            let source = data
+                .get(at..at.checked_add(length).ok_or_else(bad)?)
+                .ok_or_else(bad)?;
+            let mut packet = Vec::new();
+            packet.try_reserve_exact(length).map_err(|_| bad())?;
+            packet.extend_from_slice(source);
+            Ok(packet)
+        },
+        |_, _, _, _, _| Ok(()),
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -575,6 +708,47 @@ mod tests {
         assert_eq!(&a.frames[0][..3], &[0, 0, 0]);
         assert_eq!(&a.frames[1][..3], &[0, 0, 255]);
         assert_eq!(a.frames[1].len(), 48);
+    }
+
+    #[test]
+    fn streamed_pictures_match_clip_and_rate() {
+        let bytes = file(0x0003, 63);
+        let clip = decode(&bytes).unwrap();
+        let mut count = 0;
+        stream_pictures(&bytes, |width, height, fps, index, rgb| {
+            assert_eq!(
+                (width, height, fps, index),
+                (clip.width, clip.height, clip.fps, count)
+            );
+            assert_eq!(rgb, clip.frames[count]);
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, clip.frames.len());
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let mut streamed = 0;
+        stream_file(
+            &mut cursor,
+            bytes.len() as u64,
+            |header, packet| {
+                assert!(header <= bytes.len());
+                assert!(packet <= bytes.len());
+                Ok(())
+            },
+            || Ok(()),
+            |w, h, fps, index, rgb, _| {
+                assert_eq!(
+                    (w, h, fps, index),
+                    (clip.width, clip.height, clip.fps, streamed)
+                );
+                assert_eq!(rgb, clip.frames[streamed]);
+                streamed += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed, count);
     }
     #[test]
     fn invalid_input_refused() {

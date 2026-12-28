@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[path = "color_scopes_media.rs"]
-mod media;
+pub(crate) mod media;
 
 /// Frame or timestamp selector when reading a multi-frame video container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +72,7 @@ pub struct VideoSourceFrame {
 pub type VideoDecoderFn = fn(&Path, VideoSelection, bool) -> R<VideoSourceFrame>;
 
 type MovieWriter = fn(
+    &Path,
     &Path,
     &mut std::fs::File,
     bool,
@@ -121,7 +122,9 @@ pub(crate) fn reserve_budget(bytes: u64) -> R<BudgetLease> {
     static LEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = LEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = format!("color_scopes:{id}");
-    let fresh = crate::memory_budget::measure();
+    // Sample live host RAM for each allocation without probing drivers for
+    // every decoded picture. The shared policy supplies device discovery.
+    let fresh = crate::memory_budget::measure_cached();
     {
         let mut ledger = crate::memory_budget::shared_ledger()
             .lock()
@@ -149,7 +152,7 @@ fn frame_bytes_for(samples: usize) -> R<u64> {
         .ok_or_else(|| "Picture byte count overflows memory accounting".into())
 }
 
-fn frame_resident_bytes(frame: &Frame) -> u64 {
+pub(crate) fn frame_resident_bytes(frame: &Frame) -> u64 {
     (frame.red.len() as u64)
         .saturating_mul(std::mem::size_of::<u16>() as u64)
         .saturating_mul(if frame.alpha.is_some() { 4 } else { 3 })
@@ -217,7 +220,7 @@ pub const VIDEO_HIGH: f64 = 940.0 / 1023.0;
 pub const MID_GREY: f64 = 0.5;
 
 /// Carries a sample of the internal plane into the normalised range.
-fn unit(sample: u16) -> f64 {
+pub fn unit(sample: u16) -> f64 {
     sample as f64 / PEAK as f64
 }
 
@@ -241,7 +244,7 @@ fn sample_of(value: f64) -> u16 {
 }
 
 /// The number of workers to use for a job of the given size.
-fn worker_count(asked: usize) -> usize {
+pub fn worker_count(asked: usize) -> usize {
     let available = crate::memory_budget::host_cpu_cores();
     if asked == 0 {
         available
@@ -327,7 +330,8 @@ impl Frame {
         Ok(frame)
     }
 
-    fn weights(&self) -> [f64; 3] {
+    /// The luma coefficients the picture's own matrix asks for.
+    pub fn weights(&self) -> [f64; 3] {
         match self
             .matrix
             .filter(|&code| code != 0 && code != 2)
@@ -764,7 +768,9 @@ struct ChannelGrade {
 fn grade_sample(value: f64, controls: &ChannelGrade, pivot: f64) -> f64 {
     let lifted = value + controls.lift * (1.0 - value);
     let base = lifted.max(0.0);
-    let mid = if base <= pivot {
+    let mid = if controls.exponent == 1.0 {
+        base
+    } else if base <= pivot {
         pivot * (base / pivot).powf(controls.exponent)
     } else {
         pivot + (1.0 - pivot) * ((base - pivot) / (1.0 - pivot)).powf(controls.exponent)
@@ -2488,13 +2494,33 @@ impl GradingPipeline {
     /// bit grid once per stage, so a picture that passes through a pipeline of
     /// four stages is rounded four times and not once more.
     pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
-        let graded = self.grade.apply(frame, workers)?;
-        let toned = self.tone.apply(&graded, workers)?;
-        let keyed = self.keys.apply(&toned, workers)?;
+        let keyed = self.apply_controls(frame, workers, &|| false)?;
         match &self.table {
             Some(table) => table.apply(&keyed, workers),
             None => Ok(keyed),
         }
+    }
+
+    /// Matching and export must use the same rounding and key order. Skip
+    /// identity stages without copying the planes or launching more workers.
+    fn apply_controls(&self, frame: &Frame, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Frame> {
+        if cancelled() {
+            return Err("Grade cancelled".into());
+        }
+        let mut graded = self.grade.apply(frame, workers)?;
+        if self.tone != ToneMaps::neutral() {
+            if cancelled() {
+                return Err("Grade cancelled".into());
+            }
+            graded = self.tone.apply(&graded, workers)?;
+        }
+        if !self.keys.keys.is_empty() {
+            if cancelled() {
+                return Err("Grade cancelled".into());
+            }
+            graded = self.keys.apply(&graded, workers)?;
+        }
+        Ok(graded)
     }
 }
 
@@ -2518,12 +2544,6 @@ pub const MAX_VECTORSCOPE_CELLS: usize = 1024;
 /// The largest number of bins along one axis of the histogram: one bin per
 /// distinct sixteen bit level.
 pub const MAX_HISTOGRAM_BINS: usize = LEVELS;
-
-/// The largest number of samples along one edge of an exported cube table.
-pub const MAX_LUT_EDGE: usize = 256;
-
-/// The largest worker count a request may ask for.
-pub const MAX_WORKERS: usize = 1024;
 
 /// The cells along one edge of the vectorscope grid a request measures at
 /// when it names none. The grid belongs to the surface the plot is drawn on
@@ -2842,7 +2862,7 @@ fn refuse_unknown_keys(
 }
 
 /// The non-empty text a request carries for a field, when it carries one.
-fn text_of(input: &Value, key: &str) -> R<Option<String>> {
+pub(crate) fn text_of(input: &Value, key: &str) -> R<Option<String>> {
     match input.get(key) {
         None => Ok(None),
         Some(Value::Null) => Err(format!("{key} carries null, which is not text")),
@@ -2860,12 +2880,12 @@ fn text_of(input: &Value, key: &str) -> R<Option<String>> {
 }
 
 /// The path a request carries for a field, when it carries one.
-fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+pub(crate) fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
     Ok(text_of(input, key)?.map(PathBuf::from))
 }
 
 /// The path a request must carry for a field.
-fn required_path(input: &Value, key: &str) -> R<PathBuf> {
+pub(crate) fn required_path(input: &Value, key: &str) -> R<PathBuf> {
     path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
 }
 
@@ -2888,7 +2908,7 @@ fn refuse_parent_traversal(path: &Path, key: &str) -> R<()> {
 }
 
 /// The destination path a request carries for a write field, refusing `..`.
-fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+pub(crate) fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
     let Some(path) = path_of(input, key)? else {
         return Ok(None);
     };
@@ -2897,14 +2917,14 @@ fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
 }
 
 /// The destination path a request must carry for a write field, refusing `..`.
-fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
+pub(crate) fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
     write_path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
 }
 
 /// Enforces one of `allowed` case-insensitive file extensions on a destination
 /// path before any file is created or written, returning the matched lowercase
 /// extension name from `allowed`.
-fn require_named_extensions<'a>(
+pub(crate) fn require_named_extensions<'a>(
     path: &Path,
     key: &str,
     allowed: &[&'a str],
@@ -2953,7 +2973,7 @@ fn require_named_extensions<'a>(
 
 /// Refuses to overwrite any existing regular file, directory, or symlink
 /// (including broken symlinks) by inspecting `symlink_metadata` directly.
-fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
+pub(crate) fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Err(format!(
             "The {key} at {} already exists; existing files and symlinks are never overwritten",
@@ -2979,22 +2999,16 @@ fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
     }
 }
 
-/// Refuses parent-directory traversal and enforces `.ppm`, `.png`, `.bmp`,
-/// `.jpg`, or `.jpeg` (case-insensitive) on a graded picture destination path.
+/// A MOV requests the entire timeline. The movie reader identifies the
+/// container from the source bytes, including files without a suffix.
 fn validate_grade_destination(input: &Value, path: &Path) -> R<&'static str> {
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
-        && path_of(input, "source")?
-            .as_deref()
-            .and_then(Path::extension)
-            .is_some_and(|e| {
-                ["mov", "mp4", "m4v", "qt"]
-                    .iter()
-                    .any(|ext| e.eq_ignore_ascii_case(ext))
-            })
-    {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov")) {
         refuse_parent_traversal(path, "output")?;
+        if let Some(source) = path_of(input, "source")? {
+            if still_source(&source)? {
+                return validate_picture_output_path(path);
+            }
+        }
         if validate_video_selection(input)? != VideoSelection::Default {
             return Err(
                 "A movie grade requires the whole timeline, without a frame or timestamp selector"
@@ -3025,7 +3039,7 @@ fn validate_scope_output_path(path: &Path) -> R<&'static str> {
 
 /// Refuses parent-directory traversal and enforces `.cube` (case-insensitive)
 /// on an exported Cube LUT destination path.
-fn validate_cube_output_path(path: &Path) -> R<()> {
+pub(crate) fn validate_cube_output_path(path: &Path) -> R<()> {
     refuse_parent_traversal(path, "output")?;
     let _ = require_named_extensions(
         path,
@@ -3038,7 +3052,7 @@ fn validate_cube_output_path(path: &Path) -> R<()> {
 
 /// Refuses parent-directory traversal and enforces `.json` (case-insensitive)
 /// on a JSON report destination path (R5 anti-spoofing).
-fn validate_report_output_path(path: &Path) -> R<()> {
+pub(crate) fn validate_report_output_path(path: &Path) -> R<()> {
     refuse_parent_traversal(path, "report")?;
     let _ = require_named_extensions(path, "report", &["json"], "JSON operation reports")?;
     Ok(())
@@ -3061,7 +3075,7 @@ fn report_output_path_of(input: &Value) -> R<Option<PathBuf>> {
 }
 
 /// The finite number a request carries for a field, when it carries one.
-fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
+pub(crate) fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
     match input.get(key) {
         None => Ok(None),
         Some(Value::Null) => Err(format!("{key} carries null, which is not a number")),
@@ -3082,7 +3096,7 @@ fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
 
 /// The non-negative whole count a request carries for a field, when it carries
 /// one. Rejects floats, negative numbers, booleans, strings, and null.
-fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
+pub(crate) fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
     match input.get(key) {
         None => Ok(None),
         Some(Value::Null) => Err(format!("{key} carries null, which is not a whole count")),
@@ -3098,7 +3112,7 @@ fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
     }
 }
 
-fn validate_video_selection(input: &Value) -> R<VideoSelection> {
+pub(crate) fn validate_video_selection(input: &Value) -> R<VideoSelection> {
     let frame = count_of(input, "frame")?;
     let ts_ms = count_of(input, "timestamp_ms")?;
     let ts_sec = number_of(input, "timestamp_seconds")?;
@@ -3108,7 +3122,7 @@ fn validate_video_selection(input: &Value) -> R<VideoSelection> {
                 "timestamp_seconds carries {sec}, which cannot be negative"
             ));
         }
-        if sec * 1_000_000_000.0 > u64::MAX as f64 {
+        if sec * 1_000_000_000.0 >= u64::MAX as f64 {
             return Err(format!(
                 "timestamp_seconds carries {sec}, which exceeds supported timestamp range"
             ));
@@ -3143,13 +3157,7 @@ fn validate_video_selection(input: &Value) -> R<VideoSelection> {
 }
 
 fn validate_workers(input: &Value) -> R<usize> {
-    let workers = count_of(input, "workers")?.unwrap_or(0);
-    if workers > MAX_WORKERS && !crate::memory_budget::shared_config().mode.is_yolo() {
-        return Err(format!(
-            "workers carries {workers}, which exceeds the maximum of {MAX_WORKERS} workers"
-        ));
-    }
-    Ok(workers)
+    Ok(count_of(input, "workers")?.unwrap_or(0))
 }
 
 fn validate_vectorscope_cells(input: &Value) -> R<usize> {
@@ -3182,18 +3190,12 @@ fn validate_histogram_bins(input: &Value) -> R<usize> {
     Ok(bins)
 }
 
-fn validate_lut_edge(input: &Value) -> R<usize> {
+pub(crate) fn validate_lut_edge(input: &Value) -> R<usize> {
     let edge = count_of(input, "lut_edge")?.unwrap_or(EXPORTED_TABLE_EDGE);
     if edge < 2 {
         return Err(format!(
             "An exported table carries {edge} samples along one edge and needs at least two to \
              describe a range"
-        ));
-    }
-    if edge > MAX_LUT_EDGE {
-        return Err(format!(
-            "lut_edge carries {edge}, which exceeds the maximum of {MAX_LUT_EDGE} samples along \
-             one edge"
         ));
     }
     edge.checked_mul(edge)
@@ -3526,7 +3528,7 @@ fn pipeline_of(input: &Value) -> R<GradingPipeline> {
     Ok(pipeline)
 }
 
-fn delivery_options(input: &Value) -> R<(bool, Option<u8>)> {
+pub(crate) fn delivery_options(input: &Value) -> R<(bool, Option<u8>)> {
     let preserve = match input.get("alpha") {
         None => false,
         Some(Value::String(mode)) if mode == "black" => false,
@@ -3592,18 +3594,7 @@ impl PictureGrade {
     }
 
     fn apply(&self, frame: &Frame, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Frame> {
-        if cancelled() {
-            return Err("Grade cancelled".into());
-        }
-        let mut graded = self.pipeline.grade.apply(frame, workers)?;
-        if cancelled() {
-            return Err("Grade cancelled".into());
-        }
-        graded = self.pipeline.tone.apply(&graded, workers)?;
-        if cancelled() {
-            return Err("Grade cancelled".into());
-        }
-        graded = self.pipeline.keys.apply(&graded, workers)?;
+        let mut graded = self.pipeline.apply_controls(frame, workers, cancelled)?;
         if let Some(table) = &self.table {
             if cancelled() {
                 return Err("Grade cancelled".into());
@@ -3707,30 +3698,9 @@ pub(crate) fn decode_still_picture(
     ))
 }
 
-/// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
-/// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
-fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<VideoSourceFrame> {
+/// Share the same content probe between destination validation and decoding.
+fn still_source(path: &Path) -> R<bool> {
     use std::io::Read;
-    let meta = std::fs::metadata(path).map_err(|error| {
-        format!(
-            "The picture at {} could not be read: {error}",
-            path.display()
-        )
-    })?;
-    if meta.is_dir() {
-        return Err(format!(
-            "The source at {} names a directory rather than a picture or video file",
-            path.display()
-        ));
-    }
-    let file_len = meta.len();
-    if file_len == 0 {
-        return Err(format!(
-            "The source at {} is empty (0 bytes)",
-            path.display()
-        ));
-    }
-
     let mut head = [0u8; 64];
     let head_len = {
         let mut f = std::fs::File::open(path).map_err(|error| {
@@ -3761,7 +3731,37 @@ fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<Vide
             && probe[1].is_ascii_digit()
             && probe[2].is_ascii_whitespace());
 
-    if is_still_header {
+    Ok(is_still_header)
+}
+
+/// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
+/// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
+pub(crate) fn read_source(
+    path: &Path,
+    selection: VideoSelection,
+    preserve: bool,
+) -> R<VideoSourceFrame> {
+    let meta = std::fs::metadata(path).map_err(|error| {
+        format!(
+            "The picture at {} could not be read: {error}",
+            path.display()
+        )
+    })?;
+    if meta.is_dir() {
+        return Err(format!(
+            "The source at {} names a directory rather than a picture or video file",
+            path.display()
+        ));
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Err(format!(
+            "The source at {} is empty (0 bytes)",
+            path.display()
+        ));
+    }
+
+    if still_source(path)? {
         let _file_lease = reserve_budget(file_len)?;
         let bytes = std::fs::read(path).map_err(|error| {
             format!(
@@ -3826,7 +3826,7 @@ fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<Vide
 
 /// Staging and publication share a filesystem. Only a complete, synced
 /// inode is ever bound to the requested name, without replacing a racer.
-struct Staged {
+pub(crate) struct Staged {
     temporary: PathBuf,
     destination: PathBuf,
 }
@@ -3838,7 +3838,11 @@ impl Drop for Staged {
 }
 
 impl Staged {
-    fn new(path: &Path, key: &str, write: impl FnOnce(&mut std::fs::File) -> R<()>) -> R<Self> {
+    pub(crate) fn new(
+        path: &Path,
+        key: &str,
+        write: impl FnOnce(&mut std::fs::File) -> R<()>,
+    ) -> R<Self> {
         refuse_existing_destination(path, key)?;
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| format!("Cannot allocate temporary name: {e}"))?;
@@ -3860,7 +3864,7 @@ impl Staged {
         Ok(stage)
     }
 
-    fn publish(self) -> R<()> {
+    pub(crate) fn publish(self) -> R<()> {
         std::fs::hard_link(&self.temporary, &self.destination).map_err(|e| {
             format!(
                 "Cannot publish {} without overwriting: {e}",
@@ -3899,6 +3903,12 @@ pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<&'static str> {
     let (stage, format) = stage_picture(path, frame)?;
     stage.publish()?;
     Ok(format)
+}
+
+/// Encode straight-alpha 8-bit RGBA pixels (`width * height * 4` bytes) as a
+/// standards-compliant 8-bit RGBA PNG (`color_type = 6`) with zero metadata.
+pub(crate) fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> R<Vec<u8>> {
+    media::encode_rgba8_png_direct(width, height, rgba)
 }
 
 fn stage_cube(path: &Path, table: &CubeLut) -> R<Staged> {
@@ -4227,7 +4237,7 @@ fn grade(input: &Value, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Value
         let mut dimensions = (0usize, 0usize);
         let mut depth = 0;
         let stage = Staged::new(&output, "output", |file| {
-            count = writer(&source, file, graph.preserve, cancelled, &mut |picture| {
+            count = writer(&source, &output, file, graph.preserve, cancelled, &mut |picture| {
                 let _working = reserve_budget(
                     frame_resident_bytes(&picture)
                         .saturating_mul(10)

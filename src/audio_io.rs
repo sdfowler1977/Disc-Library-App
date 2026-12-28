@@ -381,8 +381,11 @@ pub fn read_media(path: &Path) -> Result<MediaProgram, String> {
         return Err(format!("{}: file is empty or truncated", path.display()));
     }
 
-    // 1. WAV (RIFF....WAVE)
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+    // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)
+    if bytes.len() >= 12
+        && (&bytes[..4] == b"RIFF" || &bytes[..4] == b"RF64")
+        && &bytes[8..12] == b"WAVE"
+    {
         let mut audio = vec![read_wave(path)?];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));
@@ -501,7 +504,7 @@ fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo, String> {
         .round()
         .clamp(1.0, 120.0) as u32;
     let mut encoder = RealH264Encoder::new(vid.width, vid.height, fps_f, 4000);
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut samples = Vec::with_capacity(vid.frames.len());
     let mut keyframes = Vec::with_capacity(vid.frames.len());
     for (idx, rgb) in vid.frames.iter().enumerate() {
@@ -1126,6 +1129,7 @@ mod tests {
 
     #[test]
     fn write_media_rejects_multitrack_on_single_stream_formats_and_verifies_written_stream_count() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("audio-io-multitrack-and-bitrate");
         let three_tracks = MediaProgram::audio_only(vec![
             make_track(440.0, *b"eng", "English"),
@@ -1187,6 +1191,7 @@ mod tests {
 
     #[test]
     fn read_and_write_media_reject_parent_dir_traversal() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("audio-io-parent-dir-guard");
         let sub = dir.path.join("sub");
         fs::create_dir_all(&sub).unwrap();

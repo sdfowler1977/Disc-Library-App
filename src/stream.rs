@@ -85,19 +85,28 @@ impl LiveLink {
     pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {
         // Pump acknowledgements and loss requests even on a one-way output
         // without blocking or starving behind heavy retransmission flushes.
-        self.socket.pump_nonblocking()?;
+        self.socket.pump()?;
         let mut bytes = Vec::with_capacity(9 + packet.payload.len());
         bytes.push(packet.kind);
         bytes.extend_from_slice(&packet.pts_ms.to_be_bytes());
         bytes.extend_from_slice(&packet.payload);
+        let needed = self.socket.link().packets_needed(bytes.len())?;
+        let config = self.socket.link().config();
+        let wait = Duration::from_millis(
+            (config.latency_ms as u64)
+                .saturating_mul(4)
+                .max(1_000)
+                .min(config.peer_idle_timeout_ms),
+        );
+        self.socket.wait_for_send_room(needed, wait)?;
         let sent = self.socket.send_message(&bytes)?;
-        self.socket.pump_nonblocking()?;
+        self.socket.pump()?;
         Ok(sent)
     }
 
     pub fn receive(&mut self, timeout: Duration) -> Result<Vec<LivePacket>, String> {
         self.socket
-            .receive(timeout)?
+            .receive_live(timeout)?
             .into_iter()
             .map(|message| {
                 if message.payload.len() < 9 {
@@ -122,6 +131,9 @@ impl LiveLink {
     }
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
+    }
+    pub fn wire_telemetry(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+        self.socket.wire_telemetry()
     }
 }
 
@@ -294,7 +306,7 @@ fn receive(
                         let wait = linger
                             .saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(20));
-                        for followup in link.receive(wait)? {
+                        for followup in link.receive_after_file_ack(wait)? {
                             let payload = followup.payload;
                             if payload.len() == 9 && payload[1..] == sequence.to_be_bytes() {
                                 if payload[0] == b'F' {

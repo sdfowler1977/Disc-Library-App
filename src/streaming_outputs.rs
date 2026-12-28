@@ -70,11 +70,19 @@ pub enum StreamProtocol {
     Srt,
     /// WHIP over an HTTP connection.
     Whip,
+    /// RIST (Reliable Internet Stream Transport) over UDP/RTP/RTCP/GRE.
+    Rist,
 }
 
 impl StreamProtocol {
     /// Every transport, in the order the program offers them.
-    pub const ALL: [StreamProtocol; 4] = [Self::Rtmp, Self::Rtmps, Self::Srt, Self::Whip];
+    pub const ALL: [StreamProtocol; 5] = [
+        Self::Rtmp,
+        Self::Rtmps,
+        Self::Srt,
+        Self::Whip,
+        Self::Rist,
+    ];
 
     /// The name the transport is stored under.
     pub fn id(self) -> &'static str {
@@ -83,6 +91,7 @@ impl StreamProtocol {
             Self::Rtmps => "rtmps",
             Self::Srt => "srt",
             Self::Whip => "whip",
+            Self::Rist => "rist",
         }
     }
 
@@ -93,6 +102,7 @@ impl StreamProtocol {
             Self::Rtmps => "RTMPS",
             Self::Srt => "SRT",
             Self::Whip => "WHIP",
+            Self::Rist => "RIST",
         }
     }
 
@@ -103,6 +113,7 @@ impl StreamProtocol {
             Self::Rtmp | Self::Rtmps => 1935,
             Self::Srt => 9000,
             Self::Whip => 443,
+            Self::Rist => crate::transport_rist::DEFAULT_RIST_PORT,
         }
     }
 
@@ -125,6 +136,7 @@ impl StreamProtocol {
             "rtmps" => Some(Self::Rtmps),
             "srt" => Some(Self::Srt),
             "whip" => Some(Self::Whip),
+            "rist" => Some(Self::Rist),
             _ => None,
         }
     }
@@ -483,13 +495,19 @@ impl Frame {
 }
 
 /// Truthful runtime negotiation telemetry reported by a connected
-/// [`FrameSink`] (actual video codec, encoder backend, hardware acceleration
-/// flag, audio source provenance, and configured vs transmitted audio tracks).
+/// [`FrameSink`] (actual video codec, encoder backend, rate-control and bitrate
+/// configuration, hardware acceleration flag, audio source provenance, and
+/// configured vs transmitted audio tracks).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SinkNegotiation {
     pub requested_codec: String,
     pub codec: String,
     pub encoder: String,
+    pub rate_control: String,
+    pub video_bitrate_kbps: u32,
+    pub video_max_bitrate_kbps: Option<u32>,
+    pub audio_bitrate_kbps: u32,
+    pub keyframe_interval_seconds: u32,
     pub hardware_accelerated: bool,
     pub audio_source: String,
     pub audio_tracks_configured: u32,
@@ -519,6 +537,18 @@ pub trait FrameSink: Send {
     /// Truthful runtime codec/encoder/audio negotiation metadata.
     fn negotiation(&self) -> Option<SinkNegotiation> {
         None
+    }
+
+    /// Live measured wire telemetry counters reported by the underlying
+    /// transport after the most recent frame submission.
+    fn telemetry_counters(&self) -> Option<crate::stream_health::ProtocolCounters> {
+        None
+    }
+
+    /// Apply a live adaptive bitrate ladder change directly to this sink's
+    /// encoder/transport.
+    fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -626,6 +656,21 @@ impl TargetSlot {
     pub fn negotiation(&self) -> Option<SinkNegotiation> {
         self.sink.negotiation()
     }
+
+    /// Live measured wire telemetry counters from this destination's sink.
+    pub fn telemetry_counters(&self) -> Option<crate::stream_health::ProtocolCounters> {
+        self.sink.telemetry_counters()
+    }
+
+    /// Apply a live adaptive bitrate update to this destination and its sink.
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> R<()> {
+        if bitrate_kbps == 0 {
+            return Err("the bitrate must be larger than zero".into());
+        }
+        self.sink.set_bitrate_kbps(bitrate_kbps)?;
+        self.target.settings.bitrate_kbps = bitrate_kbps;
+        Ok(())
+    }
 }
 
 /// What happened while the manager was told the time had passed.
@@ -721,6 +766,19 @@ impl FanOutManager {
     /// One destination the manager holds.
     pub fn target(&self, id: &str) -> Option<&TargetSlot> {
         self.slots.iter().find(|s| s.target.id == id)
+    }
+
+    /// One destination the manager holds, mutably.
+    pub fn target_mut(&mut self, id: &str) -> Option<&mut TargetSlot> {
+        self.slots.iter_mut().find(|s| s.target.id == id)
+    }
+
+    /// Apply a live adaptive bitrate ladder change to destination `id`.
+    pub fn apply_bitrate(&mut self, id: &str, bitrate_kbps: u32) -> R<()> {
+        let slot = self
+            .target_mut(id)
+            .ok_or_else(|| format!("the destination {id} is not held"))?;
+        slot.set_bitrate_kbps(bitrate_kbps)
     }
 
     /// How many destinations are taking pictures.
@@ -3088,7 +3146,7 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
         "remove" => &["id", "name"],
         "list" => &[],
         "status" => &["id"],
-        "fanout" => &["targets", "frames"],
+        "fanout" => &["targets", "frames", "source", "test_pattern"],
         "rate_step" => &[
             "direction",
             "rung",
@@ -3117,6 +3175,8 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "preferred_format",
             "supported_formats",
             "publish",
+            "source",
+            "test_pattern",
         ],
         "hotkey" => &[
             "chord",
@@ -3174,7 +3234,9 @@ pub const MAX_FRAME_RATE: u32 = 1_000;
 pub const MAX_BUFFER_FRAMES: u32 = 1_024;
 pub const MAX_FANOUT_FRAMES: u32 = 10_000;
 pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 60;
-pub const MAX_AUDIO_TRACKS: u32 = 8;
+/// RTMP carries a one-byte track ID. The live packet transport uses
+/// the high bit to signal audio, leaving seven bits for its track ID.
+pub const MAX_AUDIO_TRACKS: u32 = u8::MAX as u32 + 1;
 
 /// Every recording container extension accepted by the unified recording
 /// pipeline and advertised by the strict closed MCP schema: MP4, Matroska,
@@ -3223,12 +3285,29 @@ pub trait StreamingRuntime: Sync {
         fps: u32,
     ) -> R<Box<dyn FrameSink>>;
 
-    /// Capture or synthesize the master program I420 frame at `(width, height)`.
-    fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame>;
+    /// Capture the master program I420 frame at `(width, height)` from a live
+    /// studio program feed, an explicit media `source` file, or an explicitly
+    /// requested diagnostic `test_pattern`. Never silently substitutes a test
+    /// pattern when no source is active (R5).
+    fn capture_program_frame(
+        &self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        allow_test_pattern: bool,
+        media_source: Option<&Path>,
+    ) -> R<(Frame, String)>;
 
     /// Publish one live program frame into the persistent virtual camera ring
     /// and any active OS virtual camera device (`v4l2loopback` / Windows IPC).
-    fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport>;
+    /// Requires a live studio program frame, an explicit media `source`, or
+    /// `allow_test_pattern == true`.
+    fn publish_vcam(
+        &self,
+        config: &CameraConfig,
+        allow_test_pattern: bool,
+        media_source: Option<&Path>,
+    ) -> R<VcamPublishReport>;
 
     /// Execute one allowed hotkey action against the live studio session or
     /// persistent studio state.
@@ -3351,10 +3430,12 @@ fn validate_keyframe_interval(value: u32) -> R<u32> {
     Ok(value)
 }
 
-fn validate_audio_tracks(value: u32) -> R<u32> {
-    if value > MAX_AUDIO_TRACKS {
+pub fn validate_audio_tracks(value: u32, protocol: StreamProtocol) -> R<u32> {
+    let limit = if protocol == StreamProtocol::Srt { 128 } else { MAX_AUDIO_TRACKS };
+    if value > limit {
         return Err(format!(
-            "the streaming_outputs field 'audio_tracks' must be between 0 and {MAX_AUDIO_TRACKS}"
+            "the streaming_outputs field 'audio_tracks' must be between 0 and {limit} for {}",
+            protocol.id()
         ));
     }
     Ok(value)
@@ -3634,7 +3715,7 @@ impl TargetRecord {
         };
         let audio_tracks = match get_optional_u32("audio_tracks")? {
             None => 2,
-            Some(v) => validate_audio_tracks(v)?,
+            Some(v) => validate_audio_tracks(v, protocol)?,
         };
         let record = Self {
             id,
@@ -4845,6 +4926,9 @@ pub struct FanoutPlan {
     pub default_fps: u32,
     pub reconnect: ReconnectRecord,
     pub targets: Vec<TargetRecord>,
+    pub allow_test_pattern: bool,
+    pub media_source: Option<std::path::PathBuf>,
+    pub stream_health: crate::stream_health::StreamHealthState,
 }
 
 /// Per-target delta recorded by [`execute_fanout`] and merged back under
@@ -4857,9 +4941,12 @@ pub struct TargetFanoutResult {
     pub frames_sent: u64,
     pub bytes_sent: u64,
     pub wire_bytes: u64,
+    pub applied_bitrate_kbps: u32,
+    pub bitrate_adapted: bool,
     pub reconnect_attempts: u32,
     pub last_error: String,
     pub negotiation: Option<SinkNegotiation>,
+    pub health: Option<crate::stream_health::DestinationHealth>,
 }
 
 /// Completed network fan-out execution result ready to be merged atomically
@@ -4871,6 +4958,7 @@ pub struct FanoutExecution {
     pub published: u64,
     pub bytes: u64,
     pub wire_bytes: u64,
+    pub video_source: String,
     pub per_target: Vec<TargetFanoutResult>,
     pub refused: Vec<(String, String)>,
     pub telemetry: TelemetrySnapshot,
@@ -5010,7 +5098,7 @@ fn split_destination_url(url: &str) -> R<(Option<StreamProtocol>, String, Option
         }
         None => None,
     };
-    let (authority, remainder) = match rest.find('/') {
+    let (authority, remainder) = match rest.find(|c| c == '/' || c == '?') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
     };
@@ -5268,7 +5356,7 @@ fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Valu
     };
     let audio_tracks = match optional_u32(object, "audio_tracks")? {
         None => 2,
-        Some(v) => validate_audio_tracks(v)?,
+        Some(v) => validate_audio_tracks(v, protocol)?,
     };
     let has_stream_key = !stream_key.is_empty();
     let record = TargetRecord {
@@ -5390,6 +5478,21 @@ fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value
 /// Validate a `fanout` request and snapshot the selected targets with their
 /// hydrated secrets so network I/O runs cleanly outside `studio.lock`.
 pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
+    prepare_fanout_with_health(
+        input,
+        state,
+        &crate::stream_health::StreamHealthState::default(),
+    )
+}
+
+/// Validate a `fanout` request and snapshot the selected targets alongside the
+/// active `stream_health` monitors so live transport telemetry drives real ABR
+/// bitrate adaptation during the publish run.
+pub fn prepare_fanout_with_health(
+    input: &Value,
+    state: &OperationState,
+    health: &crate::stream_health::StreamHealthState,
+) -> R<FanoutPlan> {
     let object = input
         .as_object()
         .ok_or("the streaming_outputs request must be an object")?;
@@ -5479,6 +5582,16 @@ pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
     for target in &targets {
         let _ = target.to_stream_target(bitrate_kbps)?;
     }
+    let allow_test_pattern = optional_bool(object, "test_pattern")?.unwrap_or(false);
+    let media_source = optional_nonempty_text(object, "source")?.map(std::path::PathBuf::from);
+    if let Some(ref src) = media_source {
+        if !src.is_file() {
+            return Err(format!(
+                "the streaming_outputs fan-out source '{}' does not exist or is not a file",
+                src.display()
+            ));
+        }
+    }
     let _ = state.reconnect.to_policy()?;
     Ok(FanoutPlan {
         frames,
@@ -5486,6 +5599,9 @@ pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
         default_fps: state.vcam.frame_rate.max(1),
         reconnect: state.reconnect.clone(),
         targets,
+        allow_test_pattern,
+        media_source,
+        stream_health: health.clone(),
     })
 }
 
@@ -5500,6 +5616,62 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     for target in &plan.targets {
         redactor.register(&target.stream_key);
     }
+    let mut health_state = plan.stream_health.clone();
+    let mut initial_bitrates: BTreeMap<String, u32> = BTreeMap::new();
+    let mut explicitly_watched: BTreeMap<String, bool> = BTreeMap::new();
+
+    for target in &plan.targets {
+        let base_bitrate = target.effective_bitrate(plan.bitrate_kbps);
+        if let Some(existing) = health_state.destination(&target.id) {
+            if existing.protocol == target.protocol {
+                explicitly_watched.insert(target.id.clone(), true);
+                initial_bitrates.insert(target.id.clone(), existing.monitor.kbps().max(1));
+                continue;
+            }
+        }
+        explicitly_watched.insert(target.id.clone(), false);
+        initial_bitrates.insert(target.id.clone(), base_bitrate);
+        let mut rungs = health_state.default_rungs.clone();
+        if !rungs.contains(&base_bitrate) {
+            rungs.push(base_bitrate);
+        }
+        rungs.sort_unstable();
+        rungs.dedup();
+        let _ = health_state.watch_with_step(
+            &target.id,
+            target.protocol,
+            &target.url,
+            Some(rungs.clone()),
+            None,
+            None,
+        );
+        if let Some(dest) = health_state.destination_mut(&target.id) {
+            if let Some(idx) = dest.monitor.ladder().index_of(base_bitrate) {
+                let _ = dest.monitor.set_current_rung(idx);
+            }
+        }
+    }
+
+    let mut master_width = 0u32;
+    let mut master_height = 0u32;
+    for target in &plan.targets {
+        let stream_target = target.to_stream_target(plan.bitrate_kbps)?;
+        master_width = master_width.max(stream_target.settings.width);
+        master_height = master_height.max(stream_target.settings.height);
+    }
+    let master_width = master_width.max(16);
+    let master_height = master_height.max(16);
+
+    // Verify a real program source (live studio frame, explicit media file, or
+    // explicitly requested diagnostic test pattern) BEFORE opening network
+    // connections so headless calls without a source fail fast (R5).
+    let (first_frame, video_source) = runtime.capture_program_frame(
+        0,
+        master_width,
+        master_height,
+        plan.allow_test_pattern,
+        plan.media_source.as_deref(),
+    )?;
 
     // Connect all destinations concurrently over a bounded multicore worker
     // scope so one unreachable/slow peer cannot stall healthy peers.
@@ -5510,7 +5682,9 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 .iter()
                 .enumerate()
                 .map(|(idx, target)| {
-                    let bitrate = target.effective_bitrate(plan.bitrate_kbps);
+                    let bitrate = *initial_bitrates
+                        .get(&target.id)
+                        .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
                     let fps = target.effective_fps(plan.default_fps);
                     (idx, runtime.connect_target(target, bitrate, fps))
                 })
@@ -5531,7 +5705,9 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                         let Some((idx, target)) = next else {
                             break;
                         };
-                        let bitrate = target.effective_bitrate(plan.bitrate_kbps);
+                        let bitrate = *initial_bitrates
+                            .get(&target.id)
+                            .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
                         let fps = target.effective_fps(plan.default_fps);
                         let res = runtime.connect_target(target, bitrate, fps);
                         let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
@@ -5545,14 +5721,13 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         };
 
     let mut refused: Vec<(String, String)> = Vec::new();
-    let mut master_width = 0u32;
-    let mut master_height = 0u32;
 
     for (idx, connect_outcome) in connect_results {
         let target = &plan.targets[idx];
-        let stream_target = target.to_stream_target(plan.bitrate_kbps)?;
-        master_width = master_width.max(stream_target.settings.width);
-        master_height = master_height.max(stream_target.settings.height);
+        let bitrate = *initial_bitrates
+            .get(&target.id)
+            .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
+        let stream_target = target.to_stream_target(bitrate)?;
         match connect_outcome {
             Ok(sink) => {
                 manager.add_target(stream_target, sink)?;
@@ -5573,8 +5748,6 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
             }
         }
     }
-    let master_width = master_width.max(16);
-    let master_height = master_height.max(16);
 
     let mut telemetry =
         TelemetryAccumulator::new(TelemetryConfig::new(plan.frames as usize, 5_000, 0)?)?;
@@ -5582,10 +5755,24 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     let mut published = 0u64;
     let mut bytes = 0u64;
     let mut wire_bytes = 0u64;
+    let mut pending_first = Some(first_frame);
+    let mut adapted_targets: BTreeMap<String, bool> = BTreeMap::new();
 
     for sequence in 0..u64::from(plan.frames) {
         let frame_start = Instant::now();
-        let frame = runtime.capture_program_frame(sequence, master_width, master_height)?;
+        let frame = match pending_first.take() {
+            Some(pre) => pre,
+            None => {
+                let (next_frame, _) = runtime.capture_program_frame(
+                    sequence,
+                    master_width,
+                    master_height,
+                    plan.allow_test_pattern,
+                    plan.media_source.as_deref(),
+                )?;
+                next_frame
+            }
+        };
         let bytes_before: u64 = manager.targets().iter().map(|slot| slot.bytes_sent).sum();
         let report = manager.publish(&frame);
         let bytes_after: u64 = manager.targets().iter().map(|slot| slot.bytes_sent).sum();
@@ -5600,6 +5787,38 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
             telemetry.record_dropped_frames(report.refused.len() as u64);
         }
         refused.extend(report.refused);
+
+        // Live stream health telemetry -> ABR ladder -> live encoder bitrate update.
+        let recorded_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut bitrate_updates: Vec<(String, u32)> = Vec::new();
+        for slot in manager.targets() {
+            if !slot.state.is_live() {
+                continue;
+            }
+            let Some(counters) = slot.telemetry_counters() else {
+                continue;
+            };
+            if let Some(dest_health) = health_state.destination_mut(&slot.target.id) {
+                if let Ok((_, decision)) = dest_health.observe_counters(
+                    &counters,
+                    slot.frames_sent,
+                    slot.wire_bytes,
+                    recorded_at_ms,
+                ) {
+                    if decision.kbps_after != slot.target.settings.bitrate_kbps {
+                        bitrate_updates.push((slot.target.id.clone(), decision.kbps_after));
+                    }
+                }
+            }
+        }
+        for (target_id, next_kbps) in bitrate_updates {
+            if manager.apply_bitrate(&target_id, next_kbps).is_ok() {
+                adapted_targets.insert(target_id, true);
+            }
+        }
     }
 
     if published == 0 {
@@ -5623,6 +5842,15 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         .iter()
         .filter_map(|target| {
             let slot = manager.target(&target.id)?;
+            let was_watched = explicitly_watched.get(&target.id).copied().unwrap_or(false);
+            let adapted = adapted_targets.get(&target.id).copied().unwrap_or(false)
+                || (was_watched
+                    && slot.target.settings.bitrate_kbps
+                        != target.effective_bitrate(plan.bitrate_kbps));
+            let health = health_state
+                .destination(&target.id)
+                .filter(|d| d.samples_recorded > 0)
+                .cloned();
             Some(TargetFanoutResult {
                 id: target.id.clone(),
                 name: target.name.clone(),
@@ -5630,9 +5858,12 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 frames_sent: slot.frames_sent,
                 bytes_sent: slot.bytes_sent,
                 wire_bytes: slot.wire_bytes,
+                applied_bitrate_kbps: slot.target.settings.bitrate_kbps,
+                bitrate_adapted: adapted,
                 reconnect_attempts: slot.attempt,
                 last_error: slot.last_error.clone().unwrap_or_default(),
                 negotiation: slot.negotiation(),
+                health,
             })
         })
         .collect();
@@ -5647,10 +5878,26 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         published,
         bytes,
         wire_bytes,
+        video_source,
         per_target,
         refused,
         telemetry: telemetry.snapshot(),
     })
+}
+
+/// Merge live per-target health samples, ABR decisions, and adapted rungs
+/// collected during [`execute_fanout`] into the persisted `StreamHealthState`.
+pub fn merge_fanout_health(
+    health_state: &mut crate::stream_health::StreamHealthState,
+    execution: &FanoutExecution,
+) {
+    for result in &execution.per_target {
+        if let Some(ref updated) = result.health {
+            health_state
+                .destinations
+                .insert(updated.name.clone(), updated.clone());
+        }
+    }
 }
 
 /// Merge a completed [`FanoutExecution`] onto the latest locked
@@ -5676,6 +5923,9 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
             target.state = result.state;
             target.last_error = result.last_error.clone();
             target.reconnect_attempts = result.reconnect_attempts;
+            if result.bitrate_adapted && result.applied_bitrate_kbps > 0 {
+                target.bitrate_kbps = result.applied_bitrate_kbps;
+            }
             json!({
                 "id": target.id,
                 "name": target.name,
@@ -5684,6 +5934,8 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "frames_sent": target.frames_sent,
                 "bytes_sent": target.bytes_sent,
                 "wire_bytes": target.wire_bytes,
+                "applied_bitrate_kbps": result.applied_bitrate_kbps,
+                "bitrate_adapted": result.bitrate_adapted,
             })
         } else {
             json!({
@@ -5694,11 +5946,24 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "frames_sent": result.frames_sent,
                 "bytes_sent": result.bytes_sent,
                 "wire_bytes": result.wire_bytes,
+                "applied_bitrate_kbps": result.applied_bitrate_kbps,
+                "bitrate_adapted": result.bitrate_adapted,
             })
         };
         if let (Some(obj), Some(neg)) = (entry.as_object_mut(), result.negotiation.as_ref()) {
             obj.insert("codec".into(), json!(neg.codec));
             obj.insert("encoder".into(), json!(neg.encoder));
+            obj.insert("rate_control".into(), json!(neg.rate_control));
+            obj.insert("video_bitrate_kbps".into(), json!(neg.video_bitrate_kbps));
+            obj.insert(
+                "video_max_bitrate_kbps".into(),
+                json!(neg.video_max_bitrate_kbps),
+            );
+            obj.insert("audio_bitrate_kbps".into(), json!(neg.audio_bitrate_kbps));
+            obj.insert(
+                "keyframe_interval_seconds".into(),
+                json!(neg.keyframe_interval_seconds),
+            );
             obj.insert("hardware_accelerated".into(), json!(neg.hardware_accelerated));
             obj.insert("audio_source".into(), json!(neg.audio_source));
             obj.insert(
@@ -5708,6 +5973,21 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
             obj.insert(
                 "audio_tracks_transmitted".into(),
                 json!(neg.audio_tracks_transmitted),
+            );
+        }
+        if let (Some(obj), Some(health)) = (entry.as_object_mut(), result.health.as_ref()) {
+            obj.insert(
+                "stream_health".into(),
+                json!({
+                    "samples_recorded": health.samples_recorded,
+                    "rung": health.monitor.rung(),
+                    "rungs": health.monitor.ladder().rungs(),
+                    "rungs_per_step": health.monitor.rungs_per_step(),
+                    "kbps": health.monitor.kbps(),
+                    "step_downs": health.monitor.step_downs(),
+                    "step_ups": health.monitor.step_ups(),
+                    "latest": health.ring.latest().map(crate::stream_health::HealthSample::to_json),
+                }),
             );
         }
         per_target_json.push(entry);
@@ -5732,6 +6012,8 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
         "published": execution.published,
         "bytes": execution.bytes,
         "wire_bytes": execution.wire_bytes,
+        "video_source": execution.video_source,
+        "diagnostic_test_pattern": execution.video_source == "test_pattern",
         "coverage_percent": (coverage * 10.0).round() / 10.0,
         "targets": per_target_json,
         "refused": execution
@@ -6124,6 +6406,16 @@ fn action_vcam(
     runtime: &dyn StreamingRuntime,
 ) -> R<Value> {
     let publish = optional_bool(object, "publish")?.unwrap_or(false);
+    let allow_test_pattern = optional_bool(object, "test_pattern")?.unwrap_or(false);
+    let media_source = optional_nonempty_text(object, "source")?.map(std::path::PathBuf::from);
+    if let Some(ref src) = media_source {
+        if !src.is_file() {
+            return Err(format!(
+                "the streaming_outputs virtual camera source '{}' does not exist or is not a file",
+                src.display()
+            ));
+        }
+    }
     let width = match optional_u32(object, "width")? {
         None => None,
         Some(v) => Some(validate_dimension(v, "width")?),
@@ -6236,7 +6528,8 @@ fn action_vcam(
     }
     let config = state.vcam.to_camera_config()?;
     if publish {
-        let report = runtime.publish_vcam(&config)?;
+        let report =
+            runtime.publish_vcam(&config, allow_test_pattern, media_source.as_deref())?;
         state.vcam.published = report.accepted;
         Ok(json!({
             "action": "vcam",
@@ -6251,6 +6544,7 @@ fn action_vcam(
             "os_sink_active": report.os_sink_active,
             "sink_status": report.sink_status,
             "source": report.source,
+            "diagnostic_test_pattern": report.source == "test_pattern",
             "vcam": state.vcam.to_value(),
         }))
     } else {

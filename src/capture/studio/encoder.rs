@@ -580,6 +580,11 @@ impl Packetizer {
 pub trait PacketSink {
     /// Accept one packet.
     fn write_packet(&mut self, packet: &Packet) -> R<()>;
+    /// The recording sink receives a program packet and its aligned float
+    /// stems together. Network sinks receive only their selected mix.
+    fn write_bundle(&mut self, packet: &Packet, _stems: &[&[f32]]) -> R<()> {
+        self.write_packet(packet)
+    }
     /// Flush and close. Idempotent.
     fn finish(&mut self) -> R<()>;
     /// Ask the next encoded picture to be a keyframe, where the sink encodes.
@@ -591,6 +596,12 @@ pub trait PacketSink {
     /// recording pause or ad-skip) so any side-band queues paired with that
     /// packet (e.g. isolated secondary audio tracks) are discarded identically.
     fn discard_dropped_packet(&mut self, _kind: PacketKind) {}
+    /// Live measured wire telemetry counters from a network transport sink,
+    /// preserving unavailable metrics as `None` and distinguishing receiver
+    /// measurements from local estimates.
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        None
+    }
 }
 
 /// The recording file output: an eight-byte magic header, the announcement of

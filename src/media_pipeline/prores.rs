@@ -22,7 +22,55 @@ pub enum ProResProfile {
     Standard,
     /// SMPTE RDD 36 422 HQ (`apch`) — high-bitrate mastering mezzanine.
     Hq,
+    /// SMPTE RDD 36 4444 (`ap4h`) — 12-bit 4:4:4 mastering with optional 8/16-bit alpha.
+    ProRes4444,
+    /// SMPTE RDD 36 4444 XQ (`ap4x`) — highest-precision 12-bit 4:4:4 with optional 8/16-bit alpha.
+    ProRes4444Xq,
 }
+
+const QMAT_PROXY: [u8; 64] = [
+    4,  7,  9, 11, 13, 14, 15, 63,
+    7,  7, 11, 12, 14, 15, 63, 63,
+    9, 11, 13, 14, 15, 63, 63, 63,
+   11, 11, 13, 14, 63, 63, 63, 63,
+   11, 13, 14, 63, 63, 63, 63, 63,
+   13, 14, 63, 63, 63, 63, 63, 63,
+   13, 63, 63, 63, 63, 63, 63, 63,
+   63, 63, 63, 63, 63, 63, 63, 63,
+];
+
+const QMAT_LT: [u8; 64] = [
+    4,  5,  6,  7,  9, 11, 13, 15,
+    5,  5,  7,  8, 11, 13, 15, 17,
+    6,  7,  9, 11, 13, 15, 15, 17,
+    7,  7,  9, 11, 13, 15, 17, 19,
+    7,  9, 11, 13, 14, 16, 19, 23,
+    9, 11, 13, 14, 16, 19, 23, 29,
+    9, 11, 13, 15, 17, 21, 28, 35,
+   11, 13, 16, 17, 21, 28, 35, 41,
+];
+
+const QMAT_STANDARD: [u8; 64] = [
+    4,  4,  5,  5,  6,  7,  7,  9,
+    4,  4,  5,  6,  7,  7,  9,  9,
+    5,  5,  6,  7,  7,  9,  9, 10,
+    5,  5,  6,  7,  7,  9,  9, 10,
+    5,  6,  7,  7,  8,  9, 10, 12,
+    6,  7,  7,  8,  9, 10, 12, 15,
+    6,  7,  7,  9, 10, 11, 14, 17,
+    7,  7,  9, 10, 11, 14, 17, 21,
+];
+
+const QMAT_HQ: [u8; 64] = [
+    4,  4,  4,  4,  4,  4,  4,  4,
+    4,  4,  4,  4,  4,  4,  4,  4,
+    4,  4,  4,  4,  4,  4,  4,  4,
+    4,  4,  4,  4,  4,  4,  4,  5,
+    4,  4,  4,  4,  4,  4,  5,  5,
+    4,  4,  4,  4,  4,  5,  5,  6,
+    4,  4,  4,  4,  5,  5,  6,  7,
+    4,  4,  4,  4,  5,  6,  7,  7,
+];
 
 impl ProResProfile {
     /// QuickTime sample entry FourCC.
@@ -32,7 +80,14 @@ impl ProResProfile {
             Self::Lt => *b"apcs",
             Self::Standard => *b"apcn",
             Self::Hq => *b"apch",
+            Self::ProRes4444 => *b"ap4h",
+            Self::ProRes4444Xq => *b"ap4x",
         }
+    }
+
+    /// True for 12-bit 4:4:4 profiles (`ap4h` / `ap4x`).
+    pub const fn is_444(self) -> bool {
+        matches!(self, Self::ProRes4444 | Self::ProRes4444Xq)
     }
 
     /// Canonical settings identifier.
@@ -42,6 +97,8 @@ impl ProResProfile {
             Self::Lt => "prores_lt",
             Self::Standard => "prores_422",
             Self::Hq => "prores_422_hq",
+            Self::ProRes4444 => "prores_4444",
+            Self::ProRes4444Xq => "prores_4444_xq",
         }
     }
 
@@ -52,6 +109,8 @@ impl ProResProfile {
             Self::Lt => "SMPTE RDD 36 422 LT",
             Self::Standard => "SMPTE RDD 36 422",
             Self::Hq => "SMPTE RDD 36 422 HQ",
+            Self::ProRes4444 => "SMPTE RDD 36 4444",
+            Self::ProRes4444Xq => "SMPTE RDD 36 4444 XQ",
         };
         let mut out = [0u8; 32];
         let len = text.len().min(31);
@@ -67,12 +126,24 @@ impl ProResProfile {
             Self::Lt => 10,
             Self::Standard => 6,
             Self::Hq => 3,
+            Self::ProRes4444 => 2,
+            Self::ProRes4444Xq => 1,
         }
     }
 
     /// Alias matching SMPTE RDD 36 quantization index naming.
     pub const fn default_qidx(self) -> u8 {
         self.default_qscale()
+    }
+
+    /// Luma matrix for the original single-matrix encoder API.
+    pub const fn quant_matrix(self) -> &'static [u8; 64] {
+        match self {
+            Self::Proxy => &QMAT_PROXY,
+            Self::Lt => &QMAT_LT,
+            Self::Standard => &QMAT_STANDARD,
+            Self::Hq | Self::ProRes4444 | Self::ProRes4444Xq => &QMAT_HQ,
+        }
     }
 
     /// Parse a profile name or QuickTime FourCC.
@@ -82,6 +153,10 @@ impl ProResProfile {
             "prores_lt" | "prores-lt" | "apcs" => Some(Self::Lt),
             "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => Some(Self::Standard),
             "prores_hq" | "prores-hq" | "prores_422_hq" | "prores422hq" | "apch" => Some(Self::Hq),
+            "prores_4444" | "prores-4444" | "prores4444" | "ap4h" => Some(Self::ProRes4444),
+            "prores_4444_xq" | "prores-4444-xq" | "prores4444xq" | "ap4x" => {
+                Some(Self::ProRes4444Xq)
+            }
             _ => None,
         }
     }
@@ -119,7 +194,7 @@ impl ProResProfile {
                 6, 7, 7, 9, 10, 11, 14, 17,
                 7, 7, 9, 10, 11, 14, 17, 21,
             ],
-            Self::Hq => [
+            Self::Hq | Self::ProRes4444 => [
                 4, 4, 4, 4, 4, 4, 4, 4,
                 4, 4, 4, 4, 4, 4, 4, 4,
                 4, 4, 4, 4, 4, 4, 4, 4,
@@ -129,6 +204,7 @@ impl ProResProfile {
                 4, 4, 4, 4, 5, 5, 6, 7,
                 4, 4, 4, 4, 5, 6, 7, 7,
             ],
+            Self::ProRes4444Xq => [4; 64],
         }
     }
 
@@ -165,7 +241,7 @@ impl ProResProfile {
                 6, 7, 7, 9, 10, 11, 14, 17,
                 7, 7, 9, 10, 11, 14, 17, 21,
             ],
-            Self::Hq => [
+            Self::Hq | Self::ProRes4444 => [
                 4, 4, 4, 4, 4, 4, 4, 4,
                 4, 4, 4, 4, 4, 4, 4, 4,
                 4, 4, 4, 4, 4, 4, 4, 4,
@@ -175,6 +251,7 @@ impl ProResProfile {
                 4, 4, 4, 4, 5, 5, 6, 7,
                 4, 4, 4, 4, 5, 6, 7, 7,
             ],
+            Self::ProRes4444Xq => [4; 64],
         }
     }
 
@@ -184,8 +261,15 @@ impl ProResProfile {
             b"apcs" => Some(Self::Lt),
             b"apcn" => Some(Self::Standard),
             b"apch" => Some(Self::Hq),
+            b"ap4h" => Some(Self::ProRes4444),
+            b"ap4x" => Some(Self::ProRes4444Xq),
             _ => None,
         }
+    }
+
+    /// True for any decodable ProRes FourCC (422 family + 4444 / 4444 XQ).
+    pub fn is_prores_fourcc(tag: &[u8; 4]) -> bool {
+        matches!(tag, b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x")
     }
 }
 
@@ -236,25 +320,164 @@ impl Default for ProResColorInfo {
     }
 }
 
+/// Parsed SMPTE RDD 36 frame header summary for pre-allocation budget admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProResFrameHeader {
+    pub width: usize,
+    pub height: usize,
+    pub chroma_format: u8,
+    pub bitstream_version: u8,
+    pub alpha_channel_type: u8,
+    pub color: ProResColorInfo,
+    pub declared_size: usize,
+}
+
+/// Inspect a SMPTE RDD 36 frame header without allocating picture planes.
+pub fn inspect_prores_header(frame: &[u8]) -> R<ProResFrameHeader> {
+    if frame.len() < 28 {
+        return Err("ProRes frame is too short".into());
+    }
+    let declared_size = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
+    if &frame[4..8] != b"icpf" {
+        return Err("ProRes frame missing 'icpf' atom signature".into());
+    }
+    if declared_size > frame.len() || declared_size < 28 {
+        return Err(format!(
+            "ProRes frame declared size {declared_size} exceeds buffer {}",
+            frame.len()
+        ));
+    }
+    let hdr_size = u16::from_be_bytes(frame[8..10].try_into().unwrap()) as usize;
+    if hdr_size < 20 || 8 + hdr_size > declared_size {
+        return Err("ProRes frame header size out of bounds".into());
+    }
+    let bitstream_version = frame[11];
+    let w = u16::from_be_bytes(frame[16..18].try_into().unwrap()) as usize;
+    let h = u16::from_be_bytes(frame[18..20].try_into().unwrap()) as usize;
+    if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
+        return Err("ProRes frame has invalid dimensions".into());
+    }
+    let flags = frame[20];
+    let chroma_format = (flags >> 6) & 3;
+    if !matches!(chroma_format, 2 | 3) {
+        return Err(format!("Unsupported ProRes chroma_format {chroma_format}"));
+    }
+    let interlace_mode = (flags >> 2) & 3;
+    let color = ProResColorInfo {
+        primaries: frame[22],
+        transfer: frame[23],
+        matrix: frame[24],
+        interlace_mode,
+    };
+    let alpha_channel_type = frame[25] & 0x0f;
+    Ok(ProResFrameHeader {
+        width: w,
+        height: h,
+        chroma_format,
+        bitstream_version,
+        alpha_channel_type,
+        color,
+        declared_size,
+    })
+}
+
+/// Estimate peak resident memory (bytes) required to decode one ProRes frame
+/// into planar 10/12-bit YCbCr (+ optional alpha), RGB24, and RGBA16 buffers.
+pub fn prores_decode_working_bytes(hdr: &ProResFrameHeader) -> R<u64> {
+    let pixels = (hdr.width as u64)
+        .checked_mul(hdr.height as u64)
+        .ok_or("ProRes dimensions overflow")?;
+    let chroma_pixels = if hdr.chroma_format == 3 {
+        pixels
+    } else {
+        pixels.div_ceil(2)
+    };
+    let alpha_bytes = if hdr.alpha_channel_type != 0 {
+        pixels.saturating_mul(2)
+    } else {
+        0
+    };
+    // y + cb + cr (u16), optional alpha (u16), rgba16 (8 B/px), rgb24 (3 B/px), plus slice scratch
+    let plane_bytes = pixels
+        .checked_add(chroma_pixels.saturating_mul(2))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or("ProRes plane bytes overflow")?;
+    let rgb_bytes = pixels
+        .checked_mul(11)
+        .ok_or("ProRes RGB bytes overflow")?;
+    plane_bytes
+        .checked_add(alpha_bytes)
+        .and_then(|n| n.checked_add(rgb_bytes))
+        .and_then(|n| n.checked_add(64 * 1024))
+        .ok_or_else(|| "ProRes working memory overflow".into())
+}
+
+/// Resolve the effective ITU-T H.273 matrix coefficients for a ProRes frame.
+pub fn resolve_prores_matrix(
+    header_matrix: u8,
+    fallback_matrix: Option<u8>,
+    width: usize,
+    height: usize,
+) -> u8 {
+    if header_matrix != 0 && header_matrix != 2 {
+        return header_matrix;
+    }
+    if let Some(m) = fallback_matrix.filter(|&v| v != 0 && v != 2) {
+        return m;
+    }
+    if width >= 1280 || height >= 720 {
+        1 // BT.709
+    } else {
+        6 // BT.601
+    }
+}
+
+/// Return `(Kr, Kb)` luma weights for an ITU-T H.273 matrix code.
+pub fn matrix_kr_kb(matrix: u8) -> (f64, f64) {
+    match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.299, 0.114),
+    }
+}
+
 /// Map SMPTE RDD 36 quantization index `1..=224` to linear `qscale`.
 pub fn qidx_to_qscale(qidx: u8) -> i32 {
     decode_qscale(qidx.clamp(1, 224))
 }
 
-/// Decoded 10-bit 4:2:2 picture (`y`: `w * h`, `cb`/`cr`: `(w / 2) * h`).
+/// Decoded 10-bit 4:2:2 or 12-bit 4:4:4(4) picture.
+///
+/// For 4:2:2 frames, `chroma_format == 2`, `bit_depth == 10`, `y10`/`cb10`/`cr10`
+/// carry the full 10-bit samples, and `y12`/`cb12`/`cr12`/`alpha16` are `None`.
+/// For 4:4:4 / 4:4:4:4 frames (`ap4h`/`ap4x`), `chroma_format == 3`,
+/// `bit_depth == 12`, `y12`/`cb12`/`cr12` preserve full 12-bit decoded samples
+/// (`16..=4079`), `y10`/`cb10`/`cr10` hold a rounded 10-bit 4:4:4 view, and
+/// `alpha16` preserves lossless decoded 8-bit (expanded to 16-bit) or 16-bit
+/// per-pixel alpha whenever `alpha_channel_type != 0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedProResFrame {
     pub width: usize,
     pub height: usize,
     pub frame_rate_code: u8,
+    pub chroma_format: u8,
+    pub bit_depth: u8,
+    pub alpha_channel_type: u8,
     pub color: ProResColorInfo,
     pub y10: Vec<u16>,
     pub cb10: Vec<u16>,
     pub cr10: Vec<u16>,
+    pub y12: Option<Vec<u16>>,
+    pub cb12: Option<Vec<u16>>,
+    pub cr12: Option<Vec<u16>>,
+    pub alpha16: Option<Vec<u16>>,
 }
 
 impl DecodedProResFrame {
-    /// Downsample decoded 10-bit 4:2:2 planes back to 8-bit planar YUV420p.
+    /// Downsample decoded 10-bit/12-bit 4:2:2 or 4:4:4 planes back to 8-bit planar YUV420p.
     pub fn to_yuv420p_8bit(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let y: Vec<u8> = self
             .y10
@@ -263,20 +486,35 @@ impl DecodedProResFrame {
             .collect();
         let cw = self.width / 2;
         let ch = self.height / 2;
+        let is_444 = self.chroma_format == 3;
+        let src_cw = if is_444 { self.width } else { cw };
         let mut u = Vec::with_capacity(cw * ch);
         let mut v = Vec::with_capacity(cw * ch);
         for row in 0..ch {
             let r0 = (row * 2).min(self.height.saturating_sub(1));
             let r1 = (row * 2 + 1).min(self.height.saturating_sub(1));
             for x in 0..cw {
-                let c0 = u32::from(self.cb10[r0 * cw + x]);
-                let c1 = u32::from(self.cb10[r1 * cw + x]);
-                let avg_c = ((c0 + c1 + 4) >> 3).min(255) as u8;
-                u.push(avg_c);
-                let d0 = u32::from(self.cr10[r0 * cw + x]);
-                let d1 = u32::from(self.cr10[r1 * cw + x]);
-                let avg_d = ((d0 + d1 + 4) >> 3).min(255) as u8;
-                v.push(avg_d);
+                if is_444 {
+                    let x0 = (x * 2).min(self.width.saturating_sub(1));
+                    let x1 = (x * 2 + 1).min(self.width.saturating_sub(1));
+                    let c_sum = u32::from(self.cb10[r0 * src_cw + x0])
+                        + u32::from(self.cb10[r0 * src_cw + x1])
+                        + u32::from(self.cb10[r1 * src_cw + x0])
+                        + u32::from(self.cb10[r1 * src_cw + x1]);
+                    let d_sum = u32::from(self.cr10[r0 * src_cw + x0])
+                        + u32::from(self.cr10[r0 * src_cw + x1])
+                        + u32::from(self.cr10[r1 * src_cw + x0])
+                        + u32::from(self.cr10[r1 * src_cw + x1]);
+                    u.push(((c_sum + 8) >> 4).min(255) as u8);
+                    v.push(((d_sum + 8) >> 4).min(255) as u8);
+                } else {
+                    let c0 = u32::from(self.cb10[r0 * src_cw + x]);
+                    let c1 = u32::from(self.cb10[r1 * src_cw + x]);
+                    u.push(((c0 + c1 + 4) >> 3).min(255) as u8);
+                    let d0 = u32::from(self.cr10[r0 * src_cw + x]);
+                    let d1 = u32::from(self.cr10[r1 * src_cw + x]);
+                    v.push(((d0 + d1 + 4) >> 3).min(255) as u8);
+                }
             }
         }
         (y, u, v)
@@ -291,6 +529,8 @@ pub struct ProResEncoder {
     pub fps: (u32, u32),
     pub profile: ProResProfile,
     pub qscale: u8,
+    /// Quantization index used by callers of the original encoder.
+    pub qidx: u8,
     pub color: ProResColorInfo,
     dct_cos: [[f64; 8]; 8],
     last_frame_bytes: Option<Vec<u8>>,
@@ -304,10 +544,15 @@ impl ProResEncoder {
             fps: (30, 1),
             profile,
             qscale: profile.default_qscale(),
+            qidx: profile.default_qidx(),
             color: ProResColorInfo::default(),
             dct_cos: build_dct_cos_table(),
             last_frame_bytes: None,
         }
+    }
+
+    pub fn encode_yuv422_10bit(&self, y: &[u16], cb: &[u16], cr: &[u16]) -> Vec<u8> {
+        self.encode_yuv422p10(y, cb, cr).unwrap_or_default()
     }
 
     pub fn with_color(mut self, color: ProResColorInfo) -> Self {
@@ -326,6 +571,267 @@ impl ProResEncoder {
 
     pub fn last_frame(&self) -> Option<&[u8]> {
         self.last_frame_bytes.as_deref()
+    }
+
+    /// Encode one 16-bit RGBA frame directly to 10-bit 4:2:2 (422 profiles) or
+    /// 12-bit 4:4:4 with lossless 16-bit alpha (4444 / 4444 XQ profiles) without
+    /// quantizing through an 8-bit intermediate buffer.
+    pub fn encode_rgba16(&mut self, rgba16: &[[u16; 4]]) -> R<Vec<u8>> {
+        if self.profile.is_444() {
+            return self.encode_rgba16_with_alpha_type(rgba16, 2);
+        }
+        let w = self.width;
+        let h = self.height;
+        let expected = w.saturating_mul(h);
+        if rgba16.len() < expected {
+            return Err(format!(
+                "ProRes RGBA16 buffer too short ({} < {expected})",
+                rgba16.len()
+            ));
+        }
+        let cw = w / 2;
+        let resolved_matrix = resolve_prores_matrix(self.color.matrix, None, w, h);
+        let (kr, kb) = matrix_kr_kb(resolved_matrix);
+        let kg = 1.0 - kr - kb;
+        let cb_div = 2.0 * (1.0 - kb);
+        let cr_div = 2.0 * (1.0 - kr);
+        let mut y10 = vec![64u16; w * h];
+        let mut cb10 = vec![512u16; cw * h];
+        let mut cr10 = vec![512u16; cw * h];
+        let rgb_to_ycbcr = |r16: u16, g16: u16, b16: u16| -> (f64, f64, f64) {
+            let r = f64::from(r16) / 65535.0;
+            let g = f64::from(g16) / 65535.0;
+            let b = f64::from(b16) / 65535.0;
+            let yv = kr * r + kg * g + kb * b;
+            let cb_f = (b - yv) / cb_div;
+            let cr_f = (r - yv) / cr_div;
+            (
+                (64.0 + yv * 876.0).clamp(4.0, 1019.0),
+                (512.0 + cb_f * 896.0).clamp(4.0, 1019.0),
+                (512.0 + cr_f * 896.0).clamp(4.0, 1019.0),
+            )
+        };
+        for row in 0..h {
+            let r_off = row * w;
+            let c_off = row * cw;
+            for pair in 0..cw {
+                let p0 = rgba16[r_off + pair * 2];
+                let p1 = rgba16[r_off + pair * 2 + 1];
+                let (y0, cb0, cr0) = rgb_to_ycbcr(p0[0], p0[1], p0[2]);
+                let (y1, cb1, cr1) = rgb_to_ycbcr(p1[0], p1[1], p1[2]);
+                y10[r_off + pair * 2] = y0.round() as u16;
+                y10[r_off + pair * 2 + 1] = y1.round() as u16;
+                cb10[c_off + pair] = ((cb0 + cb1) * 0.5).round() as u16;
+                cr10[c_off + pair] = ((cr0 + cr1) * 0.5).round() as u16;
+            }
+        }
+        let frame = self.encode_yuv422p10(&y10, &cb10, &cr10)?;
+        self.last_frame_bytes = Some(frame.clone());
+        Ok(frame)
+    }
+
+    /// Encode one 16-bit RGBA frame directly to 12-bit 4:4:4 SMPTE RDD 36
+    /// (`bitstream_version = 1`, `chroma_format = 3`) with `alpha_channel_type`
+    /// (`0` = no alpha, `1` = 8-bit lossless alpha, `2` = 16-bit lossless alpha).
+    pub fn encode_rgba16_with_alpha_type(
+        &mut self,
+        rgba16: &[[u16; 4]],
+        alpha_channel_type: u8,
+    ) -> R<Vec<u8>> {
+        if !matches!(alpha_channel_type, 0 | 1 | 2) {
+            return Err(format!(
+                "Unsupported SMPTE RDD 36 alpha_channel_type {alpha_channel_type}"
+            ));
+        }
+        let w = self.width;
+        let h = self.height;
+        let expected = w.saturating_mul(h);
+        if rgba16.len() < expected {
+            return Err(format!(
+                "ProRes RGBA16 buffer too short ({} < {expected})",
+                rgba16.len()
+            ));
+        }
+        let resolved_matrix = resolve_prores_matrix(self.color.matrix, None, w, h);
+        let (kr, kb) = matrix_kr_kb(resolved_matrix);
+        let kg = 1.0 - kr - kb;
+        let cb_div = 2.0 * (1.0 - kb);
+        let cr_div = 2.0 * (1.0 - kr);
+        let mut y12 = vec![256u16; expected];
+        let mut cb12 = vec![2048u16; expected];
+        let mut cr12 = vec![2048u16; expected];
+        let mut alpha = if alpha_channel_type != 0 {
+            Some(vec![u16::MAX; expected])
+        } else {
+            None
+        };
+        for i in 0..expected {
+            let p = rgba16[i];
+            let r = f64::from(p[0]) / 65535.0;
+            let g = f64::from(p[1]) / 65535.0;
+            let b = f64::from(p[2]) / 65535.0;
+            let yv = kr * r + kg * g + kb * b;
+            let cb_f = (b - yv) / cb_div;
+            let cr_f = (r - yv) / cr_div;
+            y12[i] = (256.0 + yv * 3504.0).round().clamp(16.0, 4079.0) as u16;
+            cb12[i] = (2048.0 + cb_f * 3584.0).round().clamp(16.0, 4079.0) as u16;
+            cr12[i] = (2048.0 + cr_f * 3584.0).round().clamp(16.0, 4079.0) as u16;
+            if let Some(ref mut a_plane) = alpha {
+                a_plane[i] = p[3];
+            }
+        }
+        let frame = self.encode_yuv444p12_alpha(
+            &y12,
+            &cb12,
+            &cr12,
+            alpha.as_deref(),
+            alpha_channel_type,
+        )?;
+        self.last_frame_bytes = Some(frame.clone());
+        Ok(frame)
+    }
+
+    /// Encode one 12-bit planar YUV444p12 frame (plus optional 8-bit or 16-bit
+    /// lossless alpha plane) into a complete SMPTE RDD 36 4444 `icpf` frame atom.
+    pub fn encode_yuv444p12_alpha(
+        &self,
+        y12: &[u16],
+        cb12: &[u16],
+        cr12: &[u16],
+        alpha16: Option<&[u16]>,
+        alpha_channel_type: u8,
+    ) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
+        if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
+            return Err("ProRes requires even dimensions of at least 16x16".into());
+        }
+        if !matches!(alpha_channel_type, 0 | 1 | 2) {
+            return Err(format!(
+                "Unsupported SMPTE RDD 36 alpha_channel_type {alpha_channel_type}"
+            ));
+        }
+        let pixels = w * h;
+        if y12.len() < pixels || cb12.len() < pixels || cr12.len() < pixels {
+            return Err("ProRes input YUV444p12 planes truncated".into());
+        }
+        if alpha_channel_type != 0 {
+            let a = alpha16.ok_or("ProRes 4444 alpha_channel_type set without alpha plane")?;
+            if a.len() < pixels {
+                return Err("ProRes input alpha plane truncated".into());
+            }
+        }
+        let mb_w = w.div_ceil(16);
+        let mb_h = h.div_ceil(16);
+        let log2_slice_mb_w = 3u8;
+        let max_slice_mbs = 1usize << log2_slice_mb_w;
+        let row_slices = partition_row_slices(mb_w, max_slice_mbs);
+        let slice_count = row_slices.len() * mb_h;
+        if slice_count > usize::from(u16::MAX) {
+            return Err("ProRes slice count exceeds 16-bit header field".into());
+        }
+
+        let luma_qmat = self.profile.luma_qmat();
+        let chroma_qmat = self.profile.chroma_qmat();
+        let qscale_code = self.qscale.clamp(1, 224);
+        let qscale_val = decode_qscale(qscale_code);
+
+        let mut slice_specs: Vec<(usize, usize, usize)> = Vec::with_capacity(slice_count);
+        for mb_y in 0..mb_h {
+            let mut mb_x = 0usize;
+            for &count in &row_slices {
+                slice_specs.push((mb_y, mb_x, count));
+                mb_x += count;
+            }
+        }
+
+        let mut encoded_slices = Vec::with_capacity(slice_count);
+        for &(mb_y, mb_x, mb_count) in &slice_specs {
+            encoded_slices.push(encode_one_slice_4444(
+                mb_y,
+                mb_x,
+                mb_count,
+                w,
+                h,
+                y12,
+                cb12,
+                cr12,
+                alpha16,
+                alpha_channel_type,
+                &luma_qmat,
+                &chroma_qmat,
+                qscale_code,
+                qscale_val,
+                &self.dct_cos,
+            )?);
+        }
+
+        let mut slice_table = Vec::with_capacity(slice_count * 2);
+        let mut total_slice_bytes = 0usize;
+        for sl in &encoded_slices {
+            let sl_len = u16::try_from(sl.len())
+                .map_err(|_| "ProRes slice exceeds 65535-byte limit".to_string())?;
+            slice_table.extend_from_slice(&sl_len.to_be_bytes());
+            total_slice_bytes += sl.len();
+        }
+
+        let picture_size = 8 + slice_table.len() + total_slice_bytes;
+        let frame_header_size: u16 = 20 + 64 + 64; // 148 bytes
+        let total_frame_size = 8 + usize::from(frame_header_size) + picture_size;
+
+        let mut out = Vec::with_capacity(total_frame_size);
+        out.extend_from_slice(&(total_frame_size as u32).to_be_bytes());
+        out.extend_from_slice(b"icpf");
+        out.extend_from_slice(&frame_header_size.to_be_bytes());
+        out.push(0); // reserved
+        out.push(1); // bitstream_version = 1 (4:4:4 / 4:4:4:4)
+        out.extend_from_slice(b"    "); // neutral creator placeholder
+        out.extend_from_slice(&(w as u16).to_be_bytes());
+        out.extend_from_slice(&(h as u16).to_be_bytes());
+        out.push(0xC0 | ((self.color.interlace_mode & 0x03) << 2)); // chroma_format=3 (4:4:4)
+        out.push(0x10 | (fps_to_prores_code(self.fps) & 0x0F));
+        out.push(self.color.primaries);
+        out.push(self.color.transfer);
+        out.push(self.color.matrix);
+        out.push(alpha_channel_type & 0x0F); // source_format=0, alpha_channel_type
+        out.push(0x00); // reserved
+        out.push(0x03); // load both luma and chroma qmats
+        out.extend_from_slice(&luma_qmat);
+        out.extend_from_slice(&chroma_qmat);
+        debug_assert_eq!(out.len(), 8 + usize::from(frame_header_size));
+
+        out.push(8u8 << 3);
+        out.extend_from_slice(&(picture_size as u32).to_be_bytes());
+        out.extend_from_slice(&(slice_count as u16).to_be_bytes());
+        out.push(log2_slice_mb_w << 4);
+        out.extend_from_slice(&slice_table);
+        for sl in encoded_slices {
+            out.extend_from_slice(&sl);
+        }
+        debug_assert_eq!(out.len(), total_frame_size);
+        Ok(out)
+    }
+
+    /// Encode one 8-bit BGRA frame directly to 10-bit 4:2:2 ProRes.
+    pub fn encode_bgra(&mut self, bgra: &[u8]) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
+        let expected = w.saturating_mul(h).saturating_mul(4);
+        if bgra.len() < expected {
+            return Err(format!(
+                "ProRes BGRA buffer too short ({} < {expected})",
+                bgra.len()
+            ));
+        }
+        let mut rgba16 = Vec::with_capacity(w * h);
+        for px in bgra[..expected].chunks_exact(4) {
+            let r = u16::from(px[2]) * 257;
+            let g = u16::from(px[1]) * 257;
+            let b = u16::from(px[0]) * 257;
+            let a = u16::from(px[3]) * 257;
+            rgba16.push([r, g, b, a]);
+        }
+        self.encode_rgba16(&rgba16)
     }
 
     /// Encode one 8-bit planar YUV420p frame into a complete SMPTE RDD 36
@@ -396,7 +902,11 @@ impl ProResEncoder {
 
         let luma_qmat = self.profile.luma_qmat();
         let chroma_qmat = self.profile.chroma_qmat();
-        let qscale_code = self.qscale.clamp(1, 224);
+        let qscale_code = if self.qscale == self.profile.default_qscale() {
+            self.qidx
+        } else {
+            self.qscale
+        }.clamp(1, 224);
         let qscale_val = decode_qscale(qscale_code);
 
         // Encode slices (each slice is fully independent; parallelize across CPU cores per R4).
@@ -474,8 +984,189 @@ impl ProResEncoder {
     }
 }
 
-/// Decode a complete SMPTE RDD 36 `icpf` 4:2:2 intraframe back into
-/// 10-bit planar YUV 4:2:2 samples.
+/// Decoded SMPTE RDD 36 ProRes 422 / 4444 frame preserving full 10-bit/12-bit planes and
+/// 16-bit RGBA pixels (alongside an 8-bit RGB preview view).
+#[derive(Clone, Debug)]
+pub struct DecodedProResFrame16 {
+    pub width: usize,
+    pub height: usize,
+    pub chroma_format: u8,
+    pub bit_depth: u8,
+    pub alpha_channel_type: u8,
+    pub resolved_matrix: u8,
+    pub color: ProResColorInfo,
+    pub y10: Vec<u16>,
+    pub cb10: Vec<u16>,
+    pub cr10: Vec<u16>,
+    pub alpha16: Option<Vec<u16>>,
+    pub rgb24: Vec<u8>,
+    pub rgba16: Vec<[u16; 4]>,
+}
+
+/// Decode one SMPTE RDD 36 ProRes 422 / 4444 frame directly into planar samples and
+/// 16-bit RGBA without quantizing through an 8-bit intermediate.
+pub fn decode_frame_rgba16(data: &[u8]) -> R<DecodedProResFrame16> {
+    decode_frame_rgba16_with_color(data, None)
+}
+
+/// Decode one SMPTE RDD 36 ProRes frame honoring its frame-header colour matrix
+/// (or `fallback_matrix` from container `colr`/`Colour` metadata when header matrix is unspecified).
+/// Preserves full 12-bit 4:4:4 image channels and lossless 8-bit/16-bit alpha for ProRes 4444/XQ.
+pub fn decode_frame_rgba16_with_color(
+    data: &[u8],
+    fallback_matrix: Option<u8>,
+) -> R<DecodedProResFrame16> {
+    let dec = decode_prores_frame(data)?;
+    let w = dec.width;
+    let h = dec.height;
+    let is_444 = dec.chroma_format == 3;
+    let cw = if is_444 { w } else { w / 2 };
+    let resolved_matrix = resolve_prores_matrix(dec.color.matrix, fallback_matrix, w, h);
+    let (kr, kb) = matrix_kr_kb(resolved_matrix);
+    let kg = 1.0 - kr - kb;
+    let r_cr = 2.0 * (1.0 - kr);
+    let g_cb = 2.0 * kb * (1.0 - kb) / kg;
+    let g_cr = 2.0 * kr * (1.0 - kr) / kg;
+    let b_cb = 2.0 * (1.0 - kb);
+    let use_12bit = dec.bit_depth == 12
+        && dec.y12.is_some()
+        && dec.cb12.is_some()
+        && dec.cr12.is_some();
+    let y_src: &[u16] = if use_12bit {
+        dec.y12.as_deref().unwrap()
+    } else {
+        &dec.y10
+    };
+    let cb_src: &[u16] = if use_12bit {
+        dec.cb12.as_deref().unwrap()
+    } else {
+        &dec.cb10
+    };
+    let cr_src: &[u16] = if use_12bit {
+        dec.cr12.as_deref().unwrap()
+    } else {
+        &dec.cr10
+    };
+    let (y_off, y_span, c_mid, c_span) = if use_12bit {
+        (256.0, 3504.0, 2048.0, 3584.0)
+    } else {
+        (64.0, 876.0, 512.0, 896.0)
+    };
+    let mut rgba16 = vec![[0u16, 0, 0, u16::MAX]; w * h];
+    let mut rgb24 = vec![0u8; w * h * 3];
+    for row in 0..h {
+        let r_off = row * w;
+        let c_off = row * cw;
+        for col in 0..w {
+            let idx = r_off + col;
+            let y_f = (f64::from(y_src[idx]) - y_off) / y_span;
+            let c_idx = if is_444 {
+                col
+            } else {
+                (col / 2).min(cw.saturating_sub(1))
+            };
+            let cb_f = (f64::from(cb_src[c_off + c_idx]) - c_mid) / c_span;
+            let cr_f = (f64::from(cr_src[c_off + c_idx]) - c_mid) / c_span;
+            let (r, g, b) = if resolved_matrix == 10 {
+                // ITU-R BT.2020 constant luminance (Table 4 / H.273)
+                let r_nl = y_f + cr_f * if cr_f <= 0.0 { 1.7184 } else { 0.9936 };
+                let b_nl = y_f + cb_f * if cb_f <= 0.0 { 1.9404 } else { 1.5816 };
+                let dec_tr = |v: f64| -> f64 {
+                    let x = v.clamp(0.0, 1.0);
+                    match dec.color.transfer {
+                        16 => {
+                            let p = x.powf(32.0 / 2523.0);
+                            let d = (2413.0 / 128.0 - (2392.0 / 128.0) * p).max(1e-12);
+                            ((p - 3424.0 / 4096.0).max(0.0) / d).powf(16384.0 / 2610.0)
+                        }
+                        18 => {
+                            if x <= 0.5 {
+                                x * x / 3.0
+                            } else {
+                                (((x - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+                            }
+                        }
+                        _ => {
+                            if x < 0.081 {
+                                x / 4.5
+                            } else {
+                                ((x + 0.099) / 1.099).powf(1.0 / 0.45)
+                            }
+                        }
+                    }
+                };
+                let enc_tr = |v: f64| -> f64 {
+                    let x = v.clamp(0.0, 1.0);
+                    match dec.color.transfer {
+                        16 => {
+                            let p = x.powf(2610.0 / 16384.0);
+                            ((3424.0 / 4096.0 + (2413.0 / 128.0) * p)
+                                / (1.0 + (2392.0 / 128.0) * p))
+                                .powf(2523.0 / 32.0)
+                        }
+                        18 => {
+                            if x <= 1.0 / 12.0 {
+                                (3.0 * x).sqrt()
+                            } else {
+                                0.17883277 * (12.0 * x - 0.28466892).ln() + 0.55991073
+                            }
+                        }
+                        _ => {
+                            if x < 0.018 {
+                                4.5 * x
+                            } else {
+                                1.099 * x.powf(0.45) - 0.099
+                            }
+                        }
+                    }
+                };
+                let g_lin = (dec_tr(y_f) - kr * dec_tr(r_nl) - kb * dec_tr(b_nl)) / kg;
+                (
+                    r_nl.clamp(0.0, 1.0),
+                    enc_tr(g_lin).clamp(0.0, 1.0),
+                    b_nl.clamp(0.0, 1.0),
+                )
+            } else {
+                (
+                    (y_f + r_cr * cr_f).clamp(0.0, 1.0),
+                    (y_f - g_cb * cb_f - g_cr * cr_f).clamp(0.0, 1.0),
+                    (y_f + b_cb * cb_f).clamp(0.0, 1.0),
+                )
+            };
+            let r16 = (r * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            let g16 = (g * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            let b16 = (b * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            let a16 = dec.alpha16.as_ref().map_or(u16::MAX, |a| a[idx]);
+            rgba16[idx] = [r16, g16, b16, a16];
+            rgb24[idx * 3] = ((u32::from(r16) * 255 + 32768) / 65535) as u8;
+            rgb24[idx * 3 + 1] = ((u32::from(g16) * 255 + 32768) / 65535) as u8;
+            rgb24[idx * 3 + 2] = ((u32::from(b16) * 255 + 32768) / 65535) as u8;
+        }
+    }
+    Ok(DecodedProResFrame16 {
+        width: w,
+        height: h,
+        chroma_format: dec.chroma_format,
+        bit_depth: dec.bit_depth,
+        alpha_channel_type: dec.alpha_channel_type,
+        resolved_matrix,
+        color: dec.color,
+        y10: dec.y10,
+        cb10: dec.cb10,
+        cr10: dec.cr10,
+        alpha16: dec.alpha16,
+        rgb24,
+        rgba16,
+    })
+}
+
+/// Decode one SMPTE RDD 36 ProRes 422 / 4444 frame into an RGB view (and 16-bit RGBA).
+pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame16> {
+    decode_frame_rgba16(data)
+}
+
+/// Decode a complete SMPTE RDD 36 `icpf` 4:2:2 (10-bit) or 4:4:4 / 4:4:4:4
+/// (12-bit + optional 8/16-bit lossless alpha) intraframe.
 pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     if frame.len() < 16 || &frame[4..8] != b"icpf" {
         return Err("ProRes frame missing icpf atom header".into());
@@ -492,15 +1183,26 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     if hdr_size < 20 || hdr_size > hdr.len() {
         return Err("ProRes frame header truncated".into());
     }
+    // Keep the prediction and transform conventions of both existing
+    // recording writers when reading their previously authored files.
+    let coding = match &hdr[4..8] {
+        b"dl00" => CoefficientCoding::Original,
+        b"pr42" => CoefficientCoding::Progressive422,
+        _ => CoefficientCoding::Standard,
+    };
     let width = u16::from_be_bytes([hdr[8], hdr[9]]) as usize;
     let height = u16::from_be_bytes([hdr[10], hdr[11]]) as usize;
     if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
         return Err(format!("ProRes invalid dimensions {width}x{height}"));
     }
     let chroma_format = (hdr[12] >> 6) & 0x03;
-    if chroma_format != 2 {
-        return Err(format!("ProRes unsupported chroma format {chroma_format} (expected 4:2:2)"));
+    if !matches!(chroma_format, 2 | 3) {
+        return Err(format!(
+            "ProRes unsupported chroma format {chroma_format} (expected 4:2:2 or 4:4:4)"
+        ));
     }
+    let is_444 = chroma_format == 3;
+    let bit_depth: u8 = if is_444 { 12 } else { 10 };
     let frame_rate_code = hdr[13] & 0x0F;
     let color = ProResColorInfo {
         primaries: hdr[14],
@@ -508,6 +1210,12 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
         matrix: hdr[16],
         interlace_mode: (hdr[12] >> 2) & 0x03,
     };
+    let alpha_channel_type = hdr[17] & 0x0F;
+    if !matches!(alpha_channel_type, 0 | 1 | 2) {
+        return Err(format!(
+            "SMPTE RDD 36 unsupported alpha_channel_type {alpha_channel_type}"
+        ));
+    }
     let qmat_flags = hdr[19];
     let mut cursor = 20usize;
     let mut luma_qmat = [4u8; 64];
@@ -562,10 +1270,30 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     }
 
     let dct_cos = build_dct_cos_table();
-    let cw = width / 2;
+    let cw = if is_444 { width } else { width / 2 };
     let mut y10 = vec![512u16; width * height];
     let mut cb10 = vec![512u16; cw * height];
     let mut cr10 = vec![512u16; cw * height];
+    let mut y12 = if is_444 {
+        Some(vec![2048u16; width * height])
+    } else {
+        None
+    };
+    let mut cb12 = if is_444 {
+        Some(vec![2048u16; cw * height])
+    } else {
+        None
+    };
+    let mut cr12 = if is_444 {
+        Some(vec![2048u16; cw * height])
+    } else {
+        None
+    };
+    let mut alpha16 = if alpha_channel_type != 0 {
+        Some(vec![u16::MAX; width * height])
+    } else {
+        None
+    };
 
     let mut data_pos = table_end;
     let mut sl_idx = 0usize;
@@ -582,7 +1310,8 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
                 return Err("SMPTE RDD 36 slice header truncated".into());
             }
             let sl_hdr_size = usize::from(sl[0] >> 3);
-            if sl_hdr_size < 6 || sl_hdr_size > sl.len() {
+            let min_hdr = if alpha_channel_type != 0 { 8 } else { 6 };
+            if sl_hdr_size < min_hdr || sl_hdr_size > sl.len() {
                 return Err(format!(
                     "SMPTE RDD 36 invalid slice header size {sl_hdr_size} (slice {} bytes)",
                     sl.len()
@@ -594,31 +1323,125 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
             let qscale = decode_qscale(sl[1]);
             let y_bytes = u16::from_be_bytes([sl[2], sl[3]]) as usize;
             let cb_bytes = u16::from_be_bytes([sl[4], sl[5]]) as usize;
-            if sl_hdr_size + y_bytes + cb_bytes > sl.len() {
+            let cr_bytes = if sl_hdr_size >= 8 {
+                u16::from_be_bytes([sl[6], sl[7]]) as usize
+            } else {
+                sl.len().saturating_sub(sl_hdr_size + y_bytes + cb_bytes)
+            };
+            if sl_hdr_size + y_bytes + cb_bytes + cr_bytes > sl.len() {
                 return Err("SMPTE RDD 36 slice component lengths exceed slice size".into());
             }
             let y_stream = &sl[sl_hdr_size..sl_hdr_size + y_bytes];
             let cb_stream = &sl[sl_hdr_size + y_bytes..sl_hdr_size + y_bytes + cb_bytes];
-            let cr_stream = &sl[sl_hdr_size + y_bytes + cb_bytes..];
+            let cr_stream =
+                &sl[sl_hdr_size + y_bytes + cb_bytes..sl_hdr_size + y_bytes + cb_bytes + cr_bytes];
 
-            let y_blocks = decode_component(y_stream, mb_count * 4, &luma_qmat, qscale, &dct_cos)?;
-            let cb_blocks = decode_component(cb_stream, mb_count * 2, &chroma_qmat, qscale, &dct_cos)?;
-            let cr_blocks = decode_component(cr_stream, mb_count * 2, &chroma_qmat, qscale, &dct_cos)?;
+            let c_blocks_per_mb = if is_444 { 4 } else { 2 };
+            let y_blocks = decode_component_depth(
+                y_stream,
+                mb_count * 4,
+                &luma_qmat,
+                qscale,
+                &dct_cos,
+                coding,
+                bit_depth,
+            )?;
+            let cb_blocks = decode_component_depth(
+                cb_stream,
+                mb_count * c_blocks_per_mb,
+                &chroma_qmat,
+                qscale,
+                &dct_cos,
+                coding,
+                bit_depth,
+            )?;
+            let cr_blocks = decode_component_depth(
+                cr_stream,
+                mb_count * c_blocks_per_mb,
+                &chroma_qmat,
+                qscale,
+                &dct_cos,
+                coding,
+                bit_depth,
+            )?;
 
+            let offsets = [(0, 0), (8, 0), (0, 8), (8, 8)];
             for m in 0..mb_count {
                 let gx = (mb_x + m) * 16;
                 let gy = mb_y * 16;
-                // 4 luma 8x8 blocks: TL, TR, BL, BR
-                let offsets = [(0, 0), (8, 0), (0, 8), (8, 8)];
-                for (bi, &(ox, oy)) in offsets.iter().enumerate() {
-                    store_block_10(&y_blocks[m * 4 + bi], &mut y10, width, height, gx + ox, gy + oy);
+                if is_444 {
+                    let y12_buf = y12.as_mut().unwrap();
+                    let cb12_buf = cb12.as_mut().unwrap();
+                    let cr12_buf = cr12.as_mut().unwrap();
+                    for (bi, &(ox, oy)) in offsets.iter().enumerate() {
+                        store_block_12_and_10(
+                            &y_blocks[m * 4 + bi],
+                            y12_buf,
+                            &mut y10,
+                            width,
+                            height,
+                            gx + ox,
+                            gy + oy,
+                        );
+                        store_block_12_and_10(
+                            &cb_blocks[m * 4 + bi],
+                            cb12_buf,
+                            &mut cb10,
+                            cw,
+                            height,
+                            gx + ox,
+                            gy + oy,
+                        );
+                        store_block_12_and_10(
+                            &cr_blocks[m * 4 + bi],
+                            cr12_buf,
+                            &mut cr10,
+                            cw,
+                            height,
+                            gx + ox,
+                            gy + oy,
+                        );
+                    }
+                } else {
+                    for (bi, &(ox, oy)) in offsets.iter().enumerate() {
+                        store_block_10(
+                            &y_blocks[m * 4 + bi],
+                            &mut y10,
+                            width,
+                            height,
+                            gx + ox,
+                            gy + oy,
+                        );
+                    }
+                    let cgx = (mb_x + m) * 8;
+                    store_block_10(&cb_blocks[m * 2], &mut cb10, cw, height, cgx, gy);
+                    store_block_10(&cb_blocks[m * 2 + 1], &mut cb10, cw, height, cgx, gy + 8);
+                    store_block_10(&cr_blocks[m * 2], &mut cr10, cw, height, cgx, gy);
+                    store_block_10(&cr_blocks[m * 2 + 1], &mut cr10, cw, height, cgx, gy + 8);
                 }
-                // 2 chroma 8x8 blocks per plane (4:2:2 -> 8x16 per MB): Top, Bottom
-                let cgx = (mb_x + m) * 8;
-                store_block_10(&cb_blocks[m * 2], &mut cb10, cw, height, cgx, gy);
-                store_block_10(&cb_blocks[m * 2 + 1], &mut cb10, cw, height, cgx, gy + 8);
-                store_block_10(&cr_blocks[m * 2], &mut cr10, cw, height, cgx, gy);
-                store_block_10(&cr_blocks[m * 2 + 1], &mut cr10, cw, height, cgx, gy + 8);
+            }
+
+            if alpha_channel_type != 0 {
+                let alpha_stream = &sl[sl_hdr_size + y_bytes + cb_bytes + cr_bytes..];
+                let slice_w = mb_count * 16;
+                let slice_alpha =
+                    decode_alpha_plane(alpha_stream, slice_w * 16, alpha_channel_type)?;
+                let dst_alpha = alpha16.as_mut().unwrap();
+                let gx = mb_x * 16;
+                let gy = mb_y * 16;
+                for r in 0..16 {
+                    let dy = gy + r;
+                    if dy >= height {
+                        break;
+                    }
+                    for c in 0..slice_w {
+                        let dx = gx + c;
+                        if dx >= width {
+                            break;
+                        }
+                        dst_alpha[dy * width + dx] = slice_alpha[r * slice_w + c];
+                    }
+                }
             }
             mb_x += mb_count;
         }
@@ -633,10 +1456,17 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
         width,
         height,
         frame_rate_code,
+        chroma_format,
+        bit_depth,
+        alpha_channel_type,
         color,
         y10,
         cb10,
         cr10,
+        y12,
+        cb12,
+        cr12,
+        alpha16,
     })
 }
 
@@ -726,7 +1556,38 @@ fn forward_dct_8x8(block: &[i32; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
     out
 }
 
-fn inverse_dct_8x8(coeffs: &[f64; 64], cos: &[[f64; 8]; 8]) -> [u16; 64] {
+fn forward_dct_8x8_12(block_12: &[i32; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
+    let mut tmp = [0.0f64; 64];
+    for y in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0;
+            for x in 0..8 {
+                sum += f64::from(block_12[y * 8 + x]) * cos[u][x];
+            }
+            tmp[y * 8 + u] = sum;
+        }
+    }
+    let mut out = [0.0f64; 64];
+    for u in 0..8 {
+        for v in 0..8 {
+            let mut sum = 0.0;
+            for y in 0..8 {
+                sum += tmp[y * 8 + u] * cos[v][y];
+            }
+            // RDD 36 coefficient scale = 4 * orthonormal_2d_dct((s12 - 2048) / 4)
+            //                          = orthonormal_2d_dct(s12 - 2048).
+            out[v * 8 + u] = sum;
+        }
+    }
+    out
+}
+
+fn inverse_dct_8x8_depth(
+    coeffs: &[f64; 64],
+    cos: &[[f64; 8]; 8],
+    legacy_range: bool,
+    bit_depth: u8,
+) -> [u16; 64] {
     let mut tmp = [0.0f64; 64];
     for v in 0..8 {
         for x in 0..8 {
@@ -737,18 +1598,69 @@ fn inverse_dct_8x8(coeffs: &[f64; 64], cos: &[[f64; 8]; 8]) -> [u16; 64] {
             tmp[v * 8 + x] = sum;
         }
     }
-    let mut out = [512u16; 64];
+    let mut out = if bit_depth == 12 {
+        [2048u16; 64]
+    } else {
+        [512u16; 64]
+    };
     for y in 0..8 {
         for x in 0..8 {
             let mut sum = 0.0;
             for v in 0..8 {
                 sum += tmp[v * 8 + x] * cos[v][y];
             }
-            let sample = (sum.round() as i32 + 512).clamp(4, 1019);
+            let sample = if bit_depth == 12 {
+                ((sum * 4.0).round() as i32).saturating_add(2048).clamp(16, 4079)
+            } else {
+                let centered = (sum.round() as i32).saturating_add(512);
+                if legacy_range {
+                    centered.clamp(0, 1023)
+                } else {
+                    centered.clamp(4, 1019)
+                }
+            };
             out[y * 8 + x] = sample as u16;
         }
     }
     out
+}
+
+fn load_block_12(plane: &[u16], w: usize, h: usize, bx: usize, by: usize) -> [i32; 64] {
+    let mut blk = [0i32; 64];
+    for y in 0..8 {
+        let sy = (by + y).min(h - 1);
+        for x in 0..8 {
+            let sx = (bx + x).min(w - 1);
+            blk[y * 8 + x] = i32::from(plane[sy * w + sx]) - 2048;
+        }
+    }
+    blk
+}
+
+fn store_block_12_and_10(
+    blk12: &[u16; 64],
+    plane12: &mut [u16],
+    plane10: &mut [u16],
+    w: usize,
+    h: usize,
+    bx: usize,
+    by: usize,
+) {
+    for y in 0..8 {
+        let dy = by + y;
+        if dy >= h {
+            break;
+        }
+        for x in 0..8 {
+            let dx = bx + x;
+            if dx >= w {
+                break;
+            }
+            let v12 = blk12[y * 8 + x];
+            plane12[dy * w + dx] = v12;
+            plane10[dy * w + dx] = ((v12 + 2) >> 2).clamp(4, 1019);
+        }
+    }
 }
 
 fn load_block_10(plane: &[u16], w: usize, h: usize, bx: usize, by: usize) -> [i32; 64] {
@@ -911,6 +1823,238 @@ fn encode_one_slice(
     out.extend_from_slice(&cb_bytes);
     out.extend_from_slice(&cr_bytes);
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_one_slice_4444(
+    mb_y: usize,
+    mb_x: usize,
+    mb_count: usize,
+    w: usize,
+    h: usize,
+    y12: &[u16],
+    cb12: &[u16],
+    cr12: &[u16],
+    alpha16: Option<&[u16]>,
+    alpha_channel_type: u8,
+    luma_qmat: &[u8; 64],
+    chroma_qmat: &[u8; 64],
+    qscale_code: u8,
+    qscale_val: i32,
+    dct_cos: &[[f64; 8]; 8],
+) -> R<Vec<u8>> {
+    let mut y_q = Vec::with_capacity(mb_count * 4);
+    let mut cb_q = Vec::with_capacity(mb_count * 4);
+    let mut cr_q = Vec::with_capacity(mb_count * 4);
+    let offsets = [(0, 0), (8, 0), (0, 8), (8, 8)];
+
+    for m in 0..mb_count {
+        let gx = (mb_x + m) * 16;
+        let gy = mb_y * 16;
+        for &(ox, oy) in &offsets {
+            let by = load_block_12(y12, w, h, gx + ox, gy + oy);
+            let bcb = load_block_12(cb12, w, h, gx + ox, gy + oy);
+            let bcr = load_block_12(cr12, w, h, gx + ox, gy + oy);
+            y_q.push(quantize_block(&forward_dct_8x8_12(&by, dct_cos), luma_qmat, qscale_val));
+            cb_q.push(quantize_block(&forward_dct_8x8_12(&bcb, dct_cos), chroma_qmat, qscale_val));
+            cr_q.push(quantize_block(&forward_dct_8x8_12(&bcr, dct_cos), chroma_qmat, qscale_val));
+        }
+    }
+
+    let y_bytes = encode_component(&y_q);
+    let cb_bytes = encode_component(&cb_q);
+    let cr_bytes = encode_component(&cr_q);
+    let alpha_bytes = if alpha_channel_type != 0 {
+        let a_plane = alpha16.ok_or("Missing alpha plane for ProRes 4444 slice")?;
+        let slice_w = mb_count * 16;
+        let gx = mb_x * 16;
+        let gy = mb_y * 16;
+        let mut slice_alpha = vec![u16::MAX; slice_w * 16];
+        for r in 0..16 {
+            let sy = (gy + r).min(h - 1);
+            for c in 0..slice_w {
+                let sx = (gx + c).min(w - 1);
+                slice_alpha[r * slice_w + c] = a_plane[sy * w + sx];
+            }
+        }
+        encode_alpha_plane(&slice_alpha, alpha_channel_type)?
+    } else {
+        Vec::new()
+    };
+
+    let y_len = u16::try_from(y_bytes.len())
+        .map_err(|_| "ProRes 4444 slice luma exceeds 65535 bytes".to_string())?;
+    let cb_len = u16::try_from(cb_bytes.len())
+        .map_err(|_| "ProRes 4444 slice Cb exceeds 65535 bytes".to_string())?;
+    let cr_len = u16::try_from(cr_bytes.len())
+        .map_err(|_| "ProRes 4444 slice Cr exceeds 65535 bytes".to_string())?;
+
+    let mut out =
+        Vec::with_capacity(8 + y_bytes.len() + cb_bytes.len() + cr_bytes.len() + alpha_bytes.len());
+    out.push(8u8 << 3); // slice header size = 8 bytes (includes explicit cr_size)
+    out.push(qscale_code);
+    out.extend_from_slice(&y_len.to_be_bytes());
+    out.extend_from_slice(&cb_len.to_be_bytes());
+    out.extend_from_slice(&cr_len.to_be_bytes());
+    out.extend_from_slice(&y_bytes);
+    out.extend_from_slice(&cb_bytes);
+    out.extend_from_slice(&cr_bytes);
+    out.extend_from_slice(&alpha_bytes);
+    Ok(out)
+}
+
+fn put_alpha_diff(bw: &mut BitWriter, cur: u32, prev: u32, abits: u8) {
+    let dbits = if abits == 8 { 4u8 } else { 7u8 };
+    let dsize = 1i32 << (dbits - 1);
+    let modulus = 1i32 << abits;
+    let mask = (1u32 << abits) - 1;
+    let mut diff = ((cur.wrapping_sub(prev)) & mask) as i32;
+    if diff >= modulus - dsize {
+        diff -= modulus;
+    }
+    if diff < -dsize || diff > dsize || diff == 0 {
+        bw.put_bit(1);
+        bw.put_bits((diff as u32) & mask, abits);
+    } else {
+        bw.put_bit(0);
+        bw.put_bits((diff.unsigned_abs() - 1) as u32, dbits - 1);
+        bw.put_bit(u8::from(diff < 0));
+    }
+}
+
+fn put_alpha_run(bw: &mut BitWriter, run: usize) {
+    if run > 0 {
+        bw.put_bit(0);
+        if run < 16 {
+            bw.put_bits(run as u32, 4);
+        } else {
+            bw.put_bits(run as u32, 15);
+        }
+    } else {
+        bw.put_bit(1);
+    }
+}
+
+/// SMPTE RDD 36 lossless alpha slice encoder (`alpha_channel_type = 1` for 8-bit,
+/// `2` for 16-bit).
+fn encode_alpha_plane(samples16: &[u16], alpha_channel_type: u8) -> R<Vec<u8>> {
+    let abits: u8 = match alpha_channel_type {
+        1 => 8,
+        2 => 16,
+        other => {
+            return Err(format!(
+                "Unsupported SMPTE RDD 36 alpha_channel_type {other}"
+            ))
+        }
+    };
+    let mask = (1u32 << abits) - 1;
+    let quant = |a16: u16| -> u32 {
+        if abits == 8 {
+            ((u32::from(a16) * 255 + 32768) / 65535).min(255)
+        } else {
+            u32::from(a16)
+        }
+    };
+    let mut bw = BitWriter::new();
+    if samples16.is_empty() {
+        return Ok(bw.finish());
+    }
+    let mut prev = mask;
+    let mut cur = quant(samples16[0]);
+    put_alpha_diff(&mut bw, cur, prev, abits);
+    prev = cur;
+    let mut run = 0usize;
+    for &sample in &samples16[1..] {
+        cur = quant(sample);
+        if cur != prev {
+            put_alpha_run(&mut bw, run);
+            put_alpha_diff(&mut bw, cur, prev, abits);
+            prev = cur;
+            run = 0;
+        } else {
+            run += 1;
+        }
+    }
+    if run > 0 {
+        put_alpha_run(&mut bw, run);
+    }
+    Ok(bw.finish())
+}
+
+/// SMPTE RDD 36 lossless alpha slice decoder (`alpha_channel_type = 1` for 8-bit
+/// expanded to 16-bit, `2` for native 16-bit).
+fn decode_alpha_plane(bytes: &[u8], num_coeffs: usize, alpha_channel_type: u8) -> R<Vec<u16>> {
+    let (abits, dbits, mask): (u8, u8, u32) = match alpha_channel_type {
+        1 => (8, 4, 0xFF),
+        2 => (16, 7, 0xFFFF),
+        other => {
+            return Err(format!(
+                "Unsupported SMPTE RDD 36 alpha_channel_type {other}"
+            ))
+        }
+    };
+    let mut out = vec![u16::MAX; num_coeffs];
+    if num_coeffs == 0 {
+        return Ok(out);
+    }
+    let mut br = BitReader::new(bytes);
+    let mut alpha_val = mask;
+    let mut idx = 0usize;
+    while idx < num_coeffs {
+        let flag = br
+            .get_bit()
+            .ok_or("SMPTE RDD 36 truncated alpha value flag")?;
+        if flag != 0 {
+            let diff = br
+                .get_bits(abits)
+                .ok_or("SMPTE RDD 36 truncated alpha raw difference")?;
+            alpha_val = alpha_val.wrapping_add(diff) & mask;
+        } else {
+            let raw = br
+                .get_bits(dbits)
+                .ok_or("SMPTE RDD 36 truncated alpha delta codeword")?;
+            let mag = (raw >> 1) + 1;
+            alpha_val = if (raw & 1) != 0 {
+                alpha_val.wrapping_sub(mag)
+            } else {
+                alpha_val.wrapping_add(mag)
+            } & mask;
+        }
+        let a16 = if abits == 8 {
+            ((alpha_val << 8) | alpha_val) as u16
+        } else {
+            alpha_val as u16
+        };
+        out[idx] = a16;
+        idx += 1;
+        if idx >= num_coeffs {
+            break;
+        }
+        let run_flag = br
+            .get_bit()
+            .ok_or("SMPTE RDD 36 truncated alpha run flag")?;
+        if run_flag == 0 {
+            let mut run = br
+                .get_bits(4)
+                .ok_or("SMPTE RDD 36 truncated 4-bit alpha run")? as usize;
+            if run == 0 {
+                run = br
+                    .get_bits(11)
+                    .ok_or("SMPTE RDD 36 truncated 11-bit alpha run")? as usize;
+            }
+            if run == 0 || idx + run > num_coeffs {
+                return Err(format!(
+                    "SMPTE RDD 36 invalid alpha run {run} at index {idx}/{num_coeffs}"
+                ));
+            }
+            out[idx..idx + run].fill(a16);
+            idx += run;
+        }
+    }
+    if !br.remaining_bits_all_zero() {
+        return Err("SMPTE RDD 36 unexpected trailing non-zero bits in alpha plane".into());
+    }
+    Ok(out)
 }
 
 fn quantize_block(dct: &[f64; 64], qmat: &[u8; 64], qscale: i32) -> [i32; 64] {
@@ -1133,12 +2277,33 @@ fn encode_component(blocks: &[[i32; 64]]) -> Vec<u8> {
     bw.finish()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoefficientCoding {
+    Standard,
+    Original,
+    Progressive422,
+}
+
+#[cfg(test)]
 fn decode_component(
     bytes: &[u8],
     num_blocks: usize,
     qmat: &[u8; 64],
     qscale: i32,
     dct_cos: &[[f64; 8]; 8],
+    coding: CoefficientCoding,
+) -> R<Vec<[u16; 64]>> {
+    decode_component_depth(bytes, num_blocks, qmat, qscale, dct_cos, coding, 10)
+}
+
+fn decode_component_depth(
+    bytes: &[u8],
+    num_blocks: usize,
+    qmat: &[u8; 64],
+    qscale: i32,
+    dct_cos: &[[f64; 8]; 8],
+    coding: CoefficientCoding,
+    bit_depth: u8,
 ) -> R<Vec<[u16; 64]>> {
     let mut coeffs = vec![[0i32; 64]; num_blocks];
     if num_blocks == 0 {
@@ -1149,18 +2314,19 @@ fn decode_component(
         .ok_or("ProRes truncated first DC codeword")?;
     let mut prev_dc = from_unsigned(first_raw);
     coeffs[0][0] = prev_dc;
-    let mut prev_delta: i32 = 3;
+    let mut selector = if coding == CoefficientCoding::Progressive422 { 5 } else { 3 };
+    let mut sign = 1i32;
     for blk in coeffs.iter_mut().skip(1) {
-        let idx = (prev_delta.unsigned_abs() as usize).min(DC_CODEBOOK.len() - 1);
-        let raw = decode_codeword(&mut br, DC_CODEBOOK[idx])
+        let raw = decode_codeword(&mut br, DC_CODEBOOK[selector])
             .ok_or("ProRes truncated DC delta codeword")?;
-        let mut diff = from_unsigned(raw);
-        if prev_delta < 0 {
-            diff = -diff;
-        }
-        prev_dc += diff;
+        let diff = sign.checked_mul(from_unsigned(raw)).ok_or("ProRes DC delta overflow")?;
+        prev_dc = prev_dc.checked_add(diff).ok_or("ProRes DC coefficient overflow")?;
         blk[0] = prev_dc;
-        prev_delta = diff;
+        if coding != CoefficientCoding::Original || diff != 0 {
+            sign = if diff < 0 { -1 } else { 1 };
+        }
+        let next = if coding == CoefficientCoding::Progressive422 { raw } else { diff.unsigned_abs() };
+        selector = (next as usize).min(DC_CODEBOOK.len() - 1);
     }
 
     let mut prev_run = 4u32;
@@ -1214,9 +2380,20 @@ fn decode_component(
     for blk in coeffs {
         let mut dequant = [0.0f64; 64];
         for k in 0..64 {
-            dequant[k] = f64::from(blk[k]) * f64::from(i32::from(qmat[k]) * qscale);
+            let value = f64::from(blk[k]) * f64::from(i32::from(qmat[k]) * qscale);
+            // The original writer scaled its forward transform by eight.
+            dequant[k] = if coding == CoefficientCoding::Original {
+                (value / 4.0).trunc() / 2.0
+            } else {
+                value
+            };
         }
-        out.push(inverse_dct_8x8(&dequant, dct_cos));
+        out.push(inverse_dct_8x8_depth(
+            &dequant,
+            dct_cos,
+            coding == CoefficientCoding::Original,
+            bit_depth,
+        ));
     }
     Ok(out)
 }
@@ -1224,6 +2401,84 @@ fn decode_component(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codeword_round_trips_every_codebook_and_range() {
+        let codebooks = [FIRST_DC_CODEBOOK, 0x04, 0x05, 0x06, 0x0A, 0x28, 0x29, 0x4C, 0x4D, 0x70];
+        let values = [0u32, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 63, 128, 511, 2048, 8191];
+        for cb in codebooks {
+            let mut bw = BitWriter::new();
+            for &v in &values {
+                encode_codeword(&mut bw, v, cb);
+            }
+            let bytes = bw.finish();
+            let mut br = BitReader::new(&bytes);
+            for &v in &values {
+                assert_eq!(decode_codeword(&mut br, cb), Some(v), "cb=0x{cb:02X} val={v}");
+            }
+        }
+    }
+
+    #[test]
+    fn prores_422_profiles_encode_and_decode_with_high_fidelity() {
+        let (w, h) = (64usize, 48usize);
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![128u8; (w / 2) * (h / 2)];
+        let mut v = vec![128u8; (w / 2) * (h / 2)];
+        for r in 0..h {
+            for c in 0..w {
+                y[r * w + c] = (32 + ((c * 3 + r * 2) % 192)) as u8;
+            }
+        }
+        for r in 0..(h / 2) {
+            for c in 0..(w / 2) {
+                u[r * (w / 2) + c] = (96 + ((c * 2) % 64)) as u8;
+                v[r * (w / 2) + c] = (144 - ((r * 2) % 48)) as u8;
+            }
+        }
+
+        for profile in [
+            ProResProfile::Proxy,
+            ProResProfile::Lt,
+            ProResProfile::Standard,
+            ProResProfile::Hq,
+        ] {
+            let mut enc = ProResEncoder::new(w, h, profile);
+            let packet = enc.encode_yuv420p(&y, &u, &v);
+            assert_eq!(&packet[4..8], b"icpf");
+            let dec = decode_prores_frame(&packet).expect("prores decode");
+            assert_eq!((dec.width, dec.height), (w, h));
+            let (dy, _, _) = dec.to_yuv420p_8bit();
+            let mse: f64 = y
+                .iter()
+                .zip(dy.iter())
+                .map(|(&a, &b)| {
+                    let d = f64::from(a) - f64::from(b);
+                    d * d
+                })
+                .sum::<f64>()
+                / (w * h) as f64;
+            let psnr = if mse == 0.0 {
+                99.0
+            } else {
+                10.0 * (255.0 * 255.0 / mse).log10()
+            };
+            let floor = match profile {
+                ProResProfile::ProRes4444 | ProResProfile::ProRes4444Xq => 44.0,
+                ProResProfile::Hq => 40.0,
+                ProResProfile::Standard => 36.0,
+                ProResProfile::Lt => 33.0,
+                ProResProfile::Proxy => 28.0,
+            };
+            assert!(
+                psnr >= floor,
+                "ProRes {:?} PSNR {:.2} dB below {:.1} dB floor",
+                profile,
+                psnr,
+                floor
+            );
+        }
+    }
 
     #[test]
     fn prores_422_profiles_round_trip_with_high_psnr() {
@@ -1470,7 +2725,7 @@ mod tests {
         blk[PROGRESSIVE_SCAN[1]] = 15;
         blk[PROGRESSIVE_SCAN[5]] = -9;
         let full = encode_component(&[blk]);
-        assert!(decode_component(&full, 1, &qmat, 1, &dct_cos).is_ok());
+        assert!(decode_component(&full, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_ok());
 
         // 2. Truncating the AC stream byte-by-byte before completion must fail (never silently Ok).
         assert!(full.len() >= 3);
@@ -1480,7 +2735,7 @@ mod tests {
         encode_codeword(&mut bw_trunc_level, 0, RUN_CODEBOOK[4]);
         let trunc_after_run = bw_trunc_level.finish();
         assert!(
-            decode_component(&trunc_after_run, 1, &qmat, 1, &dct_cos).is_err(),
+            decode_component(&trunc_after_run, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_err(),
             "AC stream truncated after run (missing level) must return Err"
         );
 
@@ -1536,7 +2791,7 @@ mod tests {
             out
         };
         assert!(
-            decode_component(&no_sign_exact_len_bits, 1, &qmat, 1, &dct_cos).is_err(),
+            decode_component(&no_sign_exact_len_bits, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_err(),
             "AC stream truncated right before sign bit must return Err"
         );
 
@@ -1548,7 +2803,7 @@ mod tests {
         bw_overflow.put_bit(0);
         let overflow_stream = bw_overflow.finish();
         assert!(
-            decode_component(&overflow_stream, 1, &qmat, 1, &dct_cos).is_err(),
+            decode_component(&overflow_stream, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_err(),
             "AC run overflowing 63 AC positions must return Err"
         );
 
@@ -1559,7 +2814,7 @@ mod tests {
         bw_lone_bit.put_bit(1);
         let lone_bit = bw_lone_bit.finish();
         assert!(
-            decode_component(&lone_bit, 1, &qmat, 1, &dct_cos).is_err(),
+            decode_component(&lone_bit, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_err(),
             "stray trailing 1 bit after DC/AC must return Err"
         );
 
@@ -1583,5 +2838,107 @@ mod tests {
             decode_prores_frame(&bad_qscale).is_err(),
             "zero qscale in slice header must return Err"
         );
+    }
+
+    #[test]
+    fn prores_4444_preserves_12bit_precision_and_lossless_alpha() {
+        let w = 64usize;
+        let h = 32usize;
+        // 1. Sub-10-bit 12-bit precision: two 8x8 blocks differing by 1 single 12-bit LSB
+        //    (2048 vs 2049), which would both collapse to 512 in a 10-bit decoder.
+        let mut y12 = vec![2048u16; w * h];
+        let mut cb12 = vec![2048u16; w * h];
+        let mut cr12 = vec![2048u16; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                if (col / 8) % 2 == 1 {
+                    y12[row * w + col] = 2049;
+                    cb12[row * w + col] = 2050;
+                    cr12[row * w + col] = 2046;
+                }
+            }
+        }
+        // Rich 16-bit alpha exercising long runs (>16 px), single-pixel edges,
+        // small deltas (<=64), large jumps, and exact 16-bit LSBs.
+        let mut alpha16 = vec![u16::MAX; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                let idx = row * w + col;
+                alpha16[idx] = if row < 4 {
+                    u16::MAX // long opaque run across slice (> 16 pixels)
+                } else if row < 8 {
+                    0x0000 // long transparent run
+                } else if row < 16 {
+                    // Fine 16-bit gradient with 1-LSB steps
+                    0x1200 + ((row * w + col) as u16)
+                } else if col % 3 == 0 {
+                    0x8001
+                } else {
+                    0x7FFE
+                };
+            }
+        }
+
+        for profile in [ProResProfile::ProRes4444, ProResProfile::ProRes4444Xq] {
+            let mut enc = ProResEncoder::new(w, h, profile);
+            enc.qscale = 1;
+            let frame = enc
+                .encode_yuv444p12_alpha(&y12, &cb12, &cr12, Some(&alpha16), 2)
+                .expect("encode ProRes 4444 12-bit + 16-bit alpha");
+            let hdr = inspect_prores_header(&frame).expect("inspect 4444 header");
+            assert_eq!(hdr.chroma_format, 3);
+            assert_eq!(hdr.bitstream_version, 1);
+            assert_eq!(hdr.alpha_channel_type, 2);
+
+            let dec = decode_prores_frame(&frame).expect("decode ProRes 4444 frame");
+            assert_eq!(dec.chroma_format, 3);
+            assert_eq!(dec.bit_depth, 12);
+            assert_eq!(dec.alpha_channel_type, 2);
+            let dec_y12 = dec.y12.as_ref().expect("12-bit luma plane preserved");
+            let dec_cb12 = dec.cb12.as_ref().expect("12-bit Cb plane preserved");
+            let dec_cr12 = dec.cr12.as_ref().expect("12-bit Cr plane preserved");
+            assert_eq!(dec_y12[0], 2048);
+            assert_eq!(dec_y12[8], 2049, "{profile:?} must preserve 12-bit 1-LSB step");
+            assert_eq!(dec_cb12[8], 2050, "{profile:?} must preserve 12-bit Cb step");
+            assert_eq!(dec_cr12[8], 2046, "{profile:?} must preserve 12-bit Cr step");
+
+            // Lossless 16-bit alpha round-trip across every pixel!
+            let dec_a = dec.alpha16.as_ref().expect("16-bit alpha preserved");
+            assert_eq!(dec_a, &alpha16, "{profile:?} 16-bit alpha must be bit-exact");
+
+            let dec16 = decode_frame_rgba16(&frame).expect("decode_frame_rgba16 4444");
+            assert_eq!(dec16.bit_depth, 12);
+            assert_eq!(dec16.alpha_channel_type, 2);
+            for (i, &expected_a) in alpha16.iter().enumerate() {
+                assert_eq!(
+                    dec16.rgba16[i][3], expected_a,
+                    "{profile:?} RGBA16 alpha mismatch at pixel {i}"
+                );
+            }
+            // Also verify the 12-bit 1-LSB luma step survives into RGBA16 RGB channels!
+            assert_ne!(
+                dec16.rgba16[0][1], dec16.rgba16[8][1],
+                "{profile:?} 12-bit step must survive into 16-bit RGBA"
+            );
+
+            // 2. Test 8-bit alpha mode (`alpha_channel_type = 1`) expanded to 16-bit.
+            let alpha8_as_16: Vec<u16> = (0..w * h)
+                .map(|i| {
+                    let a8 = if i < 200 { 255u16 } else { (i % 256) as u16 };
+                    a8 * 257
+                })
+                .collect();
+            let frame8 = enc
+                .encode_yuv444p12_alpha(&y12, &cb12, &cr12, Some(&alpha8_as_16), 1)
+                .expect("encode ProRes 4444 8-bit alpha");
+            let dec8 = decode_frame_rgba16(&frame8).expect("decode ProRes 4444 8-bit alpha");
+            assert_eq!(dec8.alpha_channel_type, 1);
+            for (i, &expected_a) in alpha8_as_16.iter().enumerate() {
+                assert_eq!(
+                    dec8.rgba16[i][3], expected_a,
+                    "{profile:?} 8-bit alpha mismatch at pixel {i}"
+                );
+            }
+        }
     }
 }

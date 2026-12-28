@@ -221,6 +221,13 @@ pub fn operation(input: &Value) -> R<Value> {
     }
 }
 
+/// Validate the detector policy without loading media or running an action.
+pub fn validate_policy(input: &Value) -> R<()> {
+    let request: SplitRequest = serde_json::from_value(input.clone())
+        .map_err(|e| format!("audio_track_splitter: {e}"))?;
+    policy_from(&request).map(|_| ())
+}
+
 /// The fields that may be persisted as saved defaults for
 /// `audio_track_splitter`. Request-specific fields (`action`, `input`,
 /// `output_dir`, `output`, `track_sheet`, `manual_splits`, `tags`) belong
@@ -437,6 +444,7 @@ fn estimate_track_working_bytes(
         | OutputFormat::Ogg
         | OutputFormat::Opus
         | OutputFormat::M4a
+        | OutputFormat::M4b
         | OutputFormat::Source => 1,
     };
     let encoded_est = samples.saturating_mul(bytes_per_sample).saturating_add(65_536);
@@ -1643,7 +1651,7 @@ fn status(request: &SplitRequest) -> R<Value> {
     let mut output_formats = vec!["source"];
     output_formats.extend(WRITABLE_FORMATS.iter().copied());
     let mut tag_forms = Map::new();
-    for name in ["mp3", "flac", "ogg", "m4a", "alac", "wav", "aiff"] {
+    for name in ["mp3", "flac", "ogg", "m4a", "m4b", "alac", "wav", "aiff"] {
         let format = OutputFormat::from_option(name)?;
         tag_forms.insert(name.to_owned(), json!(tag_form(format)));
     }
@@ -2224,7 +2232,6 @@ mod tests {
             ("output_format", json!("mkv")),
             ("output_format", json!("ac3")),
             ("output_format", json!("wave")),
-            ("output_format", json!("m4b")),
             ("output_format", json!("aif")),
             ("output_format", json!("m4v")),
             ("output_format", json!("mka")),

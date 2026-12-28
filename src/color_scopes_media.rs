@@ -177,7 +177,7 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
     }
 }
 
-pub(super) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
+pub(crate) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
     let deep = frame.depth > 8;
     let total = frame
         .width
@@ -426,7 +426,7 @@ fn zlib_compress_fixed(raw: &[u8]) -> Vec<u8> {
 }
 
 /// Encodes RGB or straight-alpha RGBA with the frame's source precision.
-pub(super) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
+pub(crate) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
     let w = u32::try_from(frame.width).map_err(|_| "PNG width exceeds 32-bit range")?;
     let h = u32::try_from(frame.height).map_err(|_| "PNG height exceeds 32-bit range")?;
     let deep = frame.depth > 8;
@@ -487,6 +487,79 @@ pub(super) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
         let transfer = u8::try_from(frame.transfer.unwrap_or(2)).map_err(|_| "PNG cICP transfer exceeds byte range")?;
         png_chunk(&mut out, b"cICP", &[primaries, transfer, 0, 1]);
     }
+    png_chunk(&mut out, b"IDAT", &compressed);
+    png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+/// Encodes straight-alpha 8-bit RGBA pixels directly into a standards-compliant
+/// 8-bit RGBA PNG (`color_type = 6`) with zero metadata, reserving working
+/// buffers under the active system memory policy before allocation.
+pub(super) fn encode_rgba8_png_direct(w: u32, h: u32, rgba: &[u8]) -> R<Vec<u8>> {
+    let width = w as usize;
+    let height = h as usize;
+    let count = width
+        .checked_mul(height)
+        .ok_or("PNG picture dimensions overflow")?;
+    let expected = count
+        .checked_mul(4)
+        .ok_or("PNG RGBA byte length overflows")?;
+    if count == 0 || rgba.len() != expected {
+        return Err("PNG RGBA buffer does not match picture geometry".into());
+    }
+    let row_bytes = width
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(1))
+        .ok_or("PNG row size overflows")?;
+    let raw_len = row_bytes
+        .checked_mul(height)
+        .ok_or("PNG image size overflows")?;
+    let policy = crate::memory_budget::shared_system_policy();
+    // Account for filtered scanlines, compressor output, and the fixed-code
+    // dictionary before allocating any encoder memory.
+    let needed = u64::try_from(raw_len)
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(super::PNG_WORKSPACE))
+        .ok_or("PNG encoder memory accounting overflow")?;
+    let _lease = crate::memory_budget::reserve_dispatch(&policy, needed, None).map_err(|err| {
+        format!(
+            "PNG encoder requires {needed} bytes under the {} memory policy: {err}",
+            policy.mode.label()
+        )
+    })?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(raw_len)
+        .map_err(|e| format!("Could not allocate PNG scanlines: {e}"))?;
+    for y in 0..height {
+        raw.push(1);
+        let row_start = y * width * 4;
+        let mut prev = [0u8; 4];
+        for x in 0..width {
+            let at = row_start + x * 4;
+            let cur = [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]];
+            for byte in 0..4 {
+                raw.push(cur[byte].wrapping_sub(prev[byte]));
+            }
+            prev = cur;
+        }
+    }
+    let compressed = zlib_compress_fixed(&raw);
+    drop(raw);
+    let out_len = compressed
+        .len()
+        .checked_add(64)
+        .ok_or("PNG output size overflows")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|e| format!("Could not allocate PNG output buffer: {e}"))?;
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    png_chunk(&mut out, b"IHDR", &ihdr);
     png_chunk(&mut out, b"IDAT", &compressed);
     png_chunk(&mut out, b"IEND", &[]);
     Ok(out)

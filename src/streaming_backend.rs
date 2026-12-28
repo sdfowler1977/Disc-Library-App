@@ -14,7 +14,7 @@
 //!   the live studio audio mixer (`LiveCaptureControl.latest_program_audio`)
 //!   or the studio replay buffer (`ReplayBuffer`), falling back truthfully to
 //!   digital silence when no live studio audio source is active (never a
-//!   hardcoded test sine wave). Honors `audio_tracks` (`0..=8`): Track 0 on
+//!   hardcoded test sine wave). Honors the transport's audio track IDs: Track 0 on
 //!   standard RTMP AAC-LC / SRT `kind=3` / WHIP `m=audio`, and auxiliary
 //!   tracks `1..N` via Enhanced RTMP v2 Multitrack Audio (`mp4a`, `trackId`)
 //!   and SRT high-bit auxiliary track packets (`0x80 | track_id`).
@@ -49,10 +49,12 @@ use crate::replay_buffer::ReplayBuffer;
 use crate::screen_capture::config::EncoderPreference;
 use crate::screen_capture::frame::Frame as StudioBgraFrame;
 use crate::screen_capture::studio::encoder::{Packet, PacketKind, PacketSink};
-use crate::screen_capture::studio::recorder::{LiveCaptureControl, LiveVideoEncoder};
+use crate::screen_capture::studio::recorder::{
+    LiveCaptureControl, LiveVideoEncoder, StreamEncoderSettings,
+};
 use crate::screen_capture::studio::stream::{
-    Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
-    StreamTracks,
+    Endpoint, RistStreamSink, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec,
+    SrtStreamSink, StreamTracks,
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
@@ -128,7 +130,14 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         Ok(Box::new(sink))
     }
 
-    fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
+    fn capture_program_frame(
+        &self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        allow_test_pattern: bool,
+        media_source: Option<&std::path::Path>,
+    ) -> R<(Frame, String)> {
         if let Some(studio) = self.live_studio {
             if let Some(bgra_frame) = studio.latest_program_frame() {
                 if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
@@ -144,24 +153,103 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                             height as usize,
                         )
                     };
-                    return Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels));
+                    return Ok((
+                        Frame::new(sequence, width, height, PixelFormat::I420, pixels),
+                        "live_studio_program".to_string(),
+                    ));
                 }
             }
         }
-        Ok(generate_structured_i420_frame(sequence, width, height))
+        if let Some(path) = media_source {
+            let clip = crate::footage::read(path)
+                .map_err(|e| format!("Cannot read streaming source '{}': {e}", path.display()))?;
+            if clip.frames.is_empty() || clip.width < 2 || clip.height < 2 {
+                return Err(format!(
+                    "Streaming source '{}' contains no decodable video frames",
+                    path.display()
+                ));
+            }
+            let idx = (sequence as usize) % clip.frames.len();
+            let (y, u, v) =
+                crate::media_pipeline::color::rgb24_to_yuv420p(&clip.frames[idx], clip.width, clip.height)?;
+            let mut i420 = Vec::with_capacity(y.len() + u.len() + v.len());
+            i420.extend_from_slice(&y);
+            i420.extend_from_slice(&u);
+            i420.extend_from_slice(&v);
+            let pixels = if clip.width == width as usize && clip.height == height as usize {
+                i420
+            } else {
+                rescale_i420_bytes(&i420, clip.width, clip.height, width as usize, height as usize)
+            };
+            return Ok((
+                Frame::new(sequence, width, height, PixelFormat::I420, pixels),
+                "media_file".to_string(),
+            ));
+        }
+        if allow_test_pattern {
+            return Ok((
+                generate_structured_i420_frame(sequence, width, height),
+                "test_pattern".to_string(),
+            ));
+        }
+        Err(
+            "No live studio program frame is active; start studio capture, supply a 'source' media file, or pass '\"test_pattern\": true' for an explicit diagnostic pattern"
+                .into(),
+        )
     }
 
-    fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport> {
+    fn publish_vcam(
+        &self,
+        config: &CameraConfig,
+        allow_test_pattern: bool,
+        media_source: Option<&std::path::Path>,
+    ) -> R<VcamPublishReport> {
         let live_bgra = self.live_studio.and_then(|s| s.latest_program_frame());
+        let media_bgra = if live_bgra.is_none() {
+            if let Some(path) = media_source {
+                let clip = crate::footage::read(path).map_err(|e| {
+                    format!("Cannot read virtual camera source '{}': {e}", path.display())
+                })?;
+                if clip.frames.is_empty() || clip.width < 2 || clip.height < 2 {
+                    return Err(format!(
+                        "Virtual camera source '{}' contains no decodable video frames",
+                        path.display()
+                    ));
+                }
+                let rgb = &clip.frames[0];
+                let mut bgra = Vec::with_capacity(clip.width * clip.height * 4);
+                for px in rgb.chunks_exact(3) {
+                    bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+                Some(StudioBgraFrame::from_bgra(
+                    clip.width as u32,
+                    clip.height as u32,
+                    now_ms(),
+                    bgra,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let source = if live_bgra.is_some() {
             "live_studio_program"
-        } else {
+        } else if media_bgra.is_some() {
+            "media_file"
+        } else if allow_test_pattern {
             "test_pattern"
+        } else {
+            return Err(
+                "No live studio program frame is active for virtual camera publish; start studio capture, supply a 'source' media file, or pass '\"test_pattern\": true' for an explicit diagnostic pattern"
+                    .into(),
+            );
         };
         let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
             .map_or(0, |r| r.frames_published);
         let format = config.preferred_format;
-        let bgra_bytes = match live_bgra {
+        let active_bgra = live_bgra.or(media_bgra);
+        let bgra_bytes = match active_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
                 frame.bgra
             }
@@ -392,6 +480,10 @@ enum ProductTransport {
         sink: SrtStreamSink,
         aac_tracks: Vec<AacPcmStream>,
     },
+    Rist {
+        sink: RistStreamSink,
+        aac_tracks: Vec<AacPcmStream>,
+    },
     Whip(WhipStreamSink),
 }
 
@@ -400,6 +492,7 @@ impl ProductTransport {
         match self {
             Self::Rtmp(rtmp) => rtmp.wire_bytes_sent(),
             Self::Srt { sink, .. } => sink.wire_bytes_sent(),
+            Self::Rist { sink, .. } => sink.wire_bytes_sent(),
             Self::Whip(whip) => whip.wire_bytes_sent(),
         }
     }
@@ -409,9 +502,21 @@ impl ProductTransport {
             return 0;
         }
         match self {
-            Self::Rtmp(_) | Self::Srt { .. } => configured,
+            Self::Rtmp(_) | Self::Srt { .. } | Self::Rist { .. } => configured,
             // RFC 9725 WHIP negotiates a single bundled WebRTC m=audio track.
             Self::Whip(_) => 1,
+        }
+    }
+
+    fn telemetry_counters(
+        &self,
+        local_tx_bitrate_kbps: Option<f64>,
+    ) -> disc_library::stream_health::ProtocolCounters {
+        match self {
+            Self::Rtmp(rtmp) => rtmp.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Srt { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Rist { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Whip(whip) => whip.telemetry_counters(local_tx_bitrate_kbps),
         }
     }
 
@@ -421,6 +526,9 @@ impl ProductTransport {
                 let _ = rtmp.finish();
             }
             Self::Srt { sink, .. } => {
+                let _ = sink.finish();
+            }
+            Self::Rist { sink, .. } => {
                 let _ = sink.finish();
             }
             Self::Whip(whip) => {
@@ -440,6 +548,10 @@ enum HwEncoderMsg {
         pts_ms: u64,
         force_key: bool,
         reply: std::sync::mpsc::SyncSender<R<Vec<EncodedVideoFrame>>>,
+    },
+    SetBitrate {
+        bitrate_kbps: u32,
+        reply: std::sync::mpsc::SyncSender<bool>,
     },
     Flush {
         reply: std::sync::mpsc::SyncSender<Vec<EncodedVideoFrame>>,
@@ -476,17 +588,21 @@ impl SendLiveEncoder {
         height: usize,
         fps: u32,
         bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
         gop: u32,
         preference: EncoderPreference,
         requested: LiveVideoCodec,
         cpu_mv_threads: usize,
     ) -> R<Self> {
         if preference == EncoderPreference::Software {
-            return match LiveVideoEncoder::open_strict_codec(
+            return match LiveVideoEncoder::open_strict_codec_with_rc(
                 width,
                 height,
                 fps,
                 bitrate_kbps,
+                max_bitrate_kbps,
+                rate_control,
                 gop,
                 preference,
                 requested,
@@ -497,15 +613,18 @@ impl SendLiveEncoder {
             };
         }
 
+        let rate_control_owned = rate_control.to_owned();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<R<HwInitOutcome>>(1);
         let join = std::thread::Builder::new()
             .name("stream-hw-enc".to_string())
             .spawn(move || {
-                match LiveVideoEncoder::open_strict_codec(
+                match LiveVideoEncoder::open_strict_codec_with_rc(
                     width,
                     height,
                     fps,
                     bitrate_kbps,
+                    max_bitrate_kbps,
+                    &rate_control_owned,
                     gop,
                     preference,
                     requested,
@@ -555,6 +674,12 @@ impl SendLiveEncoder {
                                         force_key,
                                     );
                                     let _ = reply.send(res);
+                                }
+                                HwEncoderMsg::SetBitrate {
+                                    bitrate_kbps,
+                                    reply,
+                                } => {
+                                    let _ = reply.send(hw.set_hardware_bitrate_kbps(bitrate_kbps));
                                 }
                                 HwEncoderMsg::Flush { reply } => {
                                     let _ = reply.send(hw.flush_frames());
@@ -628,7 +753,16 @@ impl SendLiveEncoder {
             Self::Software(sw) => {
                 let pts_us = pts_ms.saturating_mul(1_000);
                 let (compressed, _receipt) =
-                    sw.try_encode_yuv420p(topo, y, u, v, pts_us, force_key)?;
+                    if sw.config.max_bitrate_kbps.is_some()
+                        || matches!(
+                            sw.config.rate_control,
+                            crate::media_pipeline::h264::RateControlMode::Cbr
+                        )
+                    {
+                        sw.encode_yuv420p_checked(topo, y, u, v, pts_us, force_key)?
+                    } else {
+                        sw.encode_yuv420p(topo, y, u, v, pts_us, force_key)
+                    };
                 let config_record = compressed.keyframe.then(|| sw.avcc_record());
                 Ok(vec![EncodedVideoFrame {
                     codec: LiveVideoCodec::H264,
@@ -683,21 +817,78 @@ impl SendLiveEncoder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fallback_to_software_h264(
         &mut self,
         width: usize,
         height: usize,
         fps: u32,
         bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
         gop: u32,
         cpu_mv_threads: usize,
     ) {
         let mut h264_cfg = H264EncoderConfig::new(width, height, fps.max(1), bitrate_kbps.max(1));
+        h264_cfg.rate_control = StreamEncoderSettings::h264_rate_control_mode(rate_control);
+        h264_cfg.max_bitrate_kbps = match h264_cfg.rate_control {
+            crate::media_pipeline::h264::RateControlMode::Cbr => Some(
+                max_bitrate_kbps
+                    .unwrap_or(bitrate_kbps.max(1))
+                    .max(bitrate_kbps.max(1)),
+            ),
+            _ => max_bitrate_kbps.map(|m| m.max(bitrate_kbps.max(1))),
+        };
         h264_cfg.keyframe_interval = gop.max(1);
         h264_cfg.b_frames = 0;
         let mut sw = RealH264Encoder::with_config(h264_cfg);
+        sw.set_frame_rate(fps.max(1), 1);
         sw.mv_track_threads = cpu_mv_threads.max(1);
         *self = Self::Software(Box::new(sw));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_bitrate_kbps(
+        &mut self,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
+        width: usize,
+        height: usize,
+        fps: u32,
+        gop: u32,
+        cpu_mv_threads: usize,
+    ) -> R<()> {
+        let safe_bitrate = bitrate_kbps.max(1);
+        match self {
+            Self::Software(_) => {
+                self.fallback_to_software_h264(
+                    width,
+                    height,
+                    fps,
+                    safe_bitrate,
+                    max_bitrate_kbps,
+                    rate_control,
+                    gop,
+                    cpu_mv_threads,
+                );
+                Ok(())
+            }
+            Self::Hardware { tx, .. } => {
+                let sender = tx
+                    .as_ref()
+                    .ok_or_else(|| "hardware live encoder worker stopped".to_string())?;
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                sender
+                    .send(HwEncoderMsg::SetBitrate {
+                        bitrate_kbps: safe_bitrate,
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| "hardware live encoder channel closed".to_string())?;
+                let _ = reply_rx.recv();
+                Ok(())
+            }
+        }
     }
 }
 
@@ -716,11 +907,15 @@ struct ProductDestinationSink {
     transport: ProductTransport,
     encoder: SendLiveEncoder,
     requested_codec: LiveVideoCodec,
+    rate_control: String,
     topo: ComputeTopology,
     target_width: u32,
     target_height: u32,
     fps: u32,
     bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    audio_bitrate_kbps: u32,
+    keyframe_interval_seconds: u32,
     gop: u32,
     cpu_mv_threads: usize,
     audio_tracks: u32,
@@ -728,6 +923,8 @@ struct ProductDestinationSink {
     audio_source: String,
     cached_config_record: Option<Vec<u8>>,
     config_sent: bool,
+    force_next_keyframe: bool,
+    frames_submitted: u64,
     last_pts_ms: u64,
     last_wire_bytes: usize,
 }
@@ -787,14 +984,47 @@ impl ProductDestinationSink {
         timeout: Duration,
         audio_feed: Option<LiveStudioAudioFeed>,
     ) -> R<Self> {
+        let stream_cfg = StreamEncoderSettings::from_runtime_settings();
         let target_width = target.effective_width();
         let target_height = target.effective_height();
         let fps = fps.max(1);
-        let safe_bitrate = bitrate_kbps.max(1);
-        let gop = fps.saturating_mul(target.keyframe_interval_seconds.max(1));
+        // Apply independent `stream.*` encoder settings as the authoritative
+        // streaming defaults while preserving explicit per-target overrides.
+        let safe_bitrate = if target.bitrate_kbps > 0 {
+            target.bitrate_kbps
+        } else if stream_cfg.video_bitrate_explicit {
+            stream_cfg.video_bitrate_kbps.max(1)
+        } else {
+            bitrate_kbps.max(1)
+        };
+        let max_bitrate_kbps = stream_cfg.effective_max_bitrate_kbps(safe_bitrate);
+        let audio_bitrate_kbps = stream_cfg.audio_bitrate_kbps.clamp(32, 512);
+        let keyframe_interval_seconds = if stream_cfg.keyframe_interval_explicit
+            && stream_cfg.keyframe_interval_sec > 0
+            && target.keyframe_interval_seconds == 2
+        {
+            stream_cfg.keyframe_interval_sec
+        } else {
+            target.keyframe_interval_seconds.max(1)
+        };
+        let gop = fps.saturating_mul(keyframe_interval_seconds);
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let cpu_mv_threads = (cores / parallel_targets.max(1)).max(1);
-        let requested_codec = parse_target_codec(&target.codec)?;
+        let effective_codec_str = if target.codec.trim().is_empty()
+            || target.codec.eq_ignore_ascii_case("auto")
+            || (target.codec.eq_ignore_ascii_case("h264")
+                && stream_cfg.video_encoder_explicit
+                && !stream_cfg.video_encoder.eq_ignore_ascii_case("auto"))
+        {
+            if stream_cfg.video_encoder.eq_ignore_ascii_case("auto") {
+                "h264"
+            } else {
+                stream_cfg.video_encoder.as_str()
+            }
+        } else {
+            target.codec.as_str()
+        };
+        let requested_codec = parse_target_codec(effective_codec_str)?;
         let preference = encoder_preference_from_settings();
 
         // Open the exact configured codec using R20 hardware encoders first
@@ -806,6 +1036,8 @@ impl ProductDestinationSink {
             target_height as usize,
             fps,
             safe_bitrate,
+            max_bitrate_kbps,
+            &stream_cfg.rate_control,
             gop,
             preference,
             requested_codec,
@@ -816,7 +1048,30 @@ impl ProductDestinationSink {
             video: true,
             audio: target.audio_tracks > 0,
         };
+        crate::streaming_outputs::validate_audio_tracks(target.audio_tracks, target.protocol)?;
         let endpoint = build_endpoint(target, safe_bitrate)?;
+        let audio_bitrate_kbps = if tracks.audio && target.protocol != StreamProtocol::Whip {
+            let registry = crate::engine_cli::runtime_settings().ok();
+            let applications = registry.as_ref()
+                .and_then(|r| r.get_text("capture.app_audio_inputs").ok())
+                .and_then(|text| disc_library::studio_audio_mixer::application_inputs(&text).ok())
+                .is_some_and(|inputs| !inputs.is_empty());
+            let explicit = registry.as_ref().and_then(|r| {
+                use disc_library::settings_registry::Origin;
+                let (value, origin) = r.get_with_origin("output.audio_bitrate_kbps").ok()?;
+                if applications || matches!(origin, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession) {
+                    value.as_int()
+                } else { None }
+            });
+            let raw = explicit.unwrap_or(128);
+            if applications && raw > 576 {
+                return Err("48 kHz stereo AAC-LC supports at most 576 kbps".into());
+            }
+            u32::try_from(if applications { raw.max(192) } else { raw })
+                .map_err(|_| "Audio bitrate exceeds the codec field range")?
+        } else {
+            0
+        };
 
         let transport = match target.protocol {
             StreamProtocol::Rtmp | StreamProtocol::Rtmps => {
@@ -825,7 +1080,7 @@ impl ProductDestinationSink {
                     height: target_height,
                     fps,
                     video_bitrate_kbps: safe_bitrate,
-                    audio_bitrate_kbps: 128,
+                    audio_bitrate_kbps,
                     video_codec: RtmpVideoCodec::from_live_codec(active_codec),
                 };
                 let sink = RtmpStreamSink::connect_with_metadata_and_audio_tracks(
@@ -847,9 +1102,30 @@ impl ProductDestinationSink {
                 )?;
                 let mut aac_tracks = Vec::with_capacity(target.audio_tracks as usize);
                 for _ in 0..target.audio_tracks {
-                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(48_000, 2, 128)));
+                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(
+                        48_000,
+                        2,
+                        audio_bitrate_kbps,
+                    )));
                 }
                 ProductTransport::Srt { sink, aac_tracks }
+            }
+            StreamProtocol::Rist => {
+                let sink = RistStreamSink::connect_with_passphrase(
+                    &endpoint,
+                    tracks,
+                    &target.stream_key,
+                    timeout,
+                )?;
+                let mut aac_tracks = Vec::with_capacity(target.audio_tracks as usize);
+                for _ in 0..target.audio_tracks {
+                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(
+                        48_000,
+                        2,
+                        audio_bitrate_kbps,
+                    )));
+                }
+                ProductTransport::Rist { sink, aac_tracks }
             }
             StreamProtocol::Whip => {
                 let feedback = Arc::new(Mutex::new(WhipEncoderFeedback::default()));
@@ -887,11 +1163,15 @@ impl ProductDestinationSink {
             transport,
             encoder,
             requested_codec,
+            rate_control: stream_cfg.rate_control,
             topo: active_compute_topology(),
             target_width,
             target_height,
             fps,
             bitrate_kbps: safe_bitrate,
+            max_bitrate_kbps,
+            audio_bitrate_kbps,
+            keyframe_interval_seconds,
             gop,
             cpu_mv_threads,
             audio_tracks: target.audio_tracks,
@@ -899,6 +1179,8 @@ impl ProductDestinationSink {
             audio_source: initial_audio_source,
             cached_config_record: None,
             config_sent: false,
+            force_next_keyframe: false,
+            frames_submitted: 0,
             last_pts_ms: 0,
             last_wire_bytes: 0,
         })
@@ -922,6 +1204,7 @@ impl ProductDestinationSink {
                     match &mut self.transport {
                         ProductTransport::Rtmp(rtmp) => rtmp.write_packet(&cfg_pkt)?,
                         ProductTransport::Srt { sink, .. } => sink.write_packet(&cfg_pkt)?,
+                        ProductTransport::Rist { sink, .. } => sink.write_packet(&cfg_pkt)?,
                         ProductTransport::Whip(whip) => whip.write_packet(&cfg_pkt)?,
                     }
                     self.config_sent = true;
@@ -949,6 +1232,42 @@ impl ProductDestinationSink {
                     })?;
                 }
                 ProductTransport::Srt { sink, .. } => {
+                    let payload = match encoded.codec {
+                        LiveVideoCodec::H264 => {
+                            let param_sets = if encoded.keyframe {
+                                if let Some((sps, pps)) = self.encoder.software_sps_pps() {
+                                    vec![sps.to_vec(), pps.to_vec()]
+                                } else {
+                                    self.cached_config_record
+                                        .as_deref()
+                                        .map(avcc_extract_parameter_sets)
+                                        .unwrap_or_default()
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            length_prefixed_to_annex_b(&encoded.sample, &param_sets)
+                        }
+                        LiveVideoCodec::Hevc => {
+                            let param_sets = if encoded.keyframe {
+                                self.cached_config_record
+                                    .as_deref()
+                                    .map(hvcc_extract_parameter_sets)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            length_prefixed_to_annex_b(&encoded.sample, &param_sets)
+                        }
+                        LiveVideoCodec::Av1 => encoded.sample,
+                    };
+                    sink.write_packet(&Packet {
+                        kind: video_kind,
+                        pts_ms,
+                        bytes: payload,
+                    })?;
+                }
+                ProductTransport::Rist { sink, .. } => {
                     let payload = match encoded.codec {
                         LiveVideoCodec::H264 => {
                             let param_sets = if encoded.keyframe {
@@ -1029,9 +1348,14 @@ impl ProductDestinationSink {
 
             // 2. Studio replay ring multi-track audio packets (real captured PCM).
             if let Ok(replay) = feed.replay.lock() {
-                let retained = replay.retained_audio_packets(64);
+                // Recording stems may explicitly be excluded from the stream.
+                let retained = if replay.recording_labels.is_empty() {
+                    replay.retained_audio_packets(64.max(track_count))
+                } else {
+                    Vec::new()
+                };
                 if !retained.is_empty() {
-                    let mut by_track: BTreeMap<u8, Vec<Vec<u8>>> = BTreeMap::new();
+                    let mut by_track: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
                     for (track_idx, _pts, bytes) in retained {
                         by_track.entry(track_idx).or_default().push(bytes);
                     }
@@ -1040,7 +1364,7 @@ impl ProductDestinationSink {
                         let mut out = Vec::with_capacity(track_count);
                         for track_idx in 0..track_count {
                             let buf = by_track
-                                .get(&(track_idx as u8))
+                                .get(&(track_idx as u32))
                                 .filter(|list| !list.is_empty())
                                 .map(|list| {
                                     let chosen = &list[(sequence as usize) % list.len()];
@@ -1072,7 +1396,7 @@ fn probe_audio_source_kind(feed: Option<&LiveStudioAudioFeed>) -> &'static str {
         }
     }
     if let Ok(replay) = feed.replay.lock() {
-        if !replay.retained_audio_packets(1).is_empty() {
+        if replay.recording_labels.is_empty() && !replay.retained_audio_packets(1).is_empty() {
             return "studio_replay_buffer";
         }
     }
@@ -1155,7 +1479,8 @@ impl FrameSink for ProductDestinationSink {
 
         let pts_ms = frame.sequence.saturating_mul(1_000) / u64::from(self.fps.max(1));
         self.last_pts_ms = pts_ms;
-        let force_key = frame.sequence == 0;
+        let force_key = frame.sequence == 0 || self.force_next_keyframe;
+        self.force_next_keyframe = false;
         let active_codec = self.encoder.codec();
         let encoded_frames = match self.encoder.encode_i420(
             &self.topo,
@@ -1181,6 +1506,8 @@ impl FrameSink for ProductDestinationSink {
                     dst_h,
                     self.fps,
                     self.bitrate_kbps,
+                    self.max_bitrate_kbps,
+                    &self.rate_control,
                     self.gop,
                     self.cpu_mv_threads,
                 );
@@ -1253,11 +1580,42 @@ impl FrameSink for ProductDestinationSink {
                         }
                     }
                 }
+                ProductTransport::Rist { sink, aac_tracks } => {
+                    for (track_idx, track_pcm) in tracks_pcm.iter().enumerate() {
+                        let Some(aac) = aac_tracks.get_mut(track_idx) else {
+                            continue;
+                        };
+                        let samples: Vec<i16> = track_pcm
+                            .chunks_exact(2)
+                            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                            .collect();
+                        for aac_frame in aac.push(&samples) {
+                            let aac_pts_ms = aac_frame.pts_us / 1_000;
+                            if track_idx == 0 {
+                                sink.write_packet(&Packet {
+                                    kind: PacketKind::Audio,
+                                    pts_ms: aac_pts_ms,
+                                    bytes: aac_frame.data,
+                                })?;
+                            } else {
+                                sink.send_aux_audio(
+                                    track_idx as u8,
+                                    aac_pts_ms,
+                                    aac_frame.data,
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
         }
 
+        if let ProductTransport::Whip(whip) = &mut self.transport {
+            whip.poll_rtcp_feedback();
+        }
         let after_wire = self.transport.wire_bytes_total();
         self.last_wire_bytes = after_wire.saturating_sub(before_wire) as usize;
+        self.frames_submitted = self.frames_submitted.saturating_add(1);
         Ok(())
     }
 
@@ -1276,11 +1634,56 @@ impl FrameSink for ProductDestinationSink {
             requested_codec: codec_id_str(self.requested_codec).to_string(),
             codec: codec_id_str(self.encoder.codec()).to_string(),
             encoder: self.encoder.label(),
+            rate_control: self.rate_control.clone(),
+            video_bitrate_kbps: self.bitrate_kbps,
+            video_max_bitrate_kbps: self.max_bitrate_kbps,
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
+            keyframe_interval_seconds: self.keyframe_interval_seconds,
             hardware_accelerated: self.encoder.is_hardware(),
             audio_source: self.audio_source.clone(),
             audio_tracks_configured: self.audio_tracks,
             audio_tracks_transmitted: self.transport.audio_tracks_transmitted(self.audio_tracks),
         })
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        let fps = f64::from(self.fps.max(1));
+        let total_wire = self.transport.wire_bytes_total();
+        // Local wire transmit-rate estimate from locally written wire bytes
+        // over submitted-frame media duration (not confirmed receiver
+        // throughput; tagged `LocalEstimate` inside `ProtocolCounters`).
+        let local_tx_kbps = if self.frames_submitted > 0 && total_wire > 0 {
+            let media_secs = self.frames_submitted as f64 / fps;
+            let rate = (total_wire as f64 * 8.0) / (media_secs * 1_000.0);
+            (rate.is_finite() && rate >= 0.0).then_some(rate)
+        } else {
+            None
+        };
+        Some(self.transport.telemetry_counters(local_tx_kbps))
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+        let safe_bitrate = bitrate_kbps.max(1);
+        if safe_bitrate == self.bitrate_kbps {
+            return Ok(());
+        }
+        self.encoder.set_bitrate_kbps(
+            safe_bitrate,
+            self.max_bitrate_kbps,
+            &self.rate_control,
+            self.target_width as usize,
+            self.target_height as usize,
+            self.fps,
+            self.gop,
+            self.cpu_mv_threads,
+        )?;
+        self.bitrate_kbps = safe_bitrate;
+        self.force_next_keyframe = true;
+        if !self.encoder.is_hardware() {
+            self.config_sent = false;
+            self.cached_config_record = None;
+        }
+        Ok(())
     }
 }
 
@@ -1340,6 +1743,19 @@ fn build_endpoint(target: &TargetRecord, bitrate_kbps: u32) -> R<Endpoint> {
             stream_id: stream_target.application,
             mode: Some("caller".to_string()),
         }),
+        StreamProtocol::Rist => {
+            let full_url = if lower_url.starts_with("rist://") {
+                target.url.trim().to_string()
+            } else if stream_target.application.is_empty() {
+                format!("rist://{}:{}", stream_target.host, stream_target.port)
+            } else {
+                format!(
+                    "rist://{}:{}/{}",
+                    stream_target.host, stream_target.port, stream_target.application
+                )
+            };
+            Endpoint::parse(&full_url)
+        }
         StreamProtocol::Whip => {
             // Respect explicit URL scheme: `whip://` is plain HTTP (including
             // loopback/LAN); `whips://` and `https://` are TLS even on loopback
@@ -1803,6 +2219,8 @@ mod tests {
             .unwrap();
         }
         assert_eq!(probe_audio_source_kind(Some(&feed)), "studio_replay_buffer");
+        replay.lock().unwrap().recording_labels = vec!["Program Mix".into(), "Private".into()];
+        assert_eq!(probe_audio_source_kind(Some(&feed)), "digital_silence");
 
         // Populate live studio mixer control: takes priority over replay buffer.
         {
@@ -1815,6 +2233,19 @@ mod tests {
             });
         }
         assert_eq!(probe_audio_source_kind(Some(&feed)), "live_studio_mixer");
+    }
+
+    #[test]
+    fn application_tracks_use_the_full_transport_id_field() {
+        use crate::streaming_outputs::validate_audio_tracks;
+        for (protocol, count) in [
+            (StreamProtocol::Rtmp, 256),
+            (StreamProtocol::Rtmps, 256),
+            (StreamProtocol::Srt, 128),
+        ] {
+            assert_eq!(validate_audio_tracks(count, protocol).unwrap(), count);
+            assert!(validate_audio_tracks(count + 1, protocol).is_err());
+        }
     }
 
     #[test]
@@ -2008,7 +2439,9 @@ mod tests {
                 pts_ms: 0,
                 sample_rate: 48_000,
                 channels: 2,
-                tracks: vec![t0, t1],
+                tracks: std::iter::once(t0)
+                    .chain((1..=9).map(|gain| t1.iter().map(|s| *s / gain).collect()))
+                    .collect(),
             });
         let feed = LiveStudioAudioFeed { control, replay };
 
@@ -2016,7 +2449,7 @@ mod tests {
             sample_target("live", StreamProtocol::Rtmp, &format!("rtmp://127.0.0.1:{port}/live"), "k");
         target.width = 64;
         target.height = 48;
-        target.audio_tracks = 2;
+        target.audio_tracks = 10;
 
         let mut sink = ProductDestinationSink::connect(
             &target,
@@ -2034,8 +2467,8 @@ mod tests {
         let neg = sink.negotiation().expect("negotiation metadata");
         assert_eq!(neg.codec, "h264");
         assert_eq!(neg.audio_source, "live_studio_mixer");
-        assert_eq!(neg.audio_tracks_configured, 2);
-        assert_eq!(neg.audio_tracks_transmitted, 2);
+        assert_eq!(neg.audio_tracks_configured, 10);
+        assert_eq!(neg.audio_tracks_transmitted, 10);
         drop(sink);
 
         let audio_tags = srv.join().unwrap();
@@ -2051,6 +2484,11 @@ mod tests {
             .collect();
         assert!(!t0_frames.is_empty(), "Track 0 AAC-LC frames missing");
         assert!(!t1_frames.is_empty(), "Track 1 Enhanced RTMP v2 AAC-LC frames missing");
+        for id in 2..=9 {
+            assert!(audio_tags.iter().any(|p| p.len() > 7 &&
+                p.starts_with(&[0x95, 1, b'm', b'p', b'4', b'a', id])),
+                "Track {id} AAC-LC frames missing");
+        }
         // Track 0 (1000 Hz) and Track 1 (250 Hz) carry distinct real studio audio bitstreams!
         assert_ne!(
             &t0_frames[0][2..],
