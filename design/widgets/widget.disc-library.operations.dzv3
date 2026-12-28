@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:5fd0de0a8b29320b2a119f97736671c88e308e3a6d67233005ff42a1c5ecdb70",
+  "content_digest": "sha256:ac2f6ef915796d6256f9452972825d3749a6831414bd2e5873f0de4df9c113b9",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -503,7 +503,8 @@
         "reconnect",
         "record_template",
         "vcam",
-        "hotkey"
+        "hotkey",
+        "failover"
       ],
       "fields": [
         "id:text",
@@ -511,6 +512,15 @@
         "url:text",
         "protocol:choice:rtmp|rtmps|srt|whip|rist",
         "stream_key:secret",
+        "backup_url:text",
+        "backup_stream_key:secret",
+        "failback:choice:auto|manual",
+        "promote_after_failures:uint",
+        "hold_ms:uint",
+        "command:choice:promote|failback|status",
+        "source:path",
+        "test_pattern:bool",
+        "media_source:choice:live_studio|media_file|test_pattern",
         "enabled:bool",
         "bitrate_kbps:uint",
         "width:uint",
@@ -521,6 +531,8 @@
         "audio_tracks:uint",
         "targets:list:id.text",
         "frames:uint",
+        "max_frames:uint",
+        "yolo:bool",
         "direction:choice:up|down",
         "rung:uint",
         "rtt_ms:uint",
@@ -1667,7 +1679,7 @@
         "width:uint",
         "height:uint",
         "output_depth:choice:source|8|10|12|16",
-        "codec:choice:auto|h264|prores|png",
+        "codec:choice:auto|h264|prores|prores_4444|prores_4444_xq|png",
         "bitrate_kbps:uint",
         "rate_control:choice:auto|crf|cqp|vbr|cbr",
         "quality:uint",

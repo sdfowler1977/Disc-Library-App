@@ -9210,6 +9210,13 @@ pub(crate) fn streaming_outputs_operation_with_studio(
     input: &Value,
     live_studio: Option<&dyn crate::streaming_backend::LiveStudioBridge>,
 ) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let global_yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    let configured_max_frames = runtime_settings()
+        .ok()
+        .and_then(|reg| reg.get_int("stream.fanout_max_frames").ok())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
     let action = input
         .as_object()
         .and_then(|obj| obj.get("action"))
@@ -9225,16 +9232,28 @@ pub(crate) fn streaming_outputs_operation_with_studio(
             state.hydrate_secrets(&secrets);
             let mut health = load_stream_health_state_unlocked()?;
             apply_stream_health_settings(&mut health)?;
-            crate::streaming_outputs::prepare_fanout_with_health(input, &state, &health)?
+            crate::streaming_outputs::prepare_fanout_with_policy(
+                input,
+                &state,
+                &health,
+                configured_max_frames,
+                global_yolo,
+            )?
         };
         // 2. Execute parallel network connects + parallel multicore encode/send
         //    with live transport telemetry -> ABR ladder -> live encoder bitrate
-        //    adaptation without holding studio.lock.
-        let runtime =
-            crate::streaming_backend::ProductStreamingRuntime::new(live_studio, plan.targets.len());
-        let execution = crate::streaming_outputs::execute_fanout(&plan, &runtime)?;
+        //    adaptation without holding studio.lock. Always collect per-target
+        //    failover refusal counts even when 0 frames deliver.
+        let runtime = crate::streaming_backend::ProductStreamingRuntime::new_with_yolo(
+            live_studio,
+            plan.targets.len(),
+            plan.yolo,
+        );
+        let execution = crate::streaming_outputs::execute_fanout_all(&plan, &runtime)?;
         // 3. Re-acquire studio.lock, reload latest studio.json, merge streaming
-        //    outputs AND stream_health telemetry/ABR deltas atomically.
+        //    outputs AND stream_health telemetry/ABR deltas atomically BEFORE
+        //    surfacing any zero-frame delivery error so refusal counts persist
+        //    on every path.
         let _lock = lock_studio_settings()?;
         let mut latest = load_streaming_outputs_state_unlocked()?;
         let secrets = load_streaming_outputs_secrets()?;
@@ -9245,6 +9264,9 @@ pub(crate) fn streaming_outputs_operation_with_studio(
         let response = crate::streaming_outputs::commit_fanout(&mut latest, &execution);
         persist_streaming_outputs_state_unlocked(&latest, false)?;
         persist_stream_health_state_unlocked(&latest_health)?;
+        if let Some(err) = execution.delivery_error {
+            return Err(err);
+        }
         return Ok(response);
     }
 
@@ -9254,7 +9276,16 @@ pub(crate) fn streaming_outputs_operation_with_studio(
     let mut state = load_streaming_outputs_state_unlocked()?;
     let mut secrets = load_streaming_outputs_secrets()?;
     state.hydrate_secrets(&secrets);
-    let runtime = crate::streaming_backend::ProductStreamingRuntime::new(live_studio, 1);
+    let request_yolo = input
+        .as_object()
+        .and_then(|obj| obj.get("yolo"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let runtime = crate::streaming_backend::ProductStreamingRuntime::new_with_yolo(
+        live_studio,
+        1,
+        request_yolo || global_yolo,
+    );
     let output = crate::streaming_outputs::operation_with_runtime(input, &state, &runtime)?;
     let vcam_published = action == Some("vcam")
         && input
@@ -9666,6 +9697,11 @@ fn apply_stream_health_settings(state: &mut crate::stream_health::StreamHealthSt
 
 fn streaming_outputs_secrets_path() -> PathBuf {
     streaming_outputs_secrets_dir().join("streaming_outputs.keys")
+}
+
+pub(crate) fn load_streaming_outputs_secrets_snapshot(
+) -> R<std::collections::BTreeMap<String, String>> {
+    load_streaming_outputs_secrets()
 }
 
 fn load_streaming_outputs_secrets() -> R<std::collections::BTreeMap<String, String>> {
