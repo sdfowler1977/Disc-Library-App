@@ -5038,7 +5038,7 @@ mod capture_runtime {
         let (source, reader) = super::platform::open_capture_source(&device)?;
         let mut formats: Vec<DeviceFormat> = Vec::new();
         for index in 0u32.. {
-            let Ok(kind) = reader.native_media_type_at(mf::V, index) else {
+            let Ok(Some(kind)) = reader.native_media_type(mf::V, index) else {
                 break;
             };
             if kind.id(mf::MAJOR) != MEDIA_TYPE_VIDEO {

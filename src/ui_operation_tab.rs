@@ -5631,6 +5631,22 @@ fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
         response["cuts"].as_u64().unwrap_or(0),
         response["average_tightness"].as_f64().unwrap_or(0.0),
     ));
+    if let Some(cues) = response.get("cue_weights") {
+        let motion = cues["motion"].as_f64().unwrap_or(0.0);
+        let saliency = cues["saliency"].as_f64().unwrap_or(0.0);
+        let person = cues["person"].as_f64().unwrap_or(0.0);
+        let peak = cues["peak"].as_f64().unwrap_or(0.0);
+        // A weight written at the edge of a double is written in the short
+        // form, so the line stays readable.
+        let largest = if peak >= 1000.0 || (peak > 0.0 && peak < 0.001) {
+            format!("{peak:e}")
+        } else {
+            format!("{peak}")
+        };
+        lines.push(format!(
+            "Cue weights: motion {motion:.3}  ·  saliency {saliency:.3}  ·  person {person:.3}  (shares of {largest})"
+        ));
+    }
     let sound = response["audio_tracks"].as_u64();
     let markers = response["chapters"].as_u64();
     if sound.is_some() || markers.is_some() {
@@ -11601,6 +11617,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "universal_auto_capture"
                 | "sdi_input"
                 | "web_page"
                 | "radio_podcast"
@@ -13420,6 +13437,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "universal_auto_capture" {
+                "plan"
             } else if value == "music_video_rip" {
                 // The one-click action: find the music videos in the
                 // recording, cut each one out and write what is known of
@@ -14313,6 +14332,54 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("aspect_locked".into(), aspect_locked);
+            }
+            if value == "universal_auto_capture" {
+                // Seed the automation toggles and saved choice/numeric defaults
+                // from the settings registry so the panel reflects persisted
+                // operator configuration on open.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                for (key, dotted) in [
+                    ("auto_start", crate::universal_auto_capture::AUTO_START_KEY),
+                    ("auto_stop", crate::universal_auto_capture::AUTO_STOP_KEY),
+                    ("auto_crop", crate::universal_auto_capture::AUTO_CROP_KEY),
+                    ("auto_upscale", crate::universal_auto_capture::AUTO_UPSCALE_KEY),
+                ] {
+                    let saved = settings.get_bool(dotted).unwrap_or(true);
+                    self.operation.bool_defaults.insert(key.into(), saved);
+                }
+                for (key, dotted) in [
+                    ("resource_profile", crate::universal_auto_capture::RESOURCE_PROFILE_KEY),
+                    ("accelerators", crate::universal_auto_capture::ACCELERATORS_KEY),
+                    ("codec", crate::universal_auto_capture::CODEC_KEY),
+                    ("container", crate::universal_auto_capture::CONTAINER_KEY),
+                    ("rate_control", crate::universal_auto_capture::RATE_CONTROL_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_text(dotted) {
+                        if !saved.trim().is_empty() {
+                            self.operation.fields.insert(key.into(), saved);
+                        }
+                    }
+                }
+                for (key, dotted) in [
+                    ("content_start_streak", crate::universal_auto_capture::CONTENT_START_STREAK_KEY),
+                    ("content_end_streak", crate::universal_auto_capture::CONTENT_END_STREAK_KEY),
+                    ("stop_after_seconds", crate::universal_auto_capture::STOP_AFTER_SECONDS_KEY),
+                    ("duration_seconds", crate::universal_auto_capture::DURATION_SECONDS_KEY),
+                    ("keyframe_interval_seconds", crate::universal_auto_capture::KEYFRAME_INTERVAL_SECONDS_KEY),
+                    ("audio_bitrate_kbps", crate::universal_auto_capture::AUDIO_BITRATE_KBPS_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_int(dotted) {
+                        self.operation.fields.insert(key.into(), saved.to_string());
+                    }
+                }
+                for (key, dotted) in [
+                    ("motion_threshold", crate::universal_auto_capture::MOTION_THRESHOLD_KEY),
+                    ("silence_threshold_db", crate::universal_auto_capture::SILENCE_THRESHOLD_DB_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_float(dotted) {
+                        self.operation.fields.insert(key.into(), saved.to_string());
+                    }
+                }
             }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             if value == "pcx_sequence" { self.operation.fields.insert("action".into(), "export".into()); }
@@ -16323,6 +16390,8 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("universal_auto_capture", "plan") => "Plan",
+                ("universal_auto_capture", "capture") => "Capture",
                 ("web_page", "negotiate") => "Negotiate",
                 ("web_page", "migrate") => "Migrate",
                 ("web_page", "inspect") => "Inspect",
@@ -28642,6 +28711,91 @@ mod operation_tests {
     }
 
     #[test]
+    fn the_reframe_panel_carries_a_cue_weight_of_any_size_and_shows_the_shares() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("auto-reframe-weights");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:auto_reframe").unwrap();
+        app.draw(&mut canvas);
+
+        let source = _data.path.join("in.mp4");
+        std::fs::write(&source, b"placeholder").unwrap();
+        let output = _data.path.join("out.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(&source.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&output.to_string_lossy());
+
+        // A weight of any size is carried by the panel as it was written.
+        app.operation
+            .fields
+            .insert("motion_weight".into(), "1e308".into());
+        app.operation
+            .fields
+            .insert("person_weight".into(), "1.8".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let parsed = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect("the panel must carry a weight of any size");
+        assert_eq!(parsed["motion_weight"], 1e308);
+        assert_eq!(parsed["person_weight"], 1.8);
+
+        // A weight that cannot be used is refused by name, and the panel
+        // carries on.
+        app.operation
+            .fields
+            .insert("saliency_weight".into(), "-1".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let error = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect_err("a weight that cannot be used is refused");
+        assert!(error.contains("saliency_weight"), "{error}");
+        app.operation
+            .fields
+            .insert("saliency_weight".into(), "0.7".into());
+        let raw_payload = app.operation.payload().unwrap();
+        assert!(
+            crate::engine_cli::operation_input("auto_reframe", &raw_payload, true).is_ok(),
+            "the panel carries on after a weight that cannot be used"
+        );
+
+        // The panel shows the shares the scoring used, so the operator reads
+        // the same numbers the command line and the served tool answer with.
+        let response = serde_json::json!({
+            "width": 134,
+            "height": 240,
+            "shape": "Vertical",
+            "aspect": "9:16",
+            "container": "mp4",
+            "frames": 12,
+            "cuts": 1,
+            "average_tightness": 0.75,
+            "audio_tracks": 1,
+            "chapters": 2,
+            "cue_weights": {
+                "motion": 1.0,
+                "saliency": 0.3888888888888889,
+                "person": 0.5555555555555556,
+                "peak": 1e308,
+            },
+        });
+        let lines = format_auto_reframe_lines(&response);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Cue weights:"),
+            "the panel must show the cue weights: {joined}"
+        );
+        assert!(
+            joined.contains("motion 1.000") && joined.contains("person 0.556"),
+            "the panel must show the shares: {joined}"
+        );
+        assert!(
+            joined.contains("e308"),
+            "the panel must show the largest weight: {joined}"
+        );
+    }
+
+    #[test]
     fn desktop_audio_loopback_gui_actions_fields_and_formatting_work_end_to_end() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("desktop-audio-gui-e2e");
@@ -31352,5 +31506,176 @@ mod operation_tests {
         }));
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
+    }
+
+    #[test]
+    fn universal_auto_capture_gui_controls_seed_settings_run_and_isolate_scoped_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("universal-auto-capture-gui");
+
+        // Persist operator settings before opening the native UI.
+        let mut reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+        reg.set_user(
+            crate::universal_auto_capture::MOTION_THRESHOLD_KEY,
+            crate::settings_registry::SettingValue::Float(0.06),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CONTENT_START_STREAK_KEY,
+            crate::settings_registry::SettingValue::Int(2),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CODEC_KEY,
+            crate::settings_registry::SettingValue::Text("hevc".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CONTAINER_KEY,
+            crate::settings_registry::SettingValue::Text("mkv".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::RATE_CONTROL_KEY,
+            crate::settings_registry::SettingValue::Text("vbr".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::DURATION_SECONDS_KEY,
+            crate::settings_registry::SettingValue::Int(120),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::STOP_AFTER_SECONDS_KEY,
+            crate::settings_registry::SettingValue::Int(7200),
+        )
+        .unwrap();
+        crate::engine_cli::save_runtime_settings(&reg).unwrap();
+
+        // Build a real 8-frame letterboxed MP4 fixture on disk.
+        let source_path = data.path.join("gui-source.mp4");
+        let output_path = data.path.join("gui-output.mkv");
+        {
+            let (w, h, bars, fps) = (320usize, 240usize, 24usize, 30u32);
+            let topo = crate::media_pipeline::compute::ComputeTopology::discover(
+                crate::media_pipeline::types::MemoryPolicy::Standard,
+                false,
+            );
+            let mut cfg = crate::media_pipeline::h264::H264EncoderConfig::new(w, h, fps, 2_000);
+            cfg.rate_control = crate::media_pipeline::h264::RateControlMode::Cqp { qp: 20 };
+            cfg.use_cabac = false;
+            let mut enc = crate::media_pipeline::h264::RealH264Encoder::with_config(cfg);
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source_path,
+                w as u32,
+                h as u32,
+                fps,
+                &crate::media_pipeline::types::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_video_config(enc.avcc_record());
+            for i in 0..8usize {
+                let mut y = vec![0u8; w * h];
+                let u = vec![128u8; w * h / 4];
+                let v = vec![128u8; w * h / 4];
+                for r in bars..h - bars {
+                    for c in bars..w - bars {
+                        y[r * w + c] = (140 + ((c + i * 7) % 80)) as u8;
+                    }
+                }
+                let (coded, _) =
+                    enc.encode_yuv420p(&topo, &y, &u, &v, i as u64 * 33_333, i == 0);
+                writer
+                    .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:universal_auto_capture").unwrap();
+        app.draw(&mut canvas);
+
+        // Verify persisted settings seeded directly into the native UI controls.
+        assert_eq!(app.operation.field("codec"), "hevc");
+        assert_eq!(app.operation.field("container"), "mkv");
+        assert_eq!(app.operation.field("rate_control"), "vbr");
+        assert_eq!(app.operation.field("content_start_streak"), "2");
+        assert_eq!(app.operation.field("motion_threshold"), "0.06");
+        assert_eq!(app.operation.field("accelerators"), "auto");
+        assert_eq!(app.operation.field("duration_seconds"), "120");
+        assert_eq!(app.operation.field("stop_after_seconds"), "7200");
+
+        // Exercise interactive GUI choices across controls and verify rendering.
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:choice:accelerators:cpu").unwrap();
+        app.action("op:choice:resource_profile:standard").unwrap();
+        assert_eq!(app.operation.field("codec"), "h264");
+        assert_eq!(app.operation.field("accelerators"), "cpu");
+        app.draw(&mut canvas);
+
+        // 1. Trigger a scoped failure through the GUI `op:execute` action
+        //    (overflowing fps=4294967326).
+        *app.operation.field_mut("source").unwrap() = source_path.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("fps".into(), "4294967326".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("fps"),
+            "GUI overflow fps must fail cleanly via op:execute, got {:?}",
+            app.operation.result
+        );
+
+        // 2. Recover immediately: clear bad fps, run a real plan via GUI `op:execute`,
+        //    including YOLO + duration_seconds=0 unbounded duration.
+        app.operation.fields.remove("fps");
+        app.action("op:choice:resource_profile:yolo").unwrap();
+        app.operation
+            .fields
+            .insert("duration_seconds".into(), "0".into());
+        app.operation
+            .fields
+            .insert("stop_after_seconds".into(), "0".into());
+        execute(&mut app, &mut canvas);
+        let plan_out = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute plan must populate last_response");
+        assert_eq!(plan_out["action"], serde_json::json!("plan"));
+        assert_eq!(plan_out["output"]["container"], serde_json::json!("mkv"));
+        assert_eq!(plan_out["output"]["rate_control"], serde_json::json!("vbr"));
+        assert_eq!(plan_out["duration_limit"]["unbounded"], serde_json::json!(true));
+        assert_eq!(
+            plan_out["duration_limit"]["source"],
+            serde_json::json!("yolo_unbounded")
+        );
+
+        // 3. Switch to capture and execute real MKV write through GUI `op:execute`.
+        app.action("op:action:capture").unwrap();
+        *app.operation.field_mut("output").unwrap() = output_path.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("auto_start".into(), "false".into());
+        app.operation
+            .fields
+            .insert("auto_stop".into(), "false".into());
+        app.operation
+            .fields
+            .insert("auto_upscale".into(), "false".into());
+        execute(&mut app, &mut canvas);
+        let cap_out = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute capture must write real MKV output");
+        assert_eq!(cap_out["frames"], serde_json::json!(8));
+        assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
+        assert!(output_path.is_file());
     }
 }
