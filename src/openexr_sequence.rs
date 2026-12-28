@@ -81,7 +81,6 @@ fn field_uint(input: &Value, key: &str, default: u32) -> R<u32> {
                 Err(format!("The {key} must be a whole number"))
             }
         }
-        Some(Value::Bool(flag)) => Ok(u32::from(*flag)),
         Some(Value::Null) | None => Ok(default),
         Some(_) => Err(format!("The {key} must be a number")),
     }
@@ -212,7 +211,7 @@ fn options(request: &Value) -> R<Options> {
     let compression =
         field_code(request, "compression", &container::COMPRESSIONS, container::COMPRESSION_ZIP)?;
     let pixel_type =
-        field_code(request, "pixel_type", &container::PIXEL_TYPES, container::PIXEL_HALF)?;
+        field_code(request, "pixel_type", &container::PIXEL_TYPES, container::PIXEL_FLOAT)?;
     let alpha = field_choice(request, "channels", &CHANNEL_SETS, "rgb")? == "rgba";
     let name_pattern = field_text(request, "name_pattern", NAME_PATTERN);
     if name_pattern.trim().is_empty() {
@@ -221,7 +220,10 @@ fn options(request: &Value) -> R<Options> {
     let frame_digits = field_uint(request, "frame_digits", FRAME_DIGITS)?.clamp(1, 12);
     let first_frame = field_uint(request, "first_frame", 0)?;
     let frame_count = field_uint(request, "frame_count", 0)?;
-    let frame_step = field_uint(request, "frame_step", 1)?.max(1);
+    let frame_step = field_uint(request, "frame_step", 1)?;
+    if frame_step == 0 {
+        return Err(format!("{OPERATION}: frame_step must be at least 1"));
+    }
     let output_dir = PathBuf::from(field_text(request, "output_dir", ""));
     let cache_frames = field_uint(request, "cache_frames", CACHE_FRAMES as u32)?.max(2) as usize;
     Ok(Options {
@@ -251,7 +253,7 @@ fn pixel_type_name(pixel_type: u8) -> &'static str {
         .iter()
         .find(|(_, value)| *value == pixel_type)
         .map(|(name, _)| *name)
-        .unwrap_or("half")
+        .unwrap_or("float")
 }
 
 fn line_order_name(line_order: u8) -> &'static str {
@@ -363,6 +365,9 @@ fn plan_outputs(
         ));
     }
     let step = options.frame_step as usize;
+    if step == 0 {
+        return Err(format!("{OPERATION}: frame_step must be at least 1"));
+    }
     let max_by_step = (available - first).div_ceil(step);
     let take = if options.frame_count == 0 {
         max_by_step
@@ -493,10 +498,28 @@ fn still_picture(path: &Path) -> R<Picture> {
     pixels
         .try_reserve_exact(pixel_count)
         .map_err(|e| format!("cannot allocate picture pixels: {e}"))?;
+    let mut alpha = Vec::new();
+    alpha
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("cannot allocate picture alpha: {e}"))?;
     for chunk in samples.chunks_exact(4) {
         pixels.push(Colour::new(chunk[0], chunk[1], chunk[2]));
+        alpha.push(chunk[3]);
     }
-    Picture::with_alpha(width, height, pixels, None).map_err(|e| e.to_string())
+    Picture::with_alpha(width, height, pixels, Some(alpha)).map_err(|e| e.to_string())
+}
+
+fn is_still_image_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "bmp" | "ppm"
+                )
+            })
 }
 
 fn list_folder_stills(folder: &Path) -> R<Vec<PathBuf>> {
@@ -504,18 +527,7 @@ fn list_folder_stills(folder: &Path) -> R<Vec<PathBuf>> {
         fs::read_dir(folder).map_err(|e| format!("cannot read {}: {e}", folder.display()))?;
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| {
-                        matches!(
-                            e.to_ascii_lowercase().as_str(),
-                            "png" | "jpg" | "jpeg" | "bmp" | "ppm"
-                        )
-                    })
-        })
+        .filter(|path| is_still_image_path(path))
         .collect();
     paths.sort();
     if paths.is_empty() {
@@ -534,15 +546,22 @@ fn resize_if_needed(picture: Picture, width: u32, height: u32) -> Picture {
         return picture;
     }
     let pixels = picture.pixels();
-    let mut resized = Vec::with_capacity((width as usize) * (height as usize));
+    let source_alpha = picture.alpha();
+    let total = (width as usize) * (height as usize);
+    let mut resized = Vec::with_capacity(total);
+    let mut resized_alpha = source_alpha.map(|_| Vec::with_capacity(total));
     for y in 0..height {
         let source_y = (u64::from(y) * u64::from(source_height)) / u64::from(height);
         for x in 0..width {
             let source_x = (u64::from(x) * u64::from(source_width)) / u64::from(width);
-            resized.push(pixels[(source_y * u64::from(source_width) + source_x) as usize]);
+            let idx = (source_y * u64::from(source_width) + source_x) as usize;
+            resized.push(pixels[idx]);
+            if let (Some(src_plane), Some(dst_plane)) = (source_alpha, resized_alpha.as_mut()) {
+                dst_plane.push(src_plane[idx]);
+            }
         }
     }
-    Picture::with_alpha(width, height, resized, None).unwrap_or(picture)
+    Picture::with_alpha(width, height, resized, resized_alpha).unwrap_or(picture)
 }
 
 /// Converts a timeline timecode to a frame index at the given rate.
@@ -590,9 +609,9 @@ fn channel_names(options: &Options) -> Vec<&'static str> {
     }
 }
 
-/// Lays a media pipeline picture out the way an OpenEXR file stores it: planar
-/// within each scan line, channels alphabetical, samples normalised onto the
-/// open interval of a channel.
+/// Lays a media pipeline picture out for OpenEXR encoding: pixel-interleaved in
+/// the alphabetical channel order the container packs planar per scan line,
+/// samples normalised onto the unit interval of a channel.
 fn encode_picture(picture: &Picture, options: &Options) -> R<Vec<u8>> {
     let names = channel_names(options);
     let width = picture.width();
@@ -794,8 +813,26 @@ fn export_folder(request: &Value, folder: &Path, options: &Options) -> R<ExportS
         .and_then(|value| value.to_str())
         .unwrap_or(SEQUENCE_NAME)
         .to_string();
+    export_stills(request, &seq_name, &paths, options)
+}
+
+fn export_single_still(request: &Value, file: &Path, options: &Options) -> R<ExportSummary> {
+    let seq_name = file
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(SEQUENCE_NAME)
+        .to_string();
+    export_stills(request, &seq_name, &[file.to_path_buf()], options)
+}
+
+fn export_stills(
+    request: &Value,
+    seq_name: &str,
+    paths: &[PathBuf],
+    options: &Options,
+) -> R<ExportSummary> {
     let directory = resolve_output_dir(request, options);
-    let planned = plan_outputs(&seq_name, paths.len(), options, &directory)?;
+    let planned = plan_outputs(seq_name, paths.len(), options, &directory)?;
     let files_lease = reserve_file_list(&planned)?;
 
     // Decode only the first still to establish canonical dimensions for the sequence.
@@ -1203,6 +1240,8 @@ fn export(request: &Value) -> R<Value> {
         let path = Path::new(&source);
         if path.is_dir() {
             export_folder(request, path, &options)?
+        } else if is_still_image_path(path) {
+            export_single_still(request, path, &options)?
         } else if path.is_file() {
             export_movie(request, path, &options)?
         } else {
@@ -1268,8 +1307,100 @@ fn probe(request: &Value) -> R<Value> {
                 "pixel_type": pixel_type_name(channel.pixel_type),
             }))
             .collect::<Vec<_>>(),
-        // The decoded picture in stored order: planar within each scan line,
+        // The decoded picture in pixel-interleaved alphabetical channel order,
         // lines in the file's own line order.
         "samples": image.samples.iter().map(|sample| json!(f64::from(*sample))).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_default_to_float_and_allow_explicit_half() {
+        let default_opts = options(&json!({})).expect("default options parse");
+        assert_eq!(default_opts.pixel_type, container::PIXEL_FLOAT);
+        assert_eq!(pixel_type_name(default_opts.pixel_type), "float");
+        assert_eq!(default_opts.frame_step, 1);
+
+        let half_opts = options(&json!({"pixel_type": "half"})).expect("explicit half parses");
+        assert_eq!(half_opts.pixel_type, container::PIXEL_HALF);
+        assert_eq!(pixel_type_name(half_opts.pixel_type), "half");
+
+        let float_opts = options(&json!({"pixel_type": "float"})).expect("explicit float parses");
+        assert_eq!(float_opts.pixel_type, container::PIXEL_FLOAT);
+
+        assert!(options(&json!({"pixel_type": "uint32"})).is_err());
+    }
+
+    #[test]
+    fn options_and_planner_reject_invalid_frame_step() {
+        let err = options(&json!({"frame_step": 0}))
+            .err()
+            .expect("frame_step=0 must be rejected");
+        assert!(err.contains("frame_step"), "error should mention frame_step: {err}");
+
+        assert!(options(&json!({"frame_step": -1})).is_err());
+        assert!(options(&json!({"frame_step": 1.5})).is_err());
+        assert!(options(&json!({"frame_step": "0"})).is_err());
+        assert!(options(&json!({"frame_step": false})).is_err());
+
+        let mut opts = options(&json!({})).unwrap();
+        opts.frame_step = 0;
+        let plan_err = plan_outputs("clip", 3, &opts, Path::new(".")).unwrap_err();
+        assert!(plan_err.contains("frame_step"), "planner error: {plan_err}");
+    }
+
+    #[test]
+    fn resize_if_needed_preserves_alpha_plane() {
+        let pic = Picture::with_alpha(
+            2,
+            1,
+            vec![Colour::new(1000, 2000, 3000), Colour::new(4000, 5000, 6000)],
+            Some(vec![0, 32768]),
+        )
+        .unwrap();
+        let resized = resize_if_needed(pic, 4, 2);
+        let alpha = resized.alpha().expect("resized picture must preserve alpha plane");
+        assert_eq!(alpha.len(), 8);
+        assert_eq!(alpha[0], 0);
+        assert_eq!(alpha[1], 0);
+        assert_eq!(alpha[2], 32768);
+        assert_eq!(alpha[3], 32768);
+        assert_eq!(alpha[4], 0);
+        assert_eq!(alpha[6], 32768);
+    }
+
+    #[test]
+    fn encode_picture_preserves_16_bit_precision_and_alpha_by_default() {
+        let pic = Picture::with_alpha(
+            2,
+            1,
+            vec![
+                Colour::new(32768, 0, 65535),
+                Colour::new(12345, 54321, 32768),
+            ],
+            Some(vec![0, 32896]),
+        )
+        .unwrap();
+        let opts = options(&json!({"channels": "rgba"})).unwrap();
+        assert_eq!(opts.pixel_type, container::PIXEL_FLOAT);
+
+        let bytes = encode_picture(&pic, &opts).expect("encode succeeds");
+        let decoded = container::decode(&bytes).expect("decode succeeds");
+        assert_eq!(
+            decoded.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["A", "B", "G", "R"]
+        );
+        assert!(decoded.channels.iter().all(|c| c.pixel_type == container::PIXEL_FLOAT));
+        // Pixel 0: A=0, B=1.0, G=0.0, R=32768/65535
+        assert_eq!(decoded.samples[0], 0.0);
+        assert_eq!(decoded.samples[1], 1.0);
+        assert_eq!(decoded.samples[2], 0.0);
+        assert!((decoded.samples[3] - 32768.0 / 65535.0).abs() < 1e-7);
+        // Pixel 1: A=32896/65535 (=128/255), B=32768/65535
+        assert!((decoded.samples[4] - 32896.0 / 65535.0).abs() < 1e-7);
+        assert!((decoded.samples[5] - 32768.0 / 65535.0).abs() < 1e-7);
+    }
 }

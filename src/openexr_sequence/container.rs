@@ -71,9 +71,10 @@ pub struct Channel {
 
 /// A whole image: its channel list, its extent, and its samples.
 ///
-/// The samples are planar within each scan line, which is how the file stores
-/// them: for every scan line from the top down, each channel's samples for
-/// that line run contiguously, channels in the order of [`Image::channels`].
+/// The samples are interleaved per pixel in row-major order, channels in the
+/// alphabetical order of [`Image::channels`]. [`pack_samples`] lays them out
+/// planar per channel within each scan line for the OpenEXR container, and
+/// [`decode`] unpacks planar scan lines back into the same per-pixel layout.
 #[derive(Clone, Debug)]
 pub struct Image {
     pub channels: Vec<Channel>,
@@ -213,13 +214,16 @@ fn pack_samples(image: &Image) -> Result<Vec<u8>, String> {
             image.samples.len()
         ));
     }
-    let stride = image.width * image.channels.len();
+    let channel_count = image.channels.len();
     let mut packed = Vec::with_capacity(image.line_bytes()? * image.height);
     for line in 0..image.height {
         for (index, channel) in image.channels.iter().enumerate() {
             for x in 0..image.width {
-                let value =
-                    image.samples.get(line * stride + index * image.width + x).copied().unwrap_or(0.0);
+                let value = image
+                    .samples
+                    .get((line * image.width + x) * channel_count + index)
+                    .copied()
+                    .unwrap_or(0.0);
                 match channel.pixel_type {
                     PIXEL_HALF => packed.extend_from_slice(&float_to_half(value).to_le_bytes()),
                     PIXEL_FLOAT => packed.extend_from_slice(&value.to_le_bytes()),
@@ -724,7 +728,7 @@ pub fn read_header(data: &[u8]) -> Result<Header, String> {
     Ok(header)
 }
 
-/// Decode every sample of an OpenEXR file into planar-per-scanline floats.
+/// Decode every sample of an OpenEXR file into pixel-interleaved floats.
 pub fn decode(data: &[u8]) -> Result<Image, String> {
     let header = read_header(data)?;
     let width = usize::try_from(header.width()).unwrap_or(0);
@@ -735,7 +739,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         .map(|channel| width * bytes_per_sample(channel.pixel_type).unwrap_or(4))
         .sum();
     let per_chunk = lines_per_chunk(header.compression);
-    let stride = width * channels.len();
+    let channel_count = channels.len();
 
     let mut cursor = Cursor::new(data);
     cursor.take(8)?;
@@ -800,7 +804,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                 let sample = bytes_per_sample(channel.pixel_type).unwrap_or(4);
                 for x in 0..width {
                     let at = read + line * line_bytes + x * sample;
-                    image.samples[target_y * stride + channel_index * width + x] =
+                    image.samples[(target_y * width + x) * channel_count + channel_index] =
                         read_packed_sample(&packed, at, channel.pixel_type);
                 }
                 read += width * sample;
@@ -808,4 +812,143 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         }
     }
     Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_writes_spec_compliant_planar_scanlines_on_disk() {
+        // Two pixels in one scan line, channels A, B, G, R in alphabetical order.
+        let image = Image {
+            channels: vec![
+                Channel { name: "A".to_owned(), pixel_type: PIXEL_FLOAT },
+                Channel { name: "B".to_owned(), pixel_type: PIXEL_FLOAT },
+                Channel { name: "G".to_owned(), pixel_type: PIXEL_FLOAT },
+                Channel { name: "R".to_owned(), pixel_type: PIXEL_FLOAT },
+            ],
+            width: 2,
+            height: 1,
+            // Pixel-interleaved: pixel 0 = (A=0.0, B=0.25, G=0.5, R=0.75),
+            //                    pixel 1 = (A=0.5, B=0.1,  G=0.2, R=1.0).
+            samples: vec![0.0, 0.25, 0.5, 0.75, 0.5, 0.1, 0.2, 1.0],
+        };
+
+        let bytes = encode(&image, COMPRESSION_NONE).expect("uncompressed encode succeeds");
+        let header = read_header(&bytes).expect("header parses");
+        assert_eq!(header.version, VERSION);
+        assert_eq!(header.width(), 2);
+        assert_eq!(header.height(), 1);
+        assert_eq!(header.chunk_count, 1);
+
+        // Locate the single chunk's payload via the offset table and verify
+        // planar-per-channel ordering directly in the raw OpenEXR bytes:
+        // [A0, A1, B0, B1, G0, G1, R0, R1].
+        let mut cursor = Cursor::new(&bytes);
+        cursor.take(8).unwrap();
+        loop {
+            let name = cursor.text().unwrap();
+            if name.is_empty() {
+                break;
+            }
+            cursor.attribute_value().unwrap();
+        }
+        let offset_bytes = cursor.take(8).unwrap();
+        let chunk_offset = u64::from_le_bytes(offset_bytes.try_into().unwrap()) as usize;
+        let chunk_y = i32::from_le_bytes(bytes[chunk_offset..chunk_offset + 4].try_into().unwrap());
+        let chunk_len =
+            i32::from_le_bytes(bytes[chunk_offset + 4..chunk_offset + 8].try_into().unwrap())
+                as usize;
+        assert_eq!(chunk_y, 0);
+        assert_eq!(chunk_len, 2 * 4 * 4);
+        let payload = &bytes[chunk_offset + 8..chunk_offset + 8 + chunk_len];
+        let planar: Vec<f32> = payload
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(planar, vec![0.0, 0.5, 0.25, 0.1, 0.5, 0.2, 0.75, 1.0]);
+
+        let decoded = decode(&bytes).expect("decode succeeds");
+        assert_eq!(decoded.samples, image.samples);
+    }
+
+    #[test]
+    fn float_preserves_16_bit_midpoint_while_half_quantizes_it() {
+        let exact = 32768.0f32 / 65535.0f32;
+        let float_img = Image {
+            channels: vec![
+                Channel { name: "B".to_owned(), pixel_type: PIXEL_FLOAT },
+                Channel { name: "G".to_owned(), pixel_type: PIXEL_FLOAT },
+                Channel { name: "R".to_owned(), pixel_type: PIXEL_FLOAT },
+            ],
+            width: 1,
+            height: 1,
+            samples: vec![exact, exact, exact],
+        };
+        let encoded_float = encode(&float_img, COMPRESSION_ZIP).expect("float encode succeeds");
+        let decoded_float = decode(&encoded_float).expect("float decode succeeds");
+        assert_eq!(decoded_float.samples[0], exact);
+
+        let half_img = Image {
+            channels: vec![
+                Channel { name: "B".to_owned(), pixel_type: PIXEL_HALF },
+                Channel { name: "G".to_owned(), pixel_type: PIXEL_HALF },
+                Channel { name: "R".to_owned(), pixel_type: PIXEL_HALF },
+            ],
+            width: 1,
+            height: 1,
+            samples: vec![exact, exact, exact],
+        };
+        let encoded_half = encode(&half_img, COMPRESSION_ZIP).expect("half encode succeeds");
+        let decoded_half = decode(&encoded_half).expect("half decode succeeds");
+        assert_eq!(decoded_half.samples[0], 0.5);
+    }
+
+    #[test]
+    fn all_supported_compressions_round_trip_rgba_float_and_half() {
+        let width = 17usize;
+        let height = 19usize;
+        let mut samples = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let a = (x as f32) / ((width - 1) as f32);
+                let b = (y as f32) / ((height - 1) as f32);
+                let g = ((x + y) as f32) / ((width + height) as f32);
+                let r = 32768.0f32 / 65535.0f32;
+                samples.extend_from_slice(&[a, b, g, r]);
+            }
+        }
+        for (_, compression) in COMPRESSIONS {
+            for pixel_type in [PIXEL_FLOAT, PIXEL_HALF] {
+                let image = Image {
+                    channels: vec![
+                        Channel { name: "A".to_owned(), pixel_type },
+                        Channel { name: "B".to_owned(), pixel_type },
+                        Channel { name: "G".to_owned(), pixel_type },
+                        Channel { name: "R".to_owned(), pixel_type },
+                    ],
+                    width,
+                    height,
+                    samples: samples.clone(),
+                };
+                let bytes = encode(&image, compression).expect("encode succeeds");
+                let decoded = decode(&bytes).expect("decode succeeds");
+                assert_eq!(decoded.samples.len(), samples.len());
+                let tol = if pixel_type == PIXEL_HALF {
+                    1e-3
+                } else if compression == COMPRESSION_PXR24 {
+                    3e-5
+                } else {
+                    0.0
+                };
+                for (got, want) in decoded.samples.iter().zip(samples.iter()) {
+                    assert!(
+                        (got - want).abs() <= tol,
+                        "compression={compression} pixel_type={pixel_type}: got {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
 }

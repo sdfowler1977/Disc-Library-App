@@ -2258,7 +2258,7 @@ fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() 
 fn openexr_sequence_export_settings_validate_compressions_and_sources() {
     let mut reg = SettingsRegistry::new();
     assert_eq!(reg.get_text("openexr_sequence_export.compression").unwrap(), "zip");
-    assert_eq!(reg.get_text("openexr_sequence_export.pixel_type").unwrap(), "half");
+    assert_eq!(reg.get_text("openexr_sequence_export.pixel_type").unwrap(), "float");
     assert_eq!(reg.get_text("openexr_sequence_export.channels").unwrap(), "rgb");
     assert_eq!(reg.get_text("openexr_sequence_export.name_pattern").unwrap(), "{name}_{frame}.exr");
     assert_eq!(reg.get_int("openexr_sequence_export.frame_digits").unwrap(), 4);

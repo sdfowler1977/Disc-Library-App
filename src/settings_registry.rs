@@ -7228,7 +7228,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "openexr_sequence_export.pixel_type", "OpenEXR sequence export sample storage", ValueType::Text, Unit::Choice,
-        SettingValue::Text("half".into()), Rule::Choice(&["half", "float"]), BOTH_MODES, 2,
+        SettingValue::Text("float".into()), Rule::Choice(&["half", "float"]), BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "openexr_sequence_export.channels", "OpenEXR sequence export channel set", ValueType::Text, Unit::Choice,

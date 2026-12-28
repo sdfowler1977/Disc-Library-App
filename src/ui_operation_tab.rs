@@ -5543,7 +5543,7 @@ fn format_openexr_sequence_export_lines(response: &OperationValue) -> Vec<String
     }
     let frames = response["frames"].as_u64().unwrap_or(0);
     let compression = response["compression"].as_str().unwrap_or("zip");
-    let pixel_type = response["pixel_type"].as_str().unwrap_or("half");
+    let pixel_type = response["pixel_type"].as_str().unwrap_or("float");
     let channels = response["channels"].as_str().unwrap_or("rgb");
     lines.push(format!(
         "{width} x {height} · {frames} frames · OpenEXR {pixel_type} {compression}"

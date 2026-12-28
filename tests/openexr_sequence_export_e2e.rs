@@ -1113,3 +1113,303 @@ fn the_served_surface_exports_an_openexr_sequence() {
         "the served export",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for RGBA alpha preservation, frame_step validation, and
+// default precision preservation on real media.
+// ---------------------------------------------------------------------------
+
+/// A real 32-bit RGBA PNG (8 bits per channel, colour type 6).
+fn make_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    assert_eq!(rgba.len(), width as usize * height as usize * 4);
+    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * width as usize * 4..(y + 1) * width as usize * 4]);
+    }
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &stored_deflate(&raw));
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// A real 64-bit RGBA PNG (16 bits per channel, colour type 6).
+fn make_rgba16_png(width: u32, height: u32, rgba: &[u16]) -> Vec<u8> {
+    assert_eq!(rgba.len(), width as usize * height as usize * 4);
+    let mut raw = Vec::with_capacity((width as usize * 8 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        for &sample in &rgba[y * width as usize * 4..(y + 1) * width as usize * 4] {
+            raw.extend_from_slice(&sample.to_be_bytes());
+        }
+    }
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[16, 6, 0, 0, 0]);
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &stored_deflate(&raw));
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn rgba_still_alpha_is_preserved_end_to_end() {
+    let scratch = Scratch::new("rgba-alpha");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Two-pixel 8-bit RGBA PNG with source alpha 0 and 128/255.
+    let folder8 = root.join("stills8");
+    fs::create_dir_all(&folder8).expect("stills8 folder created");
+    let png8_path = folder8.join("frame_0000.png");
+    let rgba8 = [
+        255u8, 0, 0, 0, // pixel 0: red, alpha = 0
+        0, 255, 64, 128, // pixel 1: green/blue, alpha = 128/255
+    ];
+    fs::write(&png8_path, make_rgba8_png(2, 1, &rgba8)).expect("8-bit RGBA PNG written");
+
+    // Export the folder with channels=rgba.
+    let out_folder = root.join("out-folder8");
+    let answer = export(
+        &data,
+        json!({
+            "source": folder8.to_string_lossy(),
+            "output_dir": out_folder.to_string_lossy(),
+            "channels": "rgba",
+        }),
+    );
+    assert_eq!(answer["channels"], json!("rgba"));
+    assert_eq!(answer["pixel_type"], json!("float"));
+    let probed = probe(&data, Path::new(answer["files"][0].as_str().unwrap()));
+    assert_eq!(
+        channel_names(&probed),
+        vec!["A".to_owned(), "B".to_owned(), "G".to_owned(), "R".to_owned()]
+    );
+    let samples: Vec<f64> = probed["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    assert_eq!(samples.len(), 8);
+    assert!(samples[0].abs() < 1e-6, "pixel 0 alpha must be 0.0, got {}", samples[0]);
+    assert!(
+        (samples[4] - 128.0 / 255.0).abs() < 1e-6,
+        "pixel 1 alpha must be 128/255, got {}",
+        samples[4]
+    );
+    assert!((samples[3] - 1.0).abs() < 1e-6, "pixel 0 red must be 1.0");
+    assert!((samples[6] - 1.0).abs() < 1e-6, "pixel 1 green must be 1.0");
+    assert!((samples[5] - 64.0 / 255.0).abs() < 1e-6, "pixel 1 blue must be 64/255");
+
+    // Export a single RGBA PNG file directly as source.
+    let out_single = root.join("out-single8");
+    let answer_single = export(
+        &data,
+        json!({
+            "source": png8_path.to_string_lossy(),
+            "output_dir": out_single.to_string_lossy(),
+            "channels": "rgba",
+        }),
+    );
+    let probed_single = probe(&data, Path::new(answer_single["files"][0].as_str().unwrap()));
+    let single_samples = probed_single["samples"].as_array().unwrap();
+    assert!(single_samples[0].as_f64().unwrap().abs() < 1e-6);
+    assert!((single_samples[4].as_f64().unwrap() - 128.0 / 255.0).abs() < 1e-6);
+
+    // 16-bit RGBA PNG preserves exact 16-bit alpha values (0 and 32768/65535).
+    let folder16 = root.join("stills16");
+    fs::create_dir_all(&folder16).expect("stills16 folder created");
+    let png16_path = folder16.join("frame_0000.png");
+    let rgba16 = [
+        32768u16, 1000, 2000, 0, // pixel 0: alpha = 0
+        1000, 32768, 65535, 32768, // pixel 1: alpha = 32768/65535
+    ];
+    fs::write(&png16_path, make_rgba16_png(2, 1, &rgba16)).expect("16-bit RGBA PNG written");
+    let out16 = root.join("out-folder16");
+    let answer16 = export(
+        &data,
+        json!({
+            "source": folder16.to_string_lossy(),
+            "output_dir": out16.to_string_lossy(),
+            "channels": "rgba",
+        }),
+    );
+    let probed16 = probe(&data, Path::new(answer16["files"][0].as_str().unwrap()));
+    let s16: Vec<f64> = probed16["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    assert!(s16[0].abs() < 1e-7, "16-bit pixel 0 alpha must be 0, got {}", s16[0]);
+    assert!(
+        (s16[4] - 32768.0 / 65535.0).abs() < 1e-7,
+        "16-bit pixel 1 alpha must be 32768/65535, got {}",
+        s16[4]
+    );
+    assert!(
+        (s16[3] - 32768.0 / 65535.0).abs() < 1e-7,
+        "16-bit pixel 0 red must preserve 32768/65535, got {}",
+        s16[3]
+    );
+}
+
+#[test]
+fn invalid_frame_step_is_rejected_across_cli_and_rpc() {
+    let scratch = Scratch::new("bad-step");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // CLI rejects frame_step=0 without creating the output directory.
+    let out_zero = root.join("step-zero");
+    let err_zero = cli_fails(
+        &data,
+        &[
+            "--openexr-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output_dir": out_zero.to_string_lossy(),
+                "frame_step": 0,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err_zero.contains("frame_step"),
+        "frame_step=0 refusal must name frame_step: {err_zero}"
+    );
+    assert!(!out_zero.exists(), "frame_step=0 must not create output directory");
+
+    // CLI rejects negative frame_step without creating the output directory.
+    let out_neg = root.join("step-neg");
+    let err_neg = cli_fails(
+        &data,
+        &[
+            "--openexr-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output_dir": out_neg.to_string_lossy(),
+                "frame_step": -1,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err_neg.contains("frame_step"),
+        "negative frame_step refusal must name frame_step: {err_neg}"
+    );
+    assert!(!out_neg.exists(), "negative frame_step must not create output directory");
+
+    // Served RPC rejects frame_step=0 as a scoped error without affecting subsequent calls.
+    let server = Server::start(&data);
+    let tools = server.tools_list();
+    let tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == json!("openexr_sequence_export"))
+        .expect("openexr_sequence_export is published");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["frame_step"]["minimum"],
+        json!(1),
+        "MCP schema must advertise frame_step minimum of 1"
+    );
+
+    let out_rpc_bad = root.join("rpc-step-zero");
+    let bad = server.call(
+        "openexr_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_rpc_bad.to_string_lossy(),
+            "frame_step": 0,
+        }),
+    );
+    assert_eq!(bad["isError"], json!(true), "RPC frame_step=0 must return isError=true: {bad}");
+    assert!(!out_rpc_bad.exists(), "RPC frame_step=0 must not create output directory");
+
+    // Unrelated operation continues working after the scoped failure.
+    let settings = server.call(
+        "settings_get",
+        json!({ "key": "openexr_sequence_export.pixel_type" }),
+    );
+    assert_ne!(settings["isError"], json!(true), "settings_get must succeed after scoped failure");
+    let settings_body = server.answer_text(&settings);
+    assert_eq!(settings_body["value"], json!("float"));
+}
+
+#[test]
+fn default_storage_preserves_16_bit_source_precision_and_keeps_explicit_half() {
+    let scratch = Scratch::new("default-precision");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 16-bit movie with sample 32768/65535 on every blue sample of frame 0.
+    let source = root.join("source16.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // Default export omits pixel_type and must preserve 16-bit source precision.
+    let out_default = root.join("default-out");
+    let answer_default = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_default.to_string_lossy(),
+            "first_frame": 0,
+            "frame_count": 1,
+        }),
+    );
+    assert_eq!(
+        answer_default["pixel_type"],
+        json!("float"),
+        "default pixel_type must preserve source precision"
+    );
+    let probed_default = probe(&data, Path::new(answer_default["files"][0].as_str().unwrap()));
+    for ch in probed_default["channels"].as_array().unwrap() {
+        assert_eq!(ch["pixel_type"], json!("float"));
+    }
+    let expected_midpoint = 32768.0f64 / 65535.0f64;
+    let got_midpoint = probed_default["samples"][0].as_f64().unwrap();
+    assert!(
+        (got_midpoint - expected_midpoint).abs() < 1e-7,
+        "default export must preserve 32768/65535 without half quantization: got {got_midpoint}, want {expected_midpoint}"
+    );
+    assert!(
+        (got_midpoint - 0.5).abs() > 1e-6,
+        "default export must not collapse 32768/65535 to 0.5"
+    );
+
+    // Explicit half option remains available and writes IEEE 754 half samples.
+    let out_half = root.join("half-out");
+    let answer_half = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_half.to_string_lossy(),
+            "pixel_type": "half",
+            "first_frame": 0,
+            "frame_count": 1,
+        }),
+    );
+    assert_eq!(answer_half["pixel_type"], json!("half"));
+    let probed_half = probe(&data, Path::new(answer_half["files"][0].as_str().unwrap()));
+    for ch in probed_half["channels"].as_array().unwrap() {
+        assert_eq!(ch["pixel_type"], json!("half"));
+    }
+    assert_eq!(
+        probed_half["samples"][0].as_f64().unwrap(),
+        0.5,
+        "explicit half option still quantizes 32768/65535 to 0.5"
+    );
+}
