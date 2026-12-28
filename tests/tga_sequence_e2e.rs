@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -171,6 +172,32 @@ fn movie_at_rate(
         ],
     );
     assert!(output.is_file(), "the movie is written");
+    output
+}
+
+/// A real H.264 movie long enough to cancel an export mid-flight: one still
+/// picture held for a minute at thirty frames per second.
+fn long_reel(dir: &Path, source: &Path) -> PathBuf {
+    let output = dir.join("long_reel.mp4");
+    cli(
+        dir,
+        &[
+            "--photo-slideshow",
+            &json!({
+                "images": [{"path": path_text(source), "duration_ms": 60000u64}],
+                "width": 256,
+                "height": 192,
+                "fps": 30,
+                "denominator": 1,
+                "transition": "cut",
+                "transition_ms": 0,
+                "motion": "still",
+                "output": path_text(&output)
+            })
+            .to_string(),
+        ],
+    );
+    assert!(output.is_file(), "the long reel is written");
     output
 }
 
@@ -601,6 +628,99 @@ fn naming_a_source_and_a_timeline_together_is_refused() {
     assert!(depth.contains("bit_depth"), "an unknown depth is refused: {depth}");
 }
 
+#[test]
+fn standard_mode_refuses_an_overflowing_export_and_yolo_lifts_the_budget() {
+    let dir = scratch("budget");
+    let source = still(&dir);
+
+    // A ceiling far too tight for the export's working set: Standard mode
+    // refuses with a scoped error and writes nothing at all.
+    cli(&dir, &["--settings-set", "memory_budget.ceiling_bytes=16384"]);
+    let tight = pictures(&dir, "tight");
+    let err = tga_error(
+        &dir,
+        json!({
+            "source": path_text(&source),
+            "output": path_text(&tight.join("shot_%04d.tga")),
+            "bit_depth": "24",
+            "workers": 1
+        }),
+    );
+    assert!(
+        err.contains("tga_sequence_export"),
+        "the refusal is scoped to the operation: {err}"
+    );
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "the refusal names the budget: {err}"
+    );
+    assert!(err.contains("Standard"), "the refusal names the mode: {err}");
+    let leftovers: Vec<String> = fs::read_dir(&tight)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the refused run leaves no partial or staged output: {leftovers:?}"
+    );
+
+    // YOLO lifts the very same ceiling: the export runs uncapped and writes
+    // the picture.
+    let lifted = pictures(&dir, "lifted");
+    let receipt = cli(
+        &dir,
+        &[
+            "--yolo",
+            "--tga-sequence-export",
+            &json!({
+                "source": path_text(&source),
+                "output": path_text(&lifted.join("shot_%04d.tga")),
+                "bit_depth": "24"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(receipt["frames"], 1, "the YOLO export runs: {receipt}");
+    let written = written_path(&receipt, 0);
+    assert!(written.is_file(), "the YOLO export writes the picture");
+    let frame = read_back(&written);
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+
+    // The per-operation YOLO switch is user-selectable through the request
+    // itself and the receipt discloses the lifted budget.
+    let per_op = pictures(&dir, "per-operation");
+    let receipt = tga(
+        &dir,
+        json!({
+            "source": path_text(&source),
+            "output": path_text(&per_op.join("shot_%04d.tga")),
+            "bit_depth": "24",
+            "yolo": true
+        }),
+    );
+    assert_eq!(receipt["yolo"], true, "the receipt discloses the lift");
+    assert_eq!(receipt["frames"], 1);
+    assert!(written_path(&receipt, 0).is_file());
+
+    // Under the default budget the same export runs and discloses Standard
+    // accounting by not claiming a lift.
+    cli(&dir, &["--settings-set", "memory_budget.ceiling_bytes=0"]);
+    let standard = pictures(&dir, "standard");
+    let receipt = tga(
+        &dir,
+        json!({
+            "source": path_text(&source),
+            "output": path_text(&standard.join("shot_%04d.tga")),
+            "bit_depth": "24"
+        }),
+    );
+    assert_eq!(receipt["yolo"], false, "a Standard export claims no lift");
+    assert_eq!(receipt["frames"], 1);
+    assert!(written_path(&receipt, 0).is_file());
+}
+
 // ---------------------------------------------------------------------------
 // The served RPC surface
 // ---------------------------------------------------------------------------
@@ -657,11 +777,15 @@ impl Rpc {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Value {
+        self.rpc_with_id(json!(1), method, params)
+    }
+
+    fn rpc_with_id(&self, id: Value, method: &str, params: Value) -> Value {
         let body =
-            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(120)))
+            .set_read_timeout(Some(Duration::from_secs(300)))
             .unwrap();
         write!(
             stream,
@@ -677,6 +801,34 @@ impl Rpc {
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(reply.get("error").is_none(), "RPC error: {reply}");
         reply["result"].clone()
+    }
+
+    /// Send a notification on its own connection and report the status code it
+    /// is answered with.
+    fn notify(&self, method: &str, params: Value) -> u16 {
+        let body = json!({"jsonrpc":"2.0","method":method,"params":params}).to_string();
+        let mut stream = TcpStream::connect(&self.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.addr,
+            self.key,
+            body.len()
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0)
     }
 
     fn call(&self, name: &str, args: Value) -> Value {
@@ -718,6 +870,79 @@ fn the_operation_is_served_over_rpc() {
     let bytes = fs::read(&written).unwrap();
     assert_eq!(bytes[2], 10, "the served picture is run-length encoded");
     assert_eq!(bytes[17] & 0x0F, 8, "the served picture carries alpha");
+    let frame = read_back(&written);
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+}
+
+/// An in-flight served export is interrupted by a standard MCP
+/// `notifications/cancelled` from a second connection: the tool call answers
+/// promptly with a scoped cancellation, leaves no partial or staged output
+/// behind, and a later export through the same server succeeds.
+#[test]
+fn a_cancelled_rpc_export_leaves_nothing_behind_and_a_later_export_succeeds() {
+    let dir = scratch("rpc-cancel");
+    let source = still(&dir);
+    let reel = long_reel(&dir, &source);
+    let cancelled_folder = pictures(&dir, "cancelled");
+    let (_server, rpc) = Rpc::start(&dir);
+
+    // The long export blocks one connection while a second connection cancels
+    // it by request id, the way an MCP client cancels an in-flight tool call.
+    let request = json!({
+        "source": path_text(&reel),
+        "output": path_text(&cancelled_folder.join("reel_%04d.tga")),
+        "bit_depth": "24"
+    });
+    thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            rpc.rpc_with_id(
+                json!(9001),
+                "tools/call",
+                json!({"name": "tga_sequence_export", "arguments": request}),
+            )
+        });
+        // Let the server register the in-flight request before cancelling.
+        thread::sleep(Duration::from_millis(750));
+        let code = rpc.notify("notifications/cancelled", json!({"requestId": 9001}));
+        assert_eq!(code, 202, "notifications/cancelled must return 202 Accepted");
+        let result = call.join().unwrap();
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "the cancelled export answers with an error: {result}"
+        );
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("cancelled"),
+            "the error is scoped to the cancellation: {text}"
+        );
+    });
+
+    // A cancelled run leaves no partial or staged output at all.
+    let leftovers: Vec<String> = fs::read_dir(&cancelled_folder)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the cancelled run leaves nothing behind: {leftovers:?}"
+    );
+
+    // A later export through the very same server succeeds.
+    let later = pictures(&dir, "later");
+    let receipt = rpc.call(
+        "tga_sequence_export",
+        json!({
+            "source": path_text(&source),
+            "output": path_text(&later.join("shot_%04d.tga")),
+            "bit_depth": "24"
+        }),
+    );
+    assert_ne!(receipt["isError"], json!(true), "the later export succeeds: {receipt}");
+    let written = later.join("shot_0000.tga");
+    assert!(written.is_file(), "the later export writes the picture");
     let frame = read_back(&written);
     assert_eq!(frame.width, 64);
     assert_eq!(frame.height, 48);

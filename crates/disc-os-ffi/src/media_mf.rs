@@ -470,8 +470,11 @@ impl C {
             |out| invoke!(self, Reader, 6, u32 => s, *mut P => out),
         )
     }
-    /// The nth picture format the device offers natively on one stream.
-    pub fn native_media_type(&self, s: u32, index: u32) -> R<Self> {
+    /// The nth picture format the device offers natively on one stream, or an
+    /// error when the stream carries no such format. This is the strict
+    /// sibling of [`Self::native_media_type`], which answers `None` once the
+    /// device runs out of formats instead of refusing.
+    pub fn native_media_type_at(&self, s: u32, index: u32) -> R<Self> {
         Self::output(
             self.session()?,
             Interface::MediaType,

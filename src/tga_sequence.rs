@@ -14,7 +14,8 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// The name the operation carries in the catalog.
 pub const OPERATION_NAME: &str = "tga_sequence_export";
@@ -68,6 +69,26 @@ const MAX_NUMBER_PADDING: usize = 20;
 
 /// The Targa image type of the raw truecolour picture.
 const FILE_EXTENSION: &str = "tga";
+
+/// Monotonic counter that keeps staging and backup file names unique inside
+/// one process, so concurrent exports never collide on a temporary name.
+static STAGE_NONCE: AtomicUsize = AtomicUsize::new(0);
+
+/// True when the caller asked for cancellation or the process-wide shutdown
+/// flag was raised (the native GUI and CLI interruption signal).
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        || disc_os_ffi::fs::shutdown_requested()
+}
+
+/// Refuse to continue when cancellation has been requested.
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if is_cancelled(cancel) {
+        Err(format!("{OPERATION_NAME}: cancelled"))
+    } else {
+        Ok(())
+    }
+}
 
 /// The pixel depth of an exported picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1189,8 +1210,8 @@ fn run_length(pixels: &[u8], bytes_per_pixel: usize, index: usize, total: usize)
     run
 }
 
-/// Writes one picture and reports the bytes it occupies.
-fn write_frame(frame: &PlannedFrame, picture: &[u8], width: usize, height: usize, settings: &Settings) -> Result<u64, String> {
+/// Encodes one picture into its complete Targa file image.
+fn encode_picture(picture: &[u8], width: usize, height: usize, settings: &Settings) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
     file.extend_from_slice(&tga_header(
         u16::try_from(width).map_err(|_| "The picture is wider than 65535 pixels".to_owned())?,
@@ -1203,6 +1224,12 @@ fn write_frame(frame: &PlannedFrame, picture: &[u8], width: usize, height: usize
         write_picture_pixels(picture, width, height, settings, &mut file);
     }
     file.extend_from_slice(&tga_footer());
+    Ok(file)
+}
+
+/// Writes one picture and reports the bytes it occupies.
+fn write_frame(frame: &PlannedFrame, picture: &[u8], width: usize, height: usize, settings: &Settings) -> Result<u64, String> {
+    let file = encode_picture(picture, width, height, settings)?;
     if let Some(parent) = frame.path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -1270,94 +1297,337 @@ fn exported_pixel(
     }
 }
 
+/// Build a unique sibling staging path in the same directory as `destination`
+/// so the atomic rename never crosses filesystems and a failed or cancelled
+/// run never touches a real destination.
+fn staging_path_for(destination: &Path, index: u64) -> PathBuf {
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = format!(".tga_seq_stage_{pid}_{nonce}_{index}.tmp");
+    match destination.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Build a unique sibling backup path holding the picture a commit replaces.
+fn backup_path_for(destination: &Path, index: u64) -> PathBuf {
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = format!(".tga_seq_bak_{pid}_{nonce}_{index}.tmp");
+    match destination.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Remove every staged or backup file, ignoring files already gone.
+fn cleanup_staged_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// One picture written into its staging file, awaiting an atomic commit.
+struct StagedFrame {
+    /// The receipt of the picture once committed.
+    file: WrittenFile,
+    /// The sibling staging file holding the encoded picture.
+    staging: PathBuf,
+    /// The final destination the picture is renamed to.
+    destination: PathBuf,
+}
+
+/// Decode, convert and encode one planned picture into its sibling staging
+/// file, checking cancellation before and after each expensive step so a
+/// cancelled run leaves the destination directory untouched.
+fn stage_frame(
+    frame: &PlannedFrame,
+    staging: &Path,
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    cancel: Option<&AtomicBool>,
+) -> Result<StagedFrame, String> {
+    check_cancelled(cancel)?;
+    if let Some(parent) = frame.path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+    }
+    let decoded = disc_library::preview_media_io::read_source_frame(
+        &frame.source,
+        &disc_library::preview_media_io::FrameSelector {
+            frame: Some(frame.source_frame),
+            ..Default::default()
+        },
+        0,
+    )
+    .map_err(|error| format!("{}: {error}", frame.source.display()))?;
+    check_cancelled(cancel)?;
+    if decoded.width as usize != width || decoded.height as usize != height {
+        return Err(format!(
+            "{}: the picture is {}x{}, not the {}x{} the sequence was planned at",
+            frame.source.display(),
+            decoded.width,
+            decoded.height,
+            width,
+            height
+        ));
+    }
+    let mut pixels = vec![0u8; width * height * 4];
+    for pixel in 0..width * height {
+        let (colour, alpha) = exported_pixel(&decoded, pixel, settings);
+        let base = pixel * 4;
+        pixels[base] = colour[0];
+        pixels[base + 1] = colour[1];
+        pixels[base + 2] = colour[2];
+        pixels[base + 3] = alpha;
+    }
+    // Release the decoded picture and its R16 memory lease before the encoded
+    // file buffer is allocated, so the two working sets never overlap.
+    drop(decoded);
+    check_cancelled(cancel)?;
+    let file = encode_picture(&pixels, width, height, settings)
+        .map_err(|error| format!("{}: {error}", frame.path.display()))?;
+    drop(pixels);
+    check_cancelled(cancel)?;
+    std::fs::write(staging, &file)
+        .map_err(|error| format!("{}: {error}", staging.display()))?;
+    let bytes = u64::try_from(file.len()).unwrap_or(u64::MAX);
+    drop(file);
+    check_cancelled(cancel)?;
+    Ok(StagedFrame {
+        file: WrittenFile {
+            path: frame.path.clone(),
+            number: frame.number,
+            source_frame: frame.source_frame,
+            bytes,
+        },
+        staging: staging.to_path_buf(),
+        destination: frame.path.clone(),
+    })
+}
+
+/// Atomically commit every staged picture to its final destination, backing up
+/// and restoring replaced pictures and rolling back cleanly if any rename
+/// fails, so a partial commit never leaves a mixed or corrupted sequence.
+fn commit_staged(staged: Vec<StagedFrame>) -> Result<Vec<WrittenFile>, String> {
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged.len());
+    let mut files: Vec<WrittenFile> = Vec::with_capacity(staged.len());
+    let mut remaining: Vec<PathBuf> = staged.iter().map(|item| item.staging.clone()).collect();
+
+    let rollback = |committed: &[(PathBuf, Option<PathBuf>)], remaining: &[PathBuf]| {
+        for (destination, backup) in committed.iter().rev() {
+            let _ = std::fs::remove_file(destination);
+            if let Some(backup) = backup {
+                let _ = std::fs::rename(backup, destination);
+            }
+        }
+        cleanup_staged_files(remaining);
+    };
+
+    for (position, item) in staged.into_iter().enumerate() {
+        let mut backup: Option<PathBuf> = None;
+        if item.destination.exists() {
+            let bak = backup_path_for(&item.destination, position as u64);
+            if let Err(error) = std::fs::rename(&item.destination, &bak) {
+                rollback(&committed, &remaining[position..]);
+                return Err(format!("{}: {error}", item.destination.display()));
+            }
+            backup = Some(bak);
+        }
+        if let Err(error) = std::fs::rename(&item.staging, &item.destination) {
+            if let Some(backup) = &backup {
+                let _ = std::fs::rename(backup, &item.destination);
+            }
+            rollback(&committed, &remaining[position..]);
+            return Err(format!("{}: {error}", item.destination.display()));
+        }
+        remaining[position] = PathBuf::new();
+        committed.push((item.destination.clone(), backup));
+        files.push(item.file);
+    }
+
+    for (_, backup) in committed {
+        if let Some(backup) = backup {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+    Ok(files)
+}
+
+/// Reserves the export's R16 memory working set and fits the worker count to
+/// the active budget.
+///
+/// The reservation covers the timeline planning structures, the written-file
+/// receipts and every worker's conversion and encoding buffers for the full
+/// lifetime of the export. Standard mode holds the working set within the
+/// 50% ceiling and fits the worker count to the remaining headroom; Performance
+/// mode raises the ceiling toward the measured maximum; YOLO mode, whether
+/// global or selected per operation, lifts the ceiling entirely and runs at the
+/// requested worker count. Returns the effective worker count and the live
+/// reservation, which releases itself when dropped.
+fn reserve_export_memory(
+    settings: &Settings,
+    planned: &[PlannedFrame],
+    width: usize,
+    height: usize,
+    workers: usize,
+) -> Result<(usize, disc_library::memory_budget::HostMemoryLease), String> {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    let bytes_per_pixel = settings.bit_depth.bytes_per_pixel() as u64;
+    // One worker's working set: the RGBA conversion raster, the ordered storage
+    // raster the encoder walks, and the encoded picture buffer. A worst-case
+    // run-length stream adds one header byte per 128-pixel packet.
+    let per_worker = pixels
+        .saturating_mul(4)
+        .saturating_add(pixels.saturating_mul(bytes_per_pixel).saturating_mul(2))
+        .saturating_add(pixels / RLE_PACKET_PIXELS as u64)
+        .saturating_add(128);
+    // Every planned picture and every written-file receipt travels as a path
+    // plus numbers for the full lifetime of the export.
+    let retained = (planned.len() as u64).saturating_mul(512);
+
+    if settings.yolo || disc_library::memory_budget::shared_config().mode.is_yolo() {
+        return Ok((workers.max(1), disc_library::memory_budget::HostMemoryLease::empty()));
+    }
+
+    let status = disc_library::memory_budget::shared_status();
+    let headroom = status.headroom_system;
+    if retained.saturating_add(per_worker) > headroom {
+        let needed = retained.saturating_add(per_worker);
+        return Err(format!(
+            "{OPERATION_NAME}: the export needs {needed} bytes, exceeding the available memory \
+budget ({} bytes in {} mode)",
+            headroom,
+            status.mode.label()
+        ));
+    }
+    let fit = headroom.saturating_sub(retained) / per_worker.max(1);
+    let workers = (fit as usize).clamp(1, workers.max(1));
+    let needed = retained.saturating_add((workers as u64).saturating_mul(per_worker));
+    let lease = disc_library::memory_budget::reserve_host_memory(needed, 0)
+        .map_err(|error| format!("{OPERATION_NAME}: {error}"))?;
+    Ok((workers, lease))
+}
+
 /// Exports the pictures a request asks for.
 pub fn export(settings: &Settings) -> Result<Report, String> {
+    export_with_cancel(settings, None)
+}
+
+/// Runs the export with clean cancellation (R16), mode-aware memory budgeting,
+/// multicore CPU execution (R4), and atomic staging, so a cancelled or failed
+/// run leaves no partial or corrupted output.
+pub fn export_with_cancel(
+    settings: &Settings,
+    cancel: Option<&AtomicBool>,
+) -> Result<Report, String> {
+    check_cancelled(cancel)?;
     let (planned, frame_rate, source_frame_rate, width, height) = plan_frames(settings)?;
-    let workers = settings.effective_workers();
+    check_cancelled(cancel)?;
     let width = width as usize;
     let height = height as usize;
-    let next = AtomicUsize::new(0);
-    let results: Vec<Result<(usize, WrittenFile), String>> =
-        std::thread::scope(|scope| -> Result<Vec<Result<(usize, WrittenFile), String>>, String> {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut produced = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(frame) = planned.get(index) else {
-                            break;
-                        };
-                        let decoded = match disc_library::preview_media_io::read_source_frame(
-                            &frame.source,
-                            &disc_library::preview_media_io::FrameSelector {
-                                frame: Some(frame.source_frame),
-                                ..Default::default()
-                            },
-                            0,
-                        ) {
-                            Ok(decoded) => decoded,
-                            Err(error) => {
-                                produced.push(Err(error));
-                                break;
-                            }
-                        };
-                        if decoded.width as usize != width || decoded.height as usize != height {
-                            produced.push(Err(format!(
-                                "{}: the picture is {}x{}, not the {}x{} the sequence was planned at",
-                                frame.source.display(),
-                                decoded.width,
-                                decoded.height,
-                                width,
-                                height
-                            )));
-                            break;
-                        }
-                        let mut pixels = vec![0u8; width * height * 4];
-                        for pixel in 0..width * height {
-                            let (colour, alpha) = exported_pixel(&decoded, pixel, settings);
-                            let base = pixel * 4;
-                            pixels[base] = colour[0];
-                            pixels[base + 1] = colour[1];
-                            pixels[base + 2] = colour[2];
-                            pixels[base + 3] = alpha;
-                        }
-                        match write_frame(frame, &pixels, width, height, settings) {
-                            Ok(bytes) => produced.push(Ok((
-                                index,
-                                WrittenFile {
-                                    path: frame.path.clone(),
-                                    number: frame.number,
-                                    source_frame: frame.source_frame,
-                                    bytes,
-                                },
-                            ))),
-                            Err(error) => {
-                                produced.push(Err(error));
-                                break;
-                            }
-                        }
-                    }
-                    produced
-                })
-            })
-            .collect();
-        let mut collected = Vec::new();
-        for handle in handles {
-            let produced = handle
-                .join()
-                .map_err(|_| "A worker stopped while writing the sequence".to_owned())?;
-            collected.extend(produced);
-        }
-        Ok(collected)
-    })?;
+    let requested_workers = settings.effective_workers();
+    let (workers, memory) =
+        reserve_export_memory(settings, &planned, width, height, requested_workers)?;
 
-    let mut written: Vec<(usize, WrittenFile)> = results
-        .into_iter()
-        .map(|result| result)
-        .collect::<Result<Vec<_>, _>>()?;
-    written.sort_by_key(|(index, _)| *index);
-    let files: Vec<WrittenFile> = written.into_iter().map(|(_, file)| file).collect();
+    let next = AtomicUsize::new(0);
+    let staged: Mutex<Vec<StagedFrame>> = Mutex::new(Vec::new());
+    let staged_paths: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let failure: Mutex<Option<String>> = Mutex::new(None);
+    let abort = AtomicBool::new(false);
+
+    let drain = || loop {
+        if abort.load(Ordering::Acquire) || is_cancelled(cancel) {
+            abort.store(true, Ordering::Release);
+            break;
+        }
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(frame) = planned.get(index) else { break };
+        let staging = staging_path_for(&frame.path, index as u64);
+        staged_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(staging.clone());
+        let active_cancel = if cancel.is_some() { cancel } else { Some(&abort) };
+        match stage_frame(frame, &staging, width, height, settings, active_cancel) {
+            Ok(staged_frame) => {
+                if abort.load(Ordering::Acquire) || is_cancelled(cancel) {
+                    abort.store(true, Ordering::Release);
+                    break;
+                }
+                staged
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(staged_frame);
+            }
+            Err(error) => {
+                abort.store(true, Ordering::Release);
+                let mut guard = failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_none() {
+                    *guard = Some(error);
+                }
+                break;
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, &drain)
+                .is_err()
+            {
+                break;
+            }
+        }
+        drain();
+    });
+
+    let all_staging = staged_paths
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if is_cancelled(cancel) {
+        drop(memory);
+        cleanup_staged_files(&all_staging);
+        return Err(format!("{OPERATION_NAME}: cancelled"));
+    }
+    if let Some(error) = failure
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        drop(memory);
+        cleanup_staged_files(&all_staging);
+        return Err(error);
+    }
+
+    let mut staged = staged
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    staged.sort_by_key(|item| item.file.number);
+    if staged.len() != planned.len() {
+        drop(memory);
+        cleanup_staged_files(&all_staging);
+        return Err(format!(
+            "{OPERATION_NAME}: exported {} of {} planned pictures; partial output discarded",
+            staged.len(),
+            planned.len()
+        ));
+    }
+
+    let files = match commit_staged(staged) {
+        Ok(files) => files,
+        Err(error) => {
+            drop(memory);
+            return Err(error);
+        }
+    };
+    // The reservation has served the full lifetime of the retained buffers.
+    drop(memory);
+
     let bytes_written = files.iter().map(|file| file.bytes).sum();
     Ok(Report {
         source: settings
@@ -1400,8 +1670,16 @@ pub fn export(settings: &Settings) -> Result<Report, String> {
 
 /// Runs the operation for a request.
 pub fn operation(request: &Value) -> Result<Value, String> {
+    operation_with_cancel(request, None)
+}
+
+/// Runs the operation for a request with cancellation support.
+pub fn operation_with_cancel(
+    request: &Value,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value, String> {
     let settings = settings_from_request(request)?;
-    let report = export(&settings)?;
+    let report = export_with_cancel(&settings, cancel)?;
     Ok(report.to_json())
 }
 
@@ -1720,5 +1998,316 @@ mod tests {
             .collect();
         let expected_linear: Vec<u64> = (0..24).collect();
         assert_eq!(native_sampled, expected_linear);
+    }
+
+    /// A real still picture written by the product's own slate encoder, so the
+    /// export tests run on real media rather than a stub.
+    fn slate_still(directory: &Path, name: &str) -> PathBuf {
+        let output = directory.join(name);
+        crate::timecode_slate::operation(&json!({
+            "action": "slate",
+            "burn_in": true,
+            "start_timecode": "01:00:00:00",
+            "width": 64,
+            "height": 48,
+            "output": output.to_string_lossy(),
+        }))
+        .unwrap_or_else(|error| panic!("the slate still is written: {error}"));
+        assert!(output.is_file(), "the slate still is written");
+        output
+    }
+
+    fn base_settings(output: PathBuf) -> Settings {
+        Settings {
+            source: None,
+            timeline: None,
+            reels: BTreeMap::new(),
+            output,
+            number_padding: 4,
+            start_number: 0,
+            frame_start: 0,
+            frame_end: 0,
+            frame_count: 0,
+            frame_rate: None,
+            bit_depth: BitDepth::Depth32,
+            alpha: AlphaMode::Keep,
+            source_alpha: SourceAlpha::Auto,
+            rle: false,
+            origin: Origin::BottomLeft,
+            order: Order::LeftToRight,
+            background: [0, 0, 0],
+            workers: 0,
+            yolo: false,
+        }
+    }
+
+    #[test]
+    fn cancelled_export_refuses_immediately() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-cancelled");
+
+        let cancel = AtomicBool::new(true);
+        let err = operation_with_cancel(
+            &json!({"source": "nonexistent.tga", "output": "out"}),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+
+        // Verify engine_cli::operation_cancellable routes cancellation to
+        // tga_sequence_export, the entry the CLI and the RPC surfaces use.
+        let cli_err = crate::engine_cli::operation_cancellable(
+            OPERATION_NAME,
+            r#"{"source":"nonexistent.tga","output":"out"}"#,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(cli_err.contains("cancelled"), "{cli_err}");
+    }
+
+    #[test]
+    fn a_cancelled_run_leaves_nothing_behind_and_a_later_export_succeeds() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-cancel-then-export");
+        let directory = std::env::temp_dir().join("tga-sequence-cancel-then-export");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let source = slate_still(&directory, "slate.png");
+        let folder = directory.join("out");
+        std::fs::create_dir_all(&folder).unwrap();
+        let request = json!({
+            "source": source.to_string_lossy(),
+            "output": folder.join("shot_%04d.tga").to_string_lossy(),
+            "bit_depth": "32",
+        });
+
+        // The cancelled run refuses before writing anything.
+        let cancel = AtomicBool::new(true);
+        let err = operation_with_cancel(&request, Some(&cancel)).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        let leftovers: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a cancelled run leaves no partial or staged output: {leftovers:?}"
+        );
+
+        // The very same request succeeds once cancellation is lifted, and the
+        // picture reads back through the product reader.
+        let receipt = operation_with_cancel(&request, None).unwrap();
+        assert_eq!(receipt["operation"], OPERATION_NAME);
+        assert_eq!(receipt["frames"], 1);
+        assert_eq!(receipt["width"], 64);
+        assert_eq!(receipt["height"], 48);
+        let written = PathBuf::from(receipt["files"][0]["path"].as_str().unwrap());
+        assert_eq!(
+            written.file_name().unwrap(),
+            "shot_0000.tga",
+            "the receipt names the picture it wrote"
+        );
+        let frame = read_back(&written);
+        assert_eq!(frame.width as usize, 64);
+        assert_eq!(frame.height as usize, 48);
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn standard_mode_accounts_the_export_and_releases_it() {
+        use disc_library::memory_budget::{
+            apply_shared_config, shared_config, shared_dispatch_host_bytes, shared_status,
+            BudgetConfig, Ceiling, ResourceMode,
+        };
+
+        struct BudgetRestore(BudgetConfig);
+        impl Drop for BudgetRestore {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-standard-budget");
+        let _restore = BudgetRestore(shared_config());
+
+        let directory = std::env::temp_dir().join("tga-sequence-standard-budget");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = slate_still(&directory, "slate.png");
+        let mut settings = base_settings(directory.join("out").join("shot_%04d.tga"));
+        settings.source = Some(source.clone());
+        settings.workers = 4;
+
+        // A generous ceiling: the export reserves its whole working set, runs,
+        // and releases the reservation when it finishes.
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(256 << 20),
+            reserve: Some(0),
+        });
+        let before = shared_dispatch_host_bytes();
+        let report = export(&settings)
+            .unwrap_or_else(|error| panic!("the export runs under Standard mode: {error}"));
+        assert_eq!(report.frames, 1);
+        assert!(!report.yolo);
+        assert_eq!(
+            shared_dispatch_host_bytes(),
+            before,
+            "the reservation is released when the export finishes"
+        );
+
+        // The reservation itself accounts the full working set for the full
+        // lifetime of the retained buffers and fits the worker count.
+        let pixels = 64u64 * 48;
+        let bytes_per_pixel = settings.bit_depth.bytes_per_pixel() as u64;
+        let per_worker = pixels
+            .saturating_mul(4)
+            .saturating_add(pixels.saturating_mul(bytes_per_pixel).saturating_mul(2))
+            .saturating_add(pixels / RLE_PACKET_PIXELS as u64)
+            .saturating_add(128);
+        let retained = 512u64;
+        let planned = vec![PlannedFrame {
+            number: 0,
+            path: settings.output.clone(),
+            source: source.clone(),
+            source_frame: 0,
+        }];
+        let pre = shared_dispatch_host_bytes();
+        let (workers, lease) = reserve_export_memory(&settings, &planned, 64, 48, 4).unwrap();
+        assert!((1..=4).contains(&workers), "the worker count fits the budget");
+        assert!(lease.bytes() > 0, "the reservation is live");
+        assert_eq!(
+            lease.bytes(),
+            retained.saturating_add((workers as u64).saturating_mul(per_worker)),
+            "the reservation covers planning plus every worker's working set"
+        );
+        assert_eq!(
+            shared_dispatch_host_bytes(),
+            pre.saturating_add(lease.bytes()),
+            "the reservation is pinned in the ledger while it is live"
+        );
+        drop(lease);
+        assert_eq!(
+            shared_dispatch_host_bytes(),
+            pre,
+            "dropping the lease returns the headroom at once"
+        );
+
+        // A ceiling too tight for the working set refuses with a scoped error
+        // naming the operation, the budget and the mode, and writes nothing.
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 << 10),
+            reserve: Some(0),
+        });
+        let status = shared_status();
+        assert_eq!(status.mode, ResourceMode::Standard);
+        let refused_folder = directory.join("refused");
+        settings.output = refused_folder.join("shot_%04d.tga");
+        let err = reserve_export_memory(&settings, &planned, 64, 48, 4).unwrap_err();
+        assert!(
+            err.contains("exceeding the available memory budget"),
+            "the refusal names the budget: {err}"
+        );
+        assert!(err.contains("Standard"), "the refusal names the mode: {err}");
+        assert!(err.starts_with(OPERATION_NAME), "the refusal is scoped: {err}");
+        let err = export(&settings).unwrap_err();
+        assert!(err.contains("exceeding the available memory budget"), "{err}");
+        let leftovers = std::fs::read_dir(&refused_folder)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "the refused run writes no pictures");
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn yolo_lifts_the_export_budget_globally_and_per_operation() {
+        use disc_library::memory_budget::{
+            apply_shared_config, shared_config, shared_dispatch_host_bytes, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+
+        struct BudgetRestore(BudgetConfig);
+        impl Drop for BudgetRestore {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-yolo-budget");
+        let _restore = BudgetRestore(shared_config());
+
+        let directory = std::env::temp_dir().join("tga-sequence-yolo-budget");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = slate_still(&directory, "slate.png");
+        let mut settings = base_settings(directory.join("out").join("shot_%04d.tga"));
+        settings.source = Some(source.clone());
+        settings.workers = 4;
+
+        let planned = vec![PlannedFrame {
+            number: 0,
+            path: settings.output.clone(),
+            source: source.clone(),
+            source_frame: 0,
+        }];
+
+        // A ceiling far too tight for the working set, in global YOLO mode:
+        // the reservation is lifted and the export still runs.
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(16 << 10),
+            reserve: Some(0),
+        });
+        let (workers, lease) = reserve_export_memory(&settings, &planned, 64, 48, 4).unwrap();
+        assert_eq!(workers, 4, "YOLO runs at the requested worker count");
+        assert_eq!(lease.bytes(), 0, "YOLO imposes no ceiling reservation");
+        let before = shared_dispatch_host_bytes();
+        let report = export(&settings)
+            .unwrap_or_else(|error| panic!("the export runs under global YOLO: {error}"));
+        assert_eq!(report.frames, 1);
+        assert_eq!(
+            shared_dispatch_host_bytes(),
+            before,
+            "the global YOLO run releases its ledger entries"
+        );
+
+        // The same tight ceiling in Standard mode refuses, and the per-
+        // operation yolo switch lifts the budget for this export alone.
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 << 10),
+            reserve: Some(0),
+        });
+        let standard_refused = reserve_export_memory(&settings, &planned, 64, 48, 4).is_err();
+        assert!(
+            standard_refused,
+            "Standard mode refuses the tight ceiling that YOLO lifts"
+        );
+        let mut yolo = settings.clone();
+        yolo.yolo = true;
+        let (workers, lease) = reserve_export_memory(&yolo, &planned, 64, 48, 4).unwrap();
+        assert_eq!(workers, 4, "the per-operation switch runs at the requested count");
+        assert_eq!(lease.bytes(), 0, "the per-operation switch imposes no ceiling");
+        let receipt = operation_with_cancel(
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": directory.join("yolo").join("shot_%04d.tga").to_string_lossy(),
+                "bit_depth": "32",
+                "yolo": true,
+            }),
+            None,
+        )
+        .unwrap_or_else(|error| panic!("the per-operation YOLO export runs: {error}"));
+        assert_eq!(receipt["yolo"], true, "the receipt discloses the lifted budget");
+        assert_eq!(receipt["frames"], 1);
+
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

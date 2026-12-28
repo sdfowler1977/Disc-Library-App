@@ -5280,6 +5280,51 @@ fn format_tiff_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_tga_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let depth = response["bit_depth"].as_u64().unwrap_or(24);
+    let storage = if response["rle"].as_bool().unwrap_or(false) {
+        "run-length"
+    } else {
+        "raw"
+    };
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {depth}-bit Targa {storage}"
+    ));
+    let origin = response["origin"].as_str().unwrap_or("bottom_left");
+    let order = response["order"].as_str().unwrap_or("left_right");
+    let alpha = response["alpha"].as_str().unwrap_or("keep");
+    lines.push(format!(
+        "Origin {origin} · order {order} · alpha {alpha}"
+    ));
+    if response["yolo"].as_bool().unwrap_or(false) {
+        lines.push("Memory and worker budgets lifted".to_owned());
+    }
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+    lines.push(format!("{workers} workers · {bytes} bytes written"));
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first["path"].as_str().unwrap_or_default();
+                let last = last["path"].as_str().unwrap_or_default();
+                if !first.is_empty() && !last.is_empty() {
+                    if first == last {
+                        push_wrapped(&mut lines, format!("File: {first}"));
+                    } else {
+                        push_wrapped(&mut lines, format!("Files: {first} to {last}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("export");
@@ -9212,6 +9257,12 @@ fn operation_result_lines(
         }
         if kind == "tiff_sequence_export" {
             let lines = format_tiff_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "tga_sequence_export" {
+            let lines = format_tga_sequence_export_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -13466,6 +13517,21 @@ impl App {
                     "overwrite",
                 ] {
                     let saved = format!("tiff_sequence.{key}");
+                    let (_, origin) = settings
+                        .get_with_origin(&saved)
+                        .map_err(|e| e.to_string())?;
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), settings.get_bool(&saved).unwrap_or(false));
+                }
+            }
+            if value == "tga_sequence_export" {
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                for key in ["rle", "yolo"] {
+                    let saved = format!("tga_sequence_export.{key}");
                     let (_, origin) = settings
                         .get_with_origin(&saved)
                         .map_err(|e| e.to_string())?;
