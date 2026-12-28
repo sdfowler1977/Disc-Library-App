@@ -267,8 +267,9 @@ impl ValueType {
 pub enum SettingValue {
     /// A switch, on or off.
     Bool(bool),
-    /// A whole number.
-    Int(i64),
+    /// A whole number. The range is wide enough to carry a count that runs
+    /// past the signed 64-bit range without rounding it.
+    Int(i128),
     /// A number with a fraction.
     Float(f64),
     /// A name, an address or a path.
@@ -295,9 +296,17 @@ impl SettingValue {
     }
 
     /// The whole number the value holds.
-    pub fn as_int(&self) -> Option<i64> {
+    pub fn as_int(&self) -> Option<i128> {
         match self {
             SettingValue::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The whole number the value holds as an unsigned count.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            SettingValue::Int(v) => u64::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -323,7 +332,7 @@ impl SettingValue {
     pub fn to_json(&self) -> Value {
         match self {
             SettingValue::Bool(v) => json!(v),
-            SettingValue::Int(v) => json!(v),
+            SettingValue::Int(v) => whole_number_json(*v),
             SettingValue::Float(v) => json!(v),
             SettingValue::Text(v) => json!(v),
         }
@@ -338,12 +347,17 @@ impl SettingValue {
                 .ok_or_else(|| RegistryError::Malformed {
                     reason: "a switch was expected".into(),
                 }),
-            ValueType::Int => value
-                .as_i64()
-                .map(SettingValue::Int)
-                .ok_or_else(|| RegistryError::Malformed {
-                    reason: "a whole number was expected".into(),
-                }),
+            ValueType::Int => {
+                if let Some(v) = value.as_i64() {
+                    Ok(SettingValue::Int(i128::from(v)))
+                } else if let Some(v) = value.as_u64() {
+                    Ok(SettingValue::Int(i128::from(v)))
+                } else {
+                    Err(RegistryError::Malformed {
+                        reason: "a whole number was expected".into(),
+                    })
+                }
+            }
             ValueType::Float => value
                 .as_f64()
                 .map(SettingValue::Float)
@@ -357,6 +371,17 @@ impl SettingValue {
                     reason: "a name was expected".into(),
                 }),
         }
+    }
+}
+
+/// The JSON a whole number is written as. A count that runs past the signed
+/// 64-bit range keeps every digit it carries, so the reader gets the number
+/// back rather than a rounded one. A number wider than JSON can hold as a
+/// number is written as its own text, which loses nothing.
+fn whole_number_json(value: i128) -> Value {
+    match serde_json::Number::from_i128(value) {
+        Some(number) => Value::Number(number),
+        None => Value::String(value.to_string()),
     }
 }
 
@@ -1054,6 +1079,8 @@ pub enum Rule {
     PositiveU32,
     /// A count of zero or more that fits in an unsigned 32-bit integer.
     NonNegativeU32,
+    /// A count of zero or more that fits in an unsigned 64-bit integer.
+    NonNegativeU64,
     /// One of the 14 ISO/IEC 11172-3 MPEG-1 Layer III CBR bitrates (32..=320 kbps).
     Mpeg1Layer3Bitrate,
     /// A number of zero or more.
@@ -1150,6 +1177,14 @@ impl Rule {
                 kind.label()
             ));
         }
+        if let SettingValue::Int(v) = value {
+            // Every rule but the 64-bit-wide one keeps the whole-number range
+            // it has always carried, so widening one count never widens the
+            // rest of the registry.
+            if !matches!(self, Rule::NonNegativeU64) && i64::try_from(*v).is_err() {
+                return Err("the value must fit in a 64-bit whole number".to_owned());
+            }
+        }
         match self {
             Rule::Boolean | Rule::AnyInt => Ok(()),
             Rule::AnyFloat => match value {
@@ -1180,7 +1215,7 @@ impl Rule {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the value must be larger than zero".to_owned())
                 }
-                SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
+                SettingValue::Int(v) if *v > i128::from(u32::MAX) => {
                     Err(format!("the value must not exceed {}", u32::MAX))
                 }
                 _ => Ok(()),
@@ -1189,8 +1224,17 @@ impl Rule {
                 SettingValue::Int(v) if *v < 0 => {
                     Err("the value must not be below zero".to_owned())
                 }
-                SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
+                SettingValue::Int(v) if *v > i128::from(u32::MAX) => {
                     Err(format!("the value must not exceed {}", u32::MAX))
+                }
+                _ => Ok(()),
+            },
+            Rule::NonNegativeU64 => match value {
+                SettingValue::Int(v) if *v < 0 => {
+                    Err("the value must not be below zero".to_owned())
+                }
+                SettingValue::Int(v) if *v > i128::from(u64::MAX) => {
+                    Err(format!("the value must not exceed {}", u64::MAX))
                 }
                 _ => Ok(()),
             },
@@ -1219,28 +1263,31 @@ impl Rule {
             },
             Rule::ZeroOrAtLeast(min) => match value {
                 SettingValue::Int(0) => Ok(()),
-                SettingValue::Int(v) if *v >= *min => Ok(()),
+                SettingValue::Int(v) if *v >= i128::from(*min) => Ok(()),
                 SettingValue::Int(_) => Err(format!(
                     "the value must be 0 (automatic) or at least {min}"
                 )),
                 _ => Err("the value must be a whole number".to_owned()),
             },
             Rule::BoundedInt { min, max } => match value {
-                SettingValue::Int(v) if *v < *min => Err(format!(
+                SettingValue::Int(v) if *v < i128::from(*min) => Err(format!(
                     "the value must be at least {min}"
                 )),
-                SettingValue::Int(v) if *v > *max => Err(format!(
+                SettingValue::Int(v) if *v > i128::from(*max) => Err(format!(
                     "the value must not exceed {max}"
                 )),
                 _ => Ok(()),
             },
             Rule::MonitorIndex => match value {
                 SettingValue::Int(index) => {
+                    let index = i64::try_from(*index).map_err(|_| {
+                        "the value must fit in a 64-bit whole number".to_owned()
+                    })?;
                     let displays = crate::projector_limits::live_display_count();
-                    if crate::projector_limits::monitor_index_binds(*index, displays) {
+                    if crate::projector_limits::monitor_index_binds(index, displays) {
                         Ok(())
                     } else {
-                        Err(crate::projector_limits::monitor_index_refusal(*index, displays))
+                        Err(crate::projector_limits::monitor_index_refusal(index, displays))
                     }
                 }
                 _ => Err("the value must be a whole number".to_owned()),
@@ -1349,7 +1396,7 @@ impl Rule {
                 None => Err("the value must be a name".to_owned()),
             },
             Rule::IntChoice(allowed) => match value {
-                SettingValue::Int(v) if allowed.contains(v) => Ok(()),
+                SettingValue::Int(v) if allowed.iter().any(|choice| i128::from(*choice) == *v) => Ok(()),
                 SettingValue::Int(_) => Err(format!(
                     "use one of: {}",
                     allowed
@@ -1412,7 +1459,7 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::PixelExtent { min, max } => match value {
-                SettingValue::Int(v) if *v < i64::from(*min) || *v > i64::from(*max) => {
+                SettingValue::Int(v) if *v < i128::from(*min) || *v > i128::from(*max) => {
                     Err(format!("the pixel count must be between {min} and {max}"))
                 }
                 _ => Ok(()),
@@ -1896,21 +1943,25 @@ fn bound_for(rule: &Rule) -> UpperBound {
             quantity: "one hundred percent",
         },
         Rule::PositiveU32 | Rule::NonNegativeU32 => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(i64::from(u32::MAX)),
+            value: SettingValue::Int(i128::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
+        },
+        Rule::NonNegativeU64 => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(i128::from(u64::MAX)),
+            quantity: "a 64-bit unsigned count",
         },
         Rule::BoundedInt { max: i64::MAX, .. } => UpperBound::Unbounded,
         Rule::BoundedInt { min, max } => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(*max),
+            value: SettingValue::Int(i128::from(*max)),
             quantity: match *min {
                 0 => "the value the host carries",
                 _ => "the range the renderer carries",
             },
         },
         Rule::MonitorIndex => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(
+            value: SettingValue::Int(i128::from(
                 crate::projector_limits::live_display_count().saturating_sub(1) as i64,
-            ),
+            )),
             quantity: "the displays the host reports",
         },
         Rule::LayoutScalePreference => UpperBound::PhysicalMaximum {
@@ -1922,7 +1973,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             quantity: "the display-scale contract DPI range",
         },
         Rule::PixelExtent { max, .. } => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(i64::from(*max)),
+            value: SettingValue::Int(i128::from(*max)),
             quantity: "the supported physical window and display coordinate extent",
         },
         Rule::AudioBitrate => UpperBound::PhysicalMaximum {
@@ -4724,11 +4775,28 @@ impl SettingsRegistry {
 
     /// The whole number a setting holds.
     pub fn get_int(&self, key: &str) -> Result<i64, RegistryError> {
-        self.get(key)?
-            .as_int()
-            .ok_or_else(|| RegistryError::UnknownKey {
+        let number = self.get(key)?.as_int().ok_or_else(|| {
+            RegistryError::UnknownKey {
                 key: key.to_owned(),
-            })
+            }
+        })?;
+        i64::try_from(number).map_err(|_| RegistryError::Refused {
+            key: key.to_owned(),
+            reason: "the value does not fit in a 64-bit whole number".into(),
+        })
+    }
+
+    /// The whole number a setting holds as an unsigned count.
+    pub fn get_u64(&self, key: &str) -> Result<u64, RegistryError> {
+        let number = self.get(key)?.as_int().ok_or_else(|| {
+            RegistryError::UnknownKey {
+                key: key.to_owned(),
+            }
+        })?;
+        u64::try_from(number).map_err(|_| RegistryError::Refused {
+            key: key.to_owned(),
+            reason: "the value is not an unsigned count".into(),
+        })
     }
 
     /// The number a setting holds.
@@ -4981,12 +5049,15 @@ impl SettingsRegistry {
         }
         if key == "replay.retention_seconds" {
             let secs = value.as_int().unwrap_or(0);
-            let ms = secs.checked_mul(1000).ok_or_else(|| RegistryError::Refused {
-                key: descriptor.key.to_owned(),
-                reason: "replay retention overflows milliseconds".into(),
-            })?;
+            let ms = secs
+                .checked_mul(1000)
+                .and_then(|ms| i64::try_from(ms).ok())
+                .ok_or_else(|| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "replay retention overflows milliseconds".into(),
+                })?;
             self.write_layer("replay.retention_seconds", SettingValue::Int(secs), origin);
-            self.write_layer("replay.retention_ms", SettingValue::Int(ms), origin);
+            self.write_layer("replay.retention_ms", SettingValue::Int(i128::from(ms)), origin);
             return Ok(());
         }
         if key == "replay.retention_ms" {
@@ -5520,7 +5591,11 @@ impl SettingsRegistry {
                         key: "replay.retention_seconds".to_owned(),
                         reason: "replay retention overflows milliseconds".into(),
                     })?;
-                    registry.write_layer("replay.retention_ms", SettingValue::Int(ms), origin);
+                    registry.write_layer(
+                        "replay.retention_ms",
+                        SettingValue::Int(i128::from(ms)),
+                        origin,
+                    );
                 }
             } else if values.contains_key("replay.retention_ms")
                 && !values.contains_key("replay.retention_seconds")
@@ -5529,7 +5604,7 @@ impl SettingsRegistry {
                     let secs = ((ms - 1) / 1000) + 1;
                     registry.write_layer(
                         "replay.retention_seconds",
-                        SettingValue::Int(secs),
+                        SettingValue::Int(i128::from(secs)),
                         origin,
                     );
                 }
@@ -5778,6 +5853,20 @@ pub fn validate_descriptor_value(
     Ok(())
 }
 
+/// Read a whole number from the text of a command line. A count that runs
+/// past the signed 64-bit range is read as an unsigned number, so a value
+/// that a rule refuses is refused by the rule and not by the parser.
+fn parse_whole_number(text: &str) -> Result<SettingValue, String> {
+    let trimmed = text.trim();
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return Ok(SettingValue::Int(i128::from(value)));
+    }
+    trimmed
+        .parse::<u64>()
+        .map(|value| SettingValue::Int(i128::from(value)))
+        .map_err(|_| "the value must be a whole number".to_owned())
+}
+
 /// Read a value from the text of a command line.
 pub fn parse_text_value(kind: ValueType, text: &str) -> Result<SettingValue, String> {
     match kind {
@@ -5786,11 +5875,7 @@ pub fn parse_text_value(kind: ValueType, text: &str) -> Result<SettingValue, Str
             "false" | "off" | "no" | "0" => Ok(SettingValue::Bool(false)),
             _ => Err("the value must be true or false".to_owned()),
         },
-        ValueType::Int => text
-            .trim()
-            .parse::<i64>()
-            .map(SettingValue::Int)
-            .map_err(|_| "the value must be a whole number".to_owned()),
+        ValueType::Int => parse_whole_number(text),
         ValueType::Float => text
             .trim()
             .parse::<f64>()
@@ -6110,6 +6195,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "cineon_sequence_export",
         "Cineon sequence export (source, output_dir, bit_depth, orientation, encoding, frame range, naming, timeline text/text_file/sources, probe)",
+        "{}",
+    ),
+    (
+        "contact_sheet",
+        "Contact sheet export (source, output_dir, sampling interval/count/scene/chapter, interval, frame count, scene detection, rows, columns, thumbnail size, spacing, margin, background, scale filter, fit, timestamp and chapter labels, format, name pattern, range, workers)",
         "{}",
     ),
     (
@@ -7273,6 +7363,114 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
+        SettingValue::Text("interval".into()),
+        Rule::Choice(&["interval", "count", "scene", "chapter"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.interval_seconds", "Contact sheet interval between sampled frames", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.frame_count", "Contact sheet frames to sample when sampling by count", ValueType::Int, Unit::Count,
+        SettingValue::Int(25), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_change_percent", "Contact sheet scene change threshold as a percent of the baseline", ValueType::Int, Unit::None,
+        SettingValue::Int(250), Rule::BoundedInt { min: 1, max: 100_000 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_gap", "Contact sheet minimum frames between scene changes", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_scan_frames", "Contact sheet frames the scene scan covers (zero scans the whole range)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.rows", "Contact sheet rows per sheet", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.columns", "Contact sheet columns per sheet", ValueType::Int, Unit::Count,
+        SettingValue::Int(5), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.thumbnail_width", "Contact sheet thumbnail width", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(320), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.thumbnail_height", "Contact sheet thumbnail height (zero keeps the source aspect)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scale_filter", "Contact sheet thumbnail resampling filter", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bilinear".into()),
+        Rule::Choice(&["nearest", "bilinear", "box"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.fit", "Contact sheet thumbnail fit", ValueType::Text, Unit::Choice,
+        SettingValue::Text("contain".into()),
+        Rule::Choice(&["contain", "stretch", "crop"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.spacing", "Contact sheet spacing between thumbnails", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.margin", "Contact sheet margin around the sheet", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.background", "Contact sheet background colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_timestamp", "Contact sheet draws a timestamp on every thumbnail", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_chapter", "Contact sheet draws a chapter title on every thumbnail", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_px", "Contact sheet label text size in pixels", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(14), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_color", "Contact sheet label colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#FFFFFF".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.format", "Contact sheet image format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("png".into()),
+        Rule::Choice(&["png", "jpeg", "bmp", "webp", "qoi"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.name_pattern", "Contact sheet output name pattern ({name}, {page}, {pages}, {format})", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_contact_sheet_{page}".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.output_dir", "Contact sheet output folder", ValueType::Text, Unit::Folder,
+        SettingValue::Text(String::new()), Rule::OutputFolder, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.start_ms", "Contact sheet range start in milliseconds (zero starts at the first frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.end_ms", "Contact sheet range end in milliseconds (zero ends at the last frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.workers", "Contact sheet decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
         SettingValue::Text("lossless".into()),
         Rule::Choice(&["lossless", "lossy"]),
@@ -7719,7 +7917,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             label,
             ValueType::Int,
             Unit::None,
-            SettingValue::Int(value),
+            SettingValue::Int(i128::from(value)),
             rule,
             BOTH_MODES,
             1,
@@ -7964,7 +8162,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Repeat delay of the virtual remote in milliseconds",
         ValueType::Int,
         Unit::None,
-        SettingValue::Int(DVD_REMOTE_REPEAT_DELAY_MS),
+        SettingValue::Int(i128::from(DVD_REMOTE_REPEAT_DELAY_MS)),
         Rule::NonNegative,
         BOTH_MODES,
         1,
@@ -9035,7 +9233,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Matching verification read passes required per block in secure mode",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_VERIFY_READS)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_VERIFY_READS)),
         Rule::PositiveU32,
         BOTH_MODES,
         1,
@@ -9045,7 +9243,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Maximum additional rereads per block on mismatch or read error",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_MAX_REREADS)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_MAX_REREADS)),
         Rule::NonNegativeU32,
         BOTH_MODES,
         1,
@@ -9065,7 +9263,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Overlapping CD-DA frames read across block boundaries for jitter alignment",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_OVERLAP_FRAMES)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_OVERLAP_FRAMES)),
         Rule::NonNegativeU32,
         BOTH_MODES,
         1,
@@ -9075,7 +9273,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Drive read sample offset compensation in stereo samples",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_READ_OFFSET_SAMPLES)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_READ_OFFSET_SAMPLES)),
         Rule::BoundedInt {
             min: i64::from(i32::MIN),
             max: i64::from(i32::MAX),
@@ -9098,7 +9296,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "CD-DA frames requested per read block",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_BLOCK_FRAMES)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_BLOCK_FRAMES)),
         Rule::PositiveU32,
         BOTH_MODES,
         1,
@@ -9108,7 +9306,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "CD-DA frames transferred per optical drive I/O call",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_TRANSFER_FRAMES)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_TRANSFER_FRAMES)),
         Rule::PositiveU32,
         BOTH_MODES,
         1,
@@ -9234,7 +9432,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Matroska metadata read limit in bytes (zero uncapped)",
         ValueType::Int,
         Unit::Bytes,
-        SettingValue::Int(crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64),
+        SettingValue::Int(i128::from(
+            crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64,
+        )),
         Rule::NonNegative,
         BOTH_MODES,
         1,
@@ -9308,7 +9508,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Count,
         SettingValue::Int(0),
-        Rule::NonNegativeU32,
+        Rule::NonNegativeU64,
         BOTH_MODES,
         1,
     ));
@@ -11511,7 +11711,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             label,
             ValueType::Int,
             unit,
-            SettingValue::Int(value),
+            SettingValue::Int(i128::from(value)),
             rule,
             BOTH_MODES,
             2,
@@ -12223,7 +12423,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "Port the media is served from",
             ValueType::Int,
             Unit::Port,
-            SettingValue::Int(DLNA_DEFAULT_HTTP_PORT as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_HTTP_PORT)),
             Rule::Port,
             BOTH_MODES,
             1,
@@ -12233,7 +12433,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "Port discovery answers on",
             ValueType::Int,
             Unit::Port,
-            SettingValue::Int(DLNA_DEFAULT_SSDP_PORT as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_SSDP_PORT)),
             Rule::Port,
             BOTH_MODES,
             1,
@@ -12243,7 +12443,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "Seconds between discovery announcements",
             ValueType::Int,
             Unit::Seconds,
-            SettingValue::Int(DLNA_DEFAULT_ADVERTISE_SECONDS as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_ADVERTISE_SECONDS)),
             Rule::Positive,
             BOTH_MODES,
             1,
@@ -12283,7 +12483,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "Converted picture bitrate",
             ValueType::Int,
             Unit::KilobitsPerSecond,
-            SettingValue::Int(DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS)),
             Rule::Positive,
             BOTH_MODES,
             1,
@@ -12293,7 +12493,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "Maximum HTTP request body size in bytes (zero follows the measured memory budget; lifted in YOLO mode)",
             ValueType::Int,
             Unit::Bytes,
-            SettingValue::Int(DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES)),
             Rule::NonNegative,
             BOTH_MODES,
             1,
@@ -12303,7 +12503,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "Concurrent media connections (zero follows the measured budget; lifted in YOLO mode)",
             ValueType::Int,
             Unit::Count,
-            SettingValue::Int(DLNA_DEFAULT_MAX_CONNECTIONS as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_MAX_CONNECTIONS)),
             Rule::NonNegative,
             BOTH_MODES,
             1,
@@ -12313,7 +12513,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "HTTP connection worker thread stack size in bytes",
             ValueType::Int,
             Unit::Bytes,
-            SettingValue::Int(DLNA_DEFAULT_CONNECTION_STACK_BYTES as i64),
+            SettingValue::Int(DLNA_DEFAULT_CONNECTION_STACK_BYTES as i128),
             Rule::Positive,
             BOTH_MODES,
             1,
@@ -12323,7 +12523,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "HTTP connection I/O buffer size in bytes",
             ValueType::Int,
             Unit::Bytes,
-            SettingValue::Int(DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES as i64),
+            SettingValue::Int(DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES as i128),
             Rule::Positive,
             BOTH_MODES,
             1,
@@ -12333,7 +12533,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "HTTP request header working set in bytes (excess charged to measured budget; lifted in YOLO mode)",
             ValueType::Int,
             Unit::Bytes,
-            SettingValue::Int(DLNA_DEFAULT_HEADER_WORKING_SET_BYTES as i64),
+            SettingValue::Int(DLNA_DEFAULT_HEADER_WORKING_SET_BYTES as i128),
             Rule::Positive,
             BOTH_MODES,
             1,
@@ -12343,7 +12543,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "HTTP connection read timeout in milliseconds (zero disables the timeout)",
             ValueType::Int,
             Unit::Milliseconds,
-            SettingValue::Int(DLNA_DEFAULT_READ_TIMEOUT_MS as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_READ_TIMEOUT_MS)),
             Rule::NonNegative,
             BOTH_MODES,
             1,
@@ -12353,7 +12553,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "HTTP connection write timeout in milliseconds (zero disables the timeout)",
             ValueType::Int,
             Unit::Milliseconds,
-            SettingValue::Int(DLNA_DEFAULT_WRITE_TIMEOUT_MS as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_WRITE_TIMEOUT_MS)),
             Rule::NonNegative,
             BOTH_MODES,
             1,
@@ -12363,7 +12563,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "SSDP discovery socket read timeout in milliseconds",
             ValueType::Int,
             Unit::Milliseconds,
-            SettingValue::Int(DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS as i64),
+            SettingValue::Int(i128::from(DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS)),
             Rule::Positive,
             BOTH_MODES,
             1,
@@ -12373,7 +12573,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "Initial HTTP request buffer capacity in bytes",
             ValueType::Int,
             Unit::Bytes,
-            SettingValue::Int(DLNA_DEFAULT_REQUEST_BUFFER_BYTES as i64),
+            SettingValue::Int(DLNA_DEFAULT_REQUEST_BUFFER_BYTES as i128),
             Rule::Positive,
             BOTH_MODES,
             1,
@@ -12383,7 +12583,7 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             "HTTP request read chunk size in bytes",
             ValueType::Int,
             Unit::Bytes,
-            SettingValue::Int(DLNA_DEFAULT_REQUEST_CHUNK_BYTES as i64),
+            SettingValue::Int(DLNA_DEFAULT_REQUEST_CHUNK_BYTES as i128),
             Rule::Positive,
             BOTH_MODES,
             1,
