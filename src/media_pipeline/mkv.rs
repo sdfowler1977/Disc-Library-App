@@ -162,6 +162,7 @@ pub struct MkvWriter {
     tracks_written: bool,
     current_cluster_ts: Option<u64>,
     cluster_buf: Vec<u8>,
+    direct_blocks: bool,
     max_ts_ms: u64,
 }
 
@@ -169,7 +170,21 @@ impl MkvWriter {
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        Self::with_file(file, title, tracks, false)
+    }
+
+    /// A seekable output owned by the caller. Emit each block directly in
+    /// its own sized cluster instead of buffering copies of media payloads.
+    pub fn streaming(file: File, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
+        Self::with_file(file, title, tracks, true)
+    }
+
+    fn with_file(file: File, title: &str, tracks: &[MkvTrackSpec], direct_blocks: bool) -> R<Self> {
+        let mut writer = if direct_blocks {
+            BufWriter::new(file)
+        } else {
+            BufWriter::with_capacity(4 * 1024 * 1024, file)
+        };
 
         // 1. EBML Header (0x1A45DFA3)
         let mut ebml_body = Vec::new();
@@ -249,6 +264,16 @@ impl MkvWriter {
                     let mut vbody = Vec::new();
                     vbody.extend_from_slice(&elem_uint(0xB0, u64::from(*width)));
                     vbody.extend_from_slice(&elem_uint(0xBA, u64::from(*height)));
+                    if tr.codec_id == "V_FFV1"
+                        && super::ffv1::Ffv1Config::parse_configuration_record(
+                            &tr.codec_private,
+                            *width as usize,
+                            *height as usize,
+                        )
+                        .is_ok_and(|cfg| cfg.alpha_plane)
+                    {
+                        vbody.extend_from_slice(&elem_uint(0x53C0, 1)); // AlphaMode = 1
+                    }
                     let mut cbody = Vec::new();
                     if let Some(m) = colour_matrix_code(colour.space.as_deref()) {
                         cbody.extend_from_slice(&elem_uint(0x55B1, m));
@@ -295,7 +320,8 @@ impl MkvWriter {
             duration_pos,
             tracks_written: true,
             current_cluster_ts: None,
-            cluster_buf: Vec::with_capacity(512 * 1024),
+            cluster_buf: if direct_blocks { Vec::new() } else { Vec::with_capacity(512 * 1024) },
+            direct_blocks,
             max_ts_ms: 0,
         })
     }
@@ -331,6 +357,23 @@ impl MkvWriter {
         payload: &[u8],
     ) -> R<()> {
         if !self.tracks_written || payload.is_empty() {
+            return Ok(());
+        }
+        if self.direct_blocks {
+            let timestamp = elem_uint(0xE7, pts_ms);
+            let mut block = Vec::with_capacity(11);
+            write_vint_track_num(&mut block, track_number);
+            block.extend_from_slice(&[0, 0, if keyframe { 0x80 } else { 0 }]);
+            let size = block.len() as u64 + payload.len() as u64;
+            let mut simple = vec![0xA3];
+            write_ebml_vint_size(&mut simple, size);
+            let mut cluster = Vec::with_capacity(12);
+            write_ebml_id(&mut cluster, 0x1F43_B675);
+            write_ebml_vint_size(&mut cluster, size + (simple.len() + timestamp.len()) as u64);
+            for bytes in [&cluster[..], &timestamp, &simple, &block, payload] {
+                self.writer.write_all(bytes).map_err(|e| format!("Write Matroska block: {e}"))?;
+            }
+            self.max_ts_ms = self.max_ts_ms.max(pts_ms);
             return Ok(());
         }
         let start_new = match self.current_cluster_ts {
@@ -1068,9 +1111,19 @@ pub fn remux_mp4_to_mkv(
     for (idx, tr) in tracks.iter().enumerate() {
         let track_number = (specs.len() + 1) as u64;
         if tr.is_video() {
+            let codec_id = match tr.codec.trim() {
+                "avc1" | "avc3" => "V_MPEG4/ISO/AVC",
+                "hvc1" | "hev1" => "V_MPEGH/ISO/HEVC",
+                "av01" => "V_AV1",
+                "vp09" => "V_VP9",
+                "vp08" => "V_VP8",
+                "mp4v" => "V_MPEG4/ISO/ASP",
+                "mpg2" => "V_MPEG2",
+                other => return Err(format!("Unsupported Matroska video sample type {other:?}")),
+            };
             specs.push(MkvTrackSpec {
                 track_number,
-                codec_id: "V_MPEG4/ISO/AVC".into(),
+                codec_id: codec_id.into(),
                 codec_private: tr.avcc_record.clone(),
                 language: *b"und",
                 name: "Video".into(),
@@ -1112,22 +1165,37 @@ pub fn remux_mp4_to_mkv(
         .map(|&(idx, _)| tracks[idx].sizes.len())
         .sum();
     let mut done = 0usize;
-    // Collect (pts_ms, track_idx, mkv_track_num, sample_idx, keyframe) and interleave in PTS order.
-    let mut events: Vec<(u64, usize, u64, usize, bool)> = Vec::with_capacity(total_samples);
+    // Interleave by decode time. B pictures carry their presentation timestamps
+    // on the blocks but must still follow the pictures they depend on.
+    let mut events = Vec::with_capacity(total_samples);
     for &(idx, tnum) in &track_map {
         let tr = &tracks[idx];
         let ts_scale = u64::from(tr.timescale.max(1));
-        let delta = u64::from(tr.sample_delta.max(1));
-        for s in 0..tr.sizes.len() {
-            let pts_ms = (s as u64 * delta * 1000) / ts_scale;
+        let mut timeline = tr.presentation_timeline()?;
+        timeline.samples.sort_unstable_by_key(|sample| sample.decode_index);
+        let mut decode_ticks = 0u64;
+        let to_ms = |ticks: u64| -> R<u64> {
+            u64::try_from(u128::from(ticks.saturating_sub(tr.media_start)) * 1000 / u128::from(ts_scale))
+                .map_err(|_| "Matroska timestamp overflow")?
+                .checked_add(tr.start_delay_ms).ok_or_else(|| "Matroska start delay overflow".into())
+        };
+        for sample in timeline.samples {
+            let s = sample.decode_index;
+            let dts_ms = to_ms(decode_ticks)?;
+            let delta = tr.sample_durations.get(s).copied().unwrap_or(tr.sample_delta);
+            decode_ticks = decode_ticks.checked_add(u64::from(delta)).ok_or("Decode time overflow")?;
+            if sample.pts.saturating_add(sample.duration) <= tr.media_start {
+                continue;
+            }
+            let pts_ms = to_ms(sample.pts)?;
             let key = !tr.is_video()
                 || tr.sync_samples.is_empty()
-                || tr.sync_samples.contains(&((s + 1) as u32));
-            events.push((pts_ms, idx, tnum, s, key));
+                || tr.sync_samples.binary_search(&((s + 1) as u32)).is_ok();
+            events.push((dts_ms, idx, tnum, s, key, pts_ms));
         }
     }
     events.sort_by_key(|e| (e.0, e.2));
-    for (pts_ms, idx, tnum, s, key) in events {
+    for (_, idx, tnum, s, key, pts_ms) in events {
         let bytes = mp4::read_sample(&mut file, &tracks[idx], s)?;
         mkv.write_block(tnum, pts_ms, key, &bytes)?;
         done += 1;
@@ -2050,13 +2118,12 @@ fn normalize_nal_length_size(sample: &[u8], nal_len_size: usize) -> Vec<u8> {
     }
 }
 
-/// Mux an optional video stream and one or more audio streams into a clean,
-/// playback-only Matroska file at `target`.
-pub fn write_mkv(
-    target: &Path,
+/// Mux an optional video stream and one or more audio streams into clean,
+/// playback-only Matroska bytes verified against the metadata policy.
+pub fn encode_mkv_bytes(
     video: Option<&MkvVideoTrack>,
     audio: &[MkvAudioTrack],
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     if video.is_none() && audio.is_empty() {
         return Err("Cannot write Matroska with no video or audio tracks".into());
     }
@@ -2072,18 +2139,47 @@ pub fn write_mkv(
     ebml_body.extend_from_slice(&elem_uint(0x4285, 2)); // DocTypeReadVersion
     let ebml_hdr = elem(0x1A45_DFA3, &ebml_body);
 
-    // 2. Compute total segment duration in ms (TimestampScale = 1_000_000 ns = 1 ms)
-    let mut total_dur_ms = 0u64;
+    // 2. Rebase timestamps to epoch origin 0 across all tracks (preserving A/V
+    //    sync offsets) and compute total segment duration in ms
+    //    (TimestampScale = 1_000_000 ns = 1 ms).
+    let mut origin_ms: Option<u64> = None;
     if let Some(v) = video {
         for pkt in &v.packets {
-            total_dur_ms =
-                total_dur_ms.max(pkt.timestamp_ms.saturating_add(pkt.duration_ms.max(1)));
+            origin_ms = Some(origin_ms.map_or(pkt.timestamp_ms, |m| m.min(pkt.timestamp_ms)));
         }
     }
     for a in audio {
         for pkt in &a.packets {
-            total_dur_ms =
-                total_dur_ms.max(pkt.timestamp_ms.saturating_add(pkt.duration_ms.max(1)));
+            origin_ms = Some(origin_ms.map_or(pkt.timestamp_ms, |m| m.min(pkt.timestamp_ms)));
+        }
+    }
+    let origin_ms = origin_ms.unwrap_or(0);
+
+    let mut total_dur_ms = 0u64;
+    if let Some(v) = video {
+        for (idx, pkt) in v.packets.iter().enumerate() {
+            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = v.packets.get(idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
+            total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
+        }
+    }
+    for a in audio {
+        for (idx, pkt) in a.packets.iter().enumerate() {
+            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = a.packets.get(idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
+            total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
         }
     }
     let total_dur_ms = total_dur_ms.max(1);
@@ -2172,6 +2268,7 @@ pub fn write_mkv(
         mux_order_ms: u64,
         seq: usize,
         pts_ms: u64,
+        explicit_duration_ms: Option<u64>,
         keyframe: bool,
         data: Vec<u8>,
     }
@@ -2180,10 +2277,29 @@ pub fn write_mkv(
     if let (Some(v), Some(vnum)) = (video, video_track_num) {
         let is_avc = v.codec_id == "V_MPEG4/ISO/AVC";
         let is_hevc = v.codec_id == "V_MPEGH/ISO/HEVC";
+        let default_dur_ms = if v.fps.0 > 0 && v.fps.1 > 0 {
+            Some(((1_000u64 * u64::from(v.fps.1)) + u64::from(v.fps.0) / 2) / u64::from(v.fps.0))
+        } else {
+            None
+        };
+        let last_idx = v.packets.len().saturating_sub(1);
         // Monotonic decode clock for interleaving with audio so video packet
         // order is strictly preserved even when PTS carries B-frame reordering.
-        let mut dts_ms = 0u64;
-        for pkt in &v.packets {
+        let mut dts_ms = v
+            .packets
+            .iter()
+            .map(|p| p.timestamp_ms.saturating_sub(origin_ms))
+            .min()
+            .unwrap_or(0);
+        for (pkt_idx, pkt) in v.packets.iter().enumerate() {
+            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = v.packets.get(pkt_idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
             let cleaned = if is_avc {
                 super::h264::strip_non_playback_sei(&pkt.data)
             } else if is_hevc {
@@ -2191,30 +2307,44 @@ pub fn write_mkv(
             } else {
                 pkt.data.clone()
             };
+            // Preserve explicit BlockDuration on the final video frame when its
+            // duration differs from the track's DefaultDuration so VFR tails do
+            // not depend on guessing from the overall segment end.
+            let explicit_duration_ms = if pkt_idx == last_idx
+                && pkt.duration_ms > 0
+                && default_dur_ms.is_none_or(|d| d != pkt.duration_ms)
+            {
+                Some(pkt.duration_ms)
+            } else {
+                None
+            };
             timeline.push(TaggedPacket {
                 track_num: vnum,
                 is_video: true,
                 mux_order_ms: dts_ms,
                 seq,
-                pts_ms: pkt.timestamp_ms,
+                pts_ms: rebased_pts,
+                explicit_duration_ms,
                 keyframe: pkt.keyframe,
                 data: cleaned,
             });
             seq += 1;
-            dts_ms = dts_ms.saturating_add(pkt.duration_ms.max(1));
+            dts_ms = dts_ms.saturating_add(pkt_dur);
         }
     }
     for (a, &anum) in audio.iter().zip(audio_track_nums.iter()) {
         let mut prev_ms = 0u64;
         for pkt in &a.packets {
-            let order_ms = pkt.timestamp_ms.max(prev_ms);
+            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let order_ms = rebased_pts.max(prev_ms);
             prev_ms = order_ms;
             timeline.push(TaggedPacket {
                 track_num: anum,
                 is_video: false,
                 mux_order_ms: order_ms,
                 seq,
-                pts_ms: pkt.timestamp_ms,
+                pts_ms: rebased_pts,
+                explicit_duration_ms: None,
                 keyframe: pkt.keyframe,
                 data: pkt.data.clone(),
             });
@@ -2247,12 +2377,27 @@ pub fn write_mkv(
         }
         let base = cluster_base.unwrap_or(0);
         let delta = (ts as i128 - base as i128).clamp(i128::from(i16::MIN), i128::from(i16::MAX));
-        cluster_body.extend_from_slice(&build_simple_block(
-            tp.track_num,
-            delta as i16,
-            tp.keyframe,
-            &tp.data,
-        ));
+        if let Some(dur_ms) = tp.explicit_duration_ms {
+            let mut block_payload = Vec::with_capacity(4 + tp.data.len());
+            block_payload.extend_from_slice(&encode_vint_size(tp.track_num));
+            block_payload.extend_from_slice(&(delta as i16).to_be_bytes());
+            block_payload.push(0x00); // Block flags (no lacing)
+            block_payload.extend_from_slice(&tp.data);
+            let mut group_body = Vec::new();
+            group_body.extend_from_slice(&elem(0xA1, &block_payload)); // Block
+            group_body.extend_from_slice(&elem_uint(0x9B, dur_ms)); // BlockDuration
+            if !tp.keyframe {
+                group_body.extend_from_slice(&elem(0xFB, &[0xFF])); // ReferenceBlock (-1)
+            }
+            cluster_body.extend_from_slice(&elem(0xA0, &group_body)); // BlockGroup
+        } else {
+            cluster_body.extend_from_slice(&build_simple_block(
+                tp.track_num,
+                delta as i16,
+                tp.keyframe,
+                &tp.data,
+            ));
+        }
     }
     if !cluster_body.is_empty() {
         clusters_bytes.extend_from_slice(&elem(0x1F43_B675, &cluster_body));
@@ -2271,6 +2416,17 @@ pub fn write_mkv(
     file_bytes.extend_from_slice(&segment);
 
     super::metadata::verify_clean_metadata(&file_bytes)?;
+    Ok(file_bytes)
+}
+
+/// Mux an optional video stream and one or more audio streams into a clean,
+/// playback-only Matroska file at `target`.
+pub fn write_mkv(
+    target: &Path,
+    video: Option<&MkvVideoTrack>,
+    audio: &[MkvAudioTrack],
+) -> Result<(), String> {
+    let file_bytes = encode_mkv_bytes(video, audio)?;
     fs::write(target, &file_bytes)
         .map_err(|e| format!("Cannot write Matroska output {}: {e}", target.display()))
 }
@@ -2279,7 +2435,8 @@ pub fn write_mkv(
 // Compressed Matroska video track extractor (for lossless video passthrough)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn read_vint_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
+/// Read an EBML identifier and return the position after its final byte.
+pub fn read_vint_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
     let first = *data.get(pos)?;
     if first == 0 {
         return None;
@@ -2295,7 +2452,8 @@ pub(crate) fn read_vint_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
     Some((id, pos + len))
 }
 
-pub(crate) fn read_vint_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+/// Read an EBML size and the next position. An all-ones size is unknown.
+pub fn read_vint_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
     let first = *data.get(pos)?;
     if first == 0 {
         return None;

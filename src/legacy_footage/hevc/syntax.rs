@@ -572,7 +572,7 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     };
     let bit_depth_luma_minus8 = r.ue()?;
     let bit_depth_chroma_minus8 = r.ue()?;
-    if bit_depth_luma_minus8 > 2 || bit_depth_chroma_minus8 != bit_depth_luma_minus8 {
+    if bit_depth_luma_minus8 > 4 || bit_depth_chroma_minus8 != bit_depth_luma_minus8 {
         return Err(format!(
             "HEVC decoder does not support bit depth {}/{}",
             bit_depth_luma_minus8 + 8,

@@ -32,6 +32,145 @@ pub enum Mp4Brand {
     QuickTime,
 }
 
+/// The depth of uncompressed integer sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// The test harnesses that compile this module on their own do not write
+// uncompressed sound, so the depth is unused in a test build.
+#[cfg_attr(test, allow(dead_code))]
+pub enum PcmDepth {
+    /// Sixteen bit samples, written as `sowt`.
+    Bits16,
+    /// Twenty four bit samples, written as `in24`.
+    Bits24,
+}
+
+impl PcmDepth {
+    /// How many bits one sample of this depth holds.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn bits(self) -> u16 {
+        match self {
+            Self::Bits16 => 16,
+            Self::Bits24 => 24,
+        }
+    }
+}
+
+/// The byte order belongs to the sound sample entry, not to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmOrder {
+    Little,
+    Big,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub entry: &'static [u8; 4],
+    pub depth: PcmDepth,
+    pub order: PcmOrder,
+}
+
+// First entry of each depth is the canonical MOV output format.
+const PCM_FORMATS: &[PcmFormat] = &[
+    PcmFormat {
+        entry: b"sowt",
+        depth: PcmDepth::Bits16,
+        order: PcmOrder::Little,
+    },
+    PcmFormat {
+        entry: b"twos",
+        depth: PcmDepth::Bits16,
+        order: PcmOrder::Big,
+    },
+    PcmFormat {
+        entry: b"in24",
+        depth: PcmDepth::Bits24,
+        order: PcmOrder::Big,
+    },
+];
+
+impl PcmFormat {
+    fn output(depth: PcmDepth) -> Self {
+        *PCM_FORMATS
+            .iter()
+            .find(|fmt| fmt.depth == depth)
+            .expect("PCM depth")
+    }
+
+    fn from_entry(code: &[u8; 4], children: &[u8]) -> Option<Self> {
+        let mut fmt = *PCM_FORMATS.iter().find(|fmt| fmt.entry == code)?;
+        if fmt.depth == PcmDepth::Bits24 {
+            // QuickTime stores enda either directly or under wave.
+            let enda = find_box(children, b"enda")
+                .or_else(|| find_box(children, b"wave").and_then(|wave| find_box(wave, b"enda")));
+            if let Some(flag) = enda {
+                fmt.order = match flag {
+                    [0, 0] => PcmOrder::Big,
+                    [0, 1] => PcmOrder::Little,
+                    _ => return None,
+                };
+            }
+        }
+        Some(fmt)
+    }
+
+    pub fn decode(self, raw: &[u8], channels: usize, samples: &mut Vec<f32>) -> R<()> {
+        let width = usize::from(self.depth.bits() / 8);
+        if channels == 0 || raw.len() % (channels * width) != 0 {
+            return Err("PCM data ends in a partial sample frame".into());
+        }
+        samples.extend(raw.chunks_exact(width).map(|b| {
+            match (self.depth, self.order) {
+                (PcmDepth::Bits16, PcmOrder::Little) => {
+                    f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0
+                }
+                (PcmDepth::Bits16, PcmOrder::Big) => {
+                    f32::from(i16::from_be_bytes([b[0], b[1]])) / 32768.0
+                }
+                // Left-align before the arithmetic shift to extend the sign.
+                (PcmDepth::Bits24, PcmOrder::Little) => {
+                    (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8388608.0
+                }
+                (PcmDepth::Bits24, PcmOrder::Big) => {
+                    (i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) as f32 / 8388608.0
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    fn encode(self, samples: &[f32], bytes: &mut Vec<u8>) {
+        for &sample in samples {
+            let n = self.depth.quantize(sample);
+            match (self.depth, self.order) {
+                (PcmDepth::Bits16, PcmOrder::Little) => bytes.extend((n as i16).to_le_bytes()),
+                (PcmDepth::Bits16, PcmOrder::Big) => bytes.extend((n as i16).to_be_bytes()),
+                (PcmDepth::Bits24, PcmOrder::Little) => {
+                    bytes.extend_from_slice(&n.to_le_bytes()[..3])
+                }
+                (PcmDepth::Bits24, PcmOrder::Big) => bytes.extend_from_slice(&n.to_be_bytes()[1..]),
+            }
+        }
+    }
+}
+
+impl PcmDepth {
+    /// Full-scale powers of two make every signed 16/24-bit sample round-trip.
+    pub fn quantize(self, sample: f32) -> i32 {
+        let scale = 1i32 << (self.bits() - 1);
+        ((sample * scale as f32).round() as i32).clamp(-scale, scale - 1)
+    }
+}
+
+impl From<u16> for PcmDepth {
+    fn from(bits: u16) -> Self {
+        if bits >= 24 {
+            Self::Bits24
+        } else {
+            Self::Bits16
+        }
+    }
+}
+
 /// The audio codec carried by one output track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -41,8 +180,12 @@ pub enum AudioCodec {
     Ac3,
     /// Apple Lossless (ALAC) with the 24-byte `ALACSpecificConfig` magic cookie.
     Alac { magic_cookie: Vec<u8> },
-    /// Uncompressed Linear PCM (`sowt` 16-bit LE or `in24` 24-bit BE).
-    Pcm { bits_per_sample: u16 },
+    /// Uncompressed integer PCM in a QuickTime sound sample entry (`sowt` 16-bit LE or `in24` 24-bit BE).
+    ///
+    /// The mezzanine formats carry uncompressed sound, so the samples are
+    /// written exactly as they are decoded.
+    #[cfg_attr(test, allow(dead_code))]
+    Pcm { depth: PcmDepth },
 }
 
 /// Everything the writer needs to know about one audio track.
@@ -105,12 +248,14 @@ impl AudioTrackSpec {
         }
     }
 
+    /// Uncompressed integer sound, 16 or 24 bits per sample.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn pcm(
         name: impl Into<String>,
         language_iso639_2: [u8; 3],
         sample_rate: u32,
         channels: u16,
-        bits_per_sample: u16,
+        depth: impl Into<PcmDepth>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -118,7 +263,7 @@ impl AudioTrackSpec {
             sample_rate,
             channels,
             codec: AudioCodec::Pcm {
-                bits_per_sample: if bits_per_sample >= 24 { 24 } else { 16 },
+                depth: depth.into(),
             },
         }
     }
@@ -238,6 +383,11 @@ pub struct Mp4Writer {
     video_sample_depth: u16,
     color_nclx: Option<(u16, u16, u16, bool)>,
     avcc_record: Vec<u8>,
+    /// False when the visual sample entry carries no configuration box.
+    ///
+    /// The mezzanine codecs (ProRes, DNxHR) describe themselves inside the
+    /// frame itself, so their sample entry holds no child box at all.
+    video_has_config: bool,
     video: VideoState,
     audio: Vec<AudioState>,
     subtitles: Vec<SubtitleState>,
@@ -245,6 +395,10 @@ pub struct Mp4Writer {
     chapters: Vec<MarkerSpan>,
     quicktime_brand: bool,
     exclusive: bool,
+    /// The XMP document appended after the last sample payload, described by
+    /// an item location in the movie header.
+    xmp: Vec<u8>,
+    spherical_boxes: Vec<u8>,
     yolo: bool,
 }
 
@@ -364,6 +518,7 @@ impl Mp4Writer {
             video_sample_depth: 0x0018,
             color_nclx: None,
             avcc_record: Vec::new(),
+            video_has_config: true,
             video: VideoState {
                 delay_ms: 0,
                 sizes: AccountedVec::new("mp4_writer:video_sizes", false),
@@ -380,8 +535,21 @@ impl Mp4Writer {
             chapters: chapters.to_vec(),
             quicktime_brand,
             exclusive,
+            xmp: Vec::new(),
+            spherical_boxes: Vec::new(),
             yolo: false,
         })
+    }
+
+    /// Supply the XMP document stored as one metadata item at the end of the
+    /// media payload. The writer describes its location in the movie header.
+    pub fn set_xmp(&mut self, xmp: Vec<u8>) {
+        self.xmp = xmp;
+    }
+
+    /// Stereoscopic and spherical boxes belonging to this visual sample entry.
+    pub fn set_spherical_boxes(&mut self, boxes: Vec<u8>) {
+        self.spherical_boxes = boxes;
     }
 
     /// Configure whether this writer lifts software R16 memory budget caps
@@ -405,6 +573,7 @@ impl Mp4Writer {
 
     /// Supply the `avcC` decoder configuration record for the H.264 track.
     pub fn set_video_config(&mut self, avcc_record: Vec<u8>) {
+        self.video_has_config = true;
         self.video_fourcc = *b"avc1";
         self.video_config_fourcc = *b"avcC";
         self.avcc_record = avcc_record;
@@ -412,12 +581,16 @@ impl Mp4Writer {
 
     /// Supply a custom visual sample entry fourcc (`avc1` / `hvc1`), its
     /// configuration box fourcc (`avcC` / `hvcC`), and raw configuration bytes.
+    ///
+    /// An empty configuration record means the sample entry carries no
+    /// configuration box, which is how the mezzanine codecs are written.
     pub fn set_video_codec(
         &mut self,
         sample_fourcc: [u8; 4],
         config_fourcc: [u8; 4],
         config_record: Vec<u8>,
     ) {
+        self.video_has_config = !config_record.is_empty();
         self.video_fourcc = sample_fourcc;
         self.video_config_fourcc = config_fourcc;
         self.avcc_record = config_record;
@@ -574,6 +747,26 @@ impl Mp4Writer {
             return Err("Audio start exceeds the media clock".into());
         }
         state.media_start = ticks;
+        Ok(())
+    }
+
+    /// Write numeric interleaved PCM with the same descriptor used by stsd.
+    pub fn write_pcm_samples(&mut self, track: usize, samples: &[f32]) -> R<()> {
+        let spec = &self.audio.get(track).ok_or("Unknown audio track")?.spec;
+        let AudioCodec::Pcm { depth } = spec.codec else {
+            return Err("Expected a PCM track".into());
+        };
+        let channels = usize::from(spec.channels);
+        if channels == 0 || samples.len() % channels != 0 {
+            return Err("PCM data ends in a partial sample frame".into());
+        }
+        let format = PcmFormat::output(depth);
+        let mut bytes = Vec::new();
+        for chunk in samples.chunks(4096 * channels) {
+            bytes.clear();
+            format.encode(chunk, &mut bytes);
+            self.write_audio_sample_with_duration(track, &bytes, (chunk.len() / channels) as u32)?;
+        }
         Ok(())
     }
 
@@ -873,6 +1066,10 @@ impl Mp4Writer {
             sub_rel.push(cursor);
             cursor += state.len_rel;
         }
+        // The XMP document, when there is one, is the last thing in the media
+        // payload, after every sample of every track.
+        let xmp_rel = cursor;
+        cursor += self.xmp.len() as u64;
         let payload_len = cursor;
 
         let large_mdat = payload_len + 16 > u64::from(u32::MAX);
@@ -885,12 +1082,19 @@ impl Mp4Writer {
         // `mdat_data_start` is known. This avoids duplicating `moov` and keeps
         // every final sample table (`stts`, `ctts`, `stss`, `stsz`) inside the
         // active memory budget (uncapped in YOLO mode).
-        let mut moov = self.build_moov(&order, &audio_rel, &sub_rel, 0, use_co64)?;
+        let mut moov = self.build_moov(&order, &audio_rel, &sub_rel, 0, use_co64, 0)?;
         let mut mdat_data_start = ftyp.len() as u64 + moov.len() as u64 + mdat_header_len;
         if !use_co64 && mdat_data_start.saturating_add(payload_len) > u64::from(u32::MAX) {
             drop(moov);
-            moov = self.build_moov(&order, &audio_rel, &sub_rel, 0, true)?;
+            moov = self.build_moov(&order, &audio_rel, &sub_rel, 0, true, 0)?;
             mdat_data_start = ftyp.len() as u64 + moov.len() as u64 + mdat_header_len;
+        }
+        // The XMP item's location is the one header field that depends on the
+        // media layout. Its offset field is a fixed eight bytes wide, so the
+        // header size - and therefore `mdat_data_start` - does not move when
+        // the absolute position is written in place.
+        if !self.xmp.is_empty() {
+            patch_xmp_item_offset(moov.as_mut_slice(), mdat_data_start + xmp_rel)?;
         }
         let shift = i64::try_from(mdat_data_start)
             .map_err(|_| "MP4 mdat start offset exceeds 64-bit range".to_string())?;
@@ -1004,6 +1208,10 @@ impl Mp4Writer {
         for scratch in &self.subtitle_scratch {
             copy(scratch, &mut out)?;
         }
+        if !self.xmp.is_empty() {
+            out.write_all(&self.xmp)
+                .map_err(|e| format!("Cannot write the XMP metadata: {e}"))?;
+        }
         drop(buffer);
         out.flush()
             .map_err(|e| format!("Cannot flush the output file: {e}"))?;
@@ -1052,6 +1260,7 @@ impl Mp4Writer {
         subtitle_offsets: &[u64],
         video_offset: u64,
         use_co64: bool,
+        xmp_offset: u64,
     ) -> R<AccountedVec<u8>> {
         let has_video = !self.video.sizes.is_empty() || (self.width > 0 && self.height > 0);
         let movie_dur_ms = if has_video {
@@ -1117,7 +1326,7 @@ impl Mp4Writer {
             )?;
             sub_track_id += 1;
         }
-        if let Some(udta) = self.build_udta() {
+        if let Some(udta) = self.build_udta(xmp_offset) {
             out.extend_from_slice(&udta)?;
         }
         end_box_into(&mut out, moov_pos)?;
@@ -1239,9 +1448,9 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        // Intra-frame 4:2:2, QuickTime PNG, and raw pixel formats with no
+        // ProRes, DNxHR, QuickTime PNG, and raw pixel formats with no
         // decoder configuration atom carry their own frame headers.
-        let has_cfg = self.video_config_fourcc != [0; 4];
+        let has_cfg = self.video_has_config && self.video_config_fourcc != [0; 4];
         let cfg_box = if has_cfg
             && !matches!(
                 &self.video_fourcc,
@@ -1272,6 +1481,7 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&visual_depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
+        vis_body.extend_from_slice(&self.spherical_boxes);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
             let mut colr_body = Vec::with_capacity(11);
             colr_body.extend_from_slice(b"nclx");
@@ -1408,10 +1618,15 @@ impl Mp4Writer {
                 let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
                 (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
             }
-            AudioCodec::Pcm { bits_per_sample } => {
-                let bits = if *bits_per_sample >= 24 { 24u16 } else { 16u16 };
-                let tag = if bits >= 24 { b"in24" } else { b"sowt" };
-                (tag, bits, Vec::new())
+            AudioCodec::Pcm { depth } => {
+                let fmt = PcmFormat::output(*depth);
+                let cfg = if fmt.depth == PcmDepth::Bits24 {
+                    let flag = u16::from(fmt.order == PcmOrder::Little);
+                    box_wrap(b"enda", &flag.to_be_bytes())
+                } else {
+                    Vec::new()
+                };
+                (fmt.entry, fmt.depth.bits(), cfg)
             }
         };
 
@@ -1590,13 +1805,14 @@ impl Mp4Writer {
         end_box_into(out, trak_pos)
     }
 
-    /// Build the user data box: chapters first, then the playback-only tags.
-    fn build_udta(&self) -> Option<Vec<u8>> {
+    /// Build the user data box: chapters first, then the playback-only tags
+    /// and the XMP metadata item.
+    fn build_udta(&self, xmp_offset: u64) -> Option<Vec<u8>> {
         let mut children: Vec<Vec<u8>> = Vec::new();
         if let Some(chpl) = self.build_chapters() {
             children.push(chpl);
         }
-        if let Some(ilst) = self.build_item_list() {
+        if let Some(ilst) = self.build_item_list(xmp_offset) {
             children.push(ilst);
         }
         if children.is_empty() {
@@ -1634,8 +1850,9 @@ impl Mp4Writer {
         Some(full_box(b"chpl", 1, 0, &body))
     }
 
-    /// The item list, holding only the tags a player shows.
-    fn build_item_list(&self) -> Option<Vec<u8>> {
+    /// The item list, holding only the tags a player shows, plus the XMP
+    /// metadata item when one was supplied.
+    fn build_item_list(&self, xmp_offset: u64) -> Option<Vec<u8>> {
         let mut items: Vec<Vec<u8>> = Vec::new();
         let title = super::metadata::sanitize_text(&self.tags.title);
         if !title.is_empty() {
@@ -1653,14 +1870,10 @@ impl Mp4Writer {
                 items.push(ilst_text(b"\xa9gen", &genre));
             }
         }
-        if items.is_empty() {
+        let has_xmp = !self.xmp.is_empty();
+        if items.is_empty() && !has_xmp {
             return None;
         }
-        let mut ilst_body = Vec::new();
-        for item in items {
-            ilst_body.extend_from_slice(&item);
-        }
-        let ilst = box_wrap(b"ilst", &ilst_body);
 
         let mut hdlr_body = Vec::with_capacity(24);
         hdlr_body.extend_from_slice(&0u32.to_be_bytes());
@@ -1671,8 +1884,51 @@ impl Mp4Writer {
 
         let mut meta_body = Vec::new();
         meta_body.extend_from_slice(&hdlr);
-        meta_body.extend_from_slice(&ilst);
+        if !items.is_empty() {
+            let mut ilst_body = Vec::new();
+            for item in items {
+                ilst_body.extend_from_slice(&item);
+            }
+            let ilst = box_wrap(b"ilst", &ilst_body);
+            meta_body.extend_from_slice(&ilst);
+        }
+        if has_xmp {
+            meta_body.extend_from_slice(&self.build_xmp_item(xmp_offset));
+        }
         Some(full_box(b"meta", 0, 0, &meta_body))
+    }
+
+    /// The description of the XMP item: one item entry, and its location as
+    /// one extent at the absolute offset given. The offset is held in 64 bits
+    /// so the item can sit past the 4 GiB boundary of a large media payload.
+    fn build_xmp_item(&self, xmp_offset: u64) -> Vec<u8> {
+        let mut infe_body = Vec::new();
+        infe_body.extend_from_slice(&1u16.to_be_bytes());
+        infe_body.extend_from_slice(&0u16.to_be_bytes());
+        infe_body.extend_from_slice(b"mime");
+        infe_body.extend_from_slice(b"XMP\0application/rdf+xml\0");
+        let infe = full_box(b"infe", 2, 0, &infe_body);
+
+        let mut iinf_body = Vec::new();
+        iinf_body.extend_from_slice(&1u16.to_be_bytes());
+        iinf_body.extend_from_slice(&infe);
+        let iinf = full_box(b"iinf", 0, 0, &iinf_body);
+
+        let mut iloc_body = Vec::new();
+        // Version zero, 8-byte extent offset and length, no base offset.
+        iloc_body.extend_from_slice(&[0x88, 0]);
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item count
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item ID
+        iloc_body.extend_from_slice(&0u16.to_be_bytes()); // same file
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // extent count
+        iloc_body.extend_from_slice(&xmp_offset.to_be_bytes());
+        iloc_body.extend_from_slice(&(self.xmp.len() as u64).to_be_bytes());
+        let iloc = full_box(b"iloc", 0, 0, &iloc_body);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&iinf);
+        body.extend_from_slice(&iloc);
+        body
     }
 }
 
@@ -2073,6 +2329,10 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: Option<bool>,
     pub color_nclx: Option<(u16, u16, u16, bool)>,
     /// Container colour description from a `colr` (`nclx`/`nclc`) box:
     /// `(primaries, transfer, matrix_coefficients, full_range)`.
@@ -2080,6 +2340,7 @@ pub struct Mp4Track {
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
+    pub pcm: Option<PcmFormat>,
     pub is_ac3: bool,
     pub timescale: u32,
     pub sample_delta: u32,
@@ -2092,6 +2353,10 @@ pub struct Mp4Track {
     pub duration_ticks: u64,
     /// First presented decode tick after encoder delay.
     pub media_start: u64,
+    /// Exact start delay numerator in `start_delay_timescale` ticks.
+    pub start_delay_ticks: u64,
+    /// Clock (ticks per second) for `start_delay_ticks`.
+    pub start_delay_timescale: u32,
     /// Empty-edit delay before first presented sample, in `movie_timescale` ticks.
     pub edit_delay_ticks: u64,
     /// Movie header (`mvhd`) timescale used for `edit_delay_ticks`.
@@ -2100,14 +2365,77 @@ pub struct Mp4Track {
     pub sizes: Vec<u32>,
     pub offsets: Vec<u64>,
     pub sync_samples: Vec<u32>,
-    /// The composition offset of every sample, in frames, in decode order.
-    ///
-    /// The list is empty when the track shows its samples in the order they
-    /// are decoded.
-    pub composition_offsets: Vec<i32>,
+    /// Media ticks in decode order (unsigned ctts v0 or signed v1).
+    pub composition_offsets: Vec<i64>,
+}
+
+/// One display interval on the track's clock, relative to the first PTS.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PresentedSample {
+    pub decode_index: usize,
+    pub pts: u64,
+    pub duration: u64,
+}
+
+pub struct PresentationTimeline {
+    pub samples: Vec<PresentedSample>,
+    pub duration_ticks: u64,
 }
 
 impl Mp4Track {
+    /// Resolve signed composition times before normalizing the origin.
+    /// A ctts offset already uses the same media ticks as stts.
+    pub fn presentation_timeline(&self) -> R<PresentationTimeline> {
+        let mut ordered = Vec::with_capacity(self.sizes.len());
+        let mut dts = 0u64;
+        for index in 0..self.sizes.len() {
+            let offset = self.composition_offsets.get(index).copied().unwrap_or(0);
+            ordered.push((i128::from(dts) + i128::from(offset), index));
+            let delta = self
+                .sample_durations
+                .get(index)
+                .copied()
+                .unwrap_or(self.sample_delta);
+            dts = dts
+                .checked_add(u64::from(delta))
+                .ok_or("MP4 decode time overflow")?;
+        }
+        ordered.sort_unstable(); // Break equal PTS ties in decode order.
+        let origin = ordered.first().map_or(0, |pair| pair.0);
+        let duration_ticks = if self.duration_ticks == 0 {
+            dts
+        } else {
+            self.duration_ticks
+        };
+        let end = origin + i128::from(duration_ticks);
+        let mut samples = Vec::with_capacity(ordered.len());
+        for (rank, &(pts, decode_index)) in ordered.iter().enumerate() {
+            let until = ordered.get(rank + 1).map_or(end, |next| next.0);
+            samples.push(PresentedSample {
+                decode_index,
+                pts: u64::try_from(pts - origin).map_err(|_| "MP4 presentation time overflow")?,
+                duration: u64::try_from(until - pts)
+                    .map_err(|_| "MP4 presentation time exceeds the track end")?,
+            });
+        }
+        Ok(PresentationTimeline {
+            samples,
+            duration_ticks,
+        })
+    }
+
+    /// Decode complete PCM frames directly from their packets.
+    pub fn read_pcm_samples(&self, file: &mut File) -> R<Vec<f32>> {
+        let format = self.pcm.ok_or("Missing or invalid PCM descriptor")?;
+        let mut samples = Vec::new();
+        let mut packet = Vec::new();
+        for index in 0..self.sizes.len() {
+            read_sample_into(file, self, index, &mut packet)?;
+            format.decode(&packet, usize::from(self.channels), &mut samples)?;
+        }
+        Ok(samples)
+    }
+
     /// True when the track holds an H.264 video stream.
     pub fn is_video(&self) -> bool {
         &self.handler == b"vide"
@@ -2120,7 +2448,10 @@ impl Mp4Track {
 
     /// True when the track holds a subtitle / subpicture stream.
     pub fn is_subtitle(&self) -> bool {
-        matches!(&self.handler, b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp")
+        matches!(
+            &self.handler,
+            b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp"
+        )
     }
 
     /// Raw AudioSpecificConfig bytes from `esds` (preserving any trailing
@@ -2139,8 +2470,9 @@ impl Mp4Track {
     /// unit as the length of a sample, so the offset in frames is the offset
     /// in ticks over the length of one sample.
     pub fn composition_offset_frames(&self, index: usize) -> i32 {
-        let delta = self.sample_delta.max(1) as i32;
-        self.composition_offsets.get(index).copied().unwrap_or(0) / delta
+        let delta = i64::from(self.sample_delta.max(1));
+        let frames = self.composition_offsets.get(index).copied().unwrap_or(0) / delta;
+        frames.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 }
 
@@ -2221,7 +2553,7 @@ fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
 
 /// Read one top-level box without loading the rest of the file, accounting for
 /// its heap allocation against the active R16 memory budget (uncapped in YOLO).
-fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<AccountedVec<u8>> {
+pub fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<AccountedVec<u8>> {
     let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
     let len = file
         .metadata()
@@ -2499,8 +2831,29 @@ fn replace_moov_udta(moov_body: &[u8], new_udta: &[u8]) -> Vec<u8> {
     box_wrap(b"moov", &out)
 }
 
-/// Shift every `stco` / `co64` chunk offset inside `moov_body` by signed `delta`
-/// bytes (used only when a faststart `moov` has to grow and shift `mdat`).
+/// Rewrite the XMP item's single extent offset to its absolute file
+/// position. The item is built at its position inside the media payload and
+/// the movie header is serialized before that position is known; the offset
+/// field is a fixed eight bytes wide, so writing it in place leaves the
+/// header size, and every other offset, in place.
+fn patch_xmp_item_offset(moov_box: &mut [u8], xmp_offset: u64) -> R<()> {
+    let mut body = moov_box;
+    for code in [b"moov", b"udta", b"meta", b"iloc"] {
+        let (_, (start, end)) = boxes(body).into_iter().find(|(tag, _)| tag == code)
+            .ok_or("The movie header carries no XMP item location")?;
+        body = &mut body[start..end];
+        if code == b"meta" {
+            body = body.get_mut(4..).ok_or("Truncated metadata box")?;
+        }
+    }
+    if body.len() != 30 || body[..14] != [0,0,0,0,0x88,0,0,1,0,1,0,0,0,1] {
+        return Err("Invalid XMP item extent".into());
+    }
+    body[14..22].copy_from_slice(&xmp_offset.to_be_bytes());
+    Ok(())
+}
+
+/// Shift chunk offsets when a faststart movie header grows.
 fn shift_moov_chunk_offsets(moov_box: &mut [u8], delta: i64) -> R<()> {
     fn patch_recursive(buf: &mut [u8], delta: i64) -> R<()> {
         let mut pos = 0usize;
@@ -3087,7 +3440,14 @@ fn inspect_single_track_streaming(
 /// returned [`BudgetedMp4Tracks`].
 pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
     let moov_data = top_level_box_budgeted(path, b"moov", yolo)?;
-    let moov = moov_data.as_slice();
+    let budgeted = tracks_from_header_budgeted(moov_data.as_slice(), yolo)?;
+    drop(moov_data);
+    Ok(budgeted)
+}
+
+/// Parse the exact `moov` header that a bounded reader has already admitted,
+/// preserving R16 budget leases for every parsed per-sample table.
+pub fn tracks_from_header_budgeted(moov: &[u8], yolo: bool) -> R<BudgetedMp4Tracks> {
     let movie_clock = find_box(moov, b"mvhd").and_then(|header| {
         let at = if *header.first()? == 1 { 20 } else { 12 };
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
@@ -3105,11 +3465,15 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
                 let offset = track.composition_offsets.iter().copied().min().unwrap_or(0);
                 if offset > 0 {
                     let scale = u64::from(track.timescale);
+                    track.start_delay_ticks = offset as u64;
+                    track.start_delay_timescale = track.timescale;
                     track.start_delay_ms = (offset as u64 * 1000 + scale / 2) / scale;
                 }
             }
             if let Some(clock) = movie_clock.filter(|n| *n > 0) {
                 if let Some((_, delay)) = edit_start(trak) {
+                    track.start_delay_ticks = delay;
+                    track.start_delay_timescale = clock;
                     track.edit_delay_ticks = delay;
                     track.start_delay_ms = u64::try_from(
                         (u128::from(delay) * 1000 + u128::from(clock / 2)) / u128::from(clock),
@@ -3121,7 +3485,6 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
             leases.extend(track_leases);
         }
     }
-    drop(moov_data);
     if tracks.is_empty() {
         return Err("The MP4 file has no tracks".into());
     }
@@ -3129,6 +3492,12 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
         tracks,
         _leases: leases,
     })
+}
+
+/// Parse the exact header that a bounded reader has already admitted. Do
+/// not reopen a path whose contents could change after that admission.
+pub fn tracks_from_header(moov: &[u8]) -> R<Vec<Mp4Track>> {
+    Ok(tracks_from_header_budgeted(moov, true)?.tracks)
 }
 
 /// Read the track tables of an existing MP4 file.
@@ -3383,10 +3752,11 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         audio_specific_config_raw,
         alac_cookie,
         pcm_frame_bytes,
+        pcm,
         is_ac3,
         channels,
         sample_rate,
-    )) = read_stsd(stsd)
+    )) = read_stsd(stsd, &handler == b"vide")
     else {
         return Ok(None);
     };
@@ -3545,49 +3915,53 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         }
     }
 
-    let mut composition_offsets = AccountedVec::new("mp4_reader:composition_offsets", yolo);
+    let mut composition_offsets: AccountedVec<i64> =
+        AccountedVec::new("mp4_reader:composition_offsets", yolo);
     if let Some(ctts) = find_box(stbl, b"ctts") {
-        if ctts.len() >= 8 {
-            let version = ctts[0];
-            let count = u32::from_be_bytes([ctts[4], ctts[5], ctts[6], ctts[7]]) as usize;
-            let actual_entries = count.min((ctts.len() - 8) / 8);
-            let mut total_ctts = 0usize;
-            for i in 0..actual_entries {
-                let at = 8 + i * 8;
-                let samples =
-                    u32::from_be_bytes([ctts[at], ctts[at + 1], ctts[at + 2], ctts[at + 3]])
-                        as usize;
-                total_ctts = total_ctts
-                    .checked_add(samples)
-                    .ok_or("MP4 ctts sample count overflows address space")?;
-            }
-            composition_offsets
-                .try_reserve_exact(total_ctts, "MP4 ctts composition offsets")?;
-            for i in 0..actual_entries {
-                let at = 8 + i * 8;
-                let samples =
-                    u32::from_be_bytes([ctts[at], ctts[at + 1], ctts[at + 2], ctts[at + 3]]);
-                let offset = if version == 1 {
-                    i32::from_be_bytes([
-                        ctts[at + 4],
-                        ctts[at + 5],
-                        ctts[at + 6],
-                        ctts[at + 7],
-                    ])
-                } else {
-                    u32::from_be_bytes([
-                        ctts[at + 4],
-                        ctts[at + 5],
-                        ctts[at + 6],
-                        ctts[at + 7],
-                    ]) as i32
-                };
-                composition_offsets.extend_repeat_n(
-                    offset,
-                    samples as usize,
-                    "MP4 ctts composition offsets",
-                )?;
-            }
+        let Some(&version) = ctts.first() else {
+            return Ok(None);
+        };
+        if version > 1 {
+            return Ok(None);
+        }
+        let Some(count_bytes) = ctts.get(4..8).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+            return Ok(None);
+        };
+        let count = u32::from_be_bytes(count_bytes) as usize;
+        let Some(needed) = count.checked_mul(8).and_then(|n| n.checked_add(8)) else {
+            return Ok(None);
+        };
+        if ctts.len() < needed {
+            return Ok(None);
+        }
+        let mut total_ctts = 0usize;
+        for i in 0..count {
+            let at = 8 + i * 8;
+            let samples =
+                u32::from_be_bytes([ctts[at], ctts[at + 1], ctts[at + 2], ctts[at + 3]]) as usize;
+            total_ctts = total_ctts
+                .checked_add(samples)
+                .ok_or("MP4 ctts sample count overflows address space")?;
+        }
+        if total_ctts != sizes.len() {
+            return Ok(None);
+        }
+        composition_offsets.try_reserve_exact(total_ctts, "MP4 ctts composition offsets")?;
+        for i in 0..count {
+            let at = 8 + i * 8;
+            let samples =
+                u32::from_be_bytes([ctts[at], ctts[at + 1], ctts[at + 2], ctts[at + 3]]) as usize;
+            let bytes = [ctts[at + 4], ctts[at + 5], ctts[at + 6], ctts[at + 7]];
+            let offset = match version {
+                0 => i64::from(u32::from_be_bytes(bytes)),
+                1 => i64::from(i32::from_be_bytes(bytes)),
+                _ => return Ok(None),
+            };
+            composition_offsets.extend_repeat_n(
+                offset,
+                samples,
+                "MP4 ctts composition offsets",
+            )?;
         }
     }
 
@@ -3610,17 +3984,24 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         channels,
         avcc_record,
         field_order,
+        color_primaries: color_description.and_then(|(p, _, _, _)| u8::try_from(p).ok()),
+        transfer_characteristics: color_description.and_then(|(_, t, _, _)| u8::try_from(t).ok()),
+        matrix_coefficients: color_description.and_then(|(_, _, m, _)| u8::try_from(m).ok()),
+        full_range: color_description.and_then(|(_, _, _, fr)| fr),
         color_nclx,
         color_description,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
+        pcm,
         is_ac3,
         timescale,
         sample_delta,
         sample_durations,
         duration_ticks,
         media_start: edit_start(trak).map_or(0, |edit| edit.0),
+        start_delay_ticks: 0,
+        start_delay_timescale: 1_000,
         edit_delay_ticks: 0,
         movie_timescale: 0,
         start_delay_ms: 0,
@@ -3673,7 +4054,9 @@ fn sample_offsets_budgeted(
                     break;
                 }
                 offsets.push(offset)?;
-                offset += u64::from(sizes[sample_index]);
+                offset = offset
+                    .checked_add(u64::from(sizes[sample_index]))
+                    .ok_or_else(|| "MP4 sample offset overflow".to_owned())?;
                 sample_index += 1;
             }
             chunk += 1;
@@ -3695,12 +4078,13 @@ type StsdInfo = (
     Vec<u8>,
     Vec<u8>,
     u32,
+    Option<PcmFormat>,
     bool,
     u16,
     u32,
 );
 
-fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
+fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
     let entry = boxes(stsd.get(8..)?).into_iter().next()?;
     let (code, (start, end)) = entry;
     // The entry sits behind the version, the flags and the entry count, so
@@ -3716,6 +4100,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut alac_cookie = Vec::new();
+    let mut pcm = None;
     let mut pcm_frame_bytes = 0u32;
     let mut is_ac3 = false;
     let mut channels = 0u16;
@@ -3829,15 +4214,13 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             }
             _ => 28,
         };
-        if matches!(
-            &code,
-            b"lpcm" | b"sowt" | b"twos" | b"fl32" | b"in24" | b"in32"
-        ) && pcm_frame_bytes == 0
-        {
-            let bps: u32 = match &code {
-                b"in24" => 3,
+        pcm = PcmFormat::from_entry(&code, &body[child_offset..]);
+        if let Some(fmt) = pcm {
+            pcm_frame_bytes = u32::from(fmt.depth.bits() / 8) * u32::from(channels);
+        } else if matches!(&code, b"lpcm" | b"fl32" | b"in32") && pcm_frame_bytes == 0 {
+            let bps = match &code {
                 b"in32" | b"fl32" => 4,
-                _ => u32::from((sample_bits.max(16) / 8).max(2)),
+                _ => u32::from(sample_bits.max(16) / 8),
             };
             pcm_frame_bytes = bps.saturating_mul(u32::from(channels.max(1)));
         }
@@ -3893,6 +4276,13 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
                 }
             }
         }
+    } else if video {
+        // Every other visual sample entry, the ProRes and DNxHR entries
+        // among them, carries the picture size in the same place the AVC and
+        // HEVC entries do.
+        body.get(..28)?;
+        width = u32::from(u16::from_be_bytes([body[24], body[25]]));
+        height = u32::from(u16::from_be_bytes([body[26], body[27]]));
     }
     Some((
         codec,
@@ -3906,6 +4296,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         audio_specific_config_raw,
         alac_cookie,
         pcm_frame_bytes,
+        pcm,
         is_ac3,
         channels,
         sample_rate,
@@ -4115,6 +4506,57 @@ mod tests {
     use crate::media_pipeline::compute::ComputeTopology;
     use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
     use crate::media_pipeline::types::MemoryPolicy;
+
+    #[test]
+    fn pcm_descriptors_preserve_signed_samples_and_honor_enda() {
+        let cases = [
+            (
+                b"sowt",
+                vec![0x34, 0x12, 0xcc, 0xed, 0x00, 0x80, 0xff, 0x7f],
+            ),
+            (
+                b"twos",
+                vec![0x12, 0x34, 0xed, 0xcc, 0x80, 0x00, 0x7f, 0xff],
+            ),
+        ];
+        for (entry, bytes) in cases {
+            let format = PcmFormat::from_entry(entry, &[]).unwrap();
+            let mut samples = Vec::new();
+            format.decode(&bytes, 2, &mut samples).unwrap();
+            assert_eq!(
+                samples,
+                [0x1234, -0x1234, -32768, 32767].map(|n| n as f32 / 32768.0)
+            );
+            let mut encoded = vec![];
+            format.encode(&samples, &mut encoded);
+            assert_eq!(encoded, bytes);
+            assert!(format.decode(&bytes[..6], 2, &mut samples).is_err());
+        }
+
+        let be = [
+            0x12, 0x34, 0x56, 0xed, 0xcb, 0xaa, 0x80, 0, 0, 0x7f, 0xff, 0xff,
+        ];
+        let le = [
+            0x56, 0x34, 0x12, 0xaa, 0xcb, 0xed, 0, 0, 0x80, 0xff, 0xff, 0x7f,
+        ];
+        for (children, bytes) in [
+            (Vec::new(), be),
+            (box_wrap(b"enda", &[0, 0]), be),
+            (box_wrap(b"enda", &[0, 1]), le),
+            (box_wrap(b"wave", &box_wrap(b"enda", &[0, 1])), le),
+        ] {
+            let format = PcmFormat::from_entry(b"in24", &children).unwrap();
+            let mut samples = Vec::new();
+            format.decode(&bytes, 1, &mut samples).unwrap();
+            assert_eq!(
+                samples,
+                [0x123456, -0x123456, -8388608, 8388607].map(|n| n as f32 / 8388608.0)
+            );
+            let mut encoded = vec![];
+            format.encode(&samples, &mut encoded);
+            assert_eq!(encoded, bytes);
+        }
+    }
 
     #[test]
     fn a_partial_frame_start_retains_both_clocks() {

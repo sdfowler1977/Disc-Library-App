@@ -337,7 +337,7 @@ impl StudioSession {
             let Some(source) = sources.get_mut(&spec.id) else {
                 return Ok(None);
             };
-            let frame = match source.read_frame() {
+            let frame = match source.read_frame_at(pts_ms) {
                 Ok(frame) => {
                     failures.remove(&spec.id);
                     frame
@@ -604,15 +604,23 @@ impl StudioSession {
             },
         };
         let mut sent = 0;
+        let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
-            sink.write_packet(&video)?;
-            sent += 1;
+            match sink.write_packet(&video) {
+                Ok(()) => sent += 1,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
         }
         // The picture buffer goes back into the ring once the sinks have
-        // written the packet, so the next step draws on the same buffer.
+        // written the packet, even if a sink failed, so the ring never leaks
+        // buffers.
         if kind != PacketKind::Config {
             let returned = std::mem::take(&mut video.bytes);
             lease.set_bytes(canvas.width, canvas.height, canvas.pts_ms, returned)?;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         let mut audio_scheduled = false;
@@ -659,23 +667,39 @@ impl StudioSession {
             bytes: audio_packet_bytes(&chunk),
         };
         let mut sent = 0;
+        let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
-            if stems.is_empty() {
-                sink.write_packet(&packet)?;
+            let result = if stems.is_empty() {
+                sink.write_packet(&packet)
             } else {
-                sink.write_bundle(&packet, stems)?;
+                sink.write_bundle(&packet, stems)
+            };
+            match result {
+                Ok(()) => sent += 1,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
             }
-            sent += 1;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(sent)
     }
 
     /// Flush and close every sink. Idempotent.
     pub fn finish(&mut self) -> R<()> {
+        let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
-            sink.finish()?;
+            if let Err(err) = sink.finish() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 

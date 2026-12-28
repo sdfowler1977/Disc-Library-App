@@ -53,8 +53,8 @@ use crate::screen_capture::studio::recorder::{
     LiveCaptureControl, LiveVideoEncoder, StreamEncoderSettings,
 };
 use crate::screen_capture::studio::stream::{
-    Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
-    StreamTracks,
+    Endpoint, RistStreamSink, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec,
+    SrtStreamSink, StreamTracks,
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
@@ -130,7 +130,14 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         Ok(Box::new(sink))
     }
 
-    fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
+    fn capture_program_frame(
+        &self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        allow_test_pattern: bool,
+        media_source: Option<&std::path::Path>,
+    ) -> R<(Frame, String)> {
         if let Some(studio) = self.live_studio {
             if let Some(bgra_frame) = studio.latest_program_frame() {
                 if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
@@ -146,24 +153,103 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                             height as usize,
                         )
                     };
-                    return Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels));
+                    return Ok((
+                        Frame::new(sequence, width, height, PixelFormat::I420, pixels),
+                        "live_studio_program".to_string(),
+                    ));
                 }
             }
         }
-        Ok(generate_structured_i420_frame(sequence, width, height))
+        if let Some(path) = media_source {
+            let clip = crate::footage::read(path)
+                .map_err(|e| format!("Cannot read streaming source '{}': {e}", path.display()))?;
+            if clip.frames.is_empty() || clip.width < 2 || clip.height < 2 {
+                return Err(format!(
+                    "Streaming source '{}' contains no decodable video frames",
+                    path.display()
+                ));
+            }
+            let idx = (sequence as usize) % clip.frames.len();
+            let (y, u, v) =
+                crate::media_pipeline::color::rgb24_to_yuv420p(&clip.frames[idx], clip.width, clip.height)?;
+            let mut i420 = Vec::with_capacity(y.len() + u.len() + v.len());
+            i420.extend_from_slice(&y);
+            i420.extend_from_slice(&u);
+            i420.extend_from_slice(&v);
+            let pixels = if clip.width == width as usize && clip.height == height as usize {
+                i420
+            } else {
+                rescale_i420_bytes(&i420, clip.width, clip.height, width as usize, height as usize)
+            };
+            return Ok((
+                Frame::new(sequence, width, height, PixelFormat::I420, pixels),
+                "media_file".to_string(),
+            ));
+        }
+        if allow_test_pattern {
+            return Ok((
+                generate_structured_i420_frame(sequence, width, height),
+                "test_pattern".to_string(),
+            ));
+        }
+        Err(
+            "No live studio program frame is active; start studio capture, supply a 'source' media file, or pass '\"test_pattern\": true' for an explicit diagnostic pattern"
+                .into(),
+        )
     }
 
-    fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport> {
+    fn publish_vcam(
+        &self,
+        config: &CameraConfig,
+        allow_test_pattern: bool,
+        media_source: Option<&std::path::Path>,
+    ) -> R<VcamPublishReport> {
         let live_bgra = self.live_studio.and_then(|s| s.latest_program_frame());
+        let media_bgra = if live_bgra.is_none() {
+            if let Some(path) = media_source {
+                let clip = crate::footage::read(path).map_err(|e| {
+                    format!("Cannot read virtual camera source '{}': {e}", path.display())
+                })?;
+                if clip.frames.is_empty() || clip.width < 2 || clip.height < 2 {
+                    return Err(format!(
+                        "Virtual camera source '{}' contains no decodable video frames",
+                        path.display()
+                    ));
+                }
+                let rgb = &clip.frames[0];
+                let mut bgra = Vec::with_capacity(clip.width * clip.height * 4);
+                for px in rgb.chunks_exact(3) {
+                    bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+                Some(StudioBgraFrame::from_bgra(
+                    clip.width as u32,
+                    clip.height as u32,
+                    now_ms(),
+                    bgra,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let source = if live_bgra.is_some() {
             "live_studio_program"
-        } else {
+        } else if media_bgra.is_some() {
+            "media_file"
+        } else if allow_test_pattern {
             "test_pattern"
+        } else {
+            return Err(
+                "No live studio program frame is active for virtual camera publish; start studio capture, supply a 'source' media file, or pass '\"test_pattern\": true' for an explicit diagnostic pattern"
+                    .into(),
+            );
         };
         let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
             .map_or(0, |r| r.frames_published);
         let format = config.preferred_format;
-        let bgra_bytes = match live_bgra {
+        let active_bgra = live_bgra.or(media_bgra);
+        let bgra_bytes = match active_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
                 frame.bgra
             }
@@ -394,6 +480,10 @@ enum ProductTransport {
         sink: SrtStreamSink,
         aac_tracks: Vec<AacPcmStream>,
     },
+    Rist {
+        sink: RistStreamSink,
+        aac_tracks: Vec<AacPcmStream>,
+    },
     Whip(WhipStreamSink),
 }
 
@@ -402,6 +492,7 @@ impl ProductTransport {
         match self {
             Self::Rtmp(rtmp) => rtmp.wire_bytes_sent(),
             Self::Srt { sink, .. } => sink.wire_bytes_sent(),
+            Self::Rist { sink, .. } => sink.wire_bytes_sent(),
             Self::Whip(whip) => whip.wire_bytes_sent(),
         }
     }
@@ -411,7 +502,7 @@ impl ProductTransport {
             return 0;
         }
         match self {
-            Self::Rtmp(_) | Self::Srt { .. } => configured,
+            Self::Rtmp(_) | Self::Srt { .. } | Self::Rist { .. } => configured,
             // RFC 9725 WHIP negotiates a single bundled WebRTC m=audio track.
             Self::Whip(_) => 1,
         }
@@ -424,6 +515,7 @@ impl ProductTransport {
         match self {
             Self::Rtmp(rtmp) => rtmp.telemetry_counters(local_tx_bitrate_kbps),
             Self::Srt { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Rist { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
             Self::Whip(whip) => whip.telemetry_counters(local_tx_bitrate_kbps),
         }
     }
@@ -434,6 +526,9 @@ impl ProductTransport {
                 let _ = rtmp.finish();
             }
             Self::Srt { sink, .. } => {
+                let _ = sink.finish();
+            }
+            Self::Rist { sink, .. } => {
                 let _ = sink.finish();
             }
             Self::Whip(whip) => {
@@ -1015,6 +1110,23 @@ impl ProductDestinationSink {
                 }
                 ProductTransport::Srt { sink, aac_tracks }
             }
+            StreamProtocol::Rist => {
+                let sink = RistStreamSink::connect_with_passphrase(
+                    &endpoint,
+                    tracks,
+                    &target.stream_key,
+                    timeout,
+                )?;
+                let mut aac_tracks = Vec::with_capacity(target.audio_tracks as usize);
+                for _ in 0..target.audio_tracks {
+                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(
+                        48_000,
+                        2,
+                        audio_bitrate_kbps,
+                    )));
+                }
+                ProductTransport::Rist { sink, aac_tracks }
+            }
             StreamProtocol::Whip => {
                 let feedback = Arc::new(Mutex::new(WhipEncoderFeedback::default()));
                 let fallback_bearer =
@@ -1092,6 +1204,7 @@ impl ProductDestinationSink {
                     match &mut self.transport {
                         ProductTransport::Rtmp(rtmp) => rtmp.write_packet(&cfg_pkt)?,
                         ProductTransport::Srt { sink, .. } => sink.write_packet(&cfg_pkt)?,
+                        ProductTransport::Rist { sink, .. } => sink.write_packet(&cfg_pkt)?,
                         ProductTransport::Whip(whip) => whip.write_packet(&cfg_pkt)?,
                     }
                     self.config_sent = true;
@@ -1119,6 +1232,42 @@ impl ProductDestinationSink {
                     })?;
                 }
                 ProductTransport::Srt { sink, .. } => {
+                    let payload = match encoded.codec {
+                        LiveVideoCodec::H264 => {
+                            let param_sets = if encoded.keyframe {
+                                if let Some((sps, pps)) = self.encoder.software_sps_pps() {
+                                    vec![sps.to_vec(), pps.to_vec()]
+                                } else {
+                                    self.cached_config_record
+                                        .as_deref()
+                                        .map(avcc_extract_parameter_sets)
+                                        .unwrap_or_default()
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            length_prefixed_to_annex_b(&encoded.sample, &param_sets)
+                        }
+                        LiveVideoCodec::Hevc => {
+                            let param_sets = if encoded.keyframe {
+                                self.cached_config_record
+                                    .as_deref()
+                                    .map(hvcc_extract_parameter_sets)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            length_prefixed_to_annex_b(&encoded.sample, &param_sets)
+                        }
+                        LiveVideoCodec::Av1 => encoded.sample,
+                    };
+                    sink.write_packet(&Packet {
+                        kind: video_kind,
+                        pts_ms,
+                        bytes: payload,
+                    })?;
+                }
+                ProductTransport::Rist { sink, .. } => {
                     let payload = match encoded.codec {
                         LiveVideoCodec::H264 => {
                             let param_sets = if encoded.keyframe {
@@ -1206,7 +1355,7 @@ impl ProductDestinationSink {
                     Vec::new()
                 };
                 if !retained.is_empty() {
-                    let mut by_track: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
+                    let mut by_track: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
                     for (track_idx, _pts, bytes) in retained {
                         by_track.entry(track_idx).or_default().push(bytes);
                     }
@@ -1215,7 +1364,7 @@ impl ProductDestinationSink {
                         let mut out = Vec::with_capacity(track_count);
                         for track_idx in 0..track_count {
                             let buf = by_track
-                                .get(&track_idx)
+                                .get(&(track_idx as u32))
                                 .filter(|list| !list.is_empty())
                                 .map(|list| {
                                     let chosen = &list[(sequence as usize) % list.len()];
@@ -1431,6 +1580,33 @@ impl FrameSink for ProductDestinationSink {
                         }
                     }
                 }
+                ProductTransport::Rist { sink, aac_tracks } => {
+                    for (track_idx, track_pcm) in tracks_pcm.iter().enumerate() {
+                        let Some(aac) = aac_tracks.get_mut(track_idx) else {
+                            continue;
+                        };
+                        let samples: Vec<i16> = track_pcm
+                            .chunks_exact(2)
+                            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                            .collect();
+                        for aac_frame in aac.push(&samples) {
+                            let aac_pts_ms = aac_frame.pts_us / 1_000;
+                            if track_idx == 0 {
+                                sink.write_packet(&Packet {
+                                    kind: PacketKind::Audio,
+                                    pts_ms: aac_pts_ms,
+                                    bytes: aac_frame.data,
+                                })?;
+                            } else {
+                                sink.send_aux_audio(
+                                    track_idx as u8,
+                                    aac_pts_ms,
+                                    aac_frame.data,
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1567,6 +1743,19 @@ fn build_endpoint(target: &TargetRecord, bitrate_kbps: u32) -> R<Endpoint> {
             stream_id: stream_target.application,
             mode: Some("caller".to_string()),
         }),
+        StreamProtocol::Rist => {
+            let full_url = if lower_url.starts_with("rist://") {
+                target.url.trim().to_string()
+            } else if stream_target.application.is_empty() {
+                format!("rist://{}:{}", stream_target.host, stream_target.port)
+            } else {
+                format!(
+                    "rist://{}:{}/{}",
+                    stream_target.host, stream_target.port, stream_target.application
+                )
+            };
+            Endpoint::parse(&full_url)
+        }
         StreamProtocol::Whip => {
             // Respect explicit URL scheme: `whip://` is plain HTTP (including
             // loopback/LAN); `whips://` and `https://` are TLS even on loopback
