@@ -7008,6 +7008,7 @@ fn open_recording(
         .map(|layout| parse_channel_layout_count(&layout))
         .unwrap_or(2);
     let extra_track_ids = studio_extra_audio_track_ids(registry.as_ref());
+<<<<<<< HEAD
     let effective_channels = if labels.is_some() { 2 } else { audio_channels };
     let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
         parsed_container,
@@ -7016,6 +7017,23 @@ fn open_recording(
         (settings.studio.fps.max(1), 1),
         settings.studio.video_bitrate_kbps,
         Some((48_000, effective_channels)),
+=======
+    let needs_split = !live_settings.split_mode.trim().is_empty()
+        && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    let codec_lc = settings.studio.video_codec.trim().to_ascii_lowercase();
+    let needs_owned_codec = matches!(
+        codec_lc.as_str(),
+        "av1"
+            | "prores"
+            | "prores_422"
+            | "prores_hq"
+            | "prores_422_hq"
+            | "prores_4444"
+            | "prores_4444_xq"
+            | "avc_intra"
+            | "h264_intra"
+            | "mjpeg"
+>>>>>>> 60ba107a4764d9d9105ac366e0b516e3a178ad03
     );
     if let Some(reg) = registry.as_ref() {
         opts.apply_registry(reg)?;

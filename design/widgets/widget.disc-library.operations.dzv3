@@ -4,7 +4,11 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
+<<<<<<< HEAD
   "content_digest": "sha256:2232cb68108f2e3a803c3052058508985b9c50a91008323bad99d8c414b1e99e",
+=======
+  "content_digest": "sha256:7dc73d0f98842b8c7633329e1973f8a7d9fb25a0e325015fdfd3980040c3d483",
+>>>>>>> 60ba107a4764d9d9105ac366e0b516e3a178ad03
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1527,6 +1531,7 @@
     },
     "timecode_slate": {
       "label": "Timecode burn-in, slate and safe areas",
+<<<<<<< HEAD
       "actions": [
         "burn",
         "slate",
@@ -1578,6 +1583,10 @@
         "workers:uint",
         "yolo:bool"
       ]
+=======
+      "actions": ["burn", "slate", "guides"],
+      "fields": ["source:path", "output:path", "report:path", "burn_in:bool", "width:uint", "height:uint", "output_depth:choice:source|8|10|12|16", "codec:choice:auto|h264|prores|prores_4444|prores_4444_xq|png", "bitrate_kbps:uint", "rate_control:choice:auto|crf|cqp|vbr|cbr", "quality:uint", "gop:uint", "timecode_position:choice:top_left|top_right|bottom_left|bottom_right|top_center|bottom_center|center", "timecode_height_pct:float", "timecode_box:bool", "timecode_opacity:float", "timecode_colour:text", "slate_frames:uint", "slate_title:text", "slate_subtitle:text", "slate_reel:text", "slate_date:text", "slate_operator:text", "slate_notes:text", "slate_background:choice:black|white|grey", "slate_title_pct:float", "slate_text_pct:float", "frame_rate_num:uint", "frame_rate_den:uint", "frame_rate_source:bool", "drop_frame:bool", "start_frame:uint", "start_timecode:text", "safe_areas:bool", "action_safe_width_pct:float", "action_safe_height_pct:float", "title_safe_width_pct:float", "title_safe_height_pct:float", "guide_style:choice:outline|corners|crosshair", "guide_width_pct:float", "guide_opacity:float", "guide_colour:text", "workers:uint", "yolo:bool"]
+>>>>>>> 60ba107a4764d9d9105ac366e0b516e3a178ad03
     },
     "radio_hub": {
       "label": "Internet radio",

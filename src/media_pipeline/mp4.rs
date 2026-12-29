@@ -1421,7 +1421,7 @@ impl Mp4Writer {
         let cfg_box = if has_cfg
             && !matches!(
                 &self.video_fourcc,
-                b"apch" | b"apcn" | b"apcs" | b"apco" | b"png "
+                b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" | b"png "
             )
         {
             box_wrap(&self.video_config_fourcc, &self.avcc_record)
@@ -3222,6 +3222,7 @@ fn inspect_single_track_streaming(
             | b"apcs"
             | b"apco"
             | b"ap4h"
+            | b"ap4x"
             | b"jpeg"
             | b"mjpa"
             | b"mjpg"

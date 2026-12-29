@@ -10910,6 +10910,16 @@ impl App {
                             "prores" => "ProRes", "h264" => "H.264",
                             "mp4" => "MP4", "mov" => "MOV", other => other,
                         }
+                    } else if self.operation.kind == "timecode_slate" && key == "codec" {
+                        match *choice {
+                            "auto" => "Auto",
+                            "h264" => "H.264",
+                            "prores" => "ProRes 422 HQ",
+                            "prores_4444" => "ProRes 4444",
+                            "prores_4444_xq" => "ProRes 4444 XQ",
+                            "png" => "PNG",
+                            other => other,
+                        }
                     } else if self.operation.kind == "scene_collections"
                         && matches!(key, "format" | "export_format")
                     {

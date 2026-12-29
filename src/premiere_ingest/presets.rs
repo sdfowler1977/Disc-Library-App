@@ -46,6 +46,8 @@ impl MezzanineCodec {
             Self::ProRes(ProResProfile::Lt) => "prores_lt".to_owned(),
             Self::ProRes(ProResProfile::Standard) => "prores_422".to_owned(),
             Self::ProRes(ProResProfile::Hq) => "prores_hq".to_owned(),
+            Self::ProRes(ProResProfile::Yuv4444) => "prores_4444".to_owned(),
+            Self::ProRes(ProResProfile::Yuv4444Xq) => "prores_4444_xq".to_owned(),
             Self::Dnxhr(profile) => profile.key().to_owned(),
             Self::H264 => "h264".to_owned(),
         }
@@ -59,6 +61,8 @@ impl MezzanineCodec {
                 ProResProfile::Lt => "ProRes 422 LT".to_owned(),
                 ProResProfile::Standard => "ProRes 422".to_owned(),
                 ProResProfile::Hq => "ProRes 422 HQ".to_owned(),
+                ProResProfile::Yuv4444 => "ProRes 4444".to_owned(),
+                ProResProfile::Yuv4444Xq => "ProRes 4444 XQ".to_owned(),
             },
             Self::Dnxhr(profile) => match profile {
                 DnxhrProfile::Lb => "DNxHR LB".to_owned(),
