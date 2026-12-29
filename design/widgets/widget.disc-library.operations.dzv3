@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7e618e1b0e66d9e0b34ca4bb04f8a51cf26d2c2e09be23dfd84bf41be5ee47b3",
+  "content_digest": "sha256:75f5c120a3b028b9a1eaff6cdca747d12dc97eaddba273b95e82b92b9e2cff28",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1475,7 +1475,9 @@
       "label": "Recording start",
       "fields": [
         "name:text",
-        "scene:text"
+        "scene:text",
+        "ad_skip_enter_frames:uint",
+        "ad_skip_resume_frames:uint"
       ]
     },
     "capture_stop": {
@@ -2056,6 +2058,39 @@
         "max_lines:uint",
         "cea_channel:choice:cc1|cc2|cc3|cc4|708",
         "overwrite:bool"
+      ]
+    },
+    "ad_breaks": {
+      "label": "Ad breaks & chapters",
+      "actions": [
+        "auto",
+        "analyze",
+        "export",
+        "chapters"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "cuts:list:start_ms.uint|end_ms.uint",
+        "markers:list:at_ms.uint|label.text",
+        "silence_db:int",
+        "silence_ms:uint",
+        "black_luma:uint",
+        "black_spread:uint",
+        "black_chroma:uint",
+        "black_ms:uint",
+        "chapter_ms:uint",
+        "scene_percent:uint",
+        "logo_percent:uint",
+        "level_db:uint",
+        "spectrum_percent:uint",
+        "repeat_ms:uint",
+        "min_ad_ms:uint",
+        "max_ad_ms:uint",
+        "score:uint",
+        "snap_ms:uint",
+        "stream_chunk_bytes:uint",
+        "audio_working_bytes:uint"
       ]
     },
     "render_delay": {
