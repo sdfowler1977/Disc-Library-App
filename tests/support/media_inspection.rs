@@ -118,21 +118,26 @@ fn atom<'a>(b: &'a [u8], name: &[u8]) -> &'a [u8] {
 }
 
 #[derive(Default)]
+struct AudioPackets {
+    asc: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
 struct AvPackets {
     avcc: Vec<u8>,
-    asc: Vec<u8>,
     video: Vec<Vec<u8>>,
-    audio: Vec<Vec<u8>>,
+    audio: std::collections::BTreeMap<usize, AudioPackets>,
     duration: u64,
 }
 impl AvPackets {
     fn decode(&self) -> DecodedMedia {
         let video = decode_h264_samples(&self.avcc, &self.video);
         let mut audio = vec![];
-        if !self.asc.is_empty() {
-            let (rate, ch) = aac_lc::validate_aac_lc_config(&self.asc).unwrap();
-            assert!(!self.audio.is_empty());
-            audio.push(aac_lc::decode_audio_with_rate(&self.audio, ch as usize, rate).unwrap());
+        for track in self.audio.values() {
+            let (rate, ch) = aac_lc::validate_aac_lc_config(&track.asc).unwrap();
+            assert!(!track.frames.is_empty());
+            audio.push(aac_lc::decode_audio_with_rate(&track.frames, ch as usize, rate).unwrap());
         }
         assert!(!video.is_empty());
         DecodedMedia { video, audio }
@@ -151,8 +156,8 @@ impl AvPackets {
             language: None,
             frames: self.video.len(),
         }];
-        if !self.asc.is_empty() {
-            let (rate, ch) = aac_lc::validate_aac_lc_config(&self.asc).unwrap();
+        for track in self.audio.values() {
+            let (rate, ch) = aac_lc::validate_aac_lc_config(&track.asc).unwrap();
             streams.push(ProbeStream {
                 kind: ProbeKind::Audio,
                 codec: "mp4a".into(),
@@ -161,7 +166,7 @@ impl AvPackets {
                 sample_rate: rate,
                 channels: ch,
                 language: None,
-                frames: self.audio.len(),
+                frames: track.frames.len(),
             });
         }
         Probe {
@@ -193,11 +198,24 @@ fn flv(bytes: &[u8]) -> AvPackets {
                 }
             }
             8 => {
-                assert_eq!(data[0] >> 4, 10);
-                if data[1] == 0 {
-                    p.asc = data[2..].to_vec()
+                let (id, kind, payload) = if data[0] == 0x95 {
+                    // Enhanced FLV OneTrack carries the codec and track
+                    // number before every AAC sequence header and frame.
+                    assert_eq!(&data[2..6], b"mp4a");
+                    assert_ne!(data[6], 0);
+                    (usize::from(data[6]), data[1], &data[7..])
                 } else {
-                    p.audio.push(data[2..].to_vec())
+                    assert_eq!(data[0] >> 4, 10);
+                    (0, data[1], &data[2..])
+                };
+                let track = p.audio.entry(id).or_default();
+                match kind {
+                    0 => track.asc = payload.to_vec(),
+                    1 => {
+                        assert!(!track.asc.is_empty() && !payload.is_empty());
+                        track.frames.push(payload.to_vec());
+                    }
+                    _ => panic!("unsupported FLV audio packet {kind}"),
                 }
             }
             18 => (),
@@ -235,7 +253,8 @@ fn fragments(bytes: &[u8]) -> AvPackets {
                 while es[i] & 128 != 0 {
                     i += 1;
                 }
-                p.asc = es[i + 1..i + 1 + es[i] as usize].to_vec();
+                p.audio.entry(id).or_default().asc =
+                    es[i + 1..i + 1 + es[i] as usize].to_vec();
             }
             _ => panic!("unsupported fragment entry {name:?}"),
         }
@@ -245,7 +264,8 @@ fn fragments(bytes: &[u8]) -> AvPackets {
         for (_, traf, _) in atoms(moof).into_iter().filter(|x| x.0 == b"traf") {
             let h = atom(traf, b"tfhd");
             let flags = be(h);
-            let (video, scale) = ids[&be(&h[4..])];
+            let id = be(&h[4..]);
+            let (video, scale) = ids[&id];
             let mut k = 8;
             let base = if flags & 1 != 0 {
                 k += 8;
@@ -296,7 +316,7 @@ fn fragments(bytes: &[u8]) -> AvPackets {
                     field(1024, 0);
                     field(2048, 0);
                     assert!(n > 0);
-                    (if video { &mut p.video } else { &mut p.audio })
+                    (if video { &mut p.video } else { &mut p.audio.get_mut(&id).unwrap().frames })
                         .push(bytes[off..off + n].to_vec());
                     off += n;
                 }

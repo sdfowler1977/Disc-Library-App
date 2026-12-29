@@ -1049,6 +1049,7 @@ fn resource_profiles_and_runtime_overrides_drive_real_execution() {
                 "source": source.to_string_lossy(),
                 "output": std_out.to_string_lossy(),
                 "resource_profile": "standard",
+                "accelerators": "cpu",
                 "auto_upscale": false,
                 "auto_start": false,
                 "queue_depth": 4,
