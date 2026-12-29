@@ -12615,6 +12615,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("capture_performance.window_frames", "Frames per capture performance evaluation window", 30, Unit::Count, Rule::Positive),
         ("capture_performance.ring_capacity", "Capture performance samples kept (zero keeps every sample)", 240, Unit::Count, Rule::NonNegative),
         ("capture_performance.persist_every_frames", "Frames between persisted capture performance snapshots", 15, Unit::Count, Rule::Positive),
+        ("capture_performance.sample_every_frames", "Frames between system load measurements", 1, Unit::Count, Rule::Positive),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),

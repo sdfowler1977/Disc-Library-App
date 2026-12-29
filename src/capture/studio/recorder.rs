@@ -2668,12 +2668,7 @@ fn run(
         auto_chapter_markers,
     );
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
-    // Performance monitoring rides along with the studio recording: the
-    // frame budget is the frame interval, and a disabled monitor simply
-    // leaves the session absent so the recording runs unwatched. Warnings
-    // never stop or discard the recording; they are reported.
-    let budget_ms =
-        (1_000_000_u128 / u128::from(settings.studio.fps.max(1))).max(1_000) as f64 / 1000.0;
+    let budget_ms = 1000.0 / f64::from(settings.studio.fps.max(1));
     let mut perf = match runtime_reg.as_ref() {
         Some(reg) => crate::capture_performance::PerformanceSession::from_registry(reg, budget_ms),
         None => crate::capture_performance::PerformanceSession::start(budget_ms),
@@ -2932,7 +2927,7 @@ fn run(
             );
             session.frame(crate::capture_performance::FrameMetrics {
                 render_ms: Some(frame.render_ms),
-                encoder_ms: Some(frame.encoder_ms),
+                encoder_ms: (frame.encoder_ms > 0.0).then_some(frame.encoder_ms),
                 write_ms: Some(frame.write_ms),
                 dropped_frames: dropped,
                 audio_underruns: underruns,
@@ -3342,7 +3337,7 @@ fn run(
     // never reaches back into the recording. Its warnings join the
     // recording's warnings so they surface where the capture reports them.
     if let Some(session) = perf.as_mut() {
-        let summary = session.finish(Some(&output));
+        let summary = session.finish((role != Output::Stream).then_some(output.as_path()));
         if let Some(history) = summary
             .get("warnings")
             .and_then(|warnings| warnings.get("history"))
@@ -7828,6 +7823,7 @@ impl PacketSink for EncodedStreamSink {
                         force_key = true;
                     }
                 }
+                let encode_start = Instant::now();
                 let res = if self.encoder.is_hardware() {
                     if self.encoder.is_p010() {
                         if self.pixel_buf.len() != self.width * self.height * 3 {
@@ -7891,7 +7887,10 @@ impl PacketSink for EncodedStreamSink {
                         LiveVideoEncoder::SoftwareCabac(_) => unreachable!(),
                     };
                     match hw_out {
-                        Ok(frames) => self.emit_hw_frames(frames, packet.pts_ms),
+                        Ok(frames) => {
+                            super::add_video_encode_time(encode_start.elapsed());
+                            self.emit_hw_frames(frames, packet.pts_ms)
+                        }
                         Err(hw_err) => {
                             if active_codec != disc_os_ffi::h264_annexb::LiveVideoCodec::H264 {
                                 // Never silently stuff H.264 AVCC bytes into an Enhanced RTMP HEVC/AV1 stream.
@@ -7923,6 +7922,7 @@ impl PacketSink for EncodedStreamSink {
                                 packet.pts_ms.saturating_mul(1000),
                                 force_key,
                             )?;
+                            super::add_video_encode_time(encode_start.elapsed());
                             if compressed.keyframe {
                                 self.inner.write_packet(&Packet {
                                     kind: super::encoder::PacketKind::Config,
@@ -7963,6 +7963,7 @@ impl PacketSink for EncodedStreamSink {
                         packet.pts_ms.saturating_mul(1000),
                         force_key,
                     )?;
+                    super::add_video_encode_time(encode_start.elapsed());
                     if compressed.keyframe {
                         self.inner.write_packet(&Packet {
                             kind: super::encoder::PacketKind::Config,
@@ -8975,6 +8976,7 @@ impl PacketSink for Mp4Sink {
                         self.height
                     ));
                 }
+                let encode_start = Instant::now();
                 crate::capture::bgra_to_nv12(&packet.bytes, self.width, self.height, &mut self.nv12);
                 // The picture is handed over in the format the profile
                 // names, so a ten bit encoder is fed ten bit samples.
@@ -9001,6 +9003,7 @@ impl PacketSink for Mp4Sink {
                     )
                 };
                 self.frame_index += 1;
+                super::add_video_encode_time(encode_start.elapsed());
                 self.writer.write_video(&self.picture, v_ts, v_dur)
             }
             PacketKind::Audio => {
@@ -9525,10 +9528,12 @@ impl PacketSink for OwnedContainerSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
         match packet.kind {
             super::encoder::PacketKind::KeyFrame | super::encoder::PacketKind::DeltaFrame => {
-                self.sink
-                    .as_mut()
-                    .ok_or("Recording already finished")?
-                    .push_bgra(&packet.bytes)?;
+                let sink = self.sink.as_mut().ok_or("Recording already finished")?;
+                let before = sink.video_write_time();
+                let started = Instant::now();
+                sink.push_bgra(&packet.bytes)?;
+                let write = sink.video_write_time().saturating_sub(before);
+                super::add_video_encode_time(started.elapsed().saturating_sub(write));
             }
             super::encoder::PacketKind::Audio => {
                 let bytes_per_frame = self.audio_channels.max(1) * 2;

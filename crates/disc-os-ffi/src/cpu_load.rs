@@ -29,9 +29,9 @@ pub fn system_cpu_times() -> Option<CpuTimes> {
 /// counters did not advance (the first sample of a meter, or a platform that
 /// reports frozen clocks).
 pub fn busy_percent_between(previous: CpuTimes, current: CpuTimes) -> Option<f64> {
-    let idle_delta = current.idle.wrapping_sub(previous.idle) as f64;
-    let kernel_delta = current.kernel.wrapping_sub(previous.kernel) as f64;
-    let user_delta = current.user.wrapping_sub(previous.user) as f64;
+    let idle_delta = current.idle.checked_sub(previous.idle)? as f64;
+    let kernel_delta = current.kernel.checked_sub(previous.kernel)? as f64;
+    let user_delta = current.user.checked_sub(previous.user)? as f64;
     let total = idle_delta + kernel_delta + user_delta;
     if !total.is_finite() || total <= 0.0 {
         return None;
@@ -44,14 +44,15 @@ pub fn busy_percent_between(previous: CpuTimes, current: CpuTimes) -> Option<f64
 fn platform_cpu_times() -> Option<CpuTimes> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     let first = text.lines().next()?;
-    let mut fields = first.split_whitespace();
+    let fields = first.split_whitespace();
     // The aggregate row is "cpu  user nice system idle iowait irq softirq
     // steal guest guest_nice"; anything past idle plus its wait siblings is
     // busy time the kernel already folded into the user/system columns.
     let numbers: Vec<u64> = fields
         .skip(1)
-        .filter_map(|field| field.parse::<u64>().ok())
-        .collect();
+        .map(|field| field.parse::<u64>())
+        .collect::<Result<_, _>>()
+        .ok()?;
     if numbers.len() < 4 {
         return None;
     }
@@ -79,10 +80,16 @@ fn platform_cpu_times() -> Option<CpuTimes> {
     if ok == 0 {
         return None;
     }
+    // GetSystemTimes includes idle time in the kernel counter.
+    split_system_times(idle.ticks(), kernel.ticks(), user.ticks())
+}
+
+#[cfg(any(windows, test))]
+fn split_system_times(idle: u64, kernel: u64, user: u64) -> Option<CpuTimes> {
     Some(CpuTimes {
-        idle: filetime_millis(&idle)?,
-        kernel: filetime_millis(&kernel)?,
-        user: filetime_millis(&user)?,
+        idle,
+        kernel: kernel.checked_sub(idle)?,
+        user,
     })
 }
 
@@ -97,7 +104,13 @@ mod sys_windows {
     #[derive(Clone, Copy, Default)]
     pub struct FILETIME {
         pub low: u32,
-        pub high: i32,
+        pub high: u32,
+    }
+
+    impl FILETIME {
+        pub fn ticks(self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
     }
 
     #[link(name = "kernel32")]
@@ -110,39 +123,57 @@ mod sys_windows {
     }
 }
 
-#[cfg(windows)]
-fn filetime_millis(value: &sys_windows::FILETIME) -> Option<u64> {
-    // SAFETY invariant: the caller owns the FILETIME and it stays alive for
-    // the duration of the union read; both fields are plain integers.
-    let combined = unsafe { std::mem::transmute::<sys_windows::FILETIME, u64>(*value) };
-    // 100-nanosecond ticks to milliseconds; saturating keeps a corrupt far
-    // future clock from wrapping the meter into nonsense.
-    Some(combined / 10_000)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn busy_percent_measures_the_delta() {
-        let previous = CpuTimes { idle: 100, kernel: 50, user: 50 };
-        let current = CpuTimes { idle: 180, kernel: 80, user: 90 };
-        // 300 jiffies elapsed, 80 idle -> 73.333 percent busy.
+        let previous = CpuTimes {
+            idle: 100,
+            kernel: 50,
+            user: 50,
+        };
+        let current = CpuTimes {
+            idle: 180,
+            kernel: 80,
+            user: 90,
+        };
+        // 80 idle, 30 kernel and 40 user ticks elapsed.
         let percent = busy_percent_between(previous, current).expect("delta");
-        assert!((percent - 73.3333333).abs() < 0.001, "{percent}");
+        assert!((percent - 100.0 * 70.0 / 150.0).abs() < 0.001, "{percent}");
+        assert_eq!(busy_percent_between(current, previous), None);
+    }
+
+    #[test]
+    fn inclusive_kernel_time_counts_idle_only_once() {
+        let previous = split_system_times(100, 150, 50).unwrap();
+        let current = split_system_times(180, 240, 60).unwrap();
+        assert_eq!(busy_percent_between(previous, current), Some(20.0));
     }
 
     #[test]
     fn frozen_counters_report_unmeasured() {
-        let sample = CpuTimes { idle: 10, kernel: 10, user: 10 };
+        let sample = CpuTimes {
+            idle: 10,
+            kernel: 10,
+            user: 10,
+        };
         assert_eq!(busy_percent_between(sample, sample), None);
     }
 
     #[test]
     fn idle_machine_reports_zero() {
-        let previous = CpuTimes { idle: 0, kernel: 0, user: 0 };
-        let current = CpuTimes { idle: 100, kernel: 0, user: 0 };
+        let previous = CpuTimes {
+            idle: 0,
+            kernel: 0,
+            user: 0,
+        };
+        let current = CpuTimes {
+            idle: 100,
+            kernel: 0,
+            user: 0,
+        };
         assert_eq!(busy_percent_between(previous, current), Some(0.0));
     }
 

@@ -854,6 +854,51 @@ impl App {
         }
     }
 
+    fn draw_capture_performance(&self, c: &mut Canvas, x: i32, y: i32, width: i32) {
+        let Some(status) = crate::capture_performance::live_status() else { return };
+        if status["enabled"] != true {
+            c.txt(x, y, width, "Performance monitoring is off", 11, false, MUTED);
+            return;
+        }
+        let sample = &status["latest"];
+        if sample.is_null() {
+            c.txt(x, y, width, "Waiting for the first frame", 11, false, MUTED);
+            return;
+        }
+        let metric = |name: &str, decimals: usize| {
+            sample[name].as_f64().map_or_else(|| "–".to_owned(), |v| format!("{v:.decimals$}"))
+        };
+        let loads = format!("CPU {}%   RAM {}%", metric("cpu_load_percent", 0), metric("memory_load_percent", 0));
+        let timings = format!("Render {}   Encode {}   Lag {} ms",
+            metric("render_ms", 1), metric("encoder_ms", 1), metric("write_lag_ms", 1));
+        let losses = format!("Drops {}   Underruns {}", status["dropped_frames"], status["audio_underruns"]);
+        let active = status["warnings"]["active"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let critical = active.iter().any(|warning| warning["severity"] == "critical");
+        let level = if critical { "Critical" } else { "Warning" };
+        let color = if critical { RED } else { AMBER };
+        let names = active.iter().map(|warning| match warning["metric"].as_str() {
+            Some("cpu_load_percent") => "CPU",
+            Some("memory_load_percent") => "RAM",
+            Some("render_ms") => "render",
+            Some("encoder_ms") => "encode",
+            Some("write_lag_ms") => "write lag",
+            Some("dropped_frames") => "drops",
+            Some("audio_underruns") => "audio",
+            _ => "capture",
+        }).collect::<Vec<_>>().join(", ");
+        let (line, alert) = if width >= 540 {
+            (format!("{loads}    {timings}    {losses}"), String::new())
+        } else {
+            (format!("{loads}   {timings}"), losses)
+        };
+        c.txt(x, y, width, &line, 10, false, SOFT);
+        if active.is_empty() {
+            c.txt(x, y + 14, width, &format!("Monitoring   {alert}"), 10, false, MUTED);
+        } else {
+            c.txt(x, y + 14, width, &format!("{level} · {names}   {alert}"), 10, true, color);
+        }
+    }
+
     fn draw_capture_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let mode = if self.edit.queen {
@@ -883,7 +928,7 @@ impl App {
 
         // Top row: Declarative Capture Monitor Picker (left) + Recording Settings Standard MP4 (right).
         let top = 82;
-        let top_h = 264;
+        let top_h = if self.has_active_capture() { 264 } else { 232 };
         let gap = 10;
         let lw = ((full_w - gap) * 56) / 100;
         let rx = left + lw + gap;
@@ -1121,79 +1166,8 @@ impl App {
             if active_capture.is_some() { 4 } else { 1 },
         );
 
-        // Live performance strip: while a capture runs in this process the
-        // monitor reports the newest sample and whichever warnings are
-        // firing. The strip only reports; it never holds the capture.
         if active_capture.is_some() {
-            let status = crate::capture_performance::live_status();
-            let latest = status.as_ref().and_then(|s| s.get("latest")).cloned();
-            let read = |key: &str| {
-                latest
-                    .as_ref()
-                    .and_then(|sample| sample.get(key))
-                    .and_then(|value| value.as_f64())
-            };
-            let count = |key: &str| {
-                latest
-                    .as_ref()
-                    .and_then(|sample| sample.get(key))
-                    .and_then(|value| value.as_u64())
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "--".to_owned())
-            };
-            let one_decimal = |value: Option<f64>| match value {
-                Some(value) => format!("{value:.1}"),
-                None => "--".to_owned(),
-            };
-            let metrics_line = if latest.is_some() {
-                format!(
-                    "CPU {}%  MEM {}%  render {}ms  enc {}ms  write-lag {}ms  dropped {}  underrun {}",
-                    read("cpu_load_percent").map_or_else(|| "--".to_owned(), |v| format!("{v:.0}")),
-                    read("memory_load_percent").map_or_else(|| "--".to_owned(), |v| format!("{v:.0}")),
-                    one_decimal(read("render_ms")),
-                    one_decimal(read("encoder_ms")),
-                    one_decimal(read("write_lag_ms")),
-                    count("dropped_frames"),
-                    count("audio_underruns"),
-                )
-            } else {
-                "Monitoring starts with the first frame".to_owned()
-            };
-            let (warnings_line, warnings_color) = match status.as_ref() {
-                None => ("Performance monitoring is off".to_owned(), MUTED),
-                Some(status) => {
-                    if latest.is_none() {
-                        ("Collecting first samples".to_owned(), MUTED)
-                    } else if let Some(active) = status
-                        .get("warnings")
-                        .and_then(|warnings| warnings.get("active"))
-                        .and_then(|active| active.as_array())
-                    {
-                        if active.is_empty() {
-                            ("Performance nominal".to_owned(), MUTED)
-                        } else {
-                            let critical = active.iter().any(|warning| {
-                                warning.get("severity").and_then(|s| s.as_str()) == Some("critical")
-                            });
-                            let messages: Vec<String> = active
-                                .iter()
-                                .filter_map(|warning| {
-                                    warning
-                                        .get("message")
-                                        .and_then(|message| message.as_str())
-                                        .map(str::to_owned)
-                                })
-                                .collect();
-                            (messages.join(" · "), if critical { RED } else { AMBER })
-                        }
-                    } else {
-                        ("Performance nominal".to_owned(), MUTED)
-                    }
-                }
-            };
-            let strip_w = (lw - pad * 2).max(120);
-            c.txt(left_x, top + 234, strip_w, &metrics_line, 10, false, SOFT);
-            c.txt(left_x, top + 248, strip_w, &warnings_line, 10, false, warnings_color);
+            self.draw_capture_performance(c, left_x, top + 234, lw - pad * 2);
         }
 
         if !self.capture_details {

@@ -84,6 +84,8 @@ pub const KEY_WINDOW_FRAMES: &str = "capture_performance.window_frames";
 pub const KEY_RING_CAPACITY: &str = "capture_performance.ring_capacity";
 pub const KEY_PERSIST_EVERY: &str = "capture_performance.persist_every_frames";
 
+pub const KEY_SAMPLE_EVERY: &str = "capture_performance.sample_every_frames";
+
 /// The persisted live-record file name inside the data directory.
 pub const STATE_FILE: &str = "capture_performance.json";
 
@@ -127,15 +129,8 @@ impl CpuLoadMeter {
     /// answer or the meter has no baseline yet.
     pub fn measure(&mut self) -> Option<f64> {
         let current = disc_os_ffi::cpu_load::system_cpu_times()?;
-        let percent = match self.previous {
-            Some(previous) => disc_os_ffi::cpu_load::busy_percent_between(previous, current)?,
-            None => {
-                self.previous = Some(current);
-                return None;
-            }
-        };
-        self.previous = Some(current);
-        Some(percent)
+        let previous = self.previous.replace(current)?;
+        disc_os_ffi::cpu_load::busy_percent_between(previous, current)
     }
 }
 
@@ -146,9 +141,7 @@ pub fn measure_system_load(cpu: &mut CpuLoadMeter) -> SystemLoad {
     let capacity = crate::memory_budget::measure_system();
     let memory_load_percent = if capacity.system_total > 0 {
         let available = capacity.system_available.min(capacity.system_total);
-        Some(
-            ((capacity.system_total - available) as f64 / capacity.system_total as f64) * 100.0,
-        )
+        Some(((capacity.system_total - available) as f64 / capacity.system_total as f64) * 100.0)
     } else {
         None
     };
@@ -255,14 +248,26 @@ impl PerformanceThresholds {
     /// levels non-negative and the evaluation window at least one frame.
     pub fn validate(&self) -> R<()> {
         let pairs: [(&str, f64, f64); 5] = [
-            ("cpu_warn_percent", self.cpu_warn_percent, self.cpu_critical_percent),
+            (
+                "cpu_warn_percent",
+                self.cpu_warn_percent,
+                self.cpu_critical_percent,
+            ),
             (
                 "memory_warn_percent",
                 self.memory_warn_percent,
                 self.memory_critical_percent,
             ),
-            ("encoder_ms_warn", self.encoder_ms_warn, self.encoder_ms_critical),
-            ("render_ms_warn", self.render_ms_warn, self.render_ms_critical),
+            (
+                "encoder_ms_warn",
+                self.encoder_ms_warn,
+                self.encoder_ms_critical,
+            ),
+            (
+                "render_ms_warn",
+                self.render_ms_warn,
+                self.render_ms_critical,
+            ),
             (
                 "write_lag_ms_warn",
                 self.write_lag_ms_warn,
@@ -271,7 +276,9 @@ impl PerformanceThresholds {
         ];
         for (name, warn, critical) in pairs {
             if !warn.is_finite() || warn < 0.0 {
-                return Err(format!("{OPERATION}.{name} must be a number of at least zero"));
+                return Err(format!(
+                    "{OPERATION}.{name} must be a number of at least zero"
+                ));
             }
             if !critical.is_finite() || critical < 0.0 {
                 let critical_name = format!("{name}").replacen("_warn", "_critical", 1);
@@ -285,7 +292,12 @@ impl PerformanceThresholds {
                 ));
             }
         }
-        for name in ["cpu_warn_percent", "cpu_critical_percent", "memory_warn_percent", "memory_critical_percent"] {
+        for name in [
+            "cpu_warn_percent",
+            "cpu_critical_percent",
+            "memory_warn_percent",
+            "memory_critical_percent",
+        ] {
             let value = match name {
                 "cpu_warn_percent" => self.cpu_warn_percent,
                 "cpu_critical_percent" => self.cpu_critical_percent,
@@ -347,7 +359,8 @@ impl PerformanceThresholds {
         self.render_ms_critical = self.render_ms_critical.max(self.render_ms_warn);
         self.write_lag_ms_critical = self.write_lag_ms_critical.max(self.write_lag_ms_warn);
         self.dropped_frames_critical = self.dropped_frames_critical.max(self.dropped_frames_warn);
-        self.audio_underruns_critical = self.audio_underruns_critical.max(self.audio_underruns_warn);
+        self.audio_underruns_critical =
+            self.audio_underruns_critical.max(self.audio_underruns_warn);
         self.window_frames = self.window_frames.max(1);
     }
 
@@ -377,16 +390,8 @@ impl PerformanceThresholds {
     /// to the built-in default for any key the registry cannot answer and
     /// normalizing the result so a running capture never dies on it.
     pub fn from_registry(registry: &crate::settings_registry::SettingsRegistry) -> Self {
-        let float = |key: &str, fallback: f64| {
-            registry.get_float(key).unwrap_or(fallback)
-        };
-        let int = |key: &str, fallback: u64| {
-            registry
-                .get_int(key)
-                .ok()
-                .and_then(|value| u64::try_from(value).ok())
-                .unwrap_or(fallback)
-        };
+        let float = |key: &str, fallback: f64| registry.get_float(key).unwrap_or(fallback);
+        let int = |key: &str, fallback: u64| registry.get_u64(key).unwrap_or(fallback);
         let mut thresholds = Self {
             cpu_warn_percent: float(KEY_CPU_WARN, 70.0),
             cpu_critical_percent: float(KEY_CPU_CRITICAL, 90.0),
@@ -410,10 +415,7 @@ impl PerformanceThresholds {
     }
 
     /// Write the whole threshold set into the settings registry.
-    pub fn set_registry(
-        &self,
-        registry: &mut crate::settings_registry::SettingsRegistry,
-    ) -> R<()> {
+    pub fn set_registry(&self, registry: &mut crate::settings_registry::SettingsRegistry) -> R<()> {
         put_float(registry, KEY_CPU_WARN, self.cpu_warn_percent)?;
         put_float(registry, KEY_CPU_CRITICAL, self.cpu_critical_percent)?;
         put_float(registry, KEY_MEMORY_WARN, self.memory_warn_percent)?;
@@ -427,7 +429,11 @@ impl PerformanceThresholds {
         put_int(registry, KEY_DROPPED_WARN, self.dropped_frames_warn)?;
         put_int(registry, KEY_DROPPED_CRITICAL, self.dropped_frames_critical)?;
         put_int(registry, KEY_UNDERRUN_WARN, self.audio_underruns_warn)?;
-        put_int(registry, KEY_UNDERRUN_CRITICAL, self.audio_underruns_critical)?;
+        put_int(
+            registry,
+            KEY_UNDERRUN_CRITICAL,
+            self.audio_underruns_critical,
+        )?;
         put_int(registry, KEY_WINDOW_FRAMES, self.window_frames)?;
         put_int(registry, KEY_RING_CAPACITY, self.ring_capacity)?;
         Ok(())
@@ -476,9 +482,13 @@ pub fn apply_threshold_patch(
     let whole = |key: &str, value: &Value| -> R<u64> {
         let parsed = number(key, value)?;
         if parsed < 0.0 {
-            return Err(format!("{OPERATION} thresholds: {key} must be at least zero"));
+            return Err(format!(
+                "{OPERATION} thresholds: {key} must be at least zero"
+            ));
         }
-        Ok(parsed as u64)
+        value
+            .as_u64()
+            .ok_or_else(|| format!("{OPERATION} thresholds: {key} must be a whole number"))
     };
     for (key, value) in patch {
         match key.as_str() {
@@ -603,6 +613,24 @@ pub struct FrameMetrics {
     pub audio_underruns: u64,
 }
 
+impl FrameMetrics {
+    /// Split a timed video submission using the sink's cumulative mux time.
+    pub fn video(
+        render_ms: f64,
+        started: Instant,
+        before: std::time::Duration,
+        after: std::time::Duration,
+    ) -> Self {
+        let write = after.saturating_sub(before);
+        Self {
+            render_ms: Some(render_ms),
+            encoder_ms: Some(started.elapsed().saturating_sub(write).as_secs_f64() * 1000.0),
+            write_ms: (!write.is_zero()).then_some(write.as_secs_f64() * 1000.0),
+            ..Self::default()
+        }
+    }
+}
+
 /// One recorded frame sample.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PerformanceSample {
@@ -672,12 +700,7 @@ impl PerformanceSample {
 // The monitor
 // ---------------------------------------------------------------------------
 
-fn mean_and_max(
-    sum: f64,
-    count: u64,
-    max: f64,
-    unit: &str,
-) -> Value {
+fn mean_and_max(sum: f64, count: u64, max: f64, unit: &str) -> Value {
     if count == 0 {
         return json!({"avg": null, "max": null, "samples": 0, "unit": unit});
     }
@@ -697,7 +720,11 @@ struct MetricTotals {
 
 impl MetricTotals {
     fn new() -> Self {
-        Self { sum: 0.0, count: 0, max: 0.0 }
+        Self {
+            sum: 0.0,
+            count: 0,
+            max: 0.0,
+        }
     }
 
     fn add(&mut self, value: f64) {
@@ -740,23 +767,22 @@ pub struct CapturePerformanceMonitor {
     memory: MetricTotals,
     process_memory_max: Option<u64>,
     window_frames_seen: u64,
-    window_render_max: f64,
-    window_encoder_max: f64,
-    window_write_lag_max: f64,
+    window_render_max: Option<f64>,
+    window_encoder_max: Option<f64>,
+    window_write_lag_max: Option<f64>,
     window_dropped: u64,
     window_underruns: u64,
     window_cpu: Option<f64>,
     window_memory: Option<f64>,
-    warnings: Vec<PerformanceWarning>,
+    warnings: std::collections::VecDeque<PerformanceWarning>,
+    warning_count: u64,
+    latest_load: SystemLoad,
     active: BTreeMap<String, PerformanceWarning>,
 }
 
 impl CapturePerformanceMonitor {
     /// Build a monitor from explicit configuration.
-    pub fn new(
-        enabled: bool,
-        thresholds: PerformanceThresholds,
-    ) -> Self {
+    pub fn new(enabled: bool, thresholds: PerformanceThresholds) -> Self {
         let now_ms = unix_now_ms();
         Self {
             enabled,
@@ -776,14 +802,16 @@ impl CapturePerformanceMonitor {
             memory: MetricTotals::new(),
             process_memory_max: None,
             window_frames_seen: 0,
-            window_render_max: 0.0,
-            window_encoder_max: 0.0,
-            window_write_lag_max: 0.0,
+            window_render_max: None,
+            window_encoder_max: None,
+            window_write_lag_max: None,
             window_dropped: 0,
             window_underruns: 0,
             window_cpu: None,
             window_memory: None,
-            warnings: Vec::new(),
+            warnings: std::collections::VecDeque::new(),
+            warning_count: 0,
+            latest_load: SystemLoad::default(),
             active: BTreeMap::new(),
         }
     }
@@ -828,14 +856,16 @@ impl CapturePerformanceMonitor {
         self.memory = MetricTotals::new();
         self.process_memory_max = None;
         self.window_frames_seen = 0;
-        self.window_render_max = 0.0;
-        self.window_encoder_max = 0.0;
-        self.window_write_lag_max = 0.0;
+        self.window_render_max = None;
+        self.window_encoder_max = None;
+        self.window_write_lag_max = None;
         self.window_dropped = 0;
         self.window_underruns = 0;
         self.window_cpu = None;
         self.window_memory = None;
         self.warnings.clear();
+        self.warning_count = 0;
+        self.latest_load = SystemLoad::default();
         self.active.clear();
         self.started = Instant::now();
         self.started_ms = unix_now_ms();
@@ -843,7 +873,11 @@ impl CapturePerformanceMonitor {
 
     /// Record one frame observation. Returns the warnings this observation
     /// fired, if it closed an evaluation window.
-    pub fn observe(&mut self, metrics: FrameMetrics, system_load: Option<SystemLoad>) -> Vec<PerformanceWarning> {
+    pub fn observe(
+        &mut self,
+        metrics: FrameMetrics,
+        system_load: Option<SystemLoad>,
+    ) -> Vec<PerformanceWarning> {
         if !self.enabled {
             return Vec::new();
         }
@@ -853,6 +887,9 @@ impl CapturePerformanceMonitor {
         let write_lag_ms = metrics
             .write_ms
             .map(|write_ms| (write_ms - self.budget_hint_ms()).max(0.0));
+        if let Some(load) = system_load {
+            self.latest_load = load;
+        }
         let sample = PerformanceSample {
             seq: self.sequence,
             at_ms: unix_now_ms(),
@@ -862,38 +899,45 @@ impl CapturePerformanceMonitor {
             write_lag_ms,
             dropped_frames: metrics.dropped_frames,
             audio_underruns: metrics.audio_underruns,
-            cpu_load_percent: system_load.as_ref().and_then(|load| load.cpu_load_percent),
-            memory_load_percent: system_load
-                .as_ref()
-                .and_then(|load| load.memory_load_percent),
-            process_memory_bytes: system_load
-                .as_ref()
-                .and_then(|load| load.process_memory_bytes),
+            cpu_load_percent: self.latest_load.cpu_load_percent,
+            memory_load_percent: self.latest_load.memory_load_percent,
+            process_memory_bytes: self.latest_load.process_memory_bytes,
         };
         if let Some(value) = sample.render_ms {
             self.render.add(value);
-            self.window_render_max = self.window_render_max.max(value);
+            self.window_render_max = Some(
+                self.window_render_max
+                    .map_or(value, |prior| prior.max(value)),
+            );
         }
         if let Some(value) = sample.encoder_ms {
             self.encoder.add(value);
-            self.window_encoder_max = self.window_encoder_max.max(value);
+            self.window_encoder_max = Some(
+                self.window_encoder_max
+                    .map_or(value, |prior| prior.max(value)),
+            );
         }
         if let Some(value) = sample.write_lag_ms {
             self.write_lag.add(value);
-            self.window_write_lag_max = self.window_write_lag_max.max(value);
+            self.window_write_lag_max = Some(
+                self.window_write_lag_max
+                    .map_or(value, |prior| prior.max(value)),
+            );
         }
         if let Some(load) = system_load {
             if let Some(value) = load.cpu_load_percent {
                 self.cpu.add(value);
-                self.window_cpu = Some(value);
+                self.window_cpu = Some(self.window_cpu.map_or(value, |prior| prior.max(value)));
             }
             if let Some(value) = load.memory_load_percent {
                 self.memory.add(value);
-                self.window_memory = Some(value);
+                self.window_memory =
+                    Some(self.window_memory.map_or(value, |prior| prior.max(value)));
             }
             if let Some(value) = load.process_memory_bytes {
                 self.process_memory_max = Some(
-                    self.process_memory_max.map_or(value, |current| current.max(value)),
+                    self.process_memory_max
+                        .map_or(value, |current| current.max(value)),
                 );
             }
         }
@@ -916,12 +960,11 @@ impl CapturePerformanceMonitor {
         let mut fired = Vec::new();
         if self.window_frames_seen >= self.thresholds.window_frames {
             fired = self.evaluate_window();
-            self.warnings.extend(fired.iter().cloned());
             self.record_active(&fired);
             self.window_frames_seen = 0;
-            self.window_render_max = 0.0;
-            self.window_encoder_max = 0.0;
-            self.window_write_lag_max = 0.0;
+            self.window_render_max = None;
+            self.window_encoder_max = None;
+            self.window_write_lag_max = None;
             self.window_dropped = 0;
             self.window_underruns = 0;
             self.window_cpu = None;
@@ -943,22 +986,71 @@ impl CapturePerformanceMonitor {
         let mut fired = Vec::new();
         let thresholds = self.thresholds;
         if let Some(value) = self.window_cpu {
-            raise(&mut fired, "cpu_load_percent", thresholds.cpu_warn_percent, thresholds.cpu_critical_percent, value, "%");
+            raise(
+                &mut fired,
+                "cpu_load_percent",
+                thresholds.cpu_warn_percent,
+                thresholds.cpu_critical_percent,
+                value,
+                "%",
+            );
         }
         if let Some(value) = self.window_memory {
-            raise(&mut fired, "memory_load_percent", thresholds.memory_warn_percent, thresholds.memory_critical_percent, value, "%");
+            raise(
+                &mut fired,
+                "memory_load_percent",
+                thresholds.memory_warn_percent,
+                thresholds.memory_critical_percent,
+                value,
+                "%",
+            );
         }
-        if self.window_encoder_max > 0.0 || thresholds.encoder_ms_warn == 0.0 {
-            raise(&mut fired, "encoder_ms", thresholds.encoder_ms_warn, thresholds.encoder_ms_critical, self.window_encoder_max, " ms");
+        if let Some(value) = self.window_encoder_max {
+            raise(
+                &mut fired,
+                "encoder_ms",
+                thresholds.encoder_ms_warn,
+                thresholds.encoder_ms_critical,
+                value,
+                " ms",
+            );
         }
-        if self.window_render_max > 0.0 || thresholds.render_ms_warn == 0.0 {
-            raise(&mut fired, "render_ms", thresholds.render_ms_warn, thresholds.render_ms_critical, self.window_render_max, " ms");
+        if let Some(value) = self.window_render_max {
+            raise(
+                &mut fired,
+                "render_ms",
+                thresholds.render_ms_warn,
+                thresholds.render_ms_critical,
+                value,
+                " ms",
+            );
         }
-        if self.window_write_lag_max > 0.0 || thresholds.write_lag_ms_warn == 0.0 {
-            raise(&mut fired, "write_lag_ms", thresholds.write_lag_ms_warn, thresholds.write_lag_ms_critical, self.window_write_lag_max, " ms");
+        if let Some(value) = self.window_write_lag_max {
+            raise(
+                &mut fired,
+                "write_lag_ms",
+                thresholds.write_lag_ms_warn,
+                thresholds.write_lag_ms_critical,
+                value,
+                " ms",
+            );
         }
-        raise(&mut fired, "dropped_frames", thresholds.dropped_frames_warn as f64, thresholds.dropped_frames_critical as f64, self.window_dropped as f64, "");
-        raise(&mut fired, "audio_underruns", thresholds.audio_underruns_warn as f64, thresholds.audio_underruns_critical as f64, self.window_underruns as f64, "");
+        raise(
+            &mut fired,
+            "dropped_frames",
+            thresholds.dropped_frames_warn as f64,
+            thresholds.dropped_frames_critical as f64,
+            self.window_dropped as f64,
+            "",
+        );
+        raise(
+            &mut fired,
+            "audio_underruns",
+            thresholds.audio_underruns_warn as f64,
+            thresholds.audio_underruns_critical as f64,
+            self.window_underruns as f64,
+            "",
+        );
         fired
     }
 
@@ -969,25 +1061,22 @@ impl CapturePerformanceMonitor {
             return Vec::new();
         }
         let fired = self.evaluate_window();
-        self.warnings.extend(fired.iter().cloned());
         self.record_active(&fired);
         fired
     }
 
     fn record_active(&mut self, fired: &[PerformanceWarning]) {
-        // The active set reflects the latest window: metrics that did not
-        // fire leave it, and a critical replaces a warning of the same
-        // metric.
-        let fired_metrics: std::collections::HashSet<String> =
-            fired.iter().map(|warning| warning.metric.clone()).collect();
-        self.active.retain(|metric, _| fired_metrics.contains(metric));
+        self.active.clear();
+        self.warning_count += fired.len() as u64;
         for warning in fired {
-            match self.active.get(&warning.metric) {
-                Some(current) if current.severity > warning.severity => {}
-                _ => {
-                    self.active.insert(warning.metric.clone(), warning.clone());
-                }
-            }
+            self.active.insert(warning.metric.clone(), warning.clone());
+            self.warnings.push_back(warning.clone());
+        }
+        // Bound snapshot size on long captures, keeping the lifetime total.
+        let capacity = self.thresholds.ring_capacity as usize;
+        if capacity > 0 {
+            let excess = self.warnings.len().saturating_sub(capacity);
+            self.warnings.drain(..excess);
         }
     }
 
@@ -1014,7 +1103,7 @@ impl CapturePerformanceMonitor {
                 "process_memory_bytes_max": self.process_memory_max,
             },
             "warnings": {
-                "total": self.warnings.len(),
+                "total": self.warning_count,
                 "active": self.active.values().map(PerformanceWarning::to_json).collect::<Vec<_>>(),
             },
             "thresholds": self.thresholds.to_json(),
@@ -1050,7 +1139,7 @@ impl CapturePerformanceMonitor {
             "memory_load_percent": if self.memory.count > 0 { self.memory.json("%") } else { Value::Null },
             "process_memory_bytes_max": self.process_memory_max,
             "warnings": {
-                "total": self.warnings.len(),
+                "total": self.warning_count,
                 "active": self.active.values().map(PerformanceWarning::to_json).collect::<Vec<_>>(),
                 "history": self.warnings.iter().map(PerformanceWarning::to_json).collect::<Vec<_>>(),
             },
@@ -1070,9 +1159,8 @@ impl CapturePerformanceMonitor {
     /// The persisted live record: enough for another process to report the
     /// live view and, after a stop, the final summary.
     pub fn persist_payload(&self) -> Value {
-        let finished = self.frames > 0;
         json!({
-            "active": self.enabled && !finished,
+            "active": self.enabled,
             "updated_ms": unix_now_ms(),
             "elapsed_ms": self.started.elapsed().as_millis() as u64,
             "frames": self.frames,
@@ -1108,7 +1196,7 @@ fn raise(
     value: f64,
     unit: &str,
 ) {
-    let (severity, threshold) = if value >= critical && critical > 0.0 {
+    let (severity, threshold) = if value >= critical {
         (Severity::Critical, critical)
     } else if value >= warn {
         (Severity::Warning, warn)
@@ -1175,10 +1263,23 @@ pub fn persist_state_to(path: &Path, value: &Value) -> R<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
-    Ok(())
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temporary = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::File::create_new(&temporary).map_err(|e| e.to_string())?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(temporary);
+            error.to_string()
+        })
 }
 
 /// Read a persisted record from an explicit path, or `None` when the file
@@ -1222,8 +1323,7 @@ pub fn summary_sidecar_path(media: &Path) -> PathBuf {
 /// land — the recording itself is never refused for it.
 pub fn write_summary_sidecar(media: &Path, summary: &Value) -> Result<PathBuf, String> {
     let path = summary_sidecar_path(media);
-    let text = serde_json::to_string_pretty(summary).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    persist_state_to(&path, summary)?;
     Ok(path)
 }
 
@@ -1237,41 +1337,67 @@ pub struct PerformanceSession {
     cpu: CpuLoadMeter,
     persist_every: u64,
     record_summary: bool,
-    frames: u64,
+    sample_every: u64,
+    settings_stamp: Option<Option<SystemTime>>,
     persist_in: u64,
     load_in: u64,
 }
 
 impl PerformanceSession {
-    /// Start a session from the runtime settings. Returns `None` when the
-    /// monitor is disabled or the settings cannot be read: the capture runs
-    /// either way.
+    /// Unreadable settings never prevent a capture from starting.
     pub fn start(budget_ms: f64) -> Option<PerformanceSession> {
         let registry = crate::engine_cli::runtime_settings().ok()?;
         Self::from_registry(&registry, budget_ms)
     }
 
-    /// Start a session from an explicit settings registry. Returns `None`
-    /// when the monitor is disabled: the capture runs either way.
+    /// Keep an initially disabled monitor available for live enable requests.
     pub fn from_registry(
         registry: &crate::settings_registry::SettingsRegistry,
         budget_ms: f64,
     ) -> Option<PerformanceSession> {
-        let enabled = registry.get_bool(KEY_ENABLED).unwrap_or(true);
-        if !enabled {
-            return None;
-        }
         let record_summary = registry.get_bool(KEY_RECORD_SUMMARY).unwrap_or(false);
-        let persist_every = registry
-            .get_int(KEY_PERSIST_EVERY)
-            .ok()
-            .and_then(|value| u64::try_from(value).ok())
-            .unwrap_or(15)
-            .max(1);
+        let persist_every = registry.get_u64(KEY_PERSIST_EVERY).unwrap_or(15).max(1);
         let monitor = Arc::new(Mutex::new(
             CapturePerformanceMonitor::from_registry(registry).with_budget(budget_ms),
         ));
-        Some(Self::from_parts(monitor, persist_every, record_summary))
+        let mut session = Self::from_parts(monitor, persist_every, record_summary);
+        session.sample_every = Self::sample_period(registry);
+        session.settings_stamp = Some(Self::settings_modified());
+        Some(session)
+    }
+
+    fn sample_period(registry: &crate::settings_registry::SettingsRegistry) -> u64 {
+        registry.get_u64(KEY_SAMPLE_EVERY).unwrap_or(1).max(1)
+    }
+
+    fn settings_modified() -> Option<SystemTime> {
+        std::fs::metadata(crate::queue::home().join("studio.json"))
+            .ok()?
+            .modified()
+            .ok()
+    }
+
+    fn refresh_settings(&mut self) {
+        let Some(previous) = self.settings_stamp else {
+            return;
+        };
+        let current = Self::settings_modified();
+        if current == previous {
+            return;
+        }
+        let Ok(registry) = crate::engine_cli::runtime_settings() else {
+            return;
+        };
+        self.settings_stamp = Some(current);
+        self.record_summary = registry.get_bool(KEY_RECORD_SUMMARY).unwrap_or(false);
+        self.sample_every = Self::sample_period(&registry);
+        self.load_in = self.load_in.min(self.sample_every);
+        self.persist_every = registry.get_u64(KEY_PERSIST_EVERY).unwrap_or(15).max(1);
+        self.persist_in = self.persist_in.min(self.persist_every);
+        if let Ok(mut guard) = self.monitor.lock() {
+            guard.set_enabled(registry.get_bool(KEY_ENABLED).unwrap_or(true));
+            guard.set_thresholds(PerformanceThresholds::from_registry(&registry));
+        }
     }
 
     /// Build a session from explicit parts.
@@ -1281,13 +1407,16 @@ impl PerformanceSession {
         record_summary: bool,
     ) -> Self {
         attach_live(monitor.clone());
+        let mut cpu = CpuLoadMeter::new();
+        let _ = cpu.measure();
         Self {
             monitor,
-            cpu: CpuLoadMeter::new(),
+            cpu,
             persist_every: persist_every.max(1),
             record_summary,
-            frames: 0,
-            persist_in: persist_every.max(1),
+            sample_every: 1,
+            settings_stamp: None,
+            persist_in: 1,
             load_in: 1,
         }
     }
@@ -1298,13 +1427,16 @@ impl PerformanceSession {
     }
 
     /// Record one frame. System load is sampled on the first frame and
-    /// every thirtieth frame thereafter, and the live record is persisted
+    /// at the configured interval thereafter. The live record is persisted
     /// on its configured period. Returns the warnings this frame fired.
     pub fn frame(&mut self, metrics: FrameMetrics) -> Vec<PerformanceWarning> {
-        self.frames += 1;
+        self.refresh_settings();
+        if !self.monitor.lock().is_ok_and(|monitor| monitor.enabled()) {
+            return Vec::new();
+        }
         self.load_in = self.load_in.saturating_sub(1);
         let system_load = if self.load_in == 0 {
-            self.load_in = 30;
+            self.load_in = self.sample_every;
             Some(measure_system_load(&mut self.cpu))
         } else {
             None
@@ -1316,11 +1448,32 @@ impl PerformanceSession {
         self.persist_in = self.persist_in.saturating_sub(1);
         if self.persist_in == 0 {
             self.persist_in = self.persist_every;
-            if let Ok(guard) = self.monitor.lock() {
-                let _ = persist_state(&guard.persist_payload());
+            let payload = self
+                .monitor
+                .lock()
+                .ok()
+                .map(|guard| guard.persist_payload());
+            if let Some(payload) = payload {
+                let _ = persist_state(&payload);
             }
         }
         fired
+    }
+
+    /// Account for late CFR padding without inventing another captured frame.
+    pub fn tail(&mut self, dropped: u64, underruns: u64) {
+        if dropped == 0 && underruns == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.monitor.lock() {
+            if guard.enabled {
+                guard.dropped_total += dropped;
+                guard.underrun_total += underruns;
+                guard.window_dropped += dropped;
+                guard.window_underruns += underruns;
+                guard.window_frames_seen = guard.window_frames_seen.max(1);
+            }
+        }
     }
 
     /// Close the session: judge the open window, persist the final record,
@@ -1329,36 +1482,63 @@ impl PerformanceSession {
     /// summary; persistence and sidecar errors ride inside it so the
     /// capture never dies on monitoring.
     pub fn finish(&mut self, media: Option<&Path>) -> Value {
-        let (summary, sidecar_error) = match self.monitor.lock() {
-            Ok(mut guard) => {
-                let _ = guard.evaluate_open_window();
-                let summary = guard.summary();
-                let sidecar_error = if self.record_summary {
-                    media.and_then(|path| write_summary_sidecar(path, &summary).err())
-                } else {
-                    None
-                };
-                (summary, sidecar_error)
+        self.refresh_settings();
+        let Ok(mut guard) = self.monitor.lock() else {
+            return json!({"ok": false, "operation": OPERATION, "action": "summary"});
+        };
+        if !guard.enabled() && guard.frames == 0 {
+            self.detach();
+            return guard.summary();
+        }
+        let _ = guard.evaluate_open_window();
+        let mut payload = guard.persist_payload();
+        drop(guard);
+        payload["active"] = json!(false);
+        payload["status"]["active"] = json!(false);
+        if self.record_summary {
+            if let Some(path) = media {
+                if let Err(error) = write_summary_sidecar(path, &payload["summary"]) {
+                    payload["summary"]["sidecar_error"] = json!(error);
+                }
             }
-            Err(_) => (json!({"ok": false, "operation": OPERATION, "action": "summary"}), None),
-        };
-        let persist_error = if let Ok(guard) = self.monitor.lock() {
-            let mut payload = guard.persist_payload();
-            payload["active"] = json!(false);
-            payload["summary"] = summary.clone();
-            persist_state(&payload).err()
-        } else {
-            None
-        };
-        let mut summary = summary;
-        if let Some(error) = sidecar_error {
-            summary["sidecar_error"] = json!(error);
         }
-        if let Some(error) = persist_error {
-            summary["persist_error"] = json!(error);
+        let mut summary = payload["summary"].clone();
+        if self.detach() {
+            if let Err(error) = persist_state(&payload) {
+                summary["persist_error"] = json!(error);
+            }
         }
-        detach_live();
         summary
+    }
+
+    fn detach(&self) -> bool {
+        let Ok(mut cell) = live_cell().lock() else {
+            return false;
+        };
+        if cell
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.monitor))
+        {
+            *cell = None;
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for PerformanceSession {
+    fn drop(&mut self) {
+        // A failed recorder can return early. Never detach another session.
+        if self.detach() {
+            if let Ok(guard) = self.monitor.lock() {
+                if guard.frames > 0 {
+                    let mut payload = guard.persist_payload();
+                    payload["active"] = json!(false);
+                    payload["status"]["active"] = json!(false);
+                    let _ = persist_state(&payload);
+                }
+            }
+        }
     }
 }
 
@@ -1447,17 +1627,22 @@ pub fn reported_view(action: &str) -> Option<Value> {
         }
     }
     let persisted = load_state()?;
+    let active = persisted
+        .get("active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if action == "summary" {
         let summary = persisted.get("summary").cloned()?;
         let mut reported = summary;
         reported["source"] = json!("persisted");
-        reported["active"] = json!(false);
+        reported["active"] = json!(active);
         return Some(reported);
     }
     // The persisted record carries the live view under "status"; report
     // that so a cross-process status read carries the same shape as the
     // live one.
     let mut view = persisted.get("status").cloned().unwrap_or(persisted);
+    view["active"] = json!(active);
     view["source"] = json!("persisted");
     view["action"] = json!("status");
     view["ok"] = json!(true);
@@ -1615,18 +1800,95 @@ mod tests {
             .find(|warning| warning.metric == "cpu_load_percent")
             .expect("cpu warning");
         assert_eq!(cpu.severity, Severity::Critical);
-        assert!(!monitor.status()["warnings"]["active"].as_array().unwrap().is_empty());
-        assert!(monitor.status()["measured"]["cpu_load_percent"].as_bool().unwrap());
+        assert!(!monitor.status()["warnings"]["active"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(monitor.status()["measured"]["cpu_load_percent"]
+            .as_bool()
+            .unwrap());
+    }
+
+    #[test]
+    fn live_window_warns_only_for_observed_metrics_and_tracks_recovery() {
+        let mut levels = PerformanceThresholds::default();
+        levels.window_frames = 1;
+        levels.encoder_ms_warn = 0.0;
+        levels.ring_capacity = 1;
+        let mut monitor = CapturePerformanceMonitor::new(true, levels);
+        let frame = FrameMetrics::default();
+        let high = SystemLoad {
+            cpu_load_percent: Some(98.0),
+            ..Default::default()
+        };
+        let fired = monitor.observe(frame, Some(high));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].severity, Severity::Critical);
+        let warm = SystemLoad {
+            cpu_load_percent: Some(80.0),
+            ..Default::default()
+        };
+        monitor.observe(frame, Some(warm));
+        assert_eq!(
+            monitor.status()["warnings"]["active"][0]["severity"],
+            "warning"
+        );
+        monitor.observe(frame, None);
+        assert_eq!(monitor.status()["latest"]["cpu_load_percent"], 80.0);
+        assert_eq!(monitor.summary()["cpu_load_percent"]["samples"], 2);
+        assert_eq!(monitor.summary()["warnings"]["total"], 2);
+        assert_eq!(
+            monitor.summary()["warnings"]["history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(monitor.persist_payload()["active"], true);
+    }
+
+    #[test]
+    fn mux_delay_is_independent_of_encoding_and_frame_budget() {
+        let mut monitor = monitor().with_budget(20.0);
+        monitor.observe(
+            FrameMetrics {
+                encoder_ms: Some(90.0),
+                write_ms: Some(2.0),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(monitor.status()["latest"]["write_lag_ms"], 0.0);
+        monitor.observe(
+            FrameMetrics {
+                encoder_ms: Some(5.0),
+                write_ms: Some(72.0),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(monitor.status()["latest"]["write_lag_ms"], 52.0);
+    }
+
+    #[test]
+    fn count_settings_preserve_precision_and_reject_fractions() {
+        let mut thresholds = PerformanceThresholds::default();
+        let exact = (1_u64 << 53) + 1;
+        let patch = json!({"ring_capacity": exact});
+        apply_threshold_patch(&mut thresholds, patch.as_object().unwrap()).unwrap();
+        assert_eq!(thresholds.ring_capacity, exact);
+        let patch = json!({"window_frames": 1.5});
+        assert!(apply_threshold_patch(&mut thresholds, patch.as_object().unwrap()).is_err());
     }
 
     #[test]
     fn a_disabled_monitor_records_nothing() {
-        let mut monitor = CapturePerformanceMonitor::new(
-            false,
-            PerformanceThresholds::default(),
-        );
+        let mut monitor = CapturePerformanceMonitor::new(false, PerformanceThresholds::default());
         let fired = monitor.observe(
-            FrameMetrics { encoder_ms: Some(900.0), ..FrameMetrics::default() },
+            FrameMetrics {
+                encoder_ms: Some(900.0),
+                ..FrameMetrics::default()
+            },
             None,
         );
         assert!(fired.is_empty());
@@ -1666,7 +1928,10 @@ mod tests {
         let mut monitor = monitor();
         for _ in 0..4 {
             monitor.observe(
-                FrameMetrics { encoder_ms: Some(90.0), ..FrameMetrics::default() },
+                FrameMetrics {
+                    encoder_ms: Some(90.0),
+                    ..FrameMetrics::default()
+                },
                 None,
             );
         }
@@ -1674,7 +1939,10 @@ mod tests {
         monitor.reset();
         assert_eq!(monitor.status()["frames"], json!(0));
         assert_eq!(monitor.status()["warnings"]["total"], json!(0));
-        assert!(monitor.status()["warnings"]["active"].as_array().unwrap().is_empty());
+        assert!(monitor.status()["warnings"]["active"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1685,7 +1953,10 @@ mod tests {
         monitor.thresholds.encoder_ms_warn = 10.0;
         for _ in 0..4 {
             monitor.observe(
-                FrameMetrics { encoder_ms: Some(12.0), ..FrameMetrics::default() },
+                FrameMetrics {
+                    encoder_ms: Some(12.0),
+                    ..FrameMetrics::default()
+                },
                 Some(SystemLoad {
                     cpu_load_percent: Some(10.0),
                     memory_load_percent: Some(20.0),
@@ -1705,8 +1976,11 @@ mod tests {
 
     #[test]
     fn the_sidecar_sits_next_to_the_media() {
-        let path = summary_sidecar_path(Path::new("/tmp/library/proof.mp4"));
-        assert_eq!(path, PathBuf::from("/tmp/library/proof.capture-performance.json"));
+        let path = summary_sidecar_path(Path::new("library/proof.mp4"));
+        assert_eq!(
+            path,
+            PathBuf::from("library/proof.capture-performance.json")
+        );
     }
 
     #[test]
@@ -1723,8 +1997,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    static SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn dropping_an_old_session_preserves_the_new_live_monitor() {
+        let _lock = SESSION_LOCK.lock().unwrap();
+        let first = PerformanceSession::from_parts(Arc::new(Mutex::new(monitor())), 1, false);
+        let mut second = PerformanceSession::from_parts(Arc::new(Mutex::new(monitor())), 1, false);
+        drop(first);
+        assert!(Arc::ptr_eq(&live().unwrap(), second.monitor()));
+        second.frame(FrameMetrics::default());
+        second.tail(3, 1);
+        let summary = second.finish(None);
+        assert_eq!(summary["frames"], 1);
+        assert_eq!(summary["dropped_frames"], 3);
+        assert_eq!(summary["audio_underruns"], 1);
+        assert_eq!(reported_view("status").unwrap()["active"], false);
+        assert!(live().is_none());
+    }
+
     #[test]
     fn the_live_registry_attaches_and_detaches() {
+        let _lock = SESSION_LOCK.lock().unwrap();
         detach_live();
         assert!(live().is_none());
         let monitor = Arc::new(Mutex::new(monitor()));
@@ -1758,21 +2052,21 @@ mod tests {
         let mut meter = CpuLoadMeter::new();
         // The first reading arms the baseline; on a platform without a CPU
         // counter every reading stays unmeasured, which is honest.
-        let _first = meter.measure();
+        assert_eq!(meter.measure(), None);
         let _second = meter.measure();
-        if let (Some(first), Some(second)) = (_first, _second) {
-            assert!((0.0..=100.0).contains(&first));
+        if let Some(second) = _second {
             assert!((0.0..=100.0).contains(&second));
         }
     }
 
     #[test]
     fn a_session_finishes_with_a_summary_and_a_sidecar() {
+        let _lock = SESSION_LOCK.lock().unwrap();
         let directory = std::env::temp_dir().join("capture_performance_unit_session");
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("temp directory");
         let media = directory.join("proof.mp4");
-        std::fs::write(&media, b"fake media").expect("media");
+
         detach_live();
         let mut thresholds = PerformanceThresholds::default();
         thresholds.window_frames = 2;

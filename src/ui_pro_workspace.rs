@@ -671,7 +671,8 @@ impl App {
         };
         let body_y = c.dock_pane(x, y, w, h, title, badge, badge_col);
         let pad = 8;
-        let footer_h = 28;
+        let show_performance = is_program && (recording || streaming);
+        let footer_h = if show_performance { 58 } else { 28 };
         let vp_x = x + pad;
         let vp_y = body_y + 4;
         let vp_w = w - pad * 2;
@@ -795,6 +796,9 @@ impl App {
         let fy = y + h - footer_h;
         c.fill_rect(x + 1, fy, w - 2, 1, LINE);
         if is_program {
+            if show_performance {
+                self.draw_capture_performance(c, x + 10, fy + 27, w - 20);
+            }
             let elapsed = if let Some(cap) = self.active_capture() {
                 let s = cap.elapsed.as_secs();
                 format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames)

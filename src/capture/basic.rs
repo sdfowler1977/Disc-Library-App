@@ -1654,11 +1654,7 @@ pub fn start_basic_capture_with_pause(
         let mut last_stop_reason = None;
         let session_started = Arc::new(Instant::now());
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
-        // Performance monitoring rides along with the recording: the frame
-        // budget is the frame interval, and a disabled monitor simply leaves
-        // the session absent so the recording runs unwatched. Warnings never
-        // stop or discard the recording; they are reported.
-        let budget_ms = ((1_000_000_u128 / u128::from(fps)).max(1_000)) as f64 / 1000.0;
+        let budget_ms = 1000.0 / f64::from(fps);
         let mut perf = crate::capture_performance::PerformanceSession::start(budget_ms);
 
         // The grab runs on its own thread and hands its pictures to the
@@ -1867,12 +1863,7 @@ pub fn start_basic_capture_with_pause(
                             sink.request_keyframe();
                         }
                     }
-                    // The codec conversion and the container write are one
-                    // fused push, so the same measurement feeds both the
-                    // encoder metric and the write-lag metric.
-                    let write_started = Instant::now();
-                    write_basic_video(rec, out, recorded_hns)?;
-                    let fused_ms = write_started.elapsed().as_secs_f64() * 1000.0;
+                    let timing = write_basic_video(rec, out, recorded_hns)?;
                     let now_hns = recorded_hns;
                     let frame_dur_hns = 10_000_000 / fps as i64;
                     let target_samples =
@@ -1902,11 +1893,10 @@ pub fn start_basic_capture_with_pause(
                     frames_c.store(rec.v_idx, Ordering::Relaxed);
                     if let Some(session) = perf.as_mut() {
                         session.frame(crate::capture_performance::FrameMetrics {
-                            render_ms: Some(render_ms),
-                            encoder_ms: Some(fused_ms),
-                            write_ms: Some(fused_ms),
+                            render_ms: Some(render_ms + timing.render_ms.unwrap_or_default()),
                             dropped_frames: dropped,
                             audio_underruns: underruns,
+                            ..timing
                         });
                     }
                 }
@@ -2130,14 +2120,17 @@ fn tag_captured_mp4(path: &Path) {
 /// stamps it from its index and the frame rate; a variable frame rate
 /// recording stamps it from the wall clock.
 #[cfg(windows)]
-fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, now_hns: i64) -> R<()> {
+fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, now_hns: i64) -> R<crate::capture_performance::FrameMetrics> {
+    let fit = Instant::now();
     let fitted_opt = if frame.width == rec.width as u32 && frame.height == rec.height as u32 {
         None
     } else {
         Some(fit_to_encoder(frame, rec.width as u32, rec.height as u32)?)
     };
     let active_frame = fitted_opt.as_ref().unwrap_or(frame);
-    match &mut rec.writer {
+    let render_ms = fit.elapsed().as_secs_f64() * 1000.0;
+    let started = Instant::now();
+    let timing = match &mut rec.writer {
         BasicWriterBackend::Mf(mf, _) => {
             crate::capture::bgra_to_nv12(&active_frame.bgra, rec.width, rec.height, &mut rec.nv12);
             let (v_ts, v_dur) = if rec.cfr {
@@ -2154,14 +2147,18 @@ fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, now_hns: i64) -> R<
                 rec.last_v_ts = ts;
                 (ts, rec.frame_dur_hns)
             };
+            let writing = Instant::now();
             mf.write_video(&rec.nv12, v_ts, v_dur)?;
+            crate::capture_performance::FrameMetrics::video(render_ms, started, Duration::ZERO, writing.elapsed())
         }
         BasicWriterBackend::Container(sink) => {
+            let before = sink.video_write_time();
             sink.push_bgra(&active_frame.bgra)?;
+            crate::capture_performance::FrameMetrics::video(render_ms, started, before, sink.video_write_time())
         }
-    }
+    };
     rec.v_idx += 1;
-    Ok(())
+    Ok(timing)
 }
 
 /// On Linux / X11, Basic capture grabs the focused display region directly via
@@ -2283,23 +2280,21 @@ pub fn start_basic_capture_with_pause(
         active_base: Duration,
         sink_frames: u64,
         audio_samples_written: u64,
-        vfr_pending: Option<(Vec<u8>, u64)>,
+        vfr_pending: Option<(Vec<u8>, u64, f64, u64)>,
     }
 
-    // The final flush reports, besides the output path, the duplicate fills
-    // it made (dropped frames) and how long the flush took, so the caller
-    // can feed them into the performance session.
+    // Count final padding separately from actual captured pictures.
     let finish_active_sink = move |mut active: ActiveBasicSink,
                                    cfr: bool,
                                    recorded_frames: &mut u64,
-                                   frames_c: &AtomicU64|
-          -> R<(Option<PathBuf>, u64, Option<f64>)> {
+                                   frames_c: &AtomicU64,
+                                   perf: &mut Option<crate::capture_performance::PerformanceSession>|
+          -> R<Option<PathBuf>> {
         let recorded_now = pause_finish
             .lock()
             .map(|controller| controller.recorded_duration())
             .unwrap_or_default();
         let elapsed = recorded_now.saturating_sub(active.active_base);
-        let flush_started = Instant::now();
         let mut dropped = 0u64;
         if cfr {
             if active.sink_frames > 0 {
@@ -2315,34 +2310,37 @@ pub fn start_basic_capture_with_pause(
                     dropped += 1;
                 }
                 active.sink.finish()?;
-                let fused_ms = flush_started.elapsed().as_secs_f64() * 1000.0;
-                return Ok((Some(active.path), dropped, Some(fused_ms)));
+                if let Some(session) = perf { session.tail(dropped, 0); }
+                return Ok(Some(active.path));
             }
-        } else if let Some((last_bgra, last_pts_us)) = active.vfr_pending.take() {
+        } else if let Some((last_bgra, last_pts_us, render_ms, underruns)) = active.vfr_pending.take() {
             let min_frame_us = ((1_000_000 * active.fps_den) / active.fps_num).max(1_000) as u64;
             let end_us = elapsed.as_micros() as u64;
             let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            let before = active.sink.video_write_time();
+            let started = Instant::now();
             active.sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            if let Some(session) = perf {
+                let mut timing = crate::capture_performance::FrameMetrics::video(
+                    render_ms, started, before, active.sink.video_write_time(),
+                );
+                timing.audio_underruns = underruns;
+                session.frame(timing);
+            }
             active.sink_frames += 1;
             *recorded_frames += 1;
             frames_c.store(*recorded_frames, Ordering::Relaxed);
             active.sink.finish()?;
-            let fused_ms = flush_started.elapsed().as_secs_f64() * 1000.0;
-            return Ok((Some(active.path), 0, Some(fused_ms)));
+            return Ok(Some(active.path));
         }
         active.sink.abort_marker_session();
-        let fused_ms = flush_started.elapsed().as_secs_f64() * 1000.0;
-        Ok((None, 0, Some(fused_ms)))
+        Ok(None)
     };
 
     let inner = std::thread::spawn(move || -> R<BasicSummary> {
         let started = Instant::now();
         let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
-        // Performance monitoring rides along with the recording: the frame
-        // budget is the frame interval, and a disabled monitor simply leaves
-        // the session absent so the recording runs unwatched. Warnings never
-        // stop or discard the recording; they are reported.
-        let budget_ms = ((1_000_000_u128 / u128::from(fps)).max(1_000)) as f64 / 1000.0;
+        let budget_ms = 1000.0 / f64::from(fps);
         let mut perf = crate::capture_performance::PerformanceSession::start(budget_ms);
         #[cfg(target_os = "linux")]
         let loopback = disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback();
@@ -2409,19 +2407,8 @@ pub fn start_basic_capture_with_pause(
                         last_stop_reason = Some(reason);
                     }
                     if let Some(active) = sink_opt.take() {
-                        let (path, dropped, fused_ms) =
-                            finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)?;
-                        if let Some(path) = path {
+                        if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c, &mut perf)? {
                             last_output = Some(path);
-                        }
-                        if let Some(session) = perf.as_mut() {
-                            session.frame(crate::capture_performance::FrameMetrics {
-                                render_ms: None,
-                                encoder_ms: fused_ms,
-                                write_ms: fused_ms,
-                                dropped_frames: dropped,
-                                audio_underruns: 0,
-                            });
                         }
                     }
                 }
@@ -2493,16 +2480,14 @@ pub fn start_basic_capture_with_pause(
             if !paused {
                 if let Some(active) = sink_opt.as_mut() {
                     let mut dropped = 0u64;
-                    // The fit and the container push are one fused segment:
-                    // the resize feeds the encoder and the same call writes
-                    // the container, so one measurement feeds both the
-                    // encoder metric and the write-lag metric.
-                    let write_started = Instant::now();
+                    let mut timing = None;
                     if resume_key {
                         active.sink.request_keyframe();
                     }
                     let elapsed = recorded_now.saturating_sub(active.active_base);
+                    let fit = Instant::now();
                     let fitted = fit_to_encoder(&out_frame, active.target_w as u32, active.target_h as u32)?;
+                    let render_ms = render_ms + fit.elapsed().as_secs_f64() * 1000.0;
                     if cfr {
                         if active.sink_frames > 0 {
                             let slots_before = ((elapsed.as_nanos() * active.fps_num)
@@ -2515,7 +2500,12 @@ pub fn start_basic_capture_with_pause(
                                 dropped += 1;
                             }
                         }
+                        let before = active.sink.video_write_time();
+                        let started = Instant::now();
                         active.sink.push_bgra(&fitted.bgra)?;
+                        timing = Some(crate::capture_performance::FrameMetrics::video(
+                            render_ms, started, before, active.sink.video_write_time(),
+                        ));
                         active.sink_frames += 1;
                         recorded_frames += 1;
                         frames_c.store(recorded_frames, Ordering::Relaxed);
@@ -2525,17 +2515,23 @@ pub fn start_basic_capture_with_pause(
                         } else {
                             elapsed.as_micros() as u64
                         };
-                        if let Some((prev_bgra, prev_pts_us)) =
-                            active.vfr_pending.replace((fitted.bgra, capture_pts_us))
+                        if let Some((prev_bgra, prev_pts_us, prev_render, prev_underruns)) =
+                            active.vfr_pending.replace((fitted.bgra, capture_pts_us, render_ms, 0))
                         {
                             let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                            let before = active.sink.video_write_time();
+                            let started = Instant::now();
                             active.sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                            let mut metrics = crate::capture_performance::FrameMetrics::video(
+                                prev_render, started, before, active.sink.video_write_time(),
+                            );
+                            metrics.audio_underruns = prev_underruns;
+                            timing = Some(metrics);
                             active.sink_frames += 1;
                             recorded_frames += 1;
                             frames_c.store(recorded_frames, Ordering::Relaxed);
                         }
                     }
-                    let fused_ms = write_started.elapsed().as_secs_f64() * 1000.0;
                     let frame_dur_ns = 1_000_000_000u128 / u128::from(fps.max(1));
                     let target_samples = ((elapsed.as_nanos() + frame_dur_ns) * 48_000
                         / 1_000_000_000) as u64;
@@ -2553,14 +2549,13 @@ pub fn start_basic_capture_with_pause(
                         active.sink.push_audio_i16_le(&pcm)?;
                         active.audio_samples_written += sample_frames;
                     }
-                    if let Some(session) = perf.as_mut() {
-                        session.frame(crate::capture_performance::FrameMetrics {
-                            render_ms: Some(render_ms),
-                            encoder_ms: Some(fused_ms),
-                            write_ms: Some(fused_ms),
-                            dropped_frames: dropped,
-                            audio_underruns: underruns,
-                        });
+                    if let Some(pending) = active.vfr_pending.as_mut() {
+                        pending.3 = underruns;
+                    }
+                    if let (Some(session), Some(mut metrics)) = (perf.as_mut(), timing) {
+                        metrics.dropped_frames = dropped;
+                        if cfr { metrics.audio_underruns = underruns; }
+                        session.frame(metrics);
                     }
                 }
             }
@@ -2577,19 +2572,8 @@ pub fn start_basic_capture_with_pause(
         }
 
         if let Some(active) = sink_opt.take() {
-            let (path, dropped, fused_ms) =
-                finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)?;
-            if let Some(path) = path {
+            if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c, &mut perf)? {
                 last_output = Some(path);
-            }
-            if let Some(session) = perf.as_mut() {
-                session.frame(crate::capture_performance::FrameMetrics {
-                    render_ms: None,
-                    encoder_ms: fused_ms,
-                    write_ms: fused_ms,
-                    dropped_frames: dropped,
-                    audio_underruns: 0,
-                });
             }
         }
         // Close the performance record: the diagnostic summary rides next

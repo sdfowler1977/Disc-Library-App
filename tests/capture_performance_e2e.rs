@@ -56,6 +56,23 @@ impl Drop for Scratch {
     }
 }
 
+fn verify_picture(path: &Path) {
+    use disc_library::media_pipeline::{h264::BaselineH264Decoder, mp4};
+    let tracks = mp4::read_tracks(path).expect("read recording");
+    let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+    assert!(!video.sizes.is_empty());
+    let mut file = fs::File::open(path).unwrap();
+    let bytes = mp4::read_sample(&mut file, video, 0).expect("read picture");
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+    decoder
+        .decode_avcc_sample_checked(&bytes)
+        .expect("decode recorded picture");
+    assert_eq!(
+        (decoder.width(), decoder.height()),
+        (video.width as usize, video.height as usize)
+    );
+}
+
 fn command(data: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     command.current_dir(data);
@@ -183,11 +200,8 @@ fn server(data: &Path) -> Server {
 fn post(port: u16, key: &str, body: Value) -> Value {
     let body = body.to_string();
     let stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
-    let mut writer = std::io::BufWriter::new(
-        stream
-            .try_clone()
-            .expect("the connection is duplicated"),
-    );
+    let mut writer =
+        std::io::BufWriter::new(stream.try_clone().expect("the connection is duplicated"));
     write!(
         writer,
         "POST /mcp HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {key}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -198,7 +212,9 @@ fn post(port: u16, key: &str, body: Value) -> Value {
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).expect("the status line arrives");
+    reader
+        .read_line(&mut status_line)
+        .expect("the status line arrives");
     let code: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -223,12 +239,16 @@ fn post(port: u16, key: &str, body: Value) -> Value {
         std::io::Read::read_exact(&mut reader, &mut body).expect("the whole body arrives");
     }
     assert_eq!(
-        code, 200,
+        code,
+        200,
         "the server answered {code}: {}",
         String::from_utf8_lossy(&body)
     );
     serde_json::from_slice(&body).unwrap_or_else(|error| {
-        panic!("the reply parses: {error}: {}", String::from_utf8_lossy(&body))
+        panic!(
+            "the reply parses: {error}: {}",
+            String::from_utf8_lossy(&body)
+        )
     })
 }
 
@@ -340,7 +360,10 @@ fn the_idle_surface_reports_thresholds_and_refuses_an_unrecorded_status() {
         unknown_field.contains("has no nonsense field"),
         "the unknown field refusal names the field: {unknown_field}"
     );
-    let negative = cp_err(&data, json!({"action": "thresholds", "dropped_frames_warn": -5}));
+    let negative = cp_err(
+        &data,
+        json!({"action": "thresholds", "dropped_frames_warn": -5}),
+    );
     assert!(
         negative.contains("at least zero"),
         "the negative level refusal is scoped: {negative}"
@@ -353,7 +376,10 @@ fn the_idle_surface_reports_thresholds_and_refuses_an_unrecorded_status() {
         contradicted.contains("cpu_warn_percent"),
         "the contradicting level refusal names the field: {contradicted}"
     );
-    let not_a_number = cp_err(&data, json!({"action": "thresholds", "cpu_warn_percent": "hot"}));
+    let not_a_number = cp_err(
+        &data,
+        json!({"action": "thresholds", "cpu_warn_percent": "hot"}),
+    );
     assert!(
         not_a_number.contains("must be a number"),
         "the non-numeric level refusal is scoped: {not_a_number}"
@@ -450,10 +476,20 @@ fn a_real_recording_reports_metrics_and_writes_the_diagnostic_sidecar() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(run.status.success(), "the recording completes: {text}");
-    assert!(text.contains("Captured"), "the recording reports itself: {text}");
-    assert!(text.contains("moov=true"), "the media carries a moov box: {text}");
-    assert!(text.contains("mdat=true"), "the media carries an mdat box: {text}");
+    assert!(
+        text.contains("Captured"),
+        "the recording reports itself: {text}"
+    );
+    assert!(
+        text.contains("moov=true"),
+        "the media carries a moov box: {text}"
+    );
+    assert!(
+        text.contains("mdat=true"),
+        "the media carries an mdat box: {text}"
+    );
     assert!(out.is_file(), "the media lands on disk");
+    verify_picture(&out);
 
     // The diagnostic summary rides next to the media: measurements only,
     // never a hostname, a username or a path that identifies the operator.
@@ -470,8 +506,14 @@ fn a_real_recording_reports_metrics_and_writes_the_diagnostic_sidecar() {
         summary["frames"].as_u64().unwrap_or(0) >= 1,
         "the summary counts real frames: {summary}"
     );
-    assert!(summary["thresholds"].is_object(), "the summary carries its levels");
-    assert!(summary["warnings"].is_object(), "the summary carries its warnings");
+    assert!(
+        summary["thresholds"].is_object(),
+        "the summary carries its levels"
+    );
+    assert!(
+        summary["warnings"].is_object(),
+        "the summary carries its warnings"
+    );
     assert!(
         summary["measured"].is_object(),
         "the summary carries its measurement flags"
@@ -485,6 +527,20 @@ fn a_real_recording_reports_metrics_and_writes_the_diagnostic_sidecar() {
     let status = cp_ok(&data, json!({"action": "status"}));
     assert_eq!(status["operation"], "capture_performance");
     assert_eq!(status["source"], "persisted");
+    assert_eq!(status["active"], false);
+    for key in [
+        "cpu_load_percent",
+        "memory_load_percent",
+        "render_ms",
+        "encoder_ms",
+        "write_lag_ms",
+    ] {
+        assert_eq!(status["measured"][key], true, "{key} missing from {status}");
+        assert!(
+            status["latest"][key].is_number(),
+            "missing latest {key}: {status}"
+        );
+    }
     assert!(
         status["frames"].as_u64().unwrap_or(0) >= 1,
         "the record counts frames: {status}"
@@ -500,6 +556,37 @@ fn a_real_recording_reports_metrics_and_writes_the_diagnostic_sidecar() {
         summary_view["frames"].as_u64().unwrap_or(0) >= 1,
         "the persisted summary counts frames: {summary_view}"
     );
+}
+
+#[test]
+fn unavailable_sidecar_leaves_playable_media_and_a_scoped_diagnostic() {
+    let scratch = Scratch::new("blocked-sidecar");
+    let data = scratch.data();
+    settings_set(&data, "capture_performance.record_summary", "true");
+    settings_set(&data, "capture_performance.sample_every_frames", "2");
+    let blocked = data.join("recording.capture-performance.json");
+    fs::create_dir(&blocked).unwrap();
+    let media = data.join("recording.mp4");
+    let run = command(&data)
+        .args(["--capture-test", media.to_str().unwrap(), "2"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    verify_picture(&media);
+    assert!(blocked.is_dir());
+    let summary = cp_ok(&data, json!({"action": "summary"}));
+    assert!(summary["sidecar_error"].is_string());
+    assert_eq!(summary["active"], false);
+    assert_eq!(
+        summary["memory_load_percent"]["samples"].as_u64().unwrap(),
+        summary["frames"].as_u64().unwrap().div_ceil(2)
+    );
+    let status = cp_ok(&data, json!({"action": "status"}));
+    assert_eq!(status["frames"], summary["frames"]);
 }
 
 #[test]
@@ -530,7 +617,11 @@ fn warnings_never_stop_the_recording() {
         "the warned recording still reports itself: {text}"
     );
     assert!(out.is_file(), "the warned recording still lands on disk");
-    assert!(text.contains("moov=true"), "the warned media carries a moov box: {text}");
+    verify_picture(&out);
+    assert!(
+        text.contains("moov=true"),
+        "the warned media carries a moov box: {text}"
+    );
 
     // The sidecar carries the fired warnings with their severities.
     let sidecar = data.join("noisy.capture-performance.json");
@@ -558,7 +649,9 @@ fn warnings_never_stop_the_recording() {
             "the fired warning names its metric: {warning}"
         );
         assert!(
-            warning["severity"].as_str().is_some_and(|s| s == "warning" || s == "critical"),
+            warning["severity"]
+                .as_str()
+                .is_some_and(|s| s == "warning" || s == "critical"),
             "the fired warning carries a severity: {warning}"
         );
         assert!(
@@ -591,7 +684,10 @@ fn the_served_tool_carries_a_closed_schema_and_isolates_scoped_failures() {
         &server.key,
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
     );
-    let listed = tools["result"]["tools"].as_array().cloned().unwrap_or_default();
+    let listed = tools["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let tool = listed
         .iter()
         .find(|tool| tool["name"] == "capture_performance")
@@ -612,7 +708,14 @@ fn the_served_tool_carries_a_closed_schema_and_isolates_scoped_failures() {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    for expected in ["status", "thresholds", "enable", "disable", "reset", "summary"] {
+    for expected in [
+        "status",
+        "thresholds",
+        "enable",
+        "disable",
+        "reset",
+        "summary",
+    ] {
         assert!(
             actions.iter().any(|action| action == expected),
             "the served schema declares {expected}: {actions:?}"
@@ -655,7 +758,10 @@ fn the_served_tool_carries_a_closed_schema_and_isolates_scoped_failures() {
         }
     }
     // The nested thresholds object is declared and closed.
-    assert_eq!(schema["properties"]["thresholds"]["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["thresholds"]["additionalProperties"],
+        false
+    );
 
     // The unrecorded status refuses with a scoped error over the wire...
     let unrecorded = rpc_err(&server, "capture_performance", json!({"action": "status"}));
@@ -719,19 +825,58 @@ fn the_served_capture_records_frames_and_a_summary_over_rpc() {
     );
 
     rpc_ok(&server, "capture_start", json!({"name": "perf-proof"}));
-    // Let real frames flow through the recorder while the monitor watches.
-    thread::sleep(Duration::from_millis(1200));
+    // A scoped refusal during recording must leave the same capture running.
+    let refusal = rpc_err(
+        &server,
+        "capture_performance",
+        json!({
+            "action": "thresholds", "window_frames": 0
+        }),
+    );
+    assert!(refusal.contains("window_frames"), "{refusal}");
+    rpc_ok(
+        &server,
+        "capture_performance",
+        json!({
+            "action": "thresholds", "window_frames": 1, "encoder_ms_warn": 0.0
+        }),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let live = rpc_ok(&server, "capture_performance", json!({"action": "status"}));
+        assert_eq!(live["source"], "live");
+        assert_eq!(live["active"], true);
+        if live["warnings"]["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["metric"] == "encoder_ms")
+        {
+            assert!(live["latest"]["encoder_ms"].is_number());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing live warning: {live}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
     let stopped = rpc_ok(&server, "capture_stop", json!({}));
     let output = stopped["output"]
         .as_str()
         .unwrap_or_else(|| panic!("the stop reports the recorded media: {stopped}"));
     let media = PathBuf::from(output);
-    assert!(media.is_file(), "the served recording lands on disk: {output}");
+    assert!(
+        media.is_file(),
+        "the served recording lands on disk: {output}"
+    );
+    verify_picture(&media);
 
     // The monitor watched the served recording: the persisted record
     // counts its frames and carries the summary.
     let status = rpc_ok(&server, "capture_performance", json!({"action": "status"}));
     assert_eq!(status["operation"], "capture_performance");
+    assert_eq!(status["active"], false);
     assert!(
         status["frames"].as_u64().unwrap_or(0) >= 1,
         "the served recording reports live frames: {status}"
@@ -788,7 +933,14 @@ fn the_operations_panel_declares_capture_performance_with_a_valid_digest() {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    for expected in ["status", "thresholds", "enable", "disable", "reset", "summary"] {
+    for expected in [
+        "status",
+        "thresholds",
+        "enable",
+        "disable",
+        "reset",
+        "summary",
+    ] {
         assert!(
             actions.iter().any(|action| action == expected),
             "the panel declares {expected}: {actions:?}"
@@ -820,14 +972,19 @@ fn the_operations_panel_declares_capture_performance_with_a_valid_digest() {
         "ring_capacity",
     ] {
         assert!(
-            fields.iter().any(|field| field.starts_with(&format!("{name}:"))),
+            fields
+                .iter()
+                .any(|field| field.starts_with(&format!("{name}:"))),
             "the panel declares {name}: {fields:?}"
         );
     }
 
     // The declared digest still matches the document.
     use sha2::{Digest, Sha256};
-    let declared = doc["content_digest"].as_str().expect("content_digest").to_owned();
+    let declared = doc["content_digest"]
+        .as_str()
+        .expect("content_digest")
+        .to_owned();
     doc.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&doc).unwrap();
     let computed = format!(

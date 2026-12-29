@@ -55,6 +55,17 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+
+// Packet sinks encode synchronously on the studio worker. Attribute the
+// conversion time inside nested output wrappers to the current video step.
+thread_local! {
+    static VIDEO_ENCODE_TIME: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+fn add_video_encode_time(duration: std::time::Duration) {
+    VIDEO_ENCODE_TIME.with(|elapsed| elapsed.set(elapsed.get() + duration));
+}
 #[path = "studio/program_camera.rs"]
 pub mod program_camera;
 #[path = "studio/guidance.rs"]
@@ -638,9 +649,8 @@ impl StudioSession {
         let kind = self.packetizer.next_video(pts_ms)?;
         // The picture bytes come from the ring. The buffer is handed to the
         // packet and taken back once the sinks have written it, so a step
-        // does not allocate a fresh full size buffer every time. The codec
-        // conversion of the picture is the encoder segment.
-        let encode_started = std::time::Instant::now();
+        // does not allocate a fresh full size buffer every time. The output
+        // sinks perform the actual codec conversion after packet assembly.
         let mut lease = self
             .pictures
             .lease_free(RING_WAIT)
@@ -660,7 +670,7 @@ impl StudioSession {
                 lease.take_bytes().ok_or("The picture buffer is gone")?
             },
         };
-        let encoder_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+        VIDEO_ENCODE_TIME.with(|time| time.set(std::time::Duration::ZERO));
         let write_started = std::time::Instant::now();
         let mut sent = 0;
         let mut first_err: Option<String> = None;
@@ -671,7 +681,10 @@ impl StudioSession {
                 Err(_) => {}
             }
         }
-        let write_ms = write_started.elapsed().as_secs_f64() * 1000.0;
+        let dispatch = write_started.elapsed();
+        let conversion = VIDEO_ENCODE_TIME.with(|time| time.take());
+        let encoder_ms = conversion.as_secs_f64() * 1000.0;
+        let write_ms = dispatch.saturating_sub(conversion).as_secs_f64() * 1000.0;
         // The picture buffer goes back into the ring once the sinks have
         // written the packet, even if a sink failed, so the ring never leaks
         // buffers.

@@ -5419,6 +5419,55 @@ mod ui_tests {
     }
 
     #[test]
+    fn capture_performance_gui_reports_live_warnings_and_keeps_recording() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-performance-gui");
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capture_page").unwrap();
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().name == "Color" { break; }
+            app.action("cs_src_next").unwrap();
+        }
+        app.action("guided:details").unwrap();
+        app.action("cs_record").unwrap();
+        assert!(app.has_active_capture(), "{}", app.status);
+        let operation = |input: &str| crate::engine_cli::gui_operation("capture_performance", input);
+        operation(r#"{"action":"thresholds","window_frames":1,"render_ms_warn":0}"#).unwrap();
+        assert!(operation(r#"{"action":"thresholds","window_frames":0}"#).is_err());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll();
+            if let Some(view) = crate::capture_performance::live_status() {
+                if view["warnings"]["active"].as_array().unwrap().iter()
+                    .any(|warning| warning["metric"] == "render_ms") {
+                    assert!(view["latest"]["memory_load_percent"].is_number());
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "{}", app.status);
+            thread::sleep(Duration::from_millis(30));
+        }
+        for mode in ["standard", "professional"] {
+            app.action(&format!("capmode:{mode}")).unwrap();
+            let mut canvas = Canvas::new(1920, 1080);
+            app.draw(&mut canvas);
+            if let Ok(dir) = std::env::var("DISC_TEST_CAPTURE_PERFORMANCE_IMAGES") {
+                canvas.save_snapshot(&format!("{dir}/capture-{mode}.png"), "Capture performance");
+            }
+            assert!(app.has_active_capture());
+        }
+        app.action("cs_record").unwrap();
+        assert!(!app.has_active_capture());
+        let status = operation(r#"{"action":"status"}"#).unwrap();
+        assert_eq!(status["active"], false);
+        assert!(status["frames"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
     fn gui_replay_clip_displays_actual_saved_duration_from_duration_ms_on_real_capture() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("gui-replay-actual-duration");
