@@ -1928,6 +1928,8 @@ fn verified_owned_read_rejects_skipped_or_scrambled_sectors() {
 pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
     "timeline_edl", "capture_playbooks", "hotkey_macros", "proxy_smartrender",
     "studio_audio_mixer", "scene_transitions", "time_remap", "multicam_sync",
+    "rolling_shutter",
+    "frame_interpolation",
     "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
     "audio_restoration", "live_voice_chain", "mixer_widgets", "media_organizer",
     "nested_sequences",
@@ -1963,6 +1965,10 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
         if name == "time_remap" {
             crate::sound::validate_remap_options(&options)
                 .map_err(|e| format!("Time remap in step {}: {e}", i + 1))?;
+        }
+        if name == "frame_interpolation" {
+            crate::frame_interpolation::validate_defaults(&options)
+                .map_err(|e| format!("Frame interpolation in step {}: {e}", i + 1))?;
         }
         plan.push((name, options));
     }
