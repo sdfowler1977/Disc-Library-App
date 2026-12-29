@@ -6658,6 +6658,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
         r#"{}"#,
     ),
+    (
+        "verified_copy_repair",
+        "Repair a damaged media file or disc folder file from verified duplicate copies (source, copies, output, action, workers, block_size, min_match_percent, overwrite, resource_mode)",
+        "{}",
+    ),
 ];
 
 /// Key, description, unit, default, inclusive lower bound, and optional
@@ -7989,6 +7994,28 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "farbfeld_sequence.yolo", "Lift software thread, queue, and memory caps for farbfeld sequence runs", ValueType::Bool, Unit::None,
         SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "verified_copy_repair.block_size", "Size in bytes of the sectors measured when repairing from verified copies (512 to 67108864)", ValueType::Int, Unit::Bytes,
+        SettingValue::Int(2048), Rule::BoundedInt { min: 512, max: 67108864 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "verified_copy_repair.min_match_percent", "Percentage of aligned block agreement that proves a candidate copy carries the same source content", ValueType::Int, Unit::None,
+        SettingValue::Int(50), Rule::BoundedInt { min: 1, max: 100 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "verified_copy_repair.workers", "Threads that scan the candidate copies (zero follows the resource mode)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "verified_copy_repair.overwrite", "Whether an existing different output or the original source may be replaced during verified copy repair", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "verified_copy_repair.resource_mode", "R16 resource mode used to scan candidate copies", ValueType::Text, Unit::Choice,
+        SettingValue::Text("standard".into()),
+        Rule::Choice(&["standard", "performance", "yolo"]),
+        BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),

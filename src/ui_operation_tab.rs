@@ -12775,6 +12775,7 @@ impl OperationPanel {
                 | "psd_sequence"
                 | "farbfeld_sequence"
                 | "contact_sheet"
+                | "verified_copy_repair"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)

@@ -151,6 +151,7 @@ mod farbfeld_sequence;
 mod pcx_sequence;
 mod png_sequence;
 mod tga_sequence;
+mod verified_copy_repair;
 mod captions_operation;
 mod midi_control_operation;
 mod edit;

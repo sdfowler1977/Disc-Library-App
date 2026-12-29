@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:021ba1646ebdb2c416bb692ad2590a49bff2e6c3529af19fc3869d7ee2912116",
+  "content_digest": "sha256:7f1700e95354604dc7f3e9fe19310b80db71385aa8970cda31f34c507b1f4652",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -3435,6 +3435,23 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "verified_copy_repair": {
+      "label": "Verified copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
       ]
     }
   }

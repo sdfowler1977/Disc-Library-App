@@ -342,6 +342,61 @@ fn properties(name: &str, props: &mut Value) {
                 ]
             });
         }
+        "verified_copy_repair" => {
+            props["source"] = json!({
+                "type": "string",
+                "minLength": 1,
+                "description": "The damaged media file or disc folder to repair."
+            });
+            props["copies"] = json!({
+                "description": "Verified duplicate copies: one path, or a list of paths. A folder copy supplies the file named after each damaged file.",
+                "type": ["string", "array"],
+                "minLength": 1,
+                "minItems": 1,
+                "items": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 1},
+                        record(json!({"copies": text.clone()}))
+                    ]
+                }
+            });
+            props["output"] = json!({
+                "type": "string",
+                "minLength": 1,
+                "description": "The repaired file or folder to write. The default sits beside the source."
+            });
+            props["action"] = json!({
+                "type": "string",
+                "enum": ["preview", "repair"],
+                "description": "Preview what can be repaired, or write the repaired copy."
+            });
+            props["workers"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Scan workers. Zero follows the resource mode."
+            });
+            props["block_size"] = json!({
+                "type": "integer",
+                "minimum": 512,
+                "maximum": 67108864,
+                "description": "The measured sector size in bytes."
+            });
+            props["min_match_percent"] = json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "The aligned-block agreement that proves a copy carries the same source content."
+            });
+            props["overwrite"] = json!({
+                "type": "boolean",
+                "description": "Allow replacing an existing different output, or the source in place."
+            });
+            props["resource_mode"] = json!({
+                "type": "string",
+                "enum": ["standard", "performance", "yolo"],
+                "description": "The R16 resource mode for scanning the copies."
+            });
+        }
         _ => sound::properties(name, props),
     }
 }

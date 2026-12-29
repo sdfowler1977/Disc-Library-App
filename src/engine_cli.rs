@@ -8996,6 +8996,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "bmp_sequence" => Some("bmp_sequence."),
         "psd_sequence" => Some("psd_sequence."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
+        "verified_copy_repair" => Some("verified_copy_repair."),
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
@@ -9912,6 +9913,7 @@ fn run_operation_inner(
         "psd_sequence" => crate::psd_sequence::operation(&x),
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
+        "verified_copy_repair" => crate::verified_copy_repair::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
