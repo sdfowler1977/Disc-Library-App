@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:5fe44c86ba816d12aee23136910d4ef2e4d2c08662887fbad61f0992f505864c",
+  "content_digest": "sha256:212e47a7533d047beb2e651e603bfadc616a82298d75373d308e7c83dfcb1708",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2516,6 +2516,34 @@
         "guide_colour:text",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "target_quality_encoding": {
+      "label": "Target quality encoding",
+      "actions": [
+        "encode"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "target_quality:float",
+        "shortfall:choice:fail|report",
+        "min_qp:uint",
+        "max_qp:uint",
+        "qp_step:uint",
+        "keyframe_interval:uint",
+        "audio_kbps:uint",
+        "workers:uint",
+        "max_frames:uint",
+        "overwrite:bool",
+        "hard_cut_percent:uint",
+        "cut_gap_frames:uint",
+        "cut_margin_percent:uint",
+        "adaptive_window:uint",
+        "histogram_bins:uint",
+        "block_size:uint",
+        "block_delta:uint",
+        "block_change_percent:uint"
       ]
     },
     "beat_analysis": {
