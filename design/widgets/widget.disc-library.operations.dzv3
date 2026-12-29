@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:0557d5aa661440c103551a9feb90958aacc2f2d1a0d9da0f13f6af81012e5928",
+  "content_digest": "sha256:c56fb5fedc5d2fb965c1fc2d10e8b621b7021f2a11c640392059a3e53a946edf",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -448,6 +448,40 @@
         "text:text",
         "text_file:path",
         "sources:list:reel.text|path.path"
+      ]
+    },
+    "contact_sheet": {
+      "label": "Contact sheet",
+      "actions": [
+        "export"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "sampling:choice:interval|count|scene|chapter",
+        "interval_seconds:float",
+        "frame_count:uint",
+        "scene_change_percent:uint",
+        "scene_gap:uint",
+        "scene_scan_frames:uint",
+        "rows:uint",
+        "columns:uint",
+        "thumbnail_width:uint",
+        "thumbnail_height:uint",
+        "scale_filter:choice:nearest|bilinear|box",
+        "fit:choice:contain|stretch|crop",
+        "spacing:uint",
+        "margin:uint",
+        "background:text",
+        "label_timestamp:bool",
+        "label_chapter:bool",
+        "label_px:uint",
+        "label_color:text",
+        "format:choice:png|jpeg|bmp|webp|qoi",
+        "name_pattern:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "workers:uint"
       ]
     },
     "webp_sequence": {
