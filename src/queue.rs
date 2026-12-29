@@ -43,7 +43,11 @@ pub(crate) fn reader_lock(drive: &Drive) -> Arc<Mutex<()>> {
         .unwrap_or_else(|_| drive.root.clone())
         .to_string_lossy()
         .into_owned();
-    let key = if cfg!(windows) { path.to_lowercase() } else { path };
+    let key = if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path
+    };
     let mut locks = LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -107,7 +111,9 @@ impl JobScheduler {
                 *active += 1;
                 return Some(JobPermit(Arc::clone(self)));
             }
-            let waited = self.available.wait_timeout(active, Duration::from_millis(100));
+            let waited = self
+                .available
+                .wait_timeout(active, Duration::from_millis(100));
             active = match waited {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
@@ -745,12 +751,9 @@ impl Job {
     }
     pub fn spawn(mut self, tx: Sender<Job>, cfg: Config, approve: bool) {
         let mut fallback = self.clone();
-        if let Err(error) = self.spawn_with_scheduler(
-            tx.clone(),
-            cfg,
-            approve,
-            default_job_scheduler(),
-        ) {
+        if let Err(error) =
+            self.spawn_with_scheduler(tx.clone(), cfg, approve, default_job_scheduler())
+        {
             fallback.phase = "Attention".into();
             fallback.note = format!("Cannot start disc worker: {error}");
             let _ = tx.send(fallback);
@@ -770,7 +773,12 @@ impl Job {
                 let permit = match scheduler.acquire(&self.stop) {
                     Some(permit) => permit,
                     None => {
-                        self.event(&tx, "Stopped", 0., "Stopped before a worker became available");
+                        self.event(
+                            &tx,
+                            "Stopped",
+                            0.,
+                            "Stopped before a worker became available",
+                        );
                         let _ = self.persist();
                         return;
                     }

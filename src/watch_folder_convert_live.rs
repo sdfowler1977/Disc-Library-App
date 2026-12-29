@@ -1510,15 +1510,22 @@ pub(crate) fn stage_disc_image(iso: &Path, stage: &Path) -> R<PathBuf> {
         &report.joliet_files
     };
     let root = if files.keys().any(|path| {
-        path.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("VIDEO_TS"))
+        path.split('/')
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("VIDEO_TS"))
     }) {
         "VIDEO_TS"
     } else if files.keys().any(|path| {
-        path.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("BDMV"))
+        path.split('/')
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("BDMV"))
     }) {
         "BDMV"
     } else {
-        return Err(format!("{} carries no VIDEO_TS or BDMV folder", iso.display()));
+        return Err(format!(
+            "{} carries no VIDEO_TS or BDMV folder",
+            iso.display()
+        ));
     };
     stage_iso_tree(iso, stage, files, root)
 }
