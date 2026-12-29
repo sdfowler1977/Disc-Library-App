@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:212e47a7533d047beb2e651e603bfadc616a82298d75373d308e7c83dfcb1708",
+  "content_digest": "sha256:e188c8f83a669e90ce79db67b6f2ad422838a02a0475b9c5e9deece03a6ea84b",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -175,6 +175,27 @@
         "enabled:bool",
         "invert:bool",
         "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "halftone_print": {
+      "label": "Halftone print",
+      "fields": [
+        "source:path",
+        "output:path",
+        "cell_size:uint",
+        "angle:float",
+        "angle_step:float",
+        "shape:choice:circle|square|diamond|line|cross",
+        "mode:choice:monochrome|cmyk",
+        "dither:choice:none|ordered|error_diffusion",
+        "dither_strength:float",
+        "intensity:float",
+        "ink:text",
+        "paper:text",
+        "black_generation:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint"
       ]
     },
