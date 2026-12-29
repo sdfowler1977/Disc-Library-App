@@ -9113,6 +9113,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "scene_collections"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "subtitle_alignment"
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"

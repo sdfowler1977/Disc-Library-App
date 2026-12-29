@@ -5290,10 +5290,14 @@ fn format_subtitle_alignment_lines(response: &OperationValue) -> Vec<String> {
     let action = response["action"].as_str().unwrap_or("");
     let processed = response["processed"].as_u64().unwrap_or(0);
     let resource_mode = response["resource_mode"].as_str().unwrap_or("standard");
+    let workers = response["workers"]
+        .as_u64()
+        .map(|count| format!("  ·  {count} CPU worker(s)"))
+        .unwrap_or_default();
     push_wrapped(
         &mut lines,
         format!(
-            "Subtitle alignment: {action}  ·  {processed} file(s)  ·  mode {resource_mode}"
+            "Subtitle alignment: {action}  ·  {processed} file(s)  ·  mode {resource_mode}{workers}"
         ),
     );
     for file in response["files"].as_array().into_iter().flatten() {
@@ -15705,6 +15709,7 @@ impl App {
                         configured[key].as_bool().unwrap_or(default_on),
                     );
                 }
+                self.operation.remap_defaults = configured;
             }
             if value == "chroma_key" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -17118,6 +17123,8 @@ impl App {
                 _ if default.is_number() => format!("Default   {default}"),
                 _ => "Click to enter".into(),
             }
+        } else if self.operation.kind == "subtitle_alignment" && self.operation.remap_defaults[key].is_number() {
+            format!("Default   {}", self.operation.remap_defaults[key])
         } else if self.operation.kind == "live_voice_chain" && self.operation.voice_defaults[key].is_number() {
             format!("Default   {}", self.operation.voice_defaults[key])
         } else if self.operation.kind == "time_remap" {
@@ -19421,6 +19428,8 @@ impl App {
                         _ => key,
                     }
                     .replace('_', " ")
+                } else if self.operation.kind == "subtitle_alignment" && key == "attack_ms" {
+                    "Speech attack (ms)".to_owned()
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -30728,6 +30737,46 @@ mod operation_tests {
             lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_applies_attack_over_the_saved_default() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-attack");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:subtitle_alignment:{"attack_ms":100000}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("no detectable speech"), "{}", app.operation.result);
+
+        let fields = app.operation.visible_fields();
+        let page = fields.iter().position(|spec| spec.starts_with("attack_ms:")).unwrap() / 9;
+        app.action(&format!("op:fields:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:attack_ms"));
+        audio_panel_snapshot(&mut canvas, "subtitle-attack");
+        app.action("op:field:attack_ms").unwrap();
+        app.input("40");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["attack_ms"], 40.0);
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["matched"], 1);
+        assert_eq!(response["files"][0]["preview"][0]["new_start_ms"], 600);
+        let lines = format_subtitle_alignment_lines(response);
+        assert!(lines.iter().any(|line| line.contains("CPU worker")));
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "subtitle-result");
     }
 
     #[test]

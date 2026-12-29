@@ -15,17 +15,20 @@
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
 use crate::audio_io::{self, MediaProgram};
+use crate::audio_mastering::Soundtrack;
 use crate::captions_engine::{
-    self, escape_ass_text, format_ass_time, parse_ass, parse_mcc, parse_scc, parse_srt,
+    escape_ass_text, format_ass_time, parse_ass, parse_mcc, parse_scc, parse_srt,
     parse_ttml, parse_vtt, try_write_mcc, try_write_scc, write_srt, write_ttml, write_vtt,
     AssDocument, AssEvent, Cue,
 };
-use crate::memory_budget::{BudgetPolicy, ResourceMode};
-use crate::audio_mastering::Soundtrack;
+use crate::media_pipeline::compute::{active_pool_threads, parallel_for_measured};
+use crate::memory_budget::{self, BudgetPolicy, ResourceMode};
 
 type R<T> = Result<T, String>;
 
@@ -54,6 +57,7 @@ pub const FIELDS: &[&str] = &[
     "search_window_ms",
     "frame_ms",
     "speech_margin_db",
+    "attack_ms",
     "min_speech_ms",
     "min_gap_ms",
     "track",
@@ -77,6 +81,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "search_window_ms",
     "frame_ms",
     "speech_margin_db",
+    "attack_ms",
     "min_speech_ms",
     "min_gap_ms",
     "format",
@@ -88,10 +93,6 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
 
 /// The number of cue previews one analysis document carries.
 const PREVIEW_CUES: usize = 12;
-
-/// The attack length of the voice-activity detector, in milliseconds. A run
-/// of above-threshold frames this long starts a speech segment.
-const ATTACK_MS: f64 = 40.0;
 
 // ---------------------------------------------------------------------------
 // Request field helpers
@@ -144,6 +145,8 @@ fn count_of(input: &Value, key: &str) -> R<Option<u64>> {
                     Err(format!("{key} carries {value}, which is negative"))
                 } else if value.fract() != 0.0 {
                     Err(format!("{key} carries {value}, which is not a whole number"))
+                } else if value >= u64::MAX as f64 {
+                    Err(format!("{key} carries {value}, which exceeds the whole number range"))
                 } else {
                     Ok(Some(value as u64))
                 }
@@ -219,6 +222,8 @@ struct Config {
     frame_ms: usize,
     /// The decibels above the noise floor a frame needs to count as speech.
     speech_margin_db: f64,
+    /// Continuous time above threshold required to open a speech segment.
+    attack_ms: f64,
     /// The shortest speech segment kept, in milliseconds.
     min_speech_ms: usize,
     /// The silence, in milliseconds, that ends a speech segment.
@@ -245,6 +250,7 @@ impl Default for Config {
             search_window_ms: 30_000.0,
             frame_ms: 20,
             speech_margin_db: 12.0,
+            attack_ms: 40.0,
             min_speech_ms: 100,
             min_gap_ms: 250,
             format: None,
@@ -278,48 +284,33 @@ fn config_of(input: &Value) -> R<Config> {
     config.detect_drift = flag_of(input, "detect_drift", config.detect_drift)?;
     config.detect_segments = flag_of(input, "detect_segments", config.detect_segments)?;
     config.segment_gap_ms = number_of(input, "segment_gap_ms")?.unwrap_or(config.segment_gap_ms);
-    if !(1.0..=600_000.0).contains(&config.segment_gap_ms) {
-        return Err(format!(
-            "segment_gap_ms carries {}, which is outside 1..=600000",
-            config.segment_gap_ms
-        ));
+    if config.segment_gap_ms < 1.0 {
+        return Err("segment_gap_ms must be at least 1 ms".into());
     }
     config.min_segment_cues = match count_of(input, "min_segment_cues")? {
         Some(value) => usize::try_from(value)
             .map_err(|_| format!("min_segment_cues carries {value}, which exceeds host addressable range"))?,
         None => config.min_segment_cues,
     };
-    if !(1..=10_000).contains(&config.min_segment_cues) {
-        return Err(format!(
-            "min_segment_cues carries {}, which is outside 1..=10000",
-            config.min_segment_cues
-        ));
+    if config.min_segment_cues == 0 {
+        return Err("min_segment_cues must be positive".into());
     }
     config.max_offset_ms = number_of(input, "max_offset_ms")?.unwrap_or(config.max_offset_ms);
-    if !(1.0..=86_400_000.0).contains(&config.max_offset_ms) {
-        return Err(format!(
-            "max_offset_ms carries {}, which is outside 1..=86400000",
-            config.max_offset_ms
-        ));
+    if config.max_offset_ms < 1.0 {
+        return Err("max_offset_ms must be at least 1 ms".into());
     }
     config.search_window_ms =
         number_of(input, "search_window_ms")?.unwrap_or(config.search_window_ms);
-    if !(1.0..=3_600_000.0).contains(&config.search_window_ms) {
-        return Err(format!(
-            "search_window_ms carries {}, which is outside 1..=3600000",
-            config.search_window_ms
-        ));
+    if config.search_window_ms < 1.0 {
+        return Err("search_window_ms must be at least 1 ms".into());
     }
     config.frame_ms = match count_of(input, "frame_ms")? {
         Some(value) => usize::try_from(value)
             .map_err(|_| format!("frame_ms carries {value}, which exceeds host addressable range"))?,
         None => config.frame_ms,
     };
-    if !(5..=100).contains(&config.frame_ms) {
-        return Err(format!(
-            "frame_ms carries {}, which is outside 5..=100",
-            config.frame_ms
-        ));
+    if config.frame_ms < 5 {
+        return Err("frame_ms must be at least 5 ms".into());
     }
     config.speech_margin_db =
         number_of(input, "speech_margin_db")?.unwrap_or(config.speech_margin_db);
@@ -329,27 +320,25 @@ fn config_of(input: &Value) -> R<Config> {
             config.speech_margin_db
         ));
     }
+    config.attack_ms = number_of(input, "attack_ms")?.unwrap_or(config.attack_ms);
+    if config.attack_ms <= 0.0 {
+        return Err("attack_ms must be positive".into());
+    }
     config.min_speech_ms = match count_of(input, "min_speech_ms")? {
         Some(value) => usize::try_from(value)
             .map_err(|_| format!("min_speech_ms carries {value}, which exceeds host addressable range"))?,
         None => config.min_speech_ms,
     };
-    if !(1..=10_000).contains(&config.min_speech_ms) {
-        return Err(format!(
-            "min_speech_ms carries {}, which is outside 1..=10000",
-            config.min_speech_ms
-        ));
+    if config.min_speech_ms == 0 {
+        return Err("min_speech_ms must be positive".into());
     }
     config.min_gap_ms = match count_of(input, "min_gap_ms")? {
         Some(value) => usize::try_from(value)
             .map_err(|_| format!("min_gap_ms carries {value}, which exceeds host addressable range"))?,
         None => config.min_gap_ms,
     };
-    if !(1..=10_000).contains(&config.min_gap_ms) {
-        return Err(format!(
-            "min_gap_ms carries {}, which is outside 1..=10000",
-            config.min_gap_ms
-        ));
+    if config.min_gap_ms == 0 {
+        return Err("min_gap_ms must be positive".into());
     }
     if let Some(format) = text_of(input, "format")? {
         let trimmed = format.trim().to_ascii_lowercase();
@@ -593,56 +582,65 @@ pub struct SpeechSegment {
     pub peak_db: f64,
 }
 
-/// Fold a soundtrack into one channel of averaged samples.
-fn to_mono(track: &Soundtrack) -> Vec<f32> {
-    if track.channels <= 1 {
-        return track.samples.clone();
-    }
-    let frames = track.frames();
-    let channels = track.channels;
-    (0..frames)
-        .map(|frame| {
-            let sum: f32 = (0..channels)
-                .map(|channel| track.samples[frame * channels + channel])
-                .sum();
-            sum / channels as f32
-        })
-        .collect()
-}
-
-/// Detect the speech spans of one decoded soundtrack.
-///
-/// The detector is the product's own: frame energy in decibels relative to
-/// full scale, a noise floor read from the quiet twentieth of the frames, a
-/// threshold a fixed number of decibels above that floor, and a hysteresis
-/// that opens a segment after a short attack and closes it after a longer
-/// release. Segments shorter than the minimum are dropped.
-pub fn detect_speech(samples: &[f32], sample_rate: u32, config: &Config) -> Vec<SpeechSegment> {
-    if samples.is_empty() || sample_rate == 0 {
-        return Vec::new();
-    }
-    let hop = ((f64::from(sample_rate)) * (config.frame_ms as f64) / 1000.0)
+/// Divide complete analysis frames into nonempty ranges. Each frame keeps
+/// the same channel and sample summation order at every worker count.
+fn frame_levels(track: &Soundtrack, frame_ms: usize, workers: usize) -> (Vec<f64>, usize) {
+    let hop = (f64::from(track.sample_rate) * frame_ms as f64 / 1000.0)
         .round()
         .max(1.0) as usize;
-    let mut frame_db: Vec<f64> = Vec::with_capacity(samples.len() / hop + 1);
-    let mut start = 0usize;
-    while start + hop <= samples.len() {
-        let mut sum = 0.0f64;
-        for sample in &samples[start..start + hop] {
-            sum += f64::from(*sample) * f64::from(*sample);
-        }
-        let rms = (sum / hop as f64).sqrt();
-        frame_db.push(20.0 * rms.max(1.0e-9).log10());
-        start += hop;
+    let frames = track.frames() / hop;
+    if frames == 0 || track.sample_rate == 0 {
+        return (Vec::new(), 0);
     }
+    // A full frame fits, so even large requested durations cannot overflow
+    // the interleaved sample stride.
+    let channels = track.channels.max(1);
+    let stride = hop * channels;
+    let groups = workers.max(1).min(frames);
+    let size = frames / groups;
+    let extra = frames % groups;
+    let (parts, used) = ordered_work(groups, groups, |index| {
+        let start = size * index + index.min(extra);
+        let end = start + size + usize::from(index < extra);
+        track.samples[start * stride..end * stride]
+            .chunks_exact(stride)
+            .map(|frame| {
+                let mut sum = 0.0;
+                for samples in frame.chunks_exact(channels) {
+                    let mono = if channels == 1 {
+                        samples[0]
+                    } else {
+                        samples.iter().sum::<f32>() / channels as f32
+                    };
+                    sum += f64::from(mono) * f64::from(mono);
+                }
+                let rms = (sum / hop as f64).sqrt();
+                20.0 * rms.max(1.0e-9).log10()
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut parts = parts.into_iter();
+    let mut levels = parts.next().unwrap_or_default();
+    levels.reserve_exact(frames - levels.len());
+    for part in parts {
+        levels.extend(part);
+    }
+    (levels, used)
+}
+
+/// The noise floor is global. Run the attack and release state machine in
+/// frame order so speech can begin in one range and end in another.
+fn detect_speech(track: &Soundtrack, config: &Config, workers: usize) -> (Vec<SpeechSegment>, usize) {
+    let (frame_db, used) = frame_levels(track, config.frame_ms, workers);
     if frame_db.is_empty() {
-        return Vec::new();
+        return (Vec::new(), used);
     }
     let mut sorted = frame_db.clone();
-    sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(Ordering::Equal));
-    let floor = sorted[(sorted.len() - 1) * 20 / 100];
+    let percentile = (sorted.len() - 1) / 5;
+    let floor = *sorted.select_nth_unstable_by(percentile, f64::total_cmp).1;
     let threshold = floor + config.speech_margin_db;
-    let attack_frames = (ATTACK_MS / config.frame_ms as f64).ceil().max(2.0) as usize;
+    let attack_frames = (config.attack_ms / config.frame_ms as f64).ceil().max(1.0) as usize;
+    let gap_frames = config.min_gap_ms.div_ceil(config.frame_ms);
     let mut segments: Vec<SpeechSegment> = Vec::new();
     let mut seg_start: Option<usize> = None;
     let mut seg_end: Option<usize> = None;
@@ -666,7 +664,7 @@ pub fn detect_speech(samples: &[f32], sample_rate: u32, config: &Config) -> Vec<
             run_start = None;
             if seg_start.is_some() {
                 below_run += 1;
-                if below_run * config.frame_ms >= config.min_gap_ms {
+                if below_run >= gap_frames {
                     if let Some(segment) = close_segment(&frame_db, seg_start, seg_end, config) {
                         segments.push(segment);
                     }
@@ -680,7 +678,7 @@ pub fn detect_speech(samples: &[f32], sample_rate: u32, config: &Config) -> Vec<
     if let Some(segment) = close_segment(&frame_db, seg_start, seg_end, config) {
         segments.push(segment);
     }
-    segments
+    (segments, used)
 }
 
 /// Close one open speech span into a segment, dropping it when it is shorter
@@ -765,14 +763,6 @@ fn median(values: &[f64]) -> f64 {
     } else {
         (sorted[middle - 1] + sorted[middle]) / 2.0
     }
-}
-
-/// The mean of a series.
-fn mean(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    values.iter().sum::<f64>() / values.len() as f64
 }
 
 /// The median absolute deviation of a series around its median.
@@ -871,76 +861,40 @@ fn fit_alignment(pairs: &[Pair], config: &Config) -> R<AlignmentFit> {
     if pairs.is_empty() {
         return Err("no subtitle cue matched a detected speech segment".to_string());
     }
-    let deltas: Vec<f64> = pairs.iter().map(|pair| pair.seg_ms - pair.cue_ms).collect();
-    let mut scale = 1.0;
-    let mut offset = median(&deltas);
-    let mut drift_detected = false;
+    let (offset, scale) = fit_piece(pairs, config);
+    let drift_detected = (scale - 1.0).abs() > 0.005;
 
-    // An explicit source/target frame-rate pair fixes the drift scale instead
-    // of fitting it.
-    if let (Some(source), Some(target)) = (config.source_fps, config.target_fps) {
-        scale = source / target;
-        let residuals: Vec<f64> = pairs
-            .iter()
-            .map(|pair| pair.seg_ms - (scale * pair.cue_ms))
-            .collect();
-        offset = median(&residuals);
-        drift_detected = (scale - 1.0).abs() > 0.005;
-    } else if config.detect_drift {
-        if let Some((fitted_scale, fitted_offset)) = robust_linear_fit(pairs) {
-            scale = fitted_scale;
-            offset = fitted_offset;
-            drift_detected = (scale - 1.0).abs() > 0.005;
-        }
-    }
-
-    // Detect the segment boundaries where the residual steps, then refit each
-    // side on its own.
-    let mut segments: Vec<SegmentFit> = Vec::new();
-    if config.detect_segments && pairs.len() >= 2 * config.min_segment_cues {
-        let residuals: Vec<f64> = pairs
-            .iter()
-            .map(|pair| pair.seg_ms - (scale * pair.cue_ms + offset))
-            .collect();
-        let bounds = find_boundaries(&residuals, config, 0);
-        if !bounds.is_empty() {
-            let mut start = 0usize;
-            for &bound in bounds.iter().chain(std::iter::once(&pairs.len())) {
-                let piece = &pairs[start..bound];
-                let (piece_offset, piece_scale) = fit_piece(piece, config);
-                segments.push(SegmentFit {
-                    first_cue: piece.iter().map(|pair| pair.cue_index).min().unwrap_or(0),
-                    last_cue: piece.iter().map(|pair| pair.cue_index).max().unwrap_or(0),
-                    offset_ms: piece_offset,
-                    scale: piece_scale,
-                    pairs: piece.len(),
-                });
-                start = bound;
+    // Each split leaves at least min_segment_cues pairs on both sides.
+    // Refit before finding further steps so drift across a cut cannot create
+    // false boundaries within a passage. Visit the left child first.
+    let mut pending = vec![(pairs, offset, scale)];
+    let mut segments = Vec::new();
+    while let Some((piece, piece_offset, piece_scale)) = pending.pop() {
+        if config.detect_segments && config.min_segment_cues <= piece.len() / 2 {
+            if let Some(split) = residual_boundary(piece, piece_offset, piece_scale, config) {
+                let (left, right) = piece.split_at(split);
+                for child in [right, left] {
+                    let (child_offset, child_scale) = fit_piece(child, config);
+                    pending.push((child, child_offset, child_scale));
+                }
+                continue;
             }
         }
-    }
-    if segments.is_empty() {
         segments.push(SegmentFit {
-            first_cue: pairs.iter().map(|pair| pair.cue_index).min().unwrap_or(0),
-            last_cue: pairs.iter().map(|pair| pair.cue_index).max().unwrap_or(0),
-            offset_ms: offset,
-            scale,
-            pairs: pairs.len(),
+            first_cue: piece[0].cue_index,
+            last_cue: piece[piece.len() - 1].cue_index,
+            offset_ms: piece_offset + config.offset_ms,
+            scale: piece_scale,
+            pairs: piece.len(),
         });
     }
 
-    // The manual offset adjusts every piece of the timeline.
-    for segment in &mut segments {
-        segment.offset_ms += config.offset_ms;
-    }
-
     // The residuals of the final piecewise model measure the fit.
-    let pair_segments = assign_segments(pairs.len(), &segments, pairs);
     let residuals: Vec<f64> = pairs
         .iter()
-        .enumerate()
-        .map(|(index, pair)| {
-            let segment = &segments[pair_segments[index]];
+        .zip(pair_segments(&segments))
+        .map(|(pair, index)| {
+            let segment = &segments[index];
             pair.seg_ms - (segment.scale * pair.cue_ms + segment.offset_ms)
         })
         .collect();
@@ -977,57 +931,43 @@ fn fit_piece(pairs: &[Pair], config: &Config) -> (f64, f64) {
     (median(&deltas), 1.0)
 }
 
-/// Find the residual boundaries that split the timeline into segments: the
-/// split with the largest residual step wins, and each side splits again
-/// until no side steps by at least `segment_gap_ms`. At most eight segments.
-fn find_boundaries(residuals: &[f64], config: &Config, depth: usize) -> Vec<usize> {
-    if depth >= 3 {
-        return Vec::new();
-    }
-    let count = residuals.len();
-    let min_side = config.min_segment_cues;
-    if count < 2 * min_side {
-        return Vec::new();
-    }
-    let mut best: Option<(f64, usize)> = None;
-    for split in min_side..(count - min_side) {
-        let step = (mean(&residuals[split..]) - mean(&residuals[..split])).abs();
-        if step >= config.segment_gap_ms && best.map_or(true, |(best_step, _)| step > best_step) {
-            best = Some((step, split));
+/// Largest change in mean residual, including splits exactly at either
+/// minimum. Running sums make each search linear in the size of the piece.
+fn residual_boundary(pairs: &[Pair], offset: f64, scale: f64, config: &Config) -> Option<usize> {
+    let residual = |pair: &Pair| pair.seg_ms - (scale * pair.cue_ms + offset);
+    let total = pairs.iter().map(residual).sum::<f64>();
+    let mut left = 0.0;
+    let mut best = None;
+    let mut largest = 0.0;
+    let middle = pairs.len() / 2;
+    let candidates = &pairs[..pairs.len() - config.min_segment_cues];
+    for (index, pair) in candidates.iter().enumerate() {
+        left += residual(pair);
+        let split = index + 1;
+        if split < config.min_segment_cues {
+            continue;
+        }
+        let right_mean = (total - left) / (pairs.len() - split) as f64;
+        let step = (right_mean - left / split as f64).abs();
+        // Equally strong steps are common with repeated insertions. Prefer
+        // a balanced split so the next search need not rescan nearly all cues.
+        if step >= config.segment_gap_ms
+            && (step > largest
+                || (step == largest && best.is_some_and(|old| middle.abs_diff(split) < middle.abs_diff(old))))
+        {
+            best = Some(split);
+            largest = step;
         }
     }
-    let Some((_, split)) = best else {
-        return Vec::new();
-    };
-    let mut bounds = find_boundaries(&residuals[..split], config, depth + 1);
-    bounds.push(split);
-    bounds.extend(
-        find_boundaries(&residuals[split..], config, depth + 1)
-            .into_iter()
-            .map(|bound| bound + split),
-    );
-    bounds
+    best
 }
 
-/// The segment index of every pair, in pair order.
-fn assign_segments(pair_count: usize, segments: &[SegmentFit], pairs: &[Pair]) -> Vec<usize> {
-    let mut assignment = vec![0usize; pair_count];
-    // Pairs are in cue order and every segment covers a contiguous range of
-    // pair indices, so the segments tile the pairs in order.
-    let mut cursor = 0usize;
-    for segment in segments {
-        let end = (cursor + segment.pairs).min(pair_count);
-        for slot in assignment[cursor..end].iter_mut() {
-            let index = segments
-                .iter()
-                .position(|candidate| std::ptr::eq(candidate, segment))
-                .unwrap_or(0);
-            *slot = index;
-        }
-        cursor = end;
-    }
-    let _ = pairs;
-    assignment
+/// Segments are emitted in pair order and tile the matched cues.
+fn pair_segments(segments: &[SegmentFit]) -> impl Iterator<Item = usize> + '_ {
+    segments
+        .iter()
+        .enumerate()
+        .flat_map(|(index, segment)| std::iter::repeat_n(index, segment.pairs))
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,6 +1082,7 @@ fn request_of(input: &Value) -> R<Request> {
 /// the fitted transform and the aligned cues.
 struct Analysis {
     source: PathBuf,
+    workers: usize,
     subtitles: PathBuf,
     format: &'static str,
     document: Document,
@@ -1171,7 +1112,7 @@ fn transform_cue(cue: &Cue, segment: &SegmentFit) -> Cue {
 
 /// Analyse one source: decode its audio, detect the speech, match the cues,
 /// fit the transform and build the aligned cues.
-fn analyse_source(request: &Request, source: &Path) -> R<Analysis> {
+fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysis> {
     let document = read_document(&request.subtitles)?;
     let format = document.format();
     let cues = document.cues();
@@ -1205,7 +1146,7 @@ fn analyse_source(request: &Request, source: &Path) -> R<Analysis> {
         .as_ref()
         .map(|video| f64::from(video.fps.0.max(1)) / f64::from(video.fps.1.max(1)));
 
-    let speech = detect_speech(&to_mono(track), track.sample_rate, &request.config);
+    let (speech, used) = detect_speech(track, &request.config, workers);
     if speech.is_empty() {
         return Err(format!(
             "The media {} carries no detectable speech at the requested sensitivity",
@@ -1253,6 +1194,7 @@ fn analyse_source(request: &Request, source: &Path) -> R<Analysis> {
 
     Ok(Analysis {
         source: source.to_path_buf(),
+        workers: used,
         subtitles: request.subtitles.clone(),
         format,
         document,
@@ -1270,17 +1212,8 @@ fn analyse_source(request: &Request, source: &Path) -> R<Analysis> {
 /// neighbour, so no cue is ever left behind.
 fn cue_segment_assignment(cue_count: usize, fit: &AlignmentFit, pairs: &[Pair]) -> Vec<usize> {
     let mut assignment: Vec<Option<usize>> = vec![None; cue_count];
-    for (pair_index, pair) in pairs.iter().enumerate() {
-        // The segments tile the pairs in order, so the pair's segment is the
-        // one whose pair range contains it.
-        let mut cursor = 0usize;
-        for (segment_index, segment) in fit.segments.iter().enumerate() {
-            if pair_index < cursor + segment.pairs {
-                assignment[pair.cue_index] = Some(segment_index);
-                break;
-            }
-            cursor += segment.pairs;
-        }
+    for (pair, segment_index) in pairs.iter().zip(pair_segments(&fit.segments)) {
+        assignment[pair.cue_index] = Some(segment_index);
     }
     for index in 0..cue_count {
         if assignment[index].is_some() {
@@ -1599,72 +1532,63 @@ pub fn resolve_resource_policy(resource_mode: Option<ResourceMode>) -> BudgetPol
     }
 }
 
-/// The effective worker budget of the request.
-fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
-    if requested > 0 {
-        requested
-    } else {
-        policy.runtime_limits().parallel_encodes.max(1)
+/// Reserve one job per participating worker before sharing the rest of the
+/// queue. The pool measures actual participants, including serial fallback.
+fn ordered_work<T: Send + Sync>(
+    count: usize,
+    workers: usize,
+    work: impl Fn(usize) -> T + Sync,
+) -> (Vec<T>, usize) {
+    let width = active_pool_threads(workers.max(1).min(count));
+    if width <= 1 {
+        return ((0..count).map(work).collect(), width);
     }
+    let results: Vec<_> = (0..count).map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(width);
+    let used = parallel_for_measured(width, |mut index| {
+        while index < count {
+            results[index].get_or_init(|| work(index));
+            index = next.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    });
+    let ordered = results
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("completed alignment work"))
+        .collect();
+    (ordered, used)
 }
 
-/// Process every source the request names, in parallel across `workers`
-/// threads when the budget allows it, assembling the results in source order.
-fn run_batch(request: &Request) -> R<(Vec<Value>, usize)> {
-    let policy = resolve_resource_policy(request.config.resource_mode);
-    let total_workers = effective_workers(request.config.workers, &policy);
-    let total = request.sources.len();
-    let batch_workers = total_workers.clamp(1, total);
-
-    if batch_workers <= 1 || total == 1 {
-        let mut documents = Vec::with_capacity(total);
-        for source in &request.sources {
-            documents.push(process_source(request, source)?);
-        }
-        return Ok((documents, total_workers));
+/// Parallelize across sources or, for a single source, across audio frames.
+/// Never multiply the request's worker budget by the number of sources.
+fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<Value>, usize)> {
+    let limits = policy.runtime_limits();
+    let workers = match request.config.workers {
+        0 => limits.parallel_encodes,
+        requested => requested,
+    }
+    .clamp(1, limits.cpu_cores);
+    if let [source] = request.sources.as_slice() {
+        let (document, used) = process_source(request, source, workers)?;
+        return Ok((vec![document], used));
+    }
+    if workers == 1 {
+        let documents = request
+            .sources
+            .iter()
+            .map(|source| process_source(request, source, 1).map(|(document, _)| document))
+            .collect::<R<_>>()?;
+        return Ok((documents, 1));
     }
 
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let batches: Vec<Vec<(usize, R<Value>)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..batch_workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut mine = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        if index >= total {
-                            break;
-                        }
-                        mine.push((index, process_source(request, &request.sources[index])));
-                    }
-                    mine
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or_default())
-            .collect()
+    let (results, used) = ordered_work(request.sources.len(), workers, |index| {
+        process_source(request, &request.sources[index], 1).map(|(document, _)| document)
     });
-
-    let mut ordered: Vec<Option<Value>> = vec![None; total];
-    for batch in batches {
-        for (index, outcome) in batch {
-            ordered[index] = Some(outcome?);
-        }
-    }
-    Ok((
-        ordered
-            .into_iter()
-            .map(|entry| entry.expect("every source produced a delivery"))
-            .collect(),
-        total_workers,
-    ))
+    Ok((results.into_iter().collect::<R<_>>()?, used))
 }
 
 /// Align one source and, for the write actions, publish its output.
-fn process_source(request: &Request, source: &Path) -> R<Value> {
-    let analysis = analyse_source(request, source)?;
+fn process_source(request: &Request, source: &Path, workers: usize) -> R<(Value, usize)> {
+    let analysis = analyse_source(request, source, workers)?;
     let mut document = analysis_document(&analysis);
     document["action"] = json!(request.action);
 
@@ -1688,19 +1612,24 @@ fn process_source(request: &Request, source: &Path) -> R<Value> {
             return Err(format!("Unknown subtitle_alignment action {other:?}"));
         }
     }
-    Ok(document)
+    Ok((document, analysis.workers))
 }
 
 /// The operation the command line, the RPC surface and the settings panel
 /// all call.
 pub fn operation(input: &Value) -> R<Value> {
     let request = request_of(input)?;
-    let (documents, workers) = run_batch(&request)?;
+    let policy = resolve_resource_policy(request.config.resource_mode);
+    let _budget = memory_budget::enter_local_config(memory_budget::BudgetConfig {
+        mode: policy.mode,
+        ..memory_budget::effective_config()
+    });
+    let (documents, workers) = run_batch(&request, &policy)?;
 
     let summary = json!({
         "action": request.action,
         "processed": documents.len(),
-        "resource_mode": resolve_resource_policy(request.config.resource_mode).mode.key(),
+        "resource_mode": policy.mode.key(),
         "workers": workers,
         "files": documents,
     });
@@ -1834,6 +1763,7 @@ mod tests {
         assert_eq!(config.min_segment_cues, 2);
         assert_eq!(config.frame_ms, 20);
         assert_eq!(config.speech_margin_db, 12.0);
+        assert_eq!(config.attack_ms, 40.0);
         assert!(config.format.is_none());
     }
 
@@ -1857,7 +1787,15 @@ mod tests {
     #[test]
     fn out_of_range_and_malformed_tuning_is_refused() {
         assert!(config_of(&json!({ "min_gap_ms": 0 })).is_err());
-        assert!(config_of(&json!({ "min_gap_ms": 20_000 })).is_err());
+        assert!(config_of(&json!({ "min_gap_ms": -1 })).is_err());
+        assert!(config_of(&json!({ "min_speech_ms": 0 })).is_err());
+        assert!(config_of(&json!({ "min_segment_cues": 0 })).is_err());
+        assert!(config_of(&json!({ "min_segment_cues": 1e30 })).is_err());
+        assert!(config_of(&json!({ "max_offset_ms": 0 })).is_err());
+        assert!(config_of(&json!({ "search_window_ms": -1 })).is_err());
+        assert!(config_of(&json!({ "attack_ms": 0 })).is_err());
+        assert!(config_of(&json!({ "attack_ms": -0.1 })).is_err());
+        assert!(config_of(&json!({ "attack_ms": "short" })).is_err());
         assert!(config_of(&json!({ "frame_ms": 4 })).is_err());
         assert!(config_of(&json!({ "segment_gap_ms": 0.5 })).is_err());
         assert!(config_of(&json!({ "speech_margin_db": 61.0 })).is_err());
@@ -1883,8 +1821,6 @@ mod tests {
         assert_eq!(median(&[]), 0.0);
         assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
         assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), 2.5);
-        assert_eq!(mean(&[]), 0.0);
-        assert_eq!(mean(&[2.0, 4.0]), 3.0);
         assert_eq!(median_absolute_deviation(&[1.0, 1.0, 1.0]), 0.0);
         assert_eq!(median_absolute_deviation(&[0.0, 10.0, 20.0]), 10.0);
     }
@@ -2051,6 +1987,31 @@ mod tests {
     }
 
     #[test]
+    fn segmentation_stops_at_the_requested_minimum_on_both_sides() {
+        let pairs: Vec<_> = (0..64)
+            .map(|index| {
+                let cue_ms = index as f64 * 2_000.0;
+                pair(index, cue_ms, cue_ms + (index / 2) as f64 * 1_000.0)
+            })
+            .collect();
+        let mut config = config_of(&json!({"detect_drift": false, "offset_ms": 20})).unwrap();
+        let fit = fit_alignment(&pairs, &config).unwrap();
+        assert_eq!(fit.segments.len(), 32);
+        for (index, segment) in fit.segments.iter().enumerate() {
+            assert_eq!(segment.pairs, 2);
+            assert_eq!((segment.first_cue, segment.last_cue), (index * 2, index * 2 + 1));
+            assert_eq!(segment.offset_ms, index as f64 * 1_000.0 + 20.0);
+        }
+        assert_eq!(fit.residual_median_ms, -20.0);
+        assert_eq!(fit.residual_mad_ms, 0.0);
+        config.detect_segments = false;
+        assert_eq!(fit_alignment(&pairs, &config).unwrap().segments.len(), 1);
+        config.detect_segments = true;
+        config.min_segment_cues = usize::MAX;
+        assert_eq!(fit_alignment(&pairs, &config).unwrap().segments.len(), 1);
+    }
+
+    #[test]
     fn an_empty_match_is_an_error() {
         let config = config_of(&json!({})).expect("the configuration validates");
         let error = fit_alignment(&[], &config).expect_err("an empty match fails");
@@ -2083,13 +2044,69 @@ mod tests {
     #[test]
     fn speech_segments_are_found_between_silences() {
         let config = config_of(&json!({})).expect("the configuration validates");
-        let segments = detect_speech(&burst_audio(), 48_000, &config);
+        let audio = Soundtrack::new(48_000, 1, burst_audio());
+        let (segments, _) = detect_speech(&audio, &config, 2);
         assert_eq!(segments.len(), 2, "both bursts are detected");
         assert!((segments[0].start_ms as i64 - 1_000).abs() <= 20);
         assert!((segments[1].start_ms as i64 - 2_200).abs() <= 20);
         assert!(segments[0].peak_db < -6.0 && segments[0].peak_db > -12.0);
-        assert!(detect_speech(&[], 48_000, &config).is_empty());
-        assert!(detect_speech(&vec![0.0f32; 48_000], 48_000, &config).is_empty());
+        for samples in [vec![], vec![0.0f32; 48_000]] {
+            let silent = Soundtrack::new(48_000, 1, samples);
+            assert!(detect_speech(&silent, &config, 2).0.is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_count_matches_threads_running_ordered_jobs_and_nested_fallback() {
+        let cores = memory_budget::host_cpu_cores();
+        let (jobs, used) = ordered_work(11, 3, |index| {
+            let (_, nested) = ordered_work(5, 3, |i| i);
+            (index, std::thread::current().id(), nested)
+        });
+        let threads: std::collections::HashSet<_> = jobs.iter().map(|job| job.1).collect();
+        assert_eq!(threads.len(), used);
+        assert!((cores.min(2)..=cores.min(3)).contains(&used));
+        for (index, job) in jobs.iter().enumerate() {
+            assert_eq!(job.0, index);
+            assert_eq!(job.2, 1);
+        }
+    }
+
+    #[test]
+    fn frame_energy_and_speech_are_identical_across_worker_boundaries() {
+        let mut samples = burst_audio();
+        samples.extend_from_slice(&[0.9; 100]);
+        let mono = Soundtrack::new(48_000, 1, samples.clone());
+        let stereo = Soundtrack::from_channels(48_000, vec![samples.clone(), samples]);
+        let config = Config::default();
+        let (levels, serial) = frame_levels(&mono, config.frame_ms, 1);
+        assert_eq!(serial, 1);
+        assert_eq!(levels.len(), 200);
+        let (parallel, used) = frame_levels(&stereo, config.frame_ms, 7);
+        assert_eq!(levels, parallel);
+        assert!((memory_budget::host_cpu_cores().min(2)..=7).contains(&used));
+        let (speech, participants) = detect_speech(&stereo, &config, 7);
+        assert_eq!(participants, used);
+        assert_eq!(speech, detect_speech(&mono, &config, 1).0);
+        assert_eq!(frame_levels(&mono, usize::MAX, 7), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn attack_uses_consecutive_frames_and_rounds_fractional_durations_up() {
+        let mut samples = vec![0.0; 300];
+        samples[20..40].fill(0.5);
+        samples[80..120].fill(0.5);
+        let track = Soundtrack::new(1_000, 1, samples);
+        let mut config = config_of(&json!({
+            "attack_ms": 20, "min_speech_ms": 20, "min_gap_ms": 20,
+        })).unwrap();
+        let (both, _) = detect_speech(&track, &config, 3);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].start_ms, 20);
+        config.attack_ms = 20.5;
+        assert_eq!(detect_speech(&track, &config, 3).0, both[1..]);
+        config.attack_ms = 40.5;
+        assert!(detect_speech(&track, &config, 3).0.is_empty());
     }
 
     #[test]
@@ -2430,6 +2447,7 @@ mod tests {
         }))
         .expect("the batch runs");
         assert_eq!(summary["processed"], json!(2));
+        assert_eq!(summary["workers"], memory_budget::host_cpu_cores().min(2));
         let files = summary["files"].as_array().expect("the files read");
         assert_eq!(files.len(), 2);
         assert!(files[0]["source"]

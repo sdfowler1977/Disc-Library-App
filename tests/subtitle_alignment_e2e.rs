@@ -306,6 +306,83 @@ fn two_segment_pair(dir: &Path) -> (PathBuf, PathBuf) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_short_source_only_counts_workers_with_complete_frames() {
+    let dir = scratch("short-source");
+    let data = dir.data();
+    let source = dir.join("short.wav");
+    let subtitles = dir.join("short.srt");
+    // Four complete frames. The attack crosses the middle of the recording.
+    burst_wav(&source, 89, &[(20, 60)]);
+    fs::write(&subtitles, srt_text(&[(30, 70, "Short")])).unwrap();
+    let mut request = json!({
+        "source": source, "subtitles": subtitles, "min_speech_ms": 40,
+    });
+    let automatic = operation(&data, request.clone());
+    request["workers"] = json!(1);
+    let serial = operation(&data, request.clone());
+    request["workers"] = json!(65_536);
+    let wide = operation(&data, request);
+    assert_eq!(serial["workers"], 1);
+    assert_eq!(serial["files"][0]["preview"][0]["new_start_ms"], 20);
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    for run in [automatic, wide] {
+        let used = run["workers"].as_u64().unwrap() as usize;
+        assert!((cores.min(2)..=cores.min(4)).contains(&used), "{run}");
+        assert_eq!(run["files"], serial["files"]);
+    }
+}
+
+#[test]
+fn long_alignment_intervals_reach_the_detector_and_matcher() {
+    let dir = scratch("long-intervals");
+    let data = dir.data();
+    let source = dir.join("speech.wav");
+    let subtitles = dir.join("late.srt");
+    burst_wav(&source, 20_000, &[(1_000, 13_000)]);
+    fs::write(&subtitles, srt_text(&[(90_001_000, 90_013_000, "Late")])).unwrap();
+    let settings = json!({
+        "frame_ms": 125, "min_speech_ms": 11_000, "min_gap_ms": 12_000,
+        "min_segment_cues": 10_001, "segment_gap_ms": 700_000,
+        "max_offset_ms": 91_000_000, "search_window_ms": 91_000_000,
+    });
+    let saved = settings_set(&data, &settings.to_string());
+    assert!(saved.status.success(), "{}", combined(&saved));
+    let output = dir.join("aligned.srt");
+    let result = operation(&data, json!({
+        "action": "apply", "source": source, "subtitles": subtitles, "output": output,
+    }));
+    assert_eq!(result["files"][0]["offset_ms"], -90_000_000.0);
+    let cues = parse_srt(&fs::read_to_string(output).unwrap()).unwrap();
+    assert_eq!((cues[0].start_ms, cues[0].end_ms), (1_000, 13_000));
+}
+
+#[test]
+fn repeated_insertions_align_every_passage_in_the_written_file() {
+    let dir = scratch("insertions");
+    let source = dir.join("insertions.wav");
+    let subtitles = dir.join("insertions.srt");
+    let output = dir.join("aligned.srt");
+    let mut cues = Vec::new();
+    let mut bursts = Vec::new();
+    for index in 0..24 {
+        let start = (index + 1) * 1_000;
+        let onset = start + (index / 2) * 1_000;
+        cues.push((start, start + 200, "Line"));
+        bursts.push((onset, onset + 200));
+    }
+    burst_wav(&source, 36_000, &bursts);
+    fs::write(&subtitles, srt_text(&cues)).unwrap();
+    let result = operation(&dir.data(), json!({
+        "action": "apply", "source": source, "subtitles": subtitles, "output": output,
+        "detect_drift": false, "min_segment_cues": 2,
+    }));
+    assert_eq!(result["files"][0]["segments"].as_array().unwrap().len(), 12);
+    let written = parse_srt(&fs::read_to_string(output).unwrap()).unwrap();
+    let times: Vec<_> = written.iter().map(|cue| (cue.start_ms, cue.end_ms)).collect();
+    assert_eq!(times, bursts);
+}
+
+#[test]
 fn the_cli_analyzes_a_real_pair_and_reports_the_offset() {
     let dir = scratch("analyze");
     let data = dir.data();
@@ -806,6 +883,26 @@ fn settings_get(data: &Path) -> Value {
 }
 
 #[test]
+fn speech_attack_is_saved_and_an_explicit_request_can_shorten_it() {
+    let dir = scratch("attack");
+    let data = dir.data();
+    let (media, subtitles) = constant_offset_pair(&dir);
+    let defaults: Value = serde_json::from_str(settings_get(&data)["value"].as_str().unwrap()).unwrap();
+    assert_eq!(defaults["attack_ms"], 40);
+    let saved = settings_set(&data, r#"{"attack_ms":301}"#);
+    assert!(saved.status.success(), "{}", combined(&saved));
+    let invalid = settings_set(&data, r#"{"attack_ms":0}"#);
+    assert!(!invalid.status.success());
+    assert!(combined(&invalid).contains("attack_ms"));
+    let mut request = json!({"source": media, "subtitles": subtitles});
+    let error = operation_fails(&data, request.clone());
+    assert!(error.contains("no detectable speech"), "{error}");
+    request["attack_ms"] = json!(300);
+    let explicit = operation(&data, request);
+    assert_eq!(explicit["files"][0]["matched"], 2);
+}
+
+#[test]
 fn the_saved_settings_reach_later_requests_and_the_request_outranks_them() {
     let dir = scratch("registry");
     let data = dir.data();
@@ -1020,6 +1117,7 @@ fn the_served_surface_publishes_and_runs_the_operation() {
         "the served surface publishes the resource modes"
     );
     assert_eq!(props["offset_ms"]["type"], json!("number"));
+    assert_eq!(props["attack_ms"]["type"], json!("number"));
     assert_eq!(props["detect_drift"]["type"], json!("boolean"));
     assert_eq!(props["min_segment_cues"]["type"], json!("integer"));
     assert_eq!(props["min_segment_cues"]["minimum"], json!(0));
@@ -1039,6 +1137,18 @@ fn the_served_surface_publishes_and_runs_the_operation() {
     assert_eq!(analyzed["processed"], json!(1));
     assert_eq!(analyzed["files"][0]["matched"], json!(2));
     assert_eq!(analyzed["files"][0]["confidence"], json!("high"));
+
+    let output = dir.join("unmatched.srt");
+    let rejected = server.call("subtitle_alignment", json!({
+        "action": "apply", "source": media, "subtitles": subtitles,
+        "attack_ms": 300.5, "output": output,
+    }));
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert!(rejected.to_string().contains("no detectable speech"));
+    assert!(!output.exists());
+    let measured = dir.join("measured.wav");
+    server.structured("audio_loudness", json!({"source": media, "output": measured}));
+    assert!(fs::metadata(measured).unwrap().len() > 44);
 
     // A request the operation does not carry is refused over the wire, and
     // the server remains healthy afterwards.
@@ -1062,6 +1172,9 @@ fn the_served_surface_publishes_and_runs_the_operation() {
             "action": "analyze",
             "source": media.to_string_lossy(),
             "subtitles": subtitles.to_string_lossy(),
+            "attack_ms": 300,
+            "min_segment_cues": 10_001,
+            "search_window_ms": 90_000_000,
         }),
     );
     assert_eq!(after["processed"], json!(1), "the server is still healthy");
@@ -1087,7 +1200,7 @@ fn sample_value(name: &str) -> Value {
         "format" | "resource_mode" => json!("auto"),
         "name_template" => json!("{name}"),
         "offset_ms" | "source_fps" | "target_fps" | "segment_gap_ms" | "max_offset_ms"
-        | "search_window_ms" | "frame_ms" | "speech_margin_db" | "min_speech_ms"
+        | "search_window_ms" | "frame_ms" | "speech_margin_db" | "attack_ms" | "min_speech_ms"
         | "min_gap_ms" => json!(4),
         "min_segment_cues" | "track" | "workers" => json!(2),
         _ => json!("/tmp/subtitle-alignment-probe"),
@@ -1175,6 +1288,7 @@ fn the_operations_widget_carries_the_control_and_a_valid_digest() {
         "search_window_ms",
         "frame_ms",
         "speech_margin_db",
+        "attack_ms",
         "min_speech_ms",
         "min_gap_ms",
         "track",
