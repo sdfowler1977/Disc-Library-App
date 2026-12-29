@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f9afee6e7724414a6a022e93410d9833bd9470f4ee67a0bd8c9383c45d3e46b9",
+  "content_digest": "sha256:733ec67ac0438c85f48a9390a8874329ed6f3d20caa026d3610e57cdd0dacc6f",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -175,6 +175,27 @@
         "enabled:bool",
         "invert:bool",
         "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "halftone_print": {
+      "label": "Halftone print",
+      "fields": [
+        "source:path",
+        "output:path",
+        "cell_size:uint",
+        "angle:float",
+        "angle_step:float",
+        "shape:choice:circle|square|diamond|line|cross",
+        "mode:choice:monochrome|cmyk",
+        "dither:choice:none|ordered|error_diffusion",
+        "dither_strength:float",
+        "intensity:float",
+        "ink:text",
+        "paper:text",
+        "black_generation:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint"
       ]
     },
@@ -2482,6 +2503,34 @@
         "guide_colour:text",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "target_quality_encoding": {
+      "label": "Target quality encoding",
+      "actions": [
+        "encode"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "target_quality:float",
+        "shortfall:choice:fail|report",
+        "min_qp:uint",
+        "max_qp:uint",
+        "qp_step:uint",
+        "keyframe_interval:uint",
+        "audio_kbps:uint",
+        "workers:uint",
+        "max_frames:uint",
+        "overwrite:bool",
+        "hard_cut_percent:uint",
+        "cut_gap_frames:uint",
+        "cut_margin_percent:uint",
+        "adaptive_window:uint",
+        "histogram_bins:uint",
+        "block_size:uint",
+        "block_delta:uint",
+        "block_change_percent:uint"
       ]
     },
     "beat_analysis": {
