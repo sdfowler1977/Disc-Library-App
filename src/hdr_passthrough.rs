@@ -2,8 +2,8 @@
 //!
 //! The operation reads the signalling a movie carries and writes a copy that
 //! keeps it: the colour description, the mastering display colour volume,
-//! the content light level, the Dolby Vision configuration records and the
-//! dynamic metadata of the picture.
+//! the content light level, the HDR configuration records (`dvcC`/`dvvC`) and
+//! the dynamic metadata of the picture.
 //!
 //! What happens to the signalling is chosen at runtime. The `off` mode
 //! leaves it out, the `preserve` mode carries it and the `strict` mode
@@ -15,7 +15,7 @@
 
 use serde_json::{json, Value};
 
-use disc_library::hdr_metadata::{self, DolbyVisionConfiguration, Mode, Signalling};
+use disc_library::hdr_metadata::{self, HdrConfigurationRecord, Mode, Signalling};
 
 /// The name the operation is known by.
 pub const OPERATION: &str = "hdr_metadata";
@@ -87,13 +87,20 @@ fn effective_mode(request: &Value) -> R<Mode> {
     Mode::parse(&named)
 }
 
-/// The video track of a source, with the signalling it carries.
-fn video_track(path: &std::path::Path) -> R<disc_library::media_pipeline::mp4::Mp4Track> {
+/// Read all tracks of a source and locate its primary video track.
+fn read_tracks_and_video(
+    path: &std::path::Path,
+) -> R<(
+    Vec<disc_library::media_pipeline::mp4::Mp4Track>,
+    disc_library::media_pipeline::mp4::Mp4Track,
+)> {
     let tracks = disc_library::media_pipeline::mp4::read_tracks(path)?;
-    tracks
-        .into_iter()
+    let video = tracks
+        .iter()
         .find(|track| track.is_video())
-        .ok_or_else(|| format!("{OPERATION}: the source carries no video track"))
+        .cloned()
+        .ok_or_else(|| format!("{OPERATION}: the source carries no video track"))?;
+    Ok((tracks, video))
 }
 
 /// The signalling of a source, and the boxes the file can hold.
@@ -117,7 +124,9 @@ fn box_names(boxes: &[([u8; 4], Vec<u8>)]) -> Vec<String> {
 fn inspect(request: &Value) -> R<Value> {
     let source = source_path(request)?;
     let mode = effective_mode(request)?;
-    let track = video_track(&source)?;
+    let (tracks, track) = read_tracks_and_video(&source)?;
+    let audio_tracks = tracks.iter().filter(|t| t.is_audio()).count();
+    let subtitle_tracks = tracks.iter().filter(|t| t.is_subtitle()).count();
     let (signalling, boxes) = signalling_of(&track);
     let dynamic = hdr_metadata::dynamic_metadata_in_movie(&source)?;
     Ok(json!({
@@ -126,12 +135,18 @@ fn inspect(request: &Value) -> R<Value> {
         "source": source.display().to_string(),
         "mode": mode.name(),
         "video_codec": track.codec,
+        "tracks": tracks.len(),
+        "audio_tracks": audio_tracks,
+        "subtitle_tracks": subtitle_tracks,
         "high_dynamic_range": signalling.is_high_dynamic_range(),
         "signalling": signalling.to_json(),
         "boxes": box_names(&boxes),
         "dynamic_metadata": dynamic.as_ref().map(|metadata| json!({
             "bytes": metadata.payload.len(),
             "messages": metadata.messages,
+            "pictures": metadata.pictures_with_metadata,
+            "first_picture": metadata.first_picture_index,
+            "application_version": metadata.application_version,
         })),
     }))
 }
@@ -148,18 +163,20 @@ fn preserve(request: &Value) -> R<Value> {
             output.display()
         ));
     }
-    let track = video_track(&source)?;
+    let (source_tracks, track) = read_tracks_and_video(&source)?;
+    let source_audio_tracks = source_tracks.iter().filter(|t| t.is_audio()).count();
+    let source_subtitle_tracks = source_tracks.iter().filter(|t| t.is_subtitle()).count();
     let (signalling, boxes) = signalling_of(&track);
 
     // The strict mode refuses a source whose signalling the file cannot
     // hold, rather than writing a file that describes a light the picture
     // does not have.
     if mode == Mode::Strict && signalling.is_high_dynamic_range() {
-        if signalling.dolby_vision.is_some()
-            && !DolbyVisionConfiguration::supported_by(&track.codec)
+        if signalling.hdr_configuration.is_some()
+            && !HdrConfigurationRecord::supported_by(&track.codec)
         {
             return Err(format!(
-                "{OPERATION}: the source carries Dolby Vision records that a {} track cannot hold",
+                "{OPERATION}: the source carries HDR configuration records that a {} track cannot hold",
                 track.codec
             ));
         }
@@ -205,16 +222,25 @@ fn preserve(request: &Value) -> R<Value> {
     };
     let summary = crate::media_pipeline::remux_mp4(&mut copy, mode)?;
 
-    // The signalling of the file that was written is read back, so the
-    // report tells what the file holds and not only what the source held.
-    let written = video_track(&output)?;
+    // The signalling and tracks of the file that was written are read back,
+    // so the report tells what the file holds and not only what the source held.
+    let (written_tracks, written) = read_tracks_and_video(&output)?;
+    let written_audio_tracks = written_tracks.iter().filter(|t| t.is_audio()).count();
+    let written_subtitle_tracks = written_tracks.iter().filter(|t| t.is_subtitle()).count();
     let written_signalling = Signalling::from_boxes(&written.hdr_boxes);
 
-    // The dynamic metadata travels in the pictures themselves, so the file
-    // that was written is read back to see that it is still there.
+    // The dynamic metadata travels in the pictures themselves, so every
+    // picture of the file that was written is read back to verify survival.
     let dynamic_after = hdr_metadata::dynamic_metadata_in_movie(&output)?;
     let dynamic_preserved = match (&dynamic_before, &dynamic_after) {
-        (Some(before), Some(after)) => before.payload == after.payload,
+        (Some(before), Some(after)) => {
+            before.messages == after.messages
+                && before.pictures_with_metadata == after.pictures_with_metadata
+                && before.first_picture_index == after.first_picture_index
+                && before.application_version == after.application_version
+                && before.payload == after.payload
+                && before.digest == after.digest
+        }
         (None, None) => true,
         _ => false,
     };
@@ -226,6 +252,15 @@ fn preserve(request: &Value) -> R<Value> {
             "{OPERATION}: the dynamic metadata of the source did not survive the copy"
         ));
     }
+    if mode == Mode::Strict
+        && (written_audio_tracks != source_audio_tracks
+            || written_subtitle_tracks != source_subtitle_tracks)
+    {
+        let _ = std::fs::remove_file(&output);
+        return Err(format!(
+            "{OPERATION}: source tracks were not all preserved (audio {written_audio_tracks}/{source_audio_tracks}, subtitles {written_subtitle_tracks}/{source_subtitle_tracks})"
+        ));
+    }
 
     Ok(json!({
         "operation": OPERATION,
@@ -235,6 +270,9 @@ fn preserve(request: &Value) -> R<Value> {
         "mode": mode.name(),
         "summary": summary,
         "video_codec": track.codec,
+        "tracks": written_tracks.len(),
+        "audio_tracks": written_audio_tracks,
+        "subtitle_tracks": written_subtitle_tracks,
         "high_dynamic_range": signalling.is_high_dynamic_range(),
         "signalling": signalling.to_json(),
         "boxes": box_names(&boxes),
@@ -242,6 +280,9 @@ fn preserve(request: &Value) -> R<Value> {
         "dynamic_metadata": dynamic_before.as_ref().map(|metadata| json!({
             "bytes": metadata.payload.len(),
             "messages": metadata.messages,
+            "pictures": metadata.pictures_with_metadata,
+            "first_picture": metadata.first_picture_index,
+            "application_version": metadata.application_version,
             "preserved": dynamic_preserved,
         })),
     }))

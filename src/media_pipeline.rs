@@ -2847,7 +2847,7 @@ fn encode_movie(
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
-    analysis::stream_ordered_video_frames(&mut file, video, |index, frame| {
+    video_track::stream_ordered_platform_video_frames(&mut file, video, |index, frame| {
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -3307,12 +3307,21 @@ pub fn remux_mp4(
         .iter()
         .find(|t| t.is_video())
         .ok_or_else(|| "The MP4 file has no video track".to_string())?;
-    let audio = tracks.iter().find(|t| !t.is_video());
-    if let Some(track) = audio {
+    let all_audio: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
+    let audio_tracks: Vec<&mp4::Mp4Track> = match request.audio_stream {
+        Some(index) => all_audio
+            .get(usize::from(index))
+            .copied()
+            .into_iter()
+            .collect(),
+        None => all_audio,
+    };
+    for track in &audio_tracks {
         if track.codec == "mp4a" {
             aac_lc::validate_aac_lc_config(track.aac_config())?;
         }
     }
+    let subtitle_tracks: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_subtitle()).collect();
     let fps = if video.sample_delta == 0 {
         25
     } else {
@@ -3340,6 +3349,7 @@ pub fn remux_mp4(
         "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),
         "hvc1" => writer.set_video_codec(*b"hvc1", *b"hvcC", video.avcc_record.clone()),
         "hev1" => writer.set_video_codec(*b"hev1", *b"hvcC", video.avcc_record.clone()),
+        "avc3" => writer.set_video_codec(*b"avc3", *b"avcC", video.avcc_record.clone()),
         _ => writer.set_video_config(video.avcc_record.clone()),
     }
     // The signalling of a high dynamic range picture travels in the sample
@@ -3351,48 +3361,170 @@ pub fn remux_mp4(
             writer.set_hdr_boxes(signalling.boxes(&video.codec));
         }
     }
-    let audio_track = audio.map(|track| {
-        let spec = if track.is_ac3 {
-            AudioTrackSpec::ac3(
-                "English",
-                *b"eng",
-                track.sample_rate.max(1),
-                track.channels.max(1),
-            )
+    let mut written_audio: Vec<(usize, &mp4::Mp4Track)> = Vec::with_capacity(audio_tracks.len());
+    for track in &audio_tracks {
+        if track.sizes.is_empty() {
+            continue;
+        }
+        let name = if track.name.is_empty() {
+            "English"
         } else {
-            AudioTrackSpec::aac(
-                "English",
-                *b"eng",
-                track.sample_rate.max(1),
-                track.channels.max(1),
-                track.audio_specific_config,
-            )
+            track.name.as_str()
         };
-        writer.add_audio(spec)
-    });
+        let lang = if track.language == [0, 0, 0] {
+            *b"eng"
+        } else {
+            track.language
+        };
+        let sample_rate = track.sample_rate.max(1);
+        let channels = track.channels.max(1);
+        let spec = if track.is_ac3 {
+            AudioTrackSpec::ac3(name, lang, sample_rate, channels)
+        } else if track.codec == "alac" && !track.alac_cookie.is_empty() {
+            AudioTrackSpec::alac(name, lang, sample_rate, channels, track.alac_cookie.clone())
+        } else if let Some(pcm) = track.pcm {
+            AudioTrackSpec::pcm(name, lang, sample_rate, channels, pcm.depth)
+        } else {
+            AudioTrackSpec::aac(name, lang, sample_rate, channels, track.audio_specific_config)
+        };
+        let track_index = writer.add_audio(spec);
+        writer.set_audio_default(track_index, track.enabled);
+        if track.media_start > 0 {
+            writer.set_audio_media_start(track_index, track.media_start)?;
+        }
+        if track.start_delay_ms > 0 {
+            writer.set_audio_lead_ms(track_index, track.start_delay_ms);
+        }
+        written_audio.push((track_index, *track));
+    }
+
+    let mut written_subtitles: Vec<(usize, &mp4::Mp4Track)> =
+        Vec::with_capacity(subtitle_tracks.len());
+    for track in &subtitle_tracks {
+        if track.sizes.is_empty() {
+            continue;
+        }
+        let mut palette_yuv = [0u8; 64];
+        if track.audio_specific_config_raw.len() == 64 {
+            palette_yuv.copy_from_slice(&track.audio_specific_config_raw);
+        }
+        let name = if track.name.is_empty() {
+            "Subtitles"
+        } else {
+            track.name.as_str()
+        };
+        let lang = if track.language == [0, 0, 0] {
+            *b"und"
+        } else {
+            track.language
+        };
+        let spec = mp4::SubtitleTrackSpec {
+            name: name.to_string(),
+            language_iso639_2: lang,
+            width: if track.width > 0 { track.width } else { width },
+            height: if track.height > 0 {
+                track.height
+            } else {
+                height
+            },
+            palette_yuv,
+            enabled: track.enabled,
+        };
+        let sub_index = if track.codec == "tx3g"
+            || matches!(&track.handler, b"sbtl" | b"text")
+        {
+            writer.add_text_subtitle(spec)
+        } else {
+            writer.add_subtitle(spec)
+        };
+        written_subtitles.push((sub_index, *track));
+    }
 
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot open the source: {e}"))?;
+    let mut sample = Vec::new();
     let total = video.sizes.len().max(1) as u32;
     for index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, index)?;
+        mp4::read_sample_into(&mut file, video, index, &mut sample)?;
         let keyframe = video.sync_samples.is_empty()
             || video.sync_samples.contains(&((index + 1) as u32));
-        writer.write_video_sample(&sample, keyframe)?;
+        writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
         if index % 32 == 0 {
             request.progress(index as f32 / total as f32)?;
         }
     }
-    if let (Some(track_index), Some(track)) = (audio_track, audio) {
+    if video.sample_durations.len() == video.sizes.len()
+        && video
+            .sample_durations
+            .iter()
+            .any(|&d| d != video.sample_delta)
+    {
+        writer.set_video_durations(&video.sample_durations)?;
+    }
+    for (track_index, track) in written_audio {
+        if let Some(pcm) = track.pcm {
+            let native_output_order = matches!(
+                (pcm.depth, pcm.order),
+                (mp4::PcmDepth::Bits16, mp4::PcmOrder::Little)
+                    | (mp4::PcmDepth::Bits24, mp4::PcmOrder::Big)
+            );
+            if !native_output_order {
+                let mut decoded = Vec::new();
+                for sample_index in 0..track.sizes.len() {
+                    mp4::read_sample_into(&mut file, track, sample_index, &mut sample)?;
+                    decoded.clear();
+                    pcm.decode(&sample, usize::from(track.channels.max(1)), &mut decoded)?;
+                    writer.write_pcm_samples(track_index, &decoded)?;
+                }
+                continue;
+            }
+        }
+        let variable_durations = track.sample_durations.len() == track.sizes.len()
+            && track.sample_durations.iter().all(|&d| d > 0)
+            && (track.pcm.is_some()
+                || track
+                    .sample_durations
+                    .iter()
+                    .any(|&d| d != track.sample_delta));
         let spf = if track.is_ac3 {
             1536
         } else {
             track.sample_delta.max(1)
         };
-        for sample_index in 0..track.sizes.len() {
-            let sample = mp4::read_sample(&mut file, track, sample_index)?;
+        if !variable_durations {
             writer.set_audio_frame_samples(track_index, spf);
-            writer.write_audio_sample(track_index, &sample)?;
+        }
+        for sample_index in 0..track.sizes.len() {
+            mp4::read_sample_into(&mut file, track, sample_index, &mut sample)?;
+            if variable_durations {
+                writer.write_audio_sample_with_duration(
+                    track_index,
+                    &sample,
+                    track.sample_durations[sample_index],
+                )?;
+            } else {
+                writer.write_audio_sample(track_index, &sample)?;
+            }
+        }
+    }
+    for (sub_index, track) in written_subtitles {
+        let timescale = u64::from(track.timescale.max(1));
+        let mut dts_ticks = 0u64;
+        for sample_index in 0..track.sizes.len() {
+            let delta_ticks = u64::from(
+                track
+                    .sample_durations
+                    .get(sample_index)
+                    .copied()
+                    .unwrap_or(track.sample_delta)
+                    .max(1),
+            );
+            let pts_ms = dts_ticks.saturating_mul(1000) / timescale;
+            let next_ms = dts_ticks.saturating_add(delta_ticks).saturating_mul(1000) / timescale;
+            let dur_ms = next_ms.saturating_sub(pts_ms).max(1);
+            dts_ticks = dts_ticks.saturating_add(delta_ticks);
+            mp4::read_sample_into(&mut file, track, sample_index, &mut sample)?;
+            writer.write_subtitle_sample(sub_index, pts_ms, dur_ms, &sample)?;
         }
     }
     writer.finish()?;
@@ -3426,7 +3558,7 @@ pub fn preview_stream(
         }
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
         let topology = active_topology(crate::overrides::accelerators_enabled());
-        analysis::stream_ordered_video_frames(&mut file, video, |index, picture| {
+        video_track::stream_ordered_platform_video_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
                 (picture.y, picture.u, picture.v)

@@ -641,7 +641,7 @@ impl Mp4Writer {
     ///
     /// The boxes are the ones the standard defines for the signalling of a
     /// picture: the colour description, the mastering display colour volume,
-    /// the content light level and the Dolby Vision configuration records.
+    /// the content light level and the HDR configuration records (`dvcC`/`dvvC`).
     /// They are written into the visual sample entry, so a player reads the
     /// light of the picture from the file itself.
     pub fn set_hdr_boxes(&mut self, boxes: Vec<([u8; 4], Vec<u8>)>) {
@@ -2418,7 +2418,7 @@ pub struct Mp4Track {
     /// The boxes of the visual sample entry that carry the high dynamic
     /// range signalling of the picture: the colour description, the
     /// mastering display colour volume, the content light level and the
-    /// Dolby Vision configuration records.
+    /// HDR configuration records (`dvcC`/`dvvC`).
     pub hdr_boxes: Vec<([u8; 4], Vec<u8>)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
