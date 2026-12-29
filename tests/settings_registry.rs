@@ -2261,6 +2261,33 @@ fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() 
 }
 
 #[test]
+fn hardware_decode_settings_describe_windows_d3d11va_and_vulkan_video() {
+    let reg = SettingsRegistry::new();
+    let enabled = reg
+        .descriptor("hardware_decode.enabled")
+        .expect("hardware_decode.enabled descriptor must exist");
+    assert!(
+        enabled.label.contains("D3D11VA"),
+        "hardware_decode.enabled description must include Windows D3D11VA: {}",
+        enabled.label
+    );
+    assert!(
+        enabled.label.contains("Vulkan Video"),
+        "hardware_decode.enabled description must also include Vulkan Video: {}",
+        enabled.label
+    );
+    let av1 = reg
+        .descriptor("hardware_decode.av1_enabled")
+        .expect("hardware_decode.av1_enabled descriptor must exist");
+    assert!(
+        av1.label.contains("D3D11VA") && av1.label.contains("Vulkan Video"),
+        "hardware_decode.av1_enabled description must include both D3D11VA and Vulkan Video: {}",
+        av1.label
+    );
+    assert!(reg.audit().is_empty());
+}
+
+#[test]
 fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compression() {
     let mut reg = SettingsRegistry::new();
 

@@ -3411,6 +3411,19 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     ))
 }
 
+fn stream_preview_video_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    on_frame: impl FnMut(usize, h264::DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    if matches!(video.codec.as_str(), "avc1" | "avc3") {
+        analysis::stream_ordered_avc_frames_from(file, video, start, on_frame)
+    } else {
+        analysis::stream_ordered_video_frames(file, video, on_frame)
+    }
+}
+
 include!("../src/media_pipeline/preview_stream.rs");
 
 /// Read the video of a source into one elementary stream.

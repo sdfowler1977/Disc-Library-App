@@ -301,6 +301,20 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                             a.hk_scroll = a.hk_scroll.saturating_sub(1);
                         }
                         dirty = true;
+                    } else if a.src_mgr_open {
+                        if scroll_down {
+                            a.src_mgr_scroll = a.src_mgr_scroll.saturating_add(1);
+                        } else {
+                            a.src_mgr_scroll = a.src_mgr_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.radio_open {
+                        if scroll_down {
+                            a.radio_scroll = a.radio_scroll.saturating_add(1);
+                        } else {
+                            a.radio_scroll = a.radio_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
                     } else if a.page == Page::Settings && a.settings_tab > 0 {
                         if scroll_down {
                             a.settings_page = a.settings_page.saturating_add(1);

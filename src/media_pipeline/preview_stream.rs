@@ -59,19 +59,19 @@ pub fn preview_stream_from(
                 .map_err(|_| "Picture time exceeds the preview clock")?;
             Ok(frame(to_rgba(&y, &u, &v, w, h), (w as u32, h as u32), ms))
         };
-        if matches!(video.codec.as_str(), "avc1" | "avc3") {
-            let key = video
+        let key = if matches!(video.codec.as_str(), "avc1" | "avc3") {
+            video
                 .sync_samples
                 .iter()
                 .filter_map(|s| s.checked_sub(1))
                 .map(|i| i as usize)
                 .filter(|&i| i <= first)
                 .max()
-                .unwrap_or(0);
-            analysis::stream_ordered_avc_frames_from(&mut file, video, key, &mut present)?;
+                .unwrap_or(0)
         } else {
-            analysis::stream_ordered_video_frames(&mut file, video, &mut present)?;
-        }
+            0
+        };
+        stream_preview_video_frames(&mut file, video, key, &mut present)?;
         return Ok(());
     }
     let (num, den) = source::probe(source)?.fps;

@@ -2847,7 +2847,7 @@ fn encode_movie(
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
-    analysis::stream_ordered_video_frames(&mut file, video, |index, frame| {
+    video_track::stream_ordered_platform_video_frames(&mut file, video, |index, frame| {
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -3384,6 +3384,30 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         "{width} × {height}   ·   copied   ·   {} video samples",
         video.sizes.len()
     ))
+}
+
+fn stream_preview_video_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    on_frame: impl FnMut(usize, h264::DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    #[cfg(windows)]
+    {
+        video_track::stream_ordered_video_frames_from(file, video, start, on_frame)
+    }
+    #[cfg(not(windows))]
+    {
+        if matches!(video.codec.as_str(), "avc1" | "avc3") {
+            if hw_decode::disabled_reason().is_none() {
+                analysis::stream_ordered_avc_frames_from(file, video, start, on_frame)
+            } else {
+                video_track::stream_ordered_video_frames_from(file, video, start, on_frame)
+            }
+        } else {
+            video_track::stream_ordered_platform_video_frames(file, video, on_frame)
+        }
+    }
 }
 
 include!("media_pipeline/preview_stream.rs");
