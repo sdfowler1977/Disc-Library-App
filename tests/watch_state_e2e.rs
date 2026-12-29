@@ -25,9 +25,8 @@ impl Library {
         fs::create_dir_all(root.join("movies")).unwrap();
         Self(root)
     }
-    fn movie(&self, name: &str) -> PathBuf {
-        let path = self.0.join("movies").join(name);
-        let mut writer = Mp4Writer::create(&path, 48, 32, 10, &MediaTags::default(), &[]).unwrap();
+    fn movie_at(path: &Path) -> PathBuf {
+        let mut writer = Mp4Writer::create(path, 48, 32, 10, &MediaTags::default(), &[]).unwrap();
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
         for index in 0..20u16 {
@@ -40,7 +39,10 @@ impl Library {
                 .unwrap();
         }
         writer.finish().unwrap();
-        path
+        path.to_path_buf()
+    }
+    fn movie(&self, name: &str) -> PathBuf {
+        Self::movie_at(&self.0.join("movies").join(name))
     }
     fn run(&self, args: &[&str], expected: bool) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
@@ -67,7 +69,12 @@ impl Library {
 }
 impl Drop for Library {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if fs::remove_dir_all(&self.0).is_err() {
+            #[cfg(windows)]
+            if let Ok(canon) = fs::canonicalize(&self.0) {
+                let _ = fs::remove_dir_all(canon);
+            }
+        }
     }
 }
 
@@ -337,4 +344,122 @@ fn disc_titles_use_separate_clocks_and_keep_the_original_remote_session() {
             .len(),
         1
     );
+}
+
+#[test]
+fn long_paths_and_windows_prefix_forms_round_trip_through_cli_and_rpc() {
+    let lib = Library::new("longpath");
+    let normal = lib.movie("Normal.mov");
+
+    // Build a deeply nested directory whose movie path exceeds Windows MAX_PATH (260).
+    let mut deep_plain = lib.0.join("movies");
+    let mut step = 0usize;
+    while deep_plain.join("LongPathClip.mov").to_string_lossy().len() < 285 {
+        step += 1;
+        deep_plain = deep_plain.join(format!("nested_segment_{step:02}_archive_collection"));
+    }
+    let long_plain = deep_plain.join("LongPathClip.mov");
+    assert!(
+        long_plain.to_string_lossy().len() >= 285,
+        "expected >285-char path, got {}",
+        long_plain.display()
+    );
+
+    #[cfg(windows)]
+    let (deep_create, long_expected) = {
+        let abs_dir = std::path::absolute(&deep_plain).unwrap();
+        let abs_str = abs_dir.to_str().unwrap();
+        let verbatim_dir = if abs_str.starts_with(r"\\?\") {
+            abs_dir
+        } else {
+            PathBuf::from(format!(r"\\?\{abs_str}"))
+        };
+        let verbatim_file = verbatim_dir.join("LongPathClip.mov");
+        (verbatim_dir, verbatim_file)
+    };
+    #[cfg(not(windows))]
+    let (deep_create, long_expected) = (deep_plain.clone(), long_plain.clone());
+
+    fs::create_dir_all(&deep_create).unwrap();
+    let long_movie = Library::movie_at(&long_expected);
+    let before = fs::read(&long_movie).unwrap();
+
+    // 1. Normal path must never leak an unnecessary \\?\ prefix on Windows,
+    //    and querying via explicit \\?\ resolves to the exact same normal entry.
+    let saved_normal = lib.watch("update", json!({"source": normal, "position_ms": 620}));
+    assert_eq!(saved_normal["item"]["source"], json!(normal));
+    #[cfg(windows)]
+    {
+        let normal_str = normal.to_str().unwrap();
+        assert!(!normal_str.starts_with(r"\\?\"));
+        let verbatim_normal = format!(r"\\?\{normal_str}");
+        let by_verbatim = lib.watch("status", json!({"source": verbatim_normal}));
+        assert_eq!(by_verbatim["item"], saved_normal["item"]);
+    }
+
+    // 2. Extended-length (>285-char) path works through CLI update, status,
+    //    continue, and resume—including when supplied WITHOUT \\?\ on Windows.
+    let saved_long = lib.watch(
+        "update",
+        json!({"source": long_plain, "position_ms": 910}),
+    );
+    assert_eq!(saved_long["item"]["duration_ms"], 2000);
+    assert_eq!(saved_long["resume_ms"], 910);
+    #[cfg(windows)]
+    assert!(
+        saved_long["item"]["source"]
+            .as_str()
+            .unwrap()
+            .starts_with(r"\\?\"),
+        "long Windows path should preserve verbatim prefix: {}",
+        saved_long["item"]["source"]
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        saved_long["item"]["source"],
+        json!(fs::canonicalize(&long_movie).unwrap())
+    );
+
+    let status_via_plain = lib.watch("status", json!({"source": long_plain}));
+    assert_eq!(status_via_plain["item"], saved_long["item"]);
+    let status_via_exact = lib.watch("status", json!({"source": long_movie}));
+    assert_eq!(status_via_exact["item"], saved_long["item"]);
+
+    let resumed = lib.watch("resume", json!({"source": long_plain}));
+    assert_eq!(resumed["start_ms"], 910);
+    assert_eq!(resumed["playback"]["frame_index"], 9);
+    assert_eq!(resumed["playback"]["time_ms"], 900);
+
+    // 3. Served RPC reproduces both ordinary long-path resume and scoped failure isolation.
+    enable_mcp_settings(&lib.0);
+    let (_server, port, key) = start_serve(&lib.0);
+    let rpc_resumed = tool_call(
+        port,
+        &key,
+        "watch_state",
+        json!({"action": "resume", "source": long_plain}),
+    );
+    assert_eq!(rpc_resumed["item"], saved_long["item"]);
+    assert_eq!(rpc_resumed["playback"]["frame_index"], 9);
+
+    let scoped_err = rpc_call(
+        port,
+        &key,
+        "tools/call",
+        json!({
+            "name": "watch_state",
+            "arguments": {"action": "update", "source": long_plain, "position_ms": 9999}
+        }),
+    );
+    assert_eq!(scoped_err["isError"], true, "{scoped_err}");
+
+    let still_ok = tool_call(
+        port,
+        &key,
+        "watch_state",
+        json!({"action": "continue"}),
+    );
+    assert_eq!(still_ok["items"][0], saved_long["item"]);
+    assert_eq!(still_ok["items"][1], saved_normal["item"]);
+    assert_eq!(fs::read(&long_movie).unwrap(), before);
 }

@@ -83,13 +83,14 @@ fn name(value: &str) -> Result<&str> {
 
 impl Library {
     fn read(dir: &Path) -> Result<Self> {
-        let path = dir.join("watch-state.json");
+        let path = fs_path(&dir.join("watch-state.json"));
         let data = match fs::read(&path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let library: Self =
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut library: Self =
             serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?;
         if library.schema != 1 || !library.profiles.contains_key(&library.active) {
             return Err(format!(
@@ -97,24 +98,44 @@ impl Library {
                 path.display()
             ));
         }
+        #[cfg(windows)]
+        library.normalize_loaded();
         Ok(library)
     }
 
+    #[cfg(windows)]
+    fn normalize_loaded(&mut self) {
+        for items in self.profiles.values_mut() {
+            let mut normalized = Vec::with_capacity(items.len());
+            for mut item in items.drain(..) {
+                item.source = simplify_windows_path(item.source);
+                if !normalized
+                    .iter()
+                    .any(|existing: &Item| existing.source == item.source && existing.title == item.title)
+                {
+                    normalized.push(item);
+                }
+            }
+            *items = normalized;
+        }
+    }
+
     fn edit<T>(dir: &Path, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let dir_fs = fs_path(dir);
+        fs::create_dir_all(&dir_fs).map_err(|e| e.to_string())?;
         // A separate, stable inode protects read-modify-rename across processes.
         let lock = fs::File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join("watch-state.lock"))
+            .open(fs_path(&dir.join("watch-state.lock")))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
         let mut library = Self::read(dir)?;
         let result = change(&mut library)?;
         let data = serde_json::to_string(&library).map_err(|e| e.to_string())?;
-        crate::render_queue::write_atomic(&dir.join("watch-state.json"), &data)?;
+        crate::render_queue::write_atomic(&fs_path(&dir.join("watch-state.json")), &data)?;
         Ok(result)
     }
 
@@ -197,10 +218,185 @@ impl Playback {
     }
 }
 
-fn canonical(source: &Path) -> Result<PathBuf> {
-    let path = fs::canonicalize(source).map_err(|e| format!("{}: {e}", source.display()))?;
+pub(crate) fn canonical(source: &Path) -> Result<PathBuf> {
+    let raw = canonicalize_path(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let path = simplify_windows_path(raw);
     path.to_str().ok_or("A local item needs a Unicode path")?;
     Ok(path)
+}
+
+#[cfg(windows)]
+fn canonicalize_path(source: &Path) -> std::io::Result<PathBuf> {
+    match fs::canonicalize(source) {
+        Ok(path) => Ok(path),
+        Err(first_err) => {
+            if let Some(extended) = windows_verbatim_path(source) {
+                if let Ok(path) = fs::canonicalize(&extended) {
+                    return Ok(path);
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn canonicalize_path(source: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(source)
+}
+
+#[cfg(windows)]
+fn fs_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+        return path.to_path_buf();
+    }
+    if text.encode_utf16().count() >= 248 {
+        if let Some(extended) = windows_verbatim_path(path) {
+            return extended;
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn fs_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn windows_verbatim_path(path: &Path) -> Option<PathBuf> {
+    if let Some(raw) = path.to_str() {
+        if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+            return None;
+        }
+    }
+    let abs = std::path::absolute(path).ok()?;
+    let abs_str = abs.to_str()?;
+    to_windows_verbatim_str(abs_str).map(PathBuf::from)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn to_windows_verbatim_str(abs: &str) -> Option<String> {
+    if abs.starts_with(r"\\?\") || abs.starts_with(r"\\.\") {
+        return Some(abs.to_owned());
+    }
+    if let Some(unc) = abs.strip_prefix(r"\\") {
+        if unc.is_empty() || unc.starts_with('\\') {
+            return None;
+        }
+        return Some(format!(r"\\?\UNC\{unc}"));
+    }
+    let bytes = abs.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+    {
+        return Some(format!(r"\\?\{abs}"));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn simplify_windows_path(path: PathBuf) -> PathBuf {
+    let is_dir = path.is_dir();
+    if let Some(raw) = path.to_str() {
+        if let Some(clean) = strip_unnecessary_windows_verbatim(raw, is_dir) {
+            return PathBuf::from(clean);
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn simplify_windows_path(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Strip a Windows `\\?\` or `\\?\UNC\` verbatim prefix when the unprefixed
+/// Win32 path is safe without extended-length syntax.
+///
+/// Preserves the verbatim prefix for extended-length paths (`>= 260` UTF-16
+/// code units for files, `>= 248` for directories), volume/device namespaces,
+/// and path components that Win32 would otherwise rewrite (trailing dots or
+/// spaces, or reserved DOS device names).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_unnecessary_windows_verbatim(raw: &str, is_dir: bool) -> Option<String> {
+    let candidate = if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        let unc = &raw[8..];
+        if unc.is_empty() || unc.starts_with('\\') {
+            return None;
+        }
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            rest.to_owned()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let limit = if is_dir { 248 } else { 260 };
+    if candidate.encode_utf16().count() >= limit {
+        return None;
+    }
+
+    let tail = if let Some(unc) = candidate.strip_prefix(r"\\") {
+        let mut parts = unc.splitn(3, '\\');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        if server.is_empty() || share.is_empty() {
+            return None;
+        }
+        parts.next().unwrap_or_default()
+    } else {
+        &candidate[3..]
+    };
+
+    for segment in tail.split('\\').filter(|s| !s.is_empty()) {
+        if segment == "." || segment == ".." || segment.contains('/') {
+            return None;
+        }
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            return None;
+        }
+        if is_windows_reserved_device_name(segment) {
+            return None;
+        }
+    }
+
+    Some(candidate)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let stem = stem.trim_end_matches(' ');
+    if stem.len() == 3 {
+        stem.eq_ignore_ascii_case("CON")
+            || stem.eq_ignore_ascii_case("PRN")
+            || stem.eq_ignore_ascii_case("AUX")
+            || stem.eq_ignore_ascii_case("NUL")
+    } else if stem.len() == 4 {
+        let bytes = stem.as_bytes();
+        (b'1'..=b'9').contains(&bytes[3])
+            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+    } else {
+        false
+    }
 }
 
 fn threshold(value: f64) -> Result<f64> {
@@ -211,17 +407,18 @@ fn threshold(value: f64) -> Result<f64> {
 }
 
 pub fn file_duration(path: &Path) -> Result<u64> {
+    let path = canonical(path).unwrap_or_else(|_| path.to_path_buf());
     if !path.is_file() {
         return Err("Choose a media file or specify a disc title".into());
     }
-    if let Ok(probe) = crate::media_pipeline::profile::profile(path) {
+    if let Ok(probe) = crate::media_pipeline::profile::profile(&path) {
         if let Some(seconds) = probe.duration.filter(|s| s.is_finite() && *s > 0.0) {
             if probe.width > 0 && probe.height > 0 {
                 return Ok((seconds * 1000.0).round() as u64);
             }
         }
     }
-    let first = read_source_frame(path, &FrameSelector::default(), 0)?;
+    let first = read_source_frame(&path, &FrameSelector::default(), 0)?;
     if first.media.kind != "video" || first.media.duration_ms == 0 {
         return Err("This item has no timed video track".into());
     }
@@ -292,6 +489,7 @@ pub fn operation_with_catalog<'a>(
         && (matches!(action, "history" | "continue") || req.title.is_some())
     {
         for (source, title, position_ms) in crate::dvd_remote::saved_positions(dir) {
+            let source = canonical(&source).unwrap_or_else(|_| simplify_windows_path(source));
             if library.find(DEFAULT_PROFILE, &source, title)?.is_some() {
                 continue;
             }
@@ -328,7 +526,8 @@ pub fn operation_with_catalog<'a>(
             .collect::<BTreeMap<_, _>>();
         let mut rows = Vec::new();
         for source in catalog {
-            let source = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+            let source = canonical(Path::new(source))
+                .unwrap_or_else(|_| simplify_windows_path(PathBuf::from(source)));
             rows.push(
                 indexed
                     .get(source.as_path())
@@ -430,7 +629,7 @@ pub struct Preferences {
 
 pub fn preferences(dir: &Path) -> Result<Preferences> {
     use crate::settings_registry::{parse_text_value, validate_descriptor_value, Origin};
-    let mut settings = crate::dvd_remote::load_registry(dir)?;
+    let mut settings = crate::dvd_remote::load_registry(&fs_path(dir))?;
     for key in [
         "watch_state.threshold_percent",
         "watch_state.auto_resume",
@@ -558,6 +757,151 @@ mod tests {
                 operation_in(&json!({"action":"select","profile":"Second"}), &data.path).is_err()
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn windows_verbatim_path_normalization_covers_short_unc_long_and_reserved_paths() {
+        assert_eq!(
+            strip_unnecessary_windows_verbatim(
+                r"\\?\C:\Users\viewer\Movies\Second.mov",
+                false
+            )
+            .as_deref(),
+            Some(r"C:\Users\viewer\Movies\Second.mov")
+        );
+        assert_eq!(
+            strip_unnecessary_windows_verbatim(r"\\?\UNC\fileserver\media\Second.mov", false)
+                .as_deref(),
+            Some(r"\\fileserver\media\Second.mov")
+        );
+        assert_eq!(
+            strip_unnecessary_windows_verbatim(r"\\?\unc\fileserver\media\Second.mov", false)
+                .as_deref(),
+            Some(r"\\fileserver\media\Second.mov")
+        );
+        assert_eq!(
+            strip_unnecessary_windows_verbatim(r"\\?\C:\", true).as_deref(),
+            Some(r"C:\")
+        );
+
+        // Exact UTF-16 MAX_PATH boundaries: 259 ok for files, 260 keeps \\?\.
+        let file_259 = format!(r"\\?\C:\{}", "a".repeat(256));
+        assert_eq!(
+            strip_unnecessary_windows_verbatim(&file_259, false)
+                .as_deref()
+                .map(|s| s.encode_utf16().count()),
+            Some(259)
+        );
+        let file_260 = format!(r"\\?\C:\{}", "a".repeat(257));
+        assert_eq!(strip_unnecessary_windows_verbatim(&file_260, false), None);
+
+        // Non-BMP code point takes 2 UTF-16 code units and crosses 260 even with 259 chars.
+        let surrogate_260 = format!(r"\\?\C:\{}{}", "a".repeat(255), '\u{1F3AC}');
+        assert_eq!(surrogate_260[4..].chars().count(), 259);
+        assert_eq!(surrogate_260[4..].encode_utf16().count(), 260);
+        assert_eq!(
+            strip_unnecessary_windows_verbatim(&surrogate_260, false),
+            None
+        );
+
+        // Directory boundary: 247 ok, 248 keeps \\?\.
+        let dir_247 = format!(r"\\?\C:\{}", "d".repeat(244));
+        assert_eq!(
+            strip_unnecessary_windows_verbatim(&dir_247, true)
+                .as_deref()
+                .map(|s| s.encode_utf16().count()),
+            Some(247)
+        );
+        let dir_248 = format!(r"\\?\C:\{}", "d".repeat(245));
+        assert_eq!(strip_unnecessary_windows_verbatim(&dir_248, true), None);
+
+        // Device/volume namespaces, trailing dot/space, and reserved DOS names keep \\?\.
+        for keep in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\movies\clip.mov",
+            r"\\?\C:\movies\trailing.\clip.mov",
+            r"\\?\C:\movies\clip.mov ",
+            r"\\?\C:\movies\CON.mov",
+            r"\\?\C:\movies\nul\clip.mov",
+            r"\\?\C:\movies\COM1.mp4",
+            r"\\?\C:\movies\lpt9.mkv",
+            r"C:\movies\already_plain.mov",
+        ] {
+            assert_eq!(
+                strip_unnecessary_windows_verbatim(keep, false),
+                None,
+                "{keep}"
+            );
+        }
+
+        // Ordinary names starting like reserved words still strip cleanly.
+        for strip in [
+            r"\\?\C:\movies\con_cert.mov",
+            r"\\?\C:\movies\COM0.mov",
+            r"\\?\C:\movies\COM10.mov",
+        ] {
+            assert_eq!(
+                strip_unnecessary_windows_verbatim(strip, false).as_deref(),
+                Some(&strip[4..]),
+                "{strip}"
+            );
+        }
+
+        // Extended-length conversion helper.
+        assert_eq!(
+            to_windows_verbatim_str(r"C:\deep\clip.mov").as_deref(),
+            Some(r"\\?\C:\deep\clip.mov")
+        );
+        assert_eq!(
+            to_windows_verbatim_str(r"\\server\share\clip.mov").as_deref(),
+            Some(r"\\?\UNC\server\share\clip.mov")
+        );
+        assert_eq!(
+            to_windows_verbatim_str(r"\\?\C:\deep\clip.mov").as_deref(),
+            Some(r"\\?\C:\deep\clip.mov")
+        );
+    }
+
+    #[test]
+    fn canonical_and_persisted_paths_avoid_unnecessary_verbatim_prefix() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("watch-paths");
+        let file = data.path.join("sample.bin");
+        fs::write(&file, b"sample").unwrap();
+        let resolved = canonical(&file).unwrap();
+        #[cfg(windows)]
+        {
+            let text = resolved.to_str().unwrap();
+            assert!(
+                !text.starts_with(r"\\?\"),
+                "normal Windows path should not carry verbatim prefix: {text}"
+            );
+            let verbatim = PathBuf::from(format!(r"\\?\{text}"));
+            assert_eq!(canonical(&verbatim).unwrap(), resolved);
+
+            // A legacy watch-state.json containing a verbatim normal path normalizes on read.
+            let legacy = json!({
+                "schema": 1,
+                "active": DEFAULT_PROFILE,
+                "profiles": {
+                    DEFAULT_PROFILE: [{
+                        "source": verbatim,
+                        "title": 0,
+                        "position_ms": 500,
+                        "duration_ms": 2000,
+                        "watched": false,
+                        "last_watched_ms": 12345
+                    }]
+                }
+            });
+            fs::write(data.path.join("watch-state.json"), legacy.to_string()).unwrap();
+            let list = operation_in(&json!({"action": "continue"}), &data.path).unwrap();
+            assert_eq!(list["items"][0]["source"], json!(resolved));
+            assert_eq!(list["items"][0]["position_ms"], 500);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(resolved, fs::canonicalize(&file).unwrap());
         }
     }
 }

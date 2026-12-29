@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3dc5eb49b8fa1c52d4d1ead079bb2e18d13ce6dd6d7911cab591a2b5c26925f5",
+  "content_digest": "sha256:cef450678ebfe446cb6a2b211a82ce835f5e76db511408c7c5273d4d87da9031",
   "controls": {
     "watch_state": {
       "label": "Continue Watching",
@@ -2504,6 +2504,34 @@
         "guide_colour:text",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "target_quality_encoding": {
+      "label": "Target quality encoding",
+      "actions": [
+        "encode"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "target_quality:float",
+        "shortfall:choice:fail|report",
+        "min_qp:uint",
+        "max_qp:uint",
+        "qp_step:uint",
+        "keyframe_interval:uint",
+        "audio_kbps:uint",
+        "workers:uint",
+        "max_frames:uint",
+        "overwrite:bool",
+        "hard_cut_percent:uint",
+        "cut_gap_frames:uint",
+        "cut_margin_percent:uint",
+        "adaptive_window:uint",
+        "histogram_bins:uint",
+        "block_size:uint",
+        "block_delta:uint",
+        "block_change_percent:uint"
       ]
     },
     "beat_analysis": {
