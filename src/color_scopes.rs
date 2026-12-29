@@ -3930,6 +3930,20 @@ pub(crate) fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> R<Vec<u8
     media::encode_rgba8_png_direct(width, height, rgba)
 }
 
+/// Encode 16-bit RGB or straight-alpha RGBA samples (`width * height` pixels)
+/// as a standards-compliant 16-bit PNG (`bit_depth = 16`, `color_type = 2` or
+/// `6`), preserving optional `cICP` color metadata.
+pub(crate) fn encode_samples16_png(
+    width: u32,
+    height: u32,
+    sample_at: impl Fn(usize) -> [u16; 4],
+    include_alpha: bool,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+) -> R<Vec<u8>> {
+    media::encode_samples16_png_direct(width, height, sample_at, include_alpha, primaries, transfer)
+}
+
 fn stage_cube(path: &Path, table: &CubeLut) -> R<Staged> {
     validate_cube_output_path(path)?;
     let _buffer = reserve_budget(8192)?;

@@ -70,12 +70,13 @@ struct OperationPreviewBundle {
     split_ratio: f64,
     meta_line: String,
 }
-struct MenuFrame {
+struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
-    _preview_lease: Option<crate::color_scopes::BudgetLease>,
+    _preview_lease: Option<L>,
 }
+type HalftoneFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -95,7 +96,25 @@ fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame
     }
     Ok(MenuFrame { width: frame.width, height: frame.height, rgba, _preview_lease: Some(lease) })
 }
-fn draw_color_frame(c: &mut Canvas, frame: &MenuFrame, x: i32, y: i32, w: i32, h: i32) {
+fn halftone_frame_for_canvas(
+    preview: crate::halftone_print::Preview,
+) -> Result<HalftoneFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
+    })
+}
+fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
     if frame.width == 0 || frame.height == 0 || w <= 0 || h <= 0 { return; }
     let scale = (c.px(w) as f64 / frame.width as f64)
         .min(c.px(h) as f64 / frame.height as f64);
@@ -2283,6 +2302,98 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
     }
     if let Some(bytes) = response["bytes"].as_u64() {
         push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    lines
+}
+
+/// Turn a layered document sequence result into the lines the operations page
+/// shows.
+fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let depth = response["bit_depth"].as_u64().unwrap_or(8);
+    let compression = response["compression"].as_str().unwrap_or("rle");
+    let color_mode = response["color_mode"].as_str().unwrap_or("rgb");
+    let alpha = response["alpha"].as_str().unwrap_or("source");
+    if response["action"].as_str() == Some("status") {
+        push_wrapped(
+            &mut lines,
+            format!("Layered document sequence ready  ·  {color_mode}  ·  {compression}  ·  {depth} bit  ·  alpha {alpha}"),
+        );
+        if let Some(prefix) = response["prefix"].as_str() {
+            let digits = response["digits"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Names {prefix}{:01$}.psd  ·  first number {}  ·  {digits} digits",
+                    response["start_number"].as_u64().unwrap_or(0),
+                    digits as usize
+                ),
+            );
+        }
+        if let Some(codec) = response["codec"].as_str() {
+            if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+                push_wrapped(&mut lines, format!("Import {codec}  ·  {kbps} kbps"));
+            } else {
+                push_wrapped(&mut lines, format!("Import {codec}"));
+            }
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    if response["action"].as_str() == Some("import") {
+        let codec = response["codec"].as_str().unwrap_or("b64a");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{frames} document{} read  ·  {width} × {height}  ·  {codec}  ·  {depth} bit  ·  alpha {alpha}",
+                if frames == 1 { "" } else { "s" }
+            ),
+        );
+        if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+            push_wrapped(&mut lines, format!("Bit rate {kbps} kbps"));
+        }
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{frames} frame{} written  ·  {width} × {height}  ·  {color_mode}  ·  {depth} bit  ·  {compression}  ·  alpha {alpha}",
+                if frames == 1 { "" } else { "s" }
+            ),
+        );
+    }
+    if let Some(fps) = response["fps"].as_str() {
+        push_wrapped(&mut lines, format!("Frame rate {fps}"));
+    }
+    if let Some(first) = response["first_file"].as_str() {
+        let last = response["last_file"].as_str().unwrap_or(first);
+        if first == last {
+            push_wrapped(&mut lines, format!("File {first}"));
+        } else {
+            push_wrapped(&mut lines, format!("Files {first} to {last}"));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    let written = response["files_written"].as_u64().unwrap_or(0);
+    let skipped = response["files_skipped"].as_u64().unwrap_or(0);
+    if written > 0 || skipped > 0 {
+        push_wrapped(
+            &mut lines,
+            format!("{written} file{} written  ·  {skipped} not written", if written == 1 { "" } else { "s" }),
+        );
+    }
+    if let Some(names) = response["skipped_files"].as_array() {
+        for name in names {
+            if let Some(name) = name.as_str() {
+                push_wrapped(&mut lines, format!("Not written {name}"));
+            }
+        }
     }
     lines
 }
@@ -6342,6 +6453,85 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines a halftone receipt is read as.
+fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("halftone") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mode = report["mode"].as_str().unwrap_or("monochrome");
+    let shape = report["shape"].as_str().unwrap_or("circle");
+    let dither = report["dither"].as_str().unwrap_or("none");
+    let cell_size = report["cell_size"].as_u64().unwrap_or(0);
+    let frequency = report["frequency"].as_f64().unwrap_or(0.0);
+    let angle = report["angle"].as_f64().unwrap_or(0.0);
+    let angle_step = report["angle_step"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!("Halftone screen  ·  {mode}  ·  {shape}  ·  {dither}"),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Screen  ·  {cell_size} px cells  ·  {frequency:.3} lines per pixel  ·  {angle:.1}°"),
+    );
+    if angle_step.abs() > f64::EPSILON {
+        push_wrapped(
+            &mut lines,
+            format!("Screen turn  ·  {angle_step:.2}° per frame"),
+        );
+    }
+    let ink = report["ink"].as_str().unwrap_or("");
+    let paper = report["paper"].as_str().unwrap_or("");
+    if !ink.is_empty() || !paper.is_empty() {
+        push_wrapped(&mut lines, format!("Ink {ink} on paper {paper}"));
+    }
+    let coverage = report["coverage"].as_f64().unwrap_or(0.0);
+    let ink_pixels = report["ink_pixels"].as_u64().unwrap_or(0);
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Coverage  ·  {:.1}% of {pixels} pixels  ·  {ink_pixels} inked",
+            coverage * 100.0
+        ),
+    );
+    if let Some(inks) = report["inks"].as_array() {
+        for ink in inks {
+            let name = ink["name"].as_str().unwrap_or("");
+            let share = ink["coverage"].as_f64().unwrap_or(0.0);
+            if !name.is_empty() {
+                push_wrapped(&mut lines, format!("{name} ink  ·  {:.1}%", share * 100.0));
+            }
+        }
+    }
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
+        let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
+        let class = exec["device_class"].as_str().unwrap_or("cpu");
+        let precision = exec["precision"].as_str().unwrap_or("");
+        if let Some(reason) = exec["fallback"]["reason"].as_str() {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})  ·  fallback: {reason}"),
+            );
+        } else {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})"),
+            );
+        }
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -9765,6 +9955,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "psd_sequence" {
+            let lines = format_psd_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Documents"));
+            }
+        }
         if kind == "pcx_sequence" {
             let lines = format_pcx_sequence_lines(resp);
             if !lines.is_empty() {
@@ -10098,6 +10294,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "halftone_print" {
+            let lines = format_halftone_print_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Screen"));
+            }
+        }
         if kind == "caption_burn_in" {
             let lines = format_caption_burn_in_lines(resp);
             if !lines.is_empty() {
@@ -10404,6 +10606,7 @@ fn operation_result_lines(
                 | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
+                | "halftone_print"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -10952,6 +11155,12 @@ struct OperationPanel {
     color_preview_key: String,
     color_preview_pending: String,
     color_preview_error: String,
+    halftone_frame: Option<HalftoneFrame>,
+    halftone_view: bool,
+    halftone_preview_rx: Option<Receiver<Result<HalftoneFrame, String>>>,
+    halftone_preview_key: String,
+    halftone_preview_pending: String,
+    halftone_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -11047,6 +11256,12 @@ impl Default for OperationPanel {
             color_preview_key: String::new(),
             color_preview_pending: String::new(),
             color_preview_error: String::new(),
+            halftone_frame: None,
+            halftone_view: false,
+            halftone_preview_rx: None,
+            halftone_preview_key: String::new(),
+            halftone_preview_pending: String::new(),
+            halftone_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -12155,6 +12370,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "psd_sequence" {
+            if let Ok(allowed) = crate::psd_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -12309,6 +12532,7 @@ impl OperationPanel {
                 | "adaptive_stream_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
+                | "psd_sequence"
                 | "contact_sheet"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
@@ -12509,7 +12733,8 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if self.kind == "bmp_sequence" && key == "sources" {
+                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence") && key == "sources"
+                    {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
                         // reel of a timeline draws from.
@@ -13641,6 +13866,11 @@ impl App {
             self.operation.color_view = key == "op:color-view" && self.operation.color_frames.is_some();
             return Ok(());
         }
+        if key == "op:halftone-close" || key == "op:halftone-view" {
+            self.operation.halftone_view =
+                key == "op:halftone-view" && self.operation.halftone_frame.is_some();
+            return Ok(());
+        }
         if key == "op:spectral-close" || key == "op:spectral-view" {
             self.operation.spectral_open =
                 key == "op:spectral-view" && self.operation.spectral_view.is_some();
@@ -14124,6 +14354,8 @@ impl App {
             } else if value == "render_delay" {
                 "set"
             } else if value == "bmp_sequence" {
+                "export"
+            } else if value == "psd_sequence" {
                 "export"
             } else if value == "legacy_intake" {
                 "probe"
@@ -16241,6 +16473,71 @@ impl App {
             self.operation.color_frames = None;
             self.operation.color_view = false;
         }
+        if let Some(rx) = &self.operation.halftone_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.halftone_preview_rx = None;
+                if self.operation.halftone_preview_key == self.operation.halftone_preview_pending {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.halftone_frame = Some(frame);
+                            self.operation.halftone_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.halftone_frame = None;
+                            self.operation.halftone_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.halftone_preview_key.clear();
+                }
+            }
+        }
+        // The screen is previewed as the panel changes, so the picture the
+        // operation would write is on show before the operation runs.
+        let request = (self.operation.kind == "halftone_print")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.halftone_preview_pending {
+                self.operation.halftone_frame = None;
+                self.operation.halftone_view = false;
+                self.operation.halftone_preview_error.clear();
+                self.operation.halftone_preview_pending = key.clone();
+            }
+            if self.operation.halftone_preview_rx.is_none()
+                && key != self.operation.halftone_preview_key
+            {
+                self.operation.halftone_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::halftone_preview(&value)
+                        .and_then(|preview| halftone_frame_for_canvas(preview));
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.halftone_preview_rx = Some(rx),
+                    Err(e) => self.operation.halftone_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.halftone_preview_pending.clear();
+            self.operation.halftone_preview_key.clear();
+            self.operation.halftone_preview_error.clear();
+            self.operation.halftone_frame = None;
+            self.operation.halftone_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -16337,6 +16634,8 @@ impl App {
                             format_jpeg2000_lines(&v).join("\n")
                         } else if self.operation.kind == "bmp_sequence" {
                             format_bmp_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "psd_sequence" {
+                            format_psd_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
                         } else {
@@ -16628,6 +16927,14 @@ impl App {
                 draw_color_frame(c, graded, x + 24, 174, half, h - 236);
                 draw_color_frame(c, scopes, x + 48 + half, 174, half, h - 236);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:color-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.halftone_view && self.operation.kind == "halftone_print" {
+            if let Some(frame) = &self.operation.halftone_frame {
+                c.txt(x + 24, 107, width - 200, "Halftone screen", 22, true, WHITE);
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:halftone-close", "Back", 0);
                 return;
             }
         }
@@ -17119,6 +17426,9 @@ impl App {
                 ("captions", "report") => "Report",
                 ("bmp_sequence", "export") => "Export frames",
                 ("bmp_sequence", "export_timeline") => "Export timeline",
+                ("psd_sequence", "export") => "Export frames",
+                ("psd_sequence", "export_timeline") => "Export timeline",
+                ("psd_sequence", "import") => "Read frames",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -18095,6 +18405,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.color_frames.is_some() { "op:color-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "halftone_print" {
+            let label = if self.operation.halftone_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.halftone_frame.is_some() { "View screen" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.halftone_frame.is_some() { "op:halftone-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -18369,6 +18685,9 @@ impl App {
             }
             if self.operation.kind == "color_scopes" && !self.operation.color_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.color_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "halftone_print" && !self.operation.halftone_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.halftone_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -29669,6 +29988,198 @@ mod operation_tests {
     }
 
     #[test]
+    fn halftone_preview_charges_samples_and_retains_the_display_buffer() {
+        use crate::memory_budget::{enter_local_config, reserve_dispatch, BudgetConfig, Ceiling};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("halftone-preview-budget");
+        let source = data.path.join("source.ppm");
+        let mut ppm = b"P6\n128 128\n255\n".to_vec();
+        const PIXELS: u64 = 128 * 128;
+        ppm.extend(vec![128; PIXELS as usize * 3]);
+        fs::write(&source, ppm).unwrap();
+        let request = serde_json::json!({"source": source, "workers": 1});
+        let preview = crate::engine_cli::halftone_preview(&request).unwrap();
+        let mut policy = crate::memory_budget::shared_system_policy();
+        policy.ceiling = Ceiling::Bytes(4 * PIXELS);
+        assert_eq!(preview._lease.host_bytes(), 4 * PIXELS);
+        let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
+        let frame = halftone_frame_for_canvas(preview).unwrap();
+        assert_eq!(frame.rgba.len() as u64, 4 * PIXELS);
+        assert_eq!(frame._preview_lease.as_ref().unwrap().host_bytes(), 4 * PIXELS);
+        let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
+        drop(frame);
+        {
+            // Decoding fits, but the RGB planes and four 16-bit samples per
+            // pixel cannot coexist under this ceiling.
+            let _limited = enter_local_config(BudgetConfig {
+                ceiling: Ceiling::Bytes(13 * PIXELS),
+                ..BudgetConfig::default()
+            });
+            let err = crate::engine_cli::halftone_preview(&request).err();
+            assert!(
+                held_on_return && held_on_canvas && err.is_some(),
+                "RGBA reserved on return={held_on_return}, on canvas={held_on_canvas}, sample refusal={err:?}"
+            );
+            let err = err.unwrap();
+            assert!(err.contains("preview") && err.contains("sample"), "{err}");
+        }
+        let retry = crate::engine_cli::halftone_preview(&request).unwrap();
+        assert_eq!(retry.rgba.len() as u64, 4 * PIXELS);
+    }
+
+    #[test]
+    fn the_halftone_panel_previews_the_screen_and_reads_the_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("halftone-panel");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("screened.ppm");
+        let mut ppm = b"P6\n8 8\n255\n".to_vec();
+        for index in 0..64 {
+            let level = if index % 2 == 0 { 40 } else { 210 };
+            ppm.extend_from_slice(&[level, level, level]);
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:halftone_print").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel offers every runtime control of the screen, over the
+        // pages of fields it spreads them across.
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:cell_size",
+            "op:field:angle",
+            "op:field:angle_step",
+            "op:field:dither_strength",
+            "op:field:intensity",
+            "op:field:ink",
+            "op:field:paper",
+            "op:field:black_generation",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
+            "op:choice:shape:circle",
+            "op:choice:mode:cmyk",
+            "op:choice:dither:ordered",
+            "op:choice:accelerator:auto",
+        ] {
+            assert!(
+                controls.iter().any(|hit| *hit == action),
+                "the panel does not carry {action}"
+            );
+        }
+        // Cycling the 5-option accelerator control reaches every mode and returns to auto.
+        for choice in ["auto", "gpu", "npu", "simd", "cpu", "auto"] {
+            app.action(&format!("op:choice:accelerator:{choice}")).unwrap();
+            assert_eq!(app.operation.field("accelerator"), choice);
+        }
+
+        // A source puts the live preview on show before the operation runs.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.halftone_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (frame_width, frame_height, frame_rgba) = {
+            let frame = app
+                .operation
+                .halftone_frame
+                .as_ref()
+                .unwrap_or_else(|| panic!("the preview failed: {}", app.operation.halftone_preview_error));
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((frame_width, frame_height), (8, 8));
+        // The preview carries a screen, not the picture it read: the dark
+        // pixels stay ink and the light ones stay paper.
+        assert!(
+            frame_rgba.chunks_exact(4).all(|pixel| pixel[3] == 255),
+            "the preview must be opaque"
+        );
+        assert!(
+            frame_rgba.chunks_exact(4).any(|pixel| pixel[0] < 200),
+            "the preview carries no ink"
+        );
+        assert!(
+            frame_rgba.chunks_exact(4).any(|pixel| pixel[0] > 40),
+            "the preview carries no paper"
+        );
+        let dark_sum: u32 = frame_rgba
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 0)
+            .map(|(_, px)| u32::from(px[0]))
+            .sum();
+        let light_sum: u32 = frame_rgba
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, px)| u32::from(px[0]))
+            .sum();
+        assert!(
+            dark_sum < light_sum,
+            "the halftone preview inverted dark and light tones ({dark_sum} >= {light_sum})"
+        );
+
+        // The screen view opens over the panel and closes again.
+        app.action("op:halftone-view").unwrap();
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_HALFTONE_PREVIEW_SNAPSHOT") {
+            canvas.save_snapshot(&path, "Halftone screen");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:halftone-close"),
+            "the screen view does not close"
+        );
+        app.action("op:halftone-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.halftone_view);
+
+        // The operation writes the screen the preview showed.
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "the screen did not finish");
+        assert!(output.is_file(), "the screen wrote no picture");
+        let written = fs::read(&output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n8 8\n255\n").unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        // The receipt reads as lines a person can read.
+        let (lines, _) = operation_result_lines(
+            "halftone_print",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the halftone receipt formats readable lines");
+        assert!(lines[0].starts_with("Halftone"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Compute")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn clip_color_match_ui_controls_and_readable_results() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("clip-color-match-ui");
@@ -32536,8 +33047,8 @@ mod operation_tests {
         {
             let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
                 &source,
-                8,
-                4,
+                16,
+                16,
                 24,
                 &crate::media_pipeline::MediaTags::default(),
                 &[],
@@ -32547,8 +33058,8 @@ mod operation_tests {
             writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
             writer.set_video_sample_depth(0x0028);
             for frame in 0..3u16 {
-                let mut rgba = Vec::with_capacity(8 * 4 * 4);
-                for pixel in 0..32usize {
+                let mut rgba = Vec::with_capacity(16 * 16 * 4);
+                for pixel in 0..256usize {
                     rgba.extend_from_slice(&[
                         24_000u16 + frame * 256,
                         12_000,
@@ -32558,8 +33069,8 @@ mod operation_tests {
                 }
                 let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
                     &rgba,
-                    8,
-                    4,
+                    16,
+                    16,
                     true,
                     disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
                     1,
@@ -32670,6 +33181,220 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn psd_sequence_gui_scopes_the_fields_of_the_action_and_writes_the_documents() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("psd-sequence-gui");
+        let source = data.path.join("psd-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                16,
+                16,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for frame in 0..3u16 {
+                let mut rgba = Vec::with_capacity(16 * 16 * 4);
+                for pixel in 0..256usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16 + frame * 256,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    16,
+                    16,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:psd_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the layered document sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the layered document sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:compression:")),
+            "the panel offers the ways of storing the picture"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:color_mode:")),
+            "the panel offers the PSD colour mode selector"
+        );
+        app.action("op:choice:color_mode:cmyk").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "cmyk");
+        app.action("op:choice:color_mode:lab").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "lab");
+        app.action("op:choice:color_mode:rgb").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "rgb");
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:alpha:source"),
+            "the panel offers the ways of handling the transparency"
+        );
+        let mut all_export_hits = std::collections::BTreeSet::new();
+        for page in 0..4 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            for h in &app.hits {
+                all_export_hits.insert(h.action.clone());
+            }
+        }
+        assert!(
+            all_export_hits.contains("op:field:read_cache_frames"),
+            "the panel exposes runtime-configurable read_cache_frames"
+        );
+        assert!(
+            all_export_hits.contains("op:field:queue_depth"),
+            "the panel exposes runtime-configurable queue_depth"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the export action does not offer the field of the timeline export"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the export action does not offer the reel list of the timeline export"
+        );
+
+        // The timeline export offers the timeline and the reels it draws from.
+        app.action("op:action:export_timeline").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the timeline export offers the timeline field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the timeline export offers the reel list"
+        );
+
+        // The status action asks for no path at all.
+        app.action("op:action:status").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the status action offers no source"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the status action offers no timeline"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:bit_depth"),
+            "the status action still offers the shape of the sequence"
+        );
+
+        // Back to the export, and run it on the mezzanine master.
+        app.action("op:action:export").unwrap();
+        let output = data.path.join("gui-layered-documents");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["action"], "export");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["width"], 16);
+        assert_eq!(response["height"], 16);
+        assert_eq!(response["compression"], "rle");
+        assert_eq!(response["alpha"], "source");
+        assert!(
+            output.join("frame0001.psd").is_file(),
+            "the GUI layered document export must write the documents"
+        );
+
+        let (lines, label) =
+            operation_result_lines("psd_sequence", Some(response), "").expect("the details format");
+        assert_eq!(label, "Documents");
+        assert!(lines[0].contains("3 frames written"), "{lines:?}");
+        assert!(lines[0].contains("8 bit"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+
+        // Switch to import: codec selector and bitrate_kbps control are exposed
+        // and wired end to end into the H.264 encoder.
+        app.action("op:action:import").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:codec:lossless"),
+            "the import action offers the lossless codec option"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:codec:h264"),
+            "the import action offers the bitrate-controlled h264 codec option"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"),
+            "the import action exposes the bitrate_kbps control"
+        );
+
+        let gui_movie = data.path.join("gui-h264-import.mp4");
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.operation.bitrate.clear();
+        app.action("op:field:source").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(gui_movie.to_str().unwrap());
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:field:bitrate_kbps").unwrap();
+        app.input("350");
+        execute(&mut app, &mut canvas);
+        let imp_response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(imp_response["action"], "import");
+        assert_eq!(imp_response["codec"], "h264");
+        assert_eq!(imp_response["bitrate_kbps"], 350);
+        assert_eq!(imp_response["bitrate_applied"], true);
+        assert_eq!(imp_response["frames"], 3);
+        assert!(gui_movie.is_file(), "the GUI H.264 import must write the movie");
+        let (imp_lines, _) = operation_result_lines("psd_sequence", Some(imp_response), "")
+            .expect("the import details format");
+        assert!(imp_lines[0].contains("h264"), "{imp_lines:?}");
+        assert!(imp_lines.iter().any(|l| l.contains("350 kbps")), "{imp_lines:?}");
     }
 
     #[test]
