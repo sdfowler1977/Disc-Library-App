@@ -135,8 +135,9 @@ mod media_pipeline {
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
-    #[path = "../../src/media_pipeline/prores.rs"]
-    pub mod prores;
+    #[path = "../../src/media_pipeline/rdd36.rs"]
+    pub mod rdd36;
+    pub use rdd36 as prores;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/quality.rs"]
@@ -3415,84 +3416,20 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     ))
 }
 
-/// Decode the pictures of a source and hand them out one at a time.
-///
-/// The pictures are scaled to fit a 640 by 360 frame, which is the shape the
-/// preview surface expects. The callback is given the picture, the size the
-/// picture carries and the time it appears at, and returns false to stop the
-/// preview. The size travels with the picture because a picture that keeps a
-/// ratio other than the frame's is smaller than the frame, and a surface that
-/// does not know the size would read past the end of the picture.
-pub fn preview_stream(
-    source: &Path,
-    mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
+fn stream_preview_video_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    on_frame: impl FnMut(usize, h264::DecodedYuvFrame) -> R<bool>,
 ) -> R<()> {
-    if matches!(source::detect(source)?, SourceKind::Mp4) {
-        let tracks = mp4::read_tracks(source)?;
-        let video = tracks
-            .iter()
-            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3" | "av01"))
-            .ok_or("Preview requires an AVC or AV1 picture track")?;
-        if video.sizes.is_empty() || video.timescale == 0 || video.sample_delta == 0 {
-            return Err("The movie has no timed pictures".into());
-        }
-        let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        let topology = active_topology(false);
-        analysis::stream_ordered_video_frames(&mut file, video, |index, picture| {
-            let (w, h) = fit(picture.width, picture.height);
-            let (y, u, v) = if (w, h) == (picture.width, picture.height) {
-                (picture.y, picture.u, picture.v)
-            } else {
-                scale::upscale_yuv420p(
-                    &topology, &picture.y, &picture.u, &picture.v,
-                    picture.width, picture.height, w, h,
-                )
-            };
-            let ticks = index as i128 * i128::from(video.sample_delta);
-            let ms = i64::try_from(ticks * 1000 / i128::from(video.timescale))
-                .map_err(|_| "Picture time exceeds the preview clock")?;
-            Ok(frame(to_rgba(&y, &u, &v, w, h), (w as u32, h as u32), ms))
-        })?;
-        return Ok(());
+    if matches!(video.codec.as_str(), "avc1" | "avc3") {
+        analysis::stream_ordered_avc_frames_from(file, video, start, on_frame)
+    } else {
+        analysis::stream_ordered_video_frames(file, video, on_frame)
     }
-    let es = read_video(source)?;
-    let fps = frame_rate(source::probe(source)?.fps).max(1);
-    let topology = active_topology(false);
-    let mut reader = Mpeg2Reader::new();
-    reader.push(&es);
-    reader.finish();
-    let mut index = 0i64;
-    loop {
-        let pictures = reader.next_pictures()?;
-        if pictures.is_empty() {
-            break;
-        }
-        for picture in pictures {
-            let (dw, dh) = fit(picture.width, picture.height);
-            let (y, u, v) = if dw == picture.width && dh == picture.height {
-                (picture.y, picture.cb, picture.cr)
-            } else {
-                scale::upscale_yuv420p(
-                    &topology,
-                    &picture.y,
-                    &picture.cb,
-                    &picture.cr,
-                    picture.width,
-                    picture.height,
-                    dw,
-                    dh,
-                )
-            };
-            let pixels = to_rgba(&y, &u, &v, dw, dh);
-            let at = index * 1000 / i64::from(fps);
-            if !frame(pixels, (dw as u32, dh as u32), at) {
-                return Ok(());
-            }
-            index += 1;
-        }
-    }
-    Ok(())
 }
+
+include!("../src/media_pipeline/preview_stream.rs");
 
 /// Read the video of a source into one elementary stream.
 fn read_video(source: &Path) -> R<Vec<u8>> {
@@ -3571,6 +3508,7 @@ mod active_topology_tests {
     #[test]
     fn active_topology_follows_standard_performance_and_yolo() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let saved = crate::memory_budget::shared_config();
         struct Restore(BudgetConfig);
         impl Drop for Restore {
@@ -4905,6 +4843,34 @@ fn ssim_and_banding_rank_picture_quality() {
     let flat = vec![100u8; 64 * 64];
     assert!(blocking_index(&flat, 64, 64) < 0.01);
     assert!(grain_retention(&reference, &reference, w, h) > 0.99);
+}
+
+#[test]
+fn watch_state_preview_starts_on_the_saved_picture_and_preserves_timing() {
+    let dir = ScratchDir::new("watch-preview");
+    let path = dir.path().join("clip.mp4");
+    let config = H264EncoderConfig::new(160, 128, 25, 600);
+    encode_scene_to_mp4(&busy_scene, 12, 160, 128, config, &path).unwrap();
+    let mut all = Vec::new();
+    media_pipeline::preview_stream(&path, |pixels, size, ms| {
+        all.push((pixels, size, ms));
+        true
+    })
+    .unwrap();
+    assert_eq!(all.len(), 12);
+    assert_eq!(all[5].2 - all[4].2, 40);
+    let mut resumed = Vec::new();
+    media_pipeline::preview_stream_from(&path, all[5].2 as u64 + 3, |pixels, size, ms| {
+        resumed.push((pixels, size, ms));
+        resumed.len() < 3
+    })
+    .unwrap();
+    assert_eq!(resumed.len(), 3);
+    for (actual, expected) in resumed.iter().zip(&all[5..8]) {
+        assert_eq!(actual.2, expected.2);
+        assert_eq!(actual.1, expected.1);
+        assert!(actual.0 == expected.0);
+    }
 }
 
 #[test]

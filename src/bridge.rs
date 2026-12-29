@@ -8287,6 +8287,12 @@ impl Desktop {
         let fallback_cpu = || vec![json!("cpu")];
         let transition_fields = "scene transition?:cut|fade|cross_fade|fade_to_color|swipe|slide|luma_wipe|stinger duration_ms?:n direction?:right|left|down|up color? softness_px?:n luma_path? invert?:b stinger_path? matte?:embedded|side_by_side|top_bottom point_ms?:n media_fade_in_ms?:n media_fade_out_ms?:n audio?:none|fade_out_in|crossfade audio_shape?:linear|equal_power|smooth audio_fade_out_ms?:n audio_fade_in_ms?:n";
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
+ tool("moved_media_status","Read the moved-media recovery ledger: the search policy in force, the state counts, and every tracked item with its content identity, candidate matches, duplicate groups, and resolution.",""),
+ tool("moved_media_scan","Scan every repair job and queued job, refresh the recovery ledger, and report which saved sources are present, missing, or relinked. A missing source is searched for in the configured recovery folders.",""),
+ tool("moved_media_relink","Point one tracked item at a replacement file or repair donor folder, preserving its queue position, priority, and every setting. Force relinks even when the replacement does not match the recorded identity.","id path force?:b"),
+ tool("moved_media_retry","Retry one tracked item: refresh its identity when the source is back and return it to the queue, or search again for a moved copy while it is still missing.","id"),
+ tool("moved_media_skip","Park one tracked item out of the way without touching its media.","id"),
+ tool("moved_media_remove","Remove one tracked item from its queue. The ledger keeps the record as an audit trail and no user media is deleted unless delete_file is set.","id delete_file?:b"),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
  tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain device? hardware?:b"),
@@ -8498,6 +8504,38 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"},
                     "digest": {"type": ["boolean", "null"]}
+                });
+            } else if name == "library_search" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["search", "save", "list_saved", "delete_saved", "index", "reindex"]},
+                    "root": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "digest": {"type": ["boolean", "null"]},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "query": {"type": "string"},
+                    "text": {"type": "string"},
+                    "q": {"type": "string"},
+                    "filters": {"type": "object"},
+                    "format": {"type": "string"},
+                    "year_min": {"type": "integer"},
+                    "year_max": {"type": "integer"},
+                    "resolution": {"type": "string"},
+                    "codec": {"type": "string"},
+                    "audio_language": {"type": "string"},
+                    "subtitle_language": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "collection": {"type": "string"},
+                    "person": {"type": "string"},
+                    "min_duration_seconds": {"type": "integer", "minimum": 0},
+                    "max_duration_seconds": {"type": "integer", "minimum": 0},
+                    "has_duplicate": {"type": "boolean"},
+                    "sort": {"type": ["string", "array", "object"]},
+                    "limit": {"type": "integer", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "saved": {"type": "string"},
+                    "name": {"type": "string"}
                 });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -10856,6 +10894,34 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
                     "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
                 });
+            } else if name == "spoken_language" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "sources": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1}
+                    },
+                    "track": {"type": "integer", "minimum": 0},
+                    "report": {"type": "string"},
+                    "minimum_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "analysis_seconds": {"type": "number", "minimum": 0.0},
+                    "window_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "window_hop_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_share": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "resource_mode": {
+                        "type": "string",
+                        "enum": ["auto", "standard", "performance", "yolo"]
+                    },
+                    "preferred_languages": {"type": "string"},
+                    "mismatch_policy": {
+                        "type": "string",
+                        "enum": ["preserve_all", "prefer_detected", "keep_tagged"]
+                    }
+                });
             } else if name == "audio_ducking" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -11814,6 +11880,11 @@ impl App for Desktop {
                         | "accelerator_halo"
                         | "accelerator_budget_ms"
                         | "denoise_grain.mode"
+                        | "media_recovery.folders"
+                        | "media_recovery.search_depth"
+                        | "media_recovery.verify_digest"
+                        | "media_recovery.max_matches"
+                        | "media_recovery.workers"
                 ) {
                     crate::engine_cli::picture_settings(&mut reg, Some(key))?;
                 }
@@ -12043,6 +12114,41 @@ impl App for Desktop {
                         "mode": reg.mode().key(),
                     }));
                 }
+                if matches!(
+                    key,
+                    "media_recovery.folders"
+                        | "media_recovery.search_depth"
+                        | "media_recovery.verify_digest"
+                        | "media_recovery.max_matches"
+                        | "media_recovery.workers"
+                ) {
+                    let text_val = match &applied {
+                        crate::settings_registry::SettingValue::Text(s) => s.trim().to_owned(),
+                        crate::settings_registry::SettingValue::Int(n) => n.to_string(),
+                        crate::settings_registry::SettingValue::Float(f) => f.to_string(),
+                        crate::settings_registry::SettingValue::Bool(b) => b.to_string(),
+                    };
+                    crate::overrides::save_accelerator_setting(
+                        &format!("adv.{}", key.replace('.', "_")),
+                        &text_val,
+                    )?;
+                    let persisted = crate::overrides::load_extra_settings();
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.extra.recovery_folders = persisted.recovery_folders.clone();
+                        cfg.extra.recovery_search_depth = persisted.recovery_search_depth;
+                        cfg.extra.recovery_verify_digest = persisted.recovery_verify_digest;
+                        cfg.extra.recovery_max_matches = persisted.recovery_max_matches;
+                        cfg.extra.recovery_workers = persisted.recovery_workers;
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                    return Ok(json!({
+                        "key": key,
+                        "value": applied.to_json(),
+                        "origin": "UserOverride",
+                        "mode": reg.mode().key(),
+                    }));
+                }
                 let encode_device = changing_encode_device
                     .then(|| applied.as_text())
                     .flatten();
@@ -12076,12 +12182,20 @@ impl App for Desktop {
                 if key == "memory_budget.mode" {
                     crate::overrides::remove_cli_override("memory_budget_mode");
                 }
+                if key == "compute.parallel_encodes" {
+                    crate::overrides::remove_cli_override("parallel_encodes");
+                }
+                if key == "compute.io_chunk_bytes" {
+                    crate::overrides::remove_cli_override("io_chunk_bytes");
+                }
                 if key == "stream.max_fanout_frames" {
                     crate::overrides::remove_cli_override("stream_max_fanout_frames");
                 } else if key == "stream.max_buffer_frames" {
                     crate::overrides::remove_cli_override("stream_max_buffer_frames");
                 }
-                if key.starts_with("memory_budget.") {
+                if key.starts_with("memory_budget.")
+                    || matches!(key, "compute.parallel_encodes" | "compute.io_chunk_bytes")
+                {
                     crate::engine_cli::sync_memory_budget_settings()?;
                     if key == "memory_budget.mode" {
                         self.studio.clear_replay_mode_override();
@@ -12848,6 +12962,12 @@ impl App for Desktop {
                     "detection": outcome.detection.as_ref().map(|d| d.to_json()),
                 }))
             }
+            "moved_media_status"
+            | "moved_media_scan"
+            | "moved_media_relink"
+            | "moved_media_retry"
+            | "moved_media_skip"
+            | "moved_media_remove" => crate::moved_media::dispatch(&Config::load(), k, x),
             _ => Err("Unknown action".into()),
         }
     }
@@ -15229,6 +15349,7 @@ mod tests {
     #[test]
     fn replay_save_accounts_snapshot_copy_bytes_and_honors_yolo_uncapped() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let _data = crate::overrides::TestDataDir::new("replay-save-copy-accounting");
         let out = replay_test_dir("copy-accounting");
         let studio = filled_replay_studio();
