@@ -7253,7 +7253,10 @@ pub fn help() -> String {
          --capture-ad-skip-chroma-min|--capture-ad-skip-luma-min|--capture-ad-skip-motion-min|--capture-ad-skip-black-luma-max|--capture-ad-skip-dark-luma-max|--capture-ad-skip-bright-luma-min|--capture-ad-skip-dark-scene-luma-max|--capture-ad-skip-dark-pct-min|--capture-ad-skip-grayscale-chroma-max|--capture-ad-skip-low-sat-chroma-max|--capture-ad-skip-static-motion-max|--capture-ad-skip-audio-gate-dbfs-tenths|--capture-ad-skip-audio-loud-dbfs-tenths|--capture-ad-skip-credits-* N    Live ad-skip classifier thresholds (override studio.json/GUI)\n\
          --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
          Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
-         --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
+         --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\
+         --moved-media-status | --moved-media-scan\n\
+         --moved-media-relink ID PATH [--force]    Point a moved, renamed or deleted job source at a replacement\n\
+         --moved-media-retry ID | --moved-media-skip ID | --moved-media-remove ID [--delete-file]\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
     for (name, description, _) in crate::settings_registry::OPERATIONS {
@@ -7573,8 +7576,10 @@ pub fn operation_name(flag: &str) -> Option<&'static str> {
         .map(|op| op.0)
 }
 
-const UNIFIED_KEYS: [&str; 5] = [
+const UNIFIED_KEYS: [&str; 10] = [
     "accelerator", "accelerator_tile", "accelerator_halo", "accelerator_budget_ms", "denoise_grain.mode",
+    "media_recovery.folders", "media_recovery.search_depth", "media_recovery.verify_digest",
+    "media_recovery.max_matches", "media_recovery.workers",
 ];
 
 fn remove_unified_overrides(document: &mut Value) {
@@ -7919,6 +7924,11 @@ pub(crate) fn picture_settings(settings: &mut crate::settings_registry::Settings
             "accelerator_halo" => SettingValue::Int(policy.accelerator_halo.try_into().map_err(|_| "Invalid saved adv.accelerator_halo")?),
             "accelerator_budget_ms" => SettingValue::Float(policy.accelerator_budget_ms),
             "denoise_grain.mode" => SettingValue::Text(crate::overrides::denoise_grain_mode()?),
+            "media_recovery.folders" => SettingValue::Text(policy.recovery_folders.clone()),
+            "media_recovery.search_depth" => SettingValue::Int(policy.recovery_search_depth as i128),
+            "media_recovery.verify_digest" => SettingValue::Bool(policy.recovery_verify_digest),
+            "media_recovery.max_matches" => SettingValue::Int(policy.recovery_max_matches as i128),
+            "media_recovery.workers" => SettingValue::Int(policy.recovery_workers as i128),
             _ => return Err(format!("Unknown picture setting {key}")),
         };
         if cli {
@@ -9345,6 +9355,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "hdr_metadata" => Some("hdr_metadata."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
@@ -9354,6 +9365,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "dds_sequence" => Some("dds_sequence."),
         "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
+        "jpeg_xl_sequence_export" => Some("jpeg_xl_sequence_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
@@ -10328,6 +10340,7 @@ fn run_operation_inner(
                 catalog.entries().values().map(|entry| entry.path.as_str()))
         }
         "watch_state" => crate::watch_state::operation_in(&x, &queue::home()),
+        "hdr_metadata" => crate::hdr_passthrough::operation(&x),
         "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
@@ -10338,6 +10351,7 @@ fn run_operation_inner(
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
+        "jpeg_xl_sequence_export" => crate::jpegxl::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
@@ -10622,6 +10636,7 @@ fn run_operation_inner(
             crate::dlna::validate_request(action, &fields)?;
             crate::dlna::operation(&x)
         }
+        crate::bonus_extras::OPERATION => crate::bonus_extras::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -13144,17 +13159,25 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 return Ok(view_to_json(&row).to_string());
             }
             if let Some((key, text)) = replacement {
-                crate::overrides::save_accelerator_setting(&format!("adv.{key}"), text)?;
-                if key == "accelerator" {
-                    crate::overrides::remove_cli_override("accelerator");
-                }
-                let persisted = crate::overrides::load_extra_settings();
-                crate::accelerator::configure_from_settings(
-                    &persisted.accelerator,
-                    persisted.accelerator_tile,
-                    persisted.accelerator_halo,
-                    persisted.accelerator_budget_ms,
+                crate::overrides::save_accelerator_setting(
+                    &format!("adv.{}", key.replace('.', "_")),
+                    text,
                 )?;
+                if matches!(
+                    key,
+                    "accelerator" | "accelerator_tile" | "accelerator_halo" | "accelerator_budget_ms"
+                ) {
+                    if key == "accelerator" {
+                        crate::overrides::remove_cli_override("accelerator");
+                    }
+                    let persisted = crate::overrides::load_extra_settings();
+                    crate::accelerator::configure_from_settings(
+                        &persisted.accelerator,
+                        persisted.accelerator_tile,
+                        persisted.accelerator_halo,
+                        persisted.accelerator_budget_ms,
+                    )?;
+                }
                 return Ok(view_to_json(&row).to_string());
             }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {
