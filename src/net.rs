@@ -506,6 +506,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "surround_upmix"
                 | "library_export"
                 | "live_voice_chain"
                 | "iso_archive"
@@ -643,6 +644,35 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["sources"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
+            "dds_sequence" => {
+                props["compression"] = json!({
+                    "type":"string",
+                    "enum":[
+                        "uncompressed_rgba",
+                        "uncompressed_rgba16",
+                        "uncompressed_rgba16f",
+                        "bc1",
+                        "bc2",
+                        "bc3",
+                        "bc4",
+                        "bc5",
+                        "bc6",
+                        "bc7"
+                    ]
+                });
+                props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+                props["alpha"] =
+                    json!({"type":"string","enum":["source","opaque","premultiplied"]});
+                props["import_codec"] = json!({
+                    "type":"string",
+                    "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+                });
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+                props["memory_budget_mb"] = json!({"type":"integer","minimum":0});
+                props["folder"] = json!({"type":"string"});
+                props["output"] = json!({"type":"string"});
             }
             "cineon_sequence_export" => {
                 props["sources"] = json!({"type":["object","array"]});
