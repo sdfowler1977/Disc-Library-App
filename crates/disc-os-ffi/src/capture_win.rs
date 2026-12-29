@@ -2797,6 +2797,14 @@ impl WasapiLoopback {
 
     /// Unlike a polling read with no pending packet, a device failure ends capture.
     pub fn try_read_native_f32(&self) -> R<Vec<f32>> {
+        self.try_read_native_f32_bounded(None)
+    }
+
+    /// Drain available WASAPI loopback packets as native interleaved `f32`,
+    /// stopping before the next queued packet when appending it would exceed
+    /// `max_samples` (while always reading at least one packet if pending).
+    /// Any remaining packets stay queued in WASAPI for the immediate next read.
+    pub fn try_read_native_f32_bounded(&self, max_samples: Option<usize>) -> R<Vec<f32>> {
         ensure_com_initialized();
         if !matches!((self.is_float, self.bits), (true, 32) | (false, 16 | 24 | 32)) {
             return Err(format!("Unsupported loopback sample format ({} bits)", self.bits));
@@ -2809,6 +2817,12 @@ impl WasapiLoopback {
             ck(vcall!(self.capture, 5, *mut u32 => &mut pkt_len), "Loopback packet query")?;
             if pkt_len == 0 {
                 break;
+            }
+            if let Some(limit) = max_samples {
+                let pkt_samples = (pkt_len as usize).saturating_mul(ch);
+                if !native_src.is_empty() && native_src.len().saturating_add(pkt_samples) > limit {
+                    break;
+                }
             }
             let mut data_ptr: P = nil();
             let mut num_frames = 0u32;

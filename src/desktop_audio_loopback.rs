@@ -1048,10 +1048,14 @@ mod platform {
             // transfers directly to the caller; `WasapiSource` retains no
             // separate internal sample queue, so `queued_memory_bytes()` stays
             // 0 and the returned Vec is counted once by the capture loop.
-            let samples = self.loopback.try_read_native_f32().inspect_err(|_| {
-                self.running.store(false, Ordering::Release);
-            })?;
             let limit = self.sample_limit.load(Ordering::Acquire);
+            let max_samples = (limit > 0).then_some(limit);
+            let samples = self
+                .loopback
+                .try_read_native_f32_bounded(max_samples)
+                .inspect_err(|_| {
+                    self.running.store(false, Ordering::Release);
+                })?;
             if limit > 0 && samples.len() > limit {
                 self.running.store(false, Ordering::Release);
                 return Err(

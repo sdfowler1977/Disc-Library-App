@@ -8353,6 +8353,239 @@ impl PacketSink for AdGateSink {
     }
 }
 
+struct LiveAudioDrainState {
+    /// Interleaved native f32 samples drained from the OS loopback source.
+    /// Grown fallibly via `try_reserve` with no fixed duration/sample cap so
+    /// slow video frames, encoder warm-up, or segment rotation never overflow
+    /// the real-time audio capture budget.
+    samples: Vec<f32>,
+    /// Sticky failure reported by the underlying capture source or allocation.
+    error: Option<String>,
+    /// Peak memory in bytes observed in `samples`.
+    peak_bytes: u64,
+}
+
+struct LiveAudioDrainShared {
+    stop: AtomicBool,
+    running: AtomicBool,
+    frames_captured: AtomicU64,
+    sample_limit: std::sync::atomic::AtomicUsize,
+    limit_dirty: AtomicBool,
+    wake: std::sync::Condvar,
+    state: Mutex<LiveAudioDrainState>,
+}
+
+/// Dedicated background audio reader wrapping a live OS `CaptureSource`.
+///
+/// Decouples real-time OS audio draining (WASAPI / PipeWire) from the Studio
+/// video compositor/encoder loop so slow video frames, CPU load, or container
+/// segment rotation never let the OS audio ring buffer fall behind its capture
+/// budget.
+struct LiveAudioDrainSource {
+    sample_rate: u32,
+    channels: u16,
+    description: String,
+    shared: Arc<LiveAudioDrainShared>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl LiveAudioDrainSource {
+    fn start(source: Box<dyn disc_library::desktop_audio_loopback::CaptureSource>) -> Self {
+        let sample_rate = source.sample_rate().max(1);
+        let channels = source.channels().max(1);
+        let description = source.describe();
+        let initial_limit = source.queue_limit_samples().unwrap_or(0);
+        let shared = Arc::new(LiveAudioDrainShared {
+            stop: AtomicBool::new(false),
+            running: AtomicBool::new(source.is_running()),
+            frames_captured: AtomicU64::new(source.frames_captured()),
+            sample_limit: std::sync::atomic::AtomicUsize::new(initial_limit),
+            limit_dirty: AtomicBool::new(false),
+            wake: std::sync::Condvar::new(),
+            state: Mutex::new(LiveAudioDrainState {
+                samples: Vec::new(),
+                error: None,
+                peak_bytes: 0,
+            }),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let ch_usize = usize::from(channels);
+        let worker = thread::Builder::new()
+            .name("studio-desktop-audio".into())
+            .spawn(move || {
+                // Keep ownership of `source` exclusively on this thread for its
+                // entire lifetime (including COM/WASAPI and PipeWire teardown).
+                let source = source;
+                loop {
+                    if worker_shared.limit_dirty.swap(false, Ordering::AcqRel) {
+                        let raw_limit = worker_shared.sample_limit.load(Ordering::Acquire);
+                        source.set_queue_limit_samples((raw_limit > 0).then_some(raw_limit));
+                    }
+                    let active_limit = worker_shared.sample_limit.load(Ordering::Acquire);
+                    match source.read() {
+                        Ok(chunk) => {
+                            let len = chunk.len();
+                            if len > 0 {
+                                worker_shared
+                                    .frames_captured
+                                    .store(source.frames_captured(), Ordering::Relaxed);
+                                let mut st = worker_shared
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if st.samples.is_empty() {
+                                    st.samples = chunk;
+                                } else if let Err(err) = st.samples.try_reserve(len) {
+                                    st.error.get_or_insert_with(|| {
+                                        format!("desktop audio staging buffer: {err}")
+                                    });
+                                    worker_shared.running.store(false, Ordering::Release);
+                                    break;
+                                } else {
+                                    st.samples.extend_from_slice(&chunk);
+                                }
+                                let bytes = (st.samples.capacity() as u64)
+                                    .saturating_mul(std::mem::size_of::<f32>() as u64);
+                                st.peak_bytes = st.peak_bytes.max(bytes);
+                            } else if !source.is_running() {
+                                worker_shared.running.store(false, Ordering::Release);
+                                break;
+                            }
+                            if worker_shared.stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            // If a bounded read filled its budget, loop immediately
+                            // without sleeping so any remaining OS packets drain at once.
+                            if active_limit > 0 && len >= active_limit {
+                                continue;
+                            }
+                        }
+                        Err(err) => {
+                            let mut st = worker_shared
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            st.error.get_or_insert(err);
+                            worker_shared.running.store(false, Ordering::Release);
+                            break;
+                        }
+                    }
+                    let poll_ms = if active_limit > 0 {
+                        let budget_ms = ((active_limit / ch_usize) as u64)
+                            .saturating_mul(1_000)
+                            / u64::from(sample_rate);
+                        disc_library::desktop_audio_loopback::DEFAULT_POLL_INTERVAL_MS
+                            .min((budget_ms / 4).max(1))
+                    } else {
+                        disc_library::desktop_audio_loopback::DEFAULT_POLL_INTERVAL_MS
+                    };
+                    let st = worker_shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if worker_shared.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = worker_shared
+                        .wake
+                        .wait_timeout(st, Duration::from_millis(poll_ms));
+                    if worker_shared.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            });
+        let worker = match worker {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.error = Some(format!("failed to start desktop audio reader thread: {err}"));
+                shared.running.store(false, Ordering::Release);
+                None
+            }
+        };
+        Self {
+            sample_rate,
+            channels,
+            description,
+            shared,
+            worker,
+        }
+    }
+}
+
+impl Drop for LiveAudioDrainSource {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        {
+            let _guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            self.shared.wake.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl disc_library::desktop_audio_loopback::CaptureSource for LiveAudioDrainSource {
+    fn read(&self) -> Result<Vec<f32>, String> {
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.samples.is_empty() {
+            return Ok(std::mem::take(&mut st.samples));
+        }
+        if let Some(err) = &st.error {
+            return Err(err.clone());
+        }
+        Ok(Vec::new())
+    }
+
+    fn frames_captured(&self) -> u64 {
+        self.shared.frames_captured.load(Ordering::Relaxed)
+    }
+
+    fn is_running(&self) -> bool {
+        self.shared.running.load(Ordering::Acquire)
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn describe(&self) -> String {
+        self.description.clone()
+    }
+
+    fn queue_limit_samples(&self) -> Option<usize> {
+        match self.shared.sample_limit.load(Ordering::Acquire) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+
+    fn set_queue_limit_samples(&self, limit: Option<usize>) {
+        let encoded = limit
+            .map(|n| n.max(usize::from(self.channels.max(1))))
+            .unwrap_or(0);
+        self.shared.sample_limit.store(encoded, Ordering::Release);
+        self.shared.limit_dirty.store(true, Ordering::Release);
+        let _guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.shared.wake.notify_all();
+    }
+
+    fn queued_memory_bytes(&self) -> u64 {
+        let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        (st.samples.capacity() as u64).saturating_mul(std::mem::size_of::<f32>() as u64)
+    }
+
+    fn peak_memory_bytes(&self) -> u64 {
+        let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.peak_bytes
+    }
+}
+
 /// Live desktop/application audio loopback adapter that implements `FrameSource`
 /// so any OS monitor device, per-application audio stream, or deterministic
 /// `CaptureSource` fixture can feed directly into the live Studio mixer,
@@ -8511,12 +8744,29 @@ impl DesktopAudioFrameSource {
                 target_sample_rate,
             )?
         };
-        Ok(Self::from_source_with_format(
+        Ok(Self::from_live_source_with_format(
             source,
             sync_offset_ms,
             target_sample_rate,
             target_channels,
         ))
+    }
+
+    /// Wrap a live OS `CaptureSource` behind a dedicated background audio
+    /// drainer thread so slow Studio video frames or CPU load never overflow
+    /// the real-time audio capture budget.
+    pub fn from_live_source_with_format(
+        source: Box<dyn disc_library::desktop_audio_loopback::CaptureSource>,
+        sync_offset_ms: f64,
+        target_sample_rate: u32,
+        target_channels: u16,
+    ) -> Self {
+        Self::from_source_with_format(
+            Box::new(LiveAudioDrainSource::start(source)),
+            sync_offset_ms,
+            target_sample_rate,
+            target_channels,
+        )
     }
 
     /// Open a live desktop monitor or application audio source by selector with
@@ -15375,5 +15625,220 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&scratch_root);
+    }
+
+    #[test]
+    fn desktop_audio_live_drainer_never_overflows_when_video_reader_stalls_under_load() {
+        use disc_library::desktop_audio_loopback::CaptureSource;
+
+        struct PacedBudgetSource {
+            rate: u32,
+            channels: u16,
+            sample_limit: std::sync::atomic::AtomicUsize,
+            captured_frames: AtomicU64,
+            running: AtomicBool,
+            stop: Arc<AtomicBool>,
+            queue: Arc<Mutex<(Vec<f32>, Option<String>)>>,
+            inject_error: Arc<Mutex<Option<String>>>,
+            producer: Option<thread::JoinHandle<()>>,
+        }
+
+        impl PacedBudgetSource {
+            fn start(rate: u32, channels: u16, budget_ms: u64) -> Self {
+                let ch = usize::from(channels.max(1));
+                let limit_samples = ((u64::from(rate) * budget_ms) / 1_000) as usize * ch;
+                let stop = Arc::new(AtomicBool::new(false));
+                let queue = Arc::new(Mutex::new((Vec::<f32>::new(), None::<String>)));
+                let inject_error = Arc::new(Mutex::new(None::<String>));
+                let prod_stop = Arc::clone(&stop);
+                let prod_queue = Arc::clone(&queue);
+                let prod_err = Arc::clone(&inject_error);
+                let packet_frames = ((u64::from(rate) * 10) / 1_000).max(1) as usize;
+                let producer = thread::spawn(move || {
+                    let mut frame_cursor = 0u64;
+                    while !prod_stop.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                        if prod_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(err) = prod_err.lock().unwrap().take() {
+                            let mut q = prod_queue.lock().unwrap();
+                            q.1 = Some(err);
+                            break;
+                        }
+                        let mut q = prod_queue.lock().unwrap();
+                        if q.1.is_some() {
+                            break;
+                        }
+                        for _ in 0..packet_frames {
+                            let t = frame_cursor as f32 / rate as f32;
+                            let v = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.4;
+                            for _ in 0..ch {
+                                q.0.push(v);
+                            }
+                            frame_cursor += 1;
+                        }
+                        if q.0.len() > limit_samples {
+                            q.1 = Some(
+                                "desktop audio queue overflow: the reader fell behind the capture budget"
+                                    .into(),
+                            );
+                            break;
+                        }
+                    }
+                });
+                Self {
+                    rate,
+                    channels,
+                    sample_limit: std::sync::atomic::AtomicUsize::new(limit_samples),
+                    captured_frames: AtomicU64::new(0),
+                    running: AtomicBool::new(true),
+                    stop,
+                    queue,
+                    inject_error,
+                    producer: Some(producer),
+                }
+            }
+        }
+
+        impl Drop for PacedBudgetSource {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(handle) = self.producer.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        impl CaptureSource for PacedBudgetSource {
+            fn read(&self) -> Result<Vec<f32>, String> {
+                let mut q = self.queue.lock().unwrap();
+                if let Some(err) = q.1.clone() {
+                    self.running.store(false, Ordering::Release);
+                    return Err(err);
+                }
+                let drained = std::mem::take(&mut q.0);
+                let limit = self.sample_limit.load(Ordering::Acquire);
+                if limit > 0 && drained.len() > limit {
+                    self.running.store(false, Ordering::Release);
+                    return Err(
+                        "desktop audio queue overflow: the reader fell behind the capture budget"
+                            .into(),
+                    );
+                }
+                let ch = usize::from(self.channels.max(1));
+                self.captured_frames
+                    .fetch_add((drained.len() / ch) as u64, Ordering::Relaxed);
+                Ok(drained)
+            }
+            fn frames_captured(&self) -> u64 {
+                self.captured_frames.load(Ordering::Relaxed)
+            }
+            fn is_running(&self) -> bool {
+                self.running.load(Ordering::Acquire)
+            }
+            fn sample_rate(&self) -> u32 {
+                self.rate
+            }
+            fn channels(&self) -> u16 {
+                self.channels
+            }
+            fn describe(&self) -> String {
+                format!("paced budget source ({} ch @ {} Hz)", self.channels, self.rate)
+            }
+            fn queue_limit_samples(&self) -> Option<usize> {
+                match self.sample_limit.load(Ordering::Acquire) {
+                    0 => None,
+                    n => Some(n),
+                }
+            }
+            fn set_queue_limit_samples(&self, limit: Option<usize>) {
+                self.sample_limit
+                    .store(limit.unwrap_or(0), Ordering::Release);
+            }
+        }
+
+        // Apply real CPU contention while the video reader stalls far longer
+        // than the 100 ms source capture budget (4x budget per stalled frame).
+        let stop_load = Arc::new(AtomicBool::new(false));
+        let workers = thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(2);
+        let load_handles: Vec<_> = (0..workers)
+            .map(|seed| {
+                let flag = Arc::clone(&stop_load);
+                thread::spawn(move || {
+                    let mut acc: u64 = (seed as u64).wrapping_add(1);
+                    while !flag.load(Ordering::Relaxed) {
+                        for _ in 0..8_192 {
+                            acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        }
+                        std::hint::black_box(acc);
+                        thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+
+        // Tight 100 ms capture budget: synchronous reading with 400 ms video
+        // stalls would deterministically overflow, whereas the live drainer
+        // must keep the OS source continuously drained without overflowing.
+        let source = PacedBudgetSource::start(48_000, 2, 100);
+        let inject_err = Arc::clone(&source.inject_error);
+        let mut live = DesktopAudioFrameSource::from_live_source_with_format(
+            Box::new(source),
+            0.0,
+            48_000,
+            2,
+        );
+        assert_eq!(live.queue_limit_samples(), Some(9_600));
+
+        let mut total_samples = 0usize;
+        let mut max_peak = 0i16;
+        for _ in 0..3 {
+            // Simulate a 400 ms slow video encode / segment rotation stall (4x capture budget).
+            thread::sleep(Duration::from_millis(400));
+            let chunk = live
+                .read_chunk()
+                .expect("live drainer must never overflow during 400 ms video stalls under CPU load")
+                .expect("audio produced during stall must be delivered intact");
+            assert_eq!(chunk.sample_rate, 48_000);
+            assert_eq!(chunk.channels, 2);
+            total_samples += chunk.samples.len();
+            for &s in &chunk.samples {
+                max_peak = max_peak.max(s.abs());
+            }
+        }
+        assert!(
+            total_samples >= 48_000 * 2 / 2,
+            "expected continuous audio across stalled video frames, got {total_samples} samples"
+        );
+        assert!(
+            max_peak > 8_000,
+            "expected non-silent 440 Hz tone energy, peak={max_peak}"
+        );
+
+        // Real device failures must still surface cleanly to the recorder.
+        *inject_err.lock().unwrap() = Some("simulated device invalidated".into());
+        let err_deadline = Instant::now() + Duration::from_secs(2);
+        let surfaced = loop {
+            match live.read_chunk() {
+                Err(err) => break Some(err),
+                Ok(_) if Instant::now() >= err_deadline => break None,
+                Ok(_) => thread::sleep(Duration::from_millis(15)),
+            }
+        };
+        assert!(
+            surfaced
+                .as_deref()
+                .is_some_and(|e| e.contains("simulated device invalidated")),
+            "real capture source failures must still propagate, got {surfaced:?}"
+        );
+
+        drop(live);
+        stop_load.store(true, Ordering::Release);
+        for h in load_handles {
+            let _ = h.join();
+        }
     }
 }

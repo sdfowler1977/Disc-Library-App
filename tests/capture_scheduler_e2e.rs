@@ -2646,3 +2646,146 @@ fn gui_host_resumes_armed_scheduler_across_restart() {
     assert!(exit2.success(), "GUI host #2 did not exit cleanly: {exit2}");
     drop(xvfb);
 }
+
+#[test]
+fn live_scheduled_capture_does_not_overflow_desktop_audio_queue_under_cpu_load() {
+    if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
+        return;
+    }
+    let _live_guard = live_capture_guard();
+
+    struct CpuLoadGuard {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        workers: Vec<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for CpuLoadGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            for handle in self.workers.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    // Drive sustained pure-Rust CPU load across available cores so the Studio
+    // video compositor and software encoder face real scheduling contention.
+    let load_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let load_threads = std::thread::available_parallelism()
+        .map(|n| n.get().max(2))
+        .unwrap_or(2);
+    let workers = (0..load_threads)
+        .map(|seed| {
+            let stop = std::sync::Arc::clone(&load_stop);
+            std::thread::spawn(move || {
+                let mut x: u64 = (seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..16_384 {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    }
+                    std::hint::black_box(x);
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect();
+    let _cpu_load = CpuLoadGuard {
+        stop: load_stop,
+        workers,
+    };
+
+    let scratch = Scratch::new("live-load-no-overflow");
+    let data = scratch.data();
+    let recordings = scratch.0.join("recordings");
+    fs::create_dir_all(&recordings).expect("recordings dir");
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("settings written");
+    set_setting(&data, "capture_scheduler.auto_split", "false");
+
+    let srv = server(&data);
+    let added = srv.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "Loaded Studio Capture",
+            "trigger": {"kind": "at", "minute": 960},
+            "duration_minutes": 5,
+            "folder": recordings.to_string_lossy(),
+            "mode": "studio",
+            "split": false
+        }),
+    );
+    let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+    let armed = srv.call("capture_scheduler", json!({"action": "arm"}));
+    assert_eq!(armed["armed"], json!(true));
+    srv.call("capture_scheduler", json!({"action": "start", "id": id}));
+
+    let wait_start = std::time::Instant::now();
+    loop {
+        let st = srv.call("capture_scheduler", json!({"action": "status"}));
+        let state = st["running"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .map(|r| r["state"].clone())
+            .unwrap_or(Value::Null);
+        if state == json!("recording") {
+            break;
+        }
+        if state.is_object() {
+            panic!("loaded live capture failed during startup: {st}");
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(30),
+            "loaded live capture did not reach recording state in time: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Sustain live recording under CPU contention for 3 seconds.
+    std::thread::sleep(Duration::from_secs(3));
+    let mid = srv.call("capture_scheduler", json!({"action": "status"}));
+    assert_eq!(
+        mid["last_error"],
+        Value::Null,
+        "desktop audio queue must not overflow under CPU load: {mid}"
+    );
+    let mid_state = mid["running"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .map(|r| r["state"].clone())
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        mid_state,
+        json!("recording"),
+        "loaded capture must remain actively recording: {mid}"
+    );
+
+    let disarmed = srv.call("capture_scheduler", json!({"action": "disarm"}));
+    assert_eq!(disarmed["armed"], json!(false));
+    assert_eq!(disarmed["stopped"], json!(1));
+    assert_eq!(disarmed["last_error"], Value::Null);
+    let parts = disarmed["parts"]
+        .as_array()
+        .expect("disarm returns finalized parts");
+    assert!(!parts.is_empty(), "loaded capture produced output: {disarmed}");
+    for part_val in parts {
+        let part_path = PathBuf::from(part_val.as_str().expect("part path"));
+        assert!(part_path.is_file(), "output exists: {}", part_path.display());
+        let probe = command(&data)
+            .args(["--probe", part_path.to_str().unwrap()])
+            .output()
+            .expect("probe runs");
+        assert!(
+            probe.status.success(),
+            "disc-library --probe failed on {}: {}",
+            part_path.display(),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&part_path)
+            .expect("valid MP4 output");
+        let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert!(!video.sizes.is_empty(), "real video frames recorded under load");
+    }
+}
