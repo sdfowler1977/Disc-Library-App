@@ -2138,6 +2138,7 @@ fn write_compute_settings(dir: &Path, extra_row: &str) {
 #[test]
 fn parallel_encode_permit_allows_bounded_concurrency() {
     let _lock = crate::overrides::test_env_lock();
+    let _budget_lock = crate::memory_budget::shared_budget_test_lock();
     crate::overrides::clear_cli_overrides();
     std::env::remove_var("DISC_SEQUENTIAL");
     std::env::remove_var("DISC_PARALLEL_ENCODES");
@@ -2165,6 +2166,7 @@ fn parallel_encode_permit_allows_bounded_concurrency() {
 #[test]
 fn yolo_mode_lifts_default_parallel_encode_slots_to_host_cores() {
     let _lock = crate::overrides::test_env_lock();
+    let _budget_lock = crate::memory_budget::shared_budget_test_lock();
     crate::overrides::clear_cli_overrides();
     std::env::remove_var("DISC_SEQUENTIAL");
     std::env::remove_var("DISC_PARALLEL_ENCODES");

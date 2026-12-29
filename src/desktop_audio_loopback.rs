@@ -3658,8 +3658,7 @@ mod tests {
     }
 
     fn ledger_test_lock() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        lock(&LOCK)
+        memory_budget::shared_budget_test_lock()
     }
 
     #[test]
