@@ -1098,6 +1098,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         rgba_clip,
         bitrate_kbps,
         compressed_audio.as_deref(),
+        None,
     )?;
     let mut result = json!({
         "output": output,
@@ -1124,7 +1125,11 @@ fn write_rgba_clip(
     rgba_clip: crate::footage::RgbaClip,
     bitrate_kbps: u32,
     compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+    timing: Option<&crate::footage::PictureTiming>,
 ) -> R<(&'static str, bool)> {
+    if timing.is_some_and(|t| t.boundaries_ns.len() != rgba_clip.frames.len() + 1) {
+        return Err("The presentation times do not match the decoded pictures".into());
+    }
     match container {
         "mov" => {
             crate::footage::write_rgba_mov_with_audio(
@@ -1133,6 +1138,7 @@ fn write_rgba_clip(
                 bitrate_kbps,
                 &crate::media_pipeline::types::MediaTags::default(),
                 compressed_audio,
+                timing,
             )?;
             Ok(("png", true))
         }
@@ -1142,6 +1148,7 @@ fn write_rgba_clip(
                 &rgba_clip,
                 bitrate_kbps,
                 compressed_audio,
+                timing,
             )?;
             Ok(("ffv1", true))
         }
@@ -1175,13 +1182,16 @@ fn write_rgba_clip(
                 frames: rgb_frames,
                 audio: rgba_clip.audio,
             };
-            crate::footage::write_with_audio(
+            crate::footage::write_with_audio_and_chapters(
                 output,
                 &clip,
                 bitrate_kbps,
                 &crate::media_pipeline::types::MediaTags::default(),
                 compressed_audio,
                 None,
+                true,
+                &[],
+                timing,
             )?;
             Ok(("h264", false))
         }
@@ -1582,6 +1592,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
         rgba_clip,
         bitrate_kbps,
         compressed_audio.as_deref(),
+        None,
     )?;
     let mut result = json!({
         "output": output,
@@ -1915,6 +1926,7 @@ fn watercolor_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Val
         rgba_clip,
         bitrate_kbps,
         compressed_audio.as_deref(),
+        None,
     )?;
     let mut result = json!({
         "output": output,
@@ -2168,7 +2180,8 @@ fn pencil_sketch_operation(source: &Path, output: &Path, x: &Value) -> R<Value> 
         Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
         _ => None,
     };
-    if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, 2) {
+    let mut timing = None;
+    if let Ok(mut reader) = crate::footage::PrecisionVideoReader::open(source, 2) {
         let header = reader.header();
         if header.bit_depth > 8 || header.color.is_hdr() {
             return pencil_high_depth_video(
@@ -2181,6 +2194,7 @@ fn pencil_sketch_operation(source: &Path, output: &Path, x: &Value) -> R<Value> 
                 compressed_audio.as_deref(),
             );
         }
+        timing = reader.take_variable_timing()?;
     }
     let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
@@ -2231,6 +2245,7 @@ fn pencil_sketch_operation(source: &Path, output: &Path, x: &Value) -> R<Value> 
         rgba_clip,
         bitrate_kbps,
         compressed_audio.as_deref(),
+        timing.as_ref(),
     )?;
     let mut result = json!({
         "output": output,
@@ -2347,6 +2362,7 @@ fn high_depth_video(
     policy: &crate::memory_budget::BudgetPolicy,
     compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
     label: &str,
+    timing: Option<&crate::footage::PictureTiming>,
     painter: &mut dyn ClipPainter,
 ) -> R<Value> {
     use crate::container_recording::{
@@ -2698,8 +2714,14 @@ fn high_depth_video(
         }
         let pic_out = Picture::with_alpha(width_u32, height_u32, rgb_out, alpha_out)
             .map_err(|e| e.to_string())?;
-        let pts_ns = (frame_index as u128 * 1_000_000_000 * u128::from(fps.1)
-            / u128::from(fps.0.max(1))) as u64;
+        let (pts_ns, frame_dur_ns) = if let Some(timing) = timing {
+            let start = timing.boundaries_ns[frame_index];
+            (start, timing.boundaries_ns[frame_index + 1] - start)
+        } else {
+            let start = (frame_index as u128 * 1_000_000_000 * u128::from(fps.1)
+                / u128::from(fps.0.max(1))) as u64;
+            (start, frame_dur_ns)
+        };
 
         match &mut active_sink {
             HighDepthSink::Mp4 { writer, hevc, .. } => match codec_kind {
@@ -2761,6 +2783,10 @@ fn high_depth_video(
             audio_encoders,
             ..
         } => {
+            if let Some(timing) = timing {
+                let delay = compressed_audio.and_then(|t| t.first()).map_or(0, |t| t.video_delay_ms);
+                timing.apply(&mut writer, delay)?;
+            }
             if use_compressed_audio {
                 if let Some(tracks) = compressed_audio {
                     for (index, track) in tracks.iter().enumerate() {
@@ -2892,6 +2918,7 @@ fn halftone_high_depth_video(
         policy,
         compressed_audio,
         "Halftone",
+        None,
         &mut painter,
     )?;
     result["halftone"] = painter.report.to_json(settings);
@@ -3041,6 +3068,7 @@ fn watercolor_high_depth_video(
         policy,
         compressed_audio,
         "Watercolour",
+        None,
         &mut painter,
     )?;
     painter.report.frames = frame_count as u64;
@@ -3086,7 +3114,7 @@ impl ClipPainter for PencilPainter<'_> {
 
 /// Screen a high-depth clip through a pencil sketch and write the result.
 fn pencil_high_depth_video(
-    reader: crate::footage::PrecisionVideoReader,
+    mut reader: crate::footage::PrecisionVideoReader,
     output: &Path,
     container: &str,
     bitrate_kbps: u32,
@@ -3099,6 +3127,7 @@ fn pencil_high_depth_video(
         policy,
         report: crate::pencil_sketch::Report::default(),
     };
+    let timing = reader.take_variable_timing()?;
     let mut result = high_depth_video(
         reader,
         output,
@@ -3107,6 +3136,7 @@ fn pencil_high_depth_video(
         policy,
         compressed_audio,
         "Pencil sketch",
+        timing.as_ref(),
         &mut painter,
     )?;
     result["pencil_sketch"] = painter.report.to_json(settings);

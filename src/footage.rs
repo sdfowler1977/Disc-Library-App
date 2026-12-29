@@ -2245,6 +2245,34 @@ pub struct PrecisionVideoReader {
     frames_decoded: usize,
 }
 
+/// Presentation boundaries in display order for a variable-rate clip.
+pub(crate) struct PictureTiming {
+    pub boundaries_ns: Vec<u64>,
+    timescale: u32,
+}
+
+impl PictureTiming {
+    pub(crate) fn apply(&self, writer: &mut Mp4Writer, delay_ms: u64) -> Result<(), String> {
+        // Round absolute boundaries on the source clock so fractional frame
+        // periods do not accumulate drift over the length of the movie.
+        let (scale, _) = mp4::delayed_rate(self.timescale, 1, delay_ms)?;
+        let tick = |ns: u64| (u128::from(ns) * u128::from(scale) + 500_000_000) / 1_000_000_000;
+        let mut durations = Vec::new();
+        durations.try_reserve_exact(self.boundaries_ns.len() - 1)
+            .map_err(|e| format!("Cannot allocate picture durations: {e}"))?;
+        for pair in self.boundaries_ns.windows(2) {
+            let duration = u32::try_from(tick(pair[1]) - tick(pair[0]))
+                .map_err(|_| "Picture duration exceeds the movie clock range")?;
+            if duration == 0 {
+                return Err("Picture duration is shorter than one movie tick".into());
+            }
+            durations.push(duration);
+        }
+        writer.set_picture_rate(scale, durations[0])?;
+        writer.set_video_durations(&durations)
+    }
+}
+
 impl PrecisionVideoReader {
     pub fn open(path: &Path, max_cached_frames: usize) -> Result<Self, String> {
         let cap = max_cached_frames.max(2);
@@ -2429,6 +2457,27 @@ impl PrecisionVideoReader {
 
     pub fn header(&self) -> &PrecisionHeader {
         &self.header
+    }
+
+    pub(crate) fn take_variable_timing(&mut self) -> Result<Option<PictureTiming>, String> {
+        let Some(times) = self.header.presentation_ns.take() else {
+            return Ok(None);
+        };
+        if times.len() != self.header.frame_count + 1 || times.windows(2).any(|p| p[1] <= p[0]) {
+            return Err("The video has invalid presentation times".into());
+        }
+        let (num, den) = self.header.fps;
+        if times.len() < 3 || num == 0 || times.iter().enumerate().all(|(i, &ns)| {
+            let fixed = i as u128 * 1_000_000_000 * u128::from(den) / u128::from(num);
+            fixed.abs_diff(u128::from(ns)) <= 1
+        }) {
+            return Ok(None);
+        }
+        let timescale = match &self.backend {
+            PrecisionReaderBackend::Mp4 { video, .. } => video.timescale,
+            _ => 1_000_000,
+        };
+        Ok(Some(PictureTiming { boundaries_ns: times, timescale }))
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -4718,7 +4767,7 @@ pub(crate) fn write_with_chapters(
     tags: &MediaTags,
     chapters: &[crate::media_pipeline::types::MarkerSpan],
 ) -> Result<(), String> {
-    write_with_audio_and_chapters(path, clip, bitrate_kbps, tags, None, None, true, chapters)
+    write_with_audio_and_chapters(path, clip, bitrate_kbps, tags, None, None, true, chapters, None)
 }
 
 pub(crate) fn write_with_audio(
@@ -4735,15 +4784,16 @@ fn write_movie(
     xmp: Option<&[u8]>,
     select_main: bool,
 ) -> Result<(), String> {
-    write_with_audio_and_chapters(path, clip, bitrate_kbps, tags, compressed, xmp, select_main, &[])
+    write_with_audio_and_chapters(path, clip, bitrate_kbps, tags, compressed, xmp, select_main, &[], None)
 }
 
-fn write_with_audio_and_chapters(
+pub(crate) fn write_with_audio_and_chapters(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
     xmp: Option<&[u8]>,
     select_main: bool,
     chapters: &[crate::media_pipeline::types::MarkerSpan],
+    timing: Option<&PictureTiming>,
 ) -> Result<(), String> {
     if path.exists() {
         return Err("The output already exists".into());
@@ -4885,6 +4935,9 @@ fn write_with_audio_and_chapters(
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
     }
+    if let Some(timing) = timing {
+        timing.apply(&mut writer, compressed.and_then(|t| t.first()).map_or(0, |t| t.video_delay_ms))?;
+    }
     for (track, enc, sound) in &audio_encoders {
         let mut pcm: Vec<i16> = sound
             .samples
@@ -4928,6 +4981,7 @@ pub(crate) fn write_rgba_mov_with_audio(
     bitrate_kbps: u32,
     tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
+    timing: Option<&PictureTiming>,
 ) -> Result<(), String> {
     if std::fs::symlink_metadata(path).is_ok() {
         return Err("The output already exists".into());
@@ -5037,6 +5091,9 @@ pub(crate) fn write_rgba_mov_with_audio(
         )?;
         writer.write_video_sample(&png, true)?;
     }
+    if let Some(timing) = timing {
+        timing.apply(&mut writer, compressed.and_then(|t| t.first()).map_or(0, |t| t.video_delay_ms))?;
+    }
     for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
         let mut pcm: Vec<i16> = sound
             .samples
@@ -5080,6 +5137,7 @@ pub(crate) fn write_rgba_mkv_with_audio(
     clip: &RgbaClip,
     bitrate_kbps: u32,
     compressed: Option<&[CompressedAudioTrack]>,
+    timing: Option<&PictureTiming>,
 ) -> Result<(), String> {
     use crate::media_pipeline::{
         ffv1::Ffv1Encoder,
@@ -5255,9 +5313,15 @@ pub(crate) fn write_rgba_mkv_with_audio(
             a_plane[i] = px[3];
         }
         let packet = encoder.encode_yuva444p(&y_plane, &u_plane, &v_plane, &a_plane);
-        let pts_ms =
-            (index as u128 * 1000 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
-        mkv.write_block(1, pts_ms, true, &packet)?;
+        if let Some(timing) = timing {
+            let start = timing.boundaries_ns[index] / 1_000_000;
+            let end = timing.boundaries_ns[index + 1] / 1_000_000;
+            mkv.write_block_with_duration(1, start, Some(end - start), true, &packet)?;
+        } else {
+            let pts_ms =
+                (index as u128 * 1000 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
+            mkv.write_block(1, pts_ms, true, &packet)?;
+        }
     }
 
     if let Some(tracks) = compressed {

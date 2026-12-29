@@ -42,7 +42,7 @@ pub const REQUEST_FIELDS: &[&str] = &[
 ];
 
 /// The angles of the four hatching layers, as offsets from the base hatch
-/// angle. Four layers at 90 degrees apart let a tone carry up to four
+/// angle. Four layers at 45 degrees apart let a tone carry up to four
 /// crossing stroke families, so a dark area cross-hatches instead of going
 /// flat.
 const LAYER_ANGLES: [f64; 4] = [0.0, 45.0, 90.0, 135.0];
@@ -301,6 +301,11 @@ pub trait SketchPlane: Sized + Send {
     /// whole picture instead of starting again at the top of the band.
     fn row_offset(&self) -> usize {
         0
+    }
+    /// Absolute pixel positions, including partial rows at worker boundaries.
+    fn pixel_range(&self) -> std::ops::Range<usize> {
+        let first = self.row_offset() * self.width();
+        first..first + self.width() * self.height()
     }
     /// The colour of the pixel at the index, with the alpha beside it.
     fn read(&self, index: usize) -> ([f64; 3], f64);
@@ -634,8 +639,7 @@ fn sketch_band<P: SketchPlane>(
     report: &mut Report,
 ) {
     let width = plane.width();
-    let height = plane.height();
-    let top = plane.row_offset();
+    let range = plane.pixel_range();
     let rows = luma.len() / width;
     let softening = (settings.blend / 4.0).clamp(0.0, 1.0);
     let edge_falloff = 0.6 - 0.45 * softening;
@@ -654,11 +658,10 @@ fn sketch_band<P: SketchPlane>(
         }
         table
     };
-    for y in 0..height {
-        let row = top + y;
+    for row in range.start / width..range.end.div_ceil(width) {
         let base = row * width;
-        for x in 0..width {
-            let index = y * width + x;
+        for x in range.start.saturating_sub(base)..width.min(range.end - base) {
+            let index = base + x - range.start;
             let (rgb, alpha) = plane.read(index);
             // The edge outline traces the smoothed tone across the picture
             // borders it touches.
@@ -682,7 +685,7 @@ fn sketch_band<P: SketchPlane>(
                     if darkness <= LAYER_THRESHOLDS[k] {
                         break;
                     }
-                    let (cosine, sine) = layer_trigonometry[k];
+                    let (sine, cosine) = layer_trigonometry[k];
                     let px = x as f64;
                     let py = row as f64;
                     let across = -px * sine + py * cosine;
@@ -755,13 +758,8 @@ fn sketch_bands<P: SketchPlane>(
     luma: &[f64],
 ) -> R<Report> {
     let expected_pixels: u64 = planes.iter().try_fold(0u64, |acc, plane| {
-        let band_pixels = u64::try_from(
-            plane
-                .width()
-                .checked_mul(plane.height())
-                .ok_or("Picture dimensions overflow")?,
-        )
-        .map_err(|_| "Picture pixel count overflows")?;
+        let band_pixels = u64::try_from(plane.pixel_range().len())
+            .map_err(|_| "Picture pixel count overflows")?;
         acc.checked_add(band_pixels)
             .ok_or_else(|| "Picture pixel count overflows".to_owned())
     })?;
@@ -822,29 +820,27 @@ fn sketch_bands<P: SketchPlane>(
     Ok(report)
 }
 
-/// The rows of every band a picture is drawn in, distributed evenly across
-/// every effective worker so the requested worker count is honoured.
+/// Distribute independent work evenly. The renderer partitions pixels, so
+/// even a single-row panorama can use all available cores.
 pub fn band_plan(
-    height: usize,
+    items: usize,
     workers: usize,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> Vec<usize> {
-    if height == 0 {
+    if items == 0 {
         return Vec::new();
     }
-    let bands = effective_workers(height, workers, policy);
-    let base = height / bands;
-    let extra = height % bands;
+    let bands = effective_workers(items, workers, policy);
+    let base = items / bands;
+    let extra = items % bands;
     (0..bands)
         .map(|index| base + usize::from(index < extra))
         .collect()
 }
 
-/// How many bands a picture of `height` rows is drawn in.
-///
-/// Zero selects the policy default. Each band needs at least one row.
+/// Zero selects the policy default. Each band needs at least one work item.
 pub fn effective_workers(
-    height: usize,
+    items: usize,
     requested: usize,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> usize {
@@ -853,7 +849,7 @@ pub fn effective_workers(
     } else {
         requested
     };
-    workers.min(height.max(1))
+    workers.min(items.max(1))
 }
 
 /// A picture of eight bit pixels, held as red, green, blue and alpha bytes.
@@ -862,10 +858,7 @@ struct BytesBand<'a> {
     data: &'a mut [u8],
     /// The width of the picture, in pixels.
     width: usize,
-    /// The height of the band, in rows.
-    height: usize,
-    /// The row of the whole picture the band starts at.
-    top: usize,
+    first: usize,
 }
 
 impl SketchPlane for BytesBand<'_> {
@@ -874,11 +867,15 @@ impl SketchPlane for BytesBand<'_> {
     }
 
     fn height(&self) -> usize {
-        self.height
+        self.pixel_range().end.div_ceil(self.width) - self.row_offset()
     }
 
     fn row_offset(&self) -> usize {
-        self.top
+        self.first / self.width
+    }
+
+    fn pixel_range(&self) -> std::ops::Range<usize> {
+        self.first..self.first + self.data.len() / 4
     }
 
     fn read(&self, index: usize) -> ([f64; 3], f64) {
@@ -908,10 +905,7 @@ struct SamplesBand<'a> {
     data: &'a mut [crate::video_filters::Sample16],
     /// The width of the picture, in pixels.
     width: usize,
-    /// The height of the band, in rows.
-    height: usize,
-    /// The row of the whole picture the band starts at.
-    top: usize,
+    first: usize,
 }
 
 impl SketchPlane for SamplesBand<'_> {
@@ -920,11 +914,15 @@ impl SketchPlane for SamplesBand<'_> {
     }
 
     fn height(&self) -> usize {
-        self.height
+        self.pixel_range().end.div_ceil(self.width) - self.row_offset()
     }
 
     fn row_offset(&self) -> usize {
-        self.top
+        self.first / self.width
+    }
+
+    fn pixel_range(&self) -> std::ops::Range<usize> {
+        self.first..self.first + self.data.len()
     }
 
     fn read(&self, index: usize) -> ([f64; 3], f64) {
@@ -1093,31 +1091,24 @@ pub fn screen_bytes(
         policy,
     )?;
     let mut report = Report::default();
-    let plan = band_plan(height, settings.workers, policy);
+    let plan = band_plan(expected_pixels, settings.workers, policy);
     if plan.len() == 1 {
         report.workers = 1;
         let mut plane = BytesBand {
             data: rgba,
             width,
-            height,
-            top: 0,
+            first: 0,
         };
         sketch_band(&mut plane, settings, &luma, &mut report);
     } else {
-        let row_stride = width * 4;
         let mut rest = rgba;
-        let mut top = 0usize;
+        let mut first = 0usize;
         let mut bands = Vec::with_capacity(plan.len());
-        for band_rows in plan {
-            let (data, tail) = rest.split_at_mut(band_rows * row_stride);
+        for pixels in plan {
+            let (data, tail) = rest.split_at_mut(pixels * 4);
             rest = tail;
-            bands.push(BytesBand {
-                data,
-                width,
-                height: band_rows,
-                top,
-            });
-            top += band_rows;
+            bands.push(BytesBand { data, width, first });
+            first += pixels;
         }
         report = sketch_bands(bands, settings, &luma)?;
     }
@@ -1177,30 +1168,24 @@ pub fn screen_samples(
         policy,
     )?;
     let mut report = Report::default();
-    let plan = band_plan(height, settings.workers, policy);
+    let plan = band_plan(expected_pixels, settings.workers, policy);
     if plan.len() == 1 {
         report.workers = 1;
         let mut plane = SamplesBand {
             data: samples,
             width,
-            height,
-            top: 0,
+            first: 0,
         };
         sketch_band(&mut plane, settings, &luma, &mut report);
     } else {
         let mut rest = samples;
-        let mut top = 0usize;
+        let mut first = 0usize;
         let mut bands = Vec::with_capacity(plan.len());
-        for band_rows in plan {
-            let (data, tail) = rest.split_at_mut(band_rows * width);
+        for pixels in plan {
+            let (data, tail) = rest.split_at_mut(pixels);
             rest = tail;
-            bands.push(SamplesBand {
-                data,
-                width,
-                height: band_rows,
-                top,
-            });
-            top += band_rows;
+            bands.push(SamplesBand { data, width, first });
+            first += pixels;
         }
         report = sketch_bands(bands, settings, &luma)?;
     }
@@ -1379,6 +1364,37 @@ mod tests {
             "hatching at density 0.25 must cover more pixels than no hatching"
         );
         assert_ne!(base, turned_picture, "the hatch angle changed nothing");
+    }
+
+    #[test]
+    fn hatch_angles_are_measured_from_the_horizontal() {
+        // With just the first layer active and no jitter, a stroke bisects
+        // each 24-pixel interval perpendicular to the chosen direction.
+        for (angle, on, off) in [(0.0, (3, 12), (12, 3)), (90.0, (12, 3), (3, 12))] {
+            let settings = Settings {
+                hatch_angle: angle,
+                paper_texture: 0.0,
+                color_retention: 0.0,
+                ..Settings::default()
+            };
+            let mut pixels = flat_picture(24, 24, [200; 3]);
+            screen_bytes(&mut pixels, 24, 24, &settings, &policy()).unwrap();
+            let red = |(x, y): (usize, usize)| pixels[(y * 24 + x) * 4];
+            assert!(red(on) < 120 && red(off) > 220, "angle {angle}");
+        }
+    }
+
+    #[test]
+    fn workers_split_a_single_row_without_moving_strokes() {
+        let mut single = checkerboard(257, 1, 40, 160);
+        let mut parallel = single.clone();
+        let mut settings = Settings { workers: 1, ..Settings::default() };
+        screen_bytes(&mut single, 257, 1, &settings, &policy()).unwrap();
+        settings.workers = 13;
+        let report = screen_bytes(&mut parallel, 257, 1, &settings, &policy()).unwrap();
+        assert_eq!(report.workers, 13);
+        assert_eq!(report.pixels, 257);
+        assert_eq!(single, parallel);
     }
 
     #[test]

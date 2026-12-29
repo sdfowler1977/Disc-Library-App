@@ -357,7 +357,7 @@ fn reference_sketch(
                     if darkness <= layer_thresholds[k] {
                         break;
                     }
-                    let (cosine, sine) = layer_trigonometry[k];
+                    let (sine, cosine) = layer_trigonometry[k];
                     let px = x as f64;
                     let py = y as f64;
                     let across = -px * sine + py * cosine;
@@ -1591,6 +1591,93 @@ fn the_sketch_refuses_a_request_it_cannot_run() {
         bad_style.contains("crayon"),
         "the served refusal did not name the style: {bad_style}"
     );
+}
+
+#[test]
+fn a_missing_source_does_not_poison_the_served_session() {
+    let home = ScratchDir::new("recovery");
+    let source = home.join("picture.ppm");
+    let output = home.join("sketch.ppm");
+    let request = json!({"source": source, "output": output});
+    let server = ServeHarness::start(&home);
+    server.call_err(request.clone());
+    assert!(!output.exists());
+
+    write_ppm_rows(&source, &vec![vec![[90, 120, 150]; 16]; 16]);
+    let other = home.join("screen.ppm");
+    let response = server.call_tool("halftone_print", json!({"source": source, "output": other}));
+    assert_eq!(response["isError"], false, "{response}");
+    assert_eq!(read_ppm(&other).2.len(), 256);
+    let result = server.call_ok(request);
+    assert_eq!(result["pencil_sketch"]["pixels"], 256);
+    assert_eq!(read_ppm(&output).2.len(), 256);
+}
+
+#[test]
+fn variable_frame_times_and_audio_packets_survive_the_sketch() {
+    use disc_library::media_pipeline::{
+        aac::AacEncoder,
+        mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
+        types::MediaTags,
+    };
+
+    let home = ScratchDir::new("timing");
+    let picture = home.join("picture.mp4");
+    fs::write(&picture, build_encoded_picture(32, 16, |x, y| {
+        [(x * 7) as u8, (y * 13) as u8, 90]
+    })).unwrap();
+    let tracks = mp4::read_tracks(&picture).unwrap();
+    let avc = tracks.iter().find(|t| t.is_video()).unwrap();
+    let sample = mp4::read_sample(&mut fs::File::open(&picture).unwrap(), avc, 0).unwrap();
+    // Both tracks cover 128 ms. A fixed average rate would move both cuts.
+    let durations = [1800, 4320, 5400];
+    let encoder = AacEncoder::new(48_000, 1, 128);
+    let pcm: Vec<i16> = (0..6144)
+        .map(|i| ((i as f32 * std::f32::consts::TAU / 100.0).sin() * 12000.0) as i16)
+        .collect();
+    let packets = encoder.encode_pcm(&pcm, 0);
+    assert_eq!(packets.len(), 6);
+    for (depth, extension) in [(8, "mov"), (8, "mp4"), (16, "mov")] {
+        let source = home.join(format!("source-{depth}-{extension}.mov"));
+        let mut writer = Mp4Writer::create(&source, 32, 16, 23, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_picture_rate(90_000, durations[0]).unwrap();
+        let frame = if depth == 16 {
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0040);
+            pack_b64a_frame(&vec![[16000, 32000, 48000, 65535]; 32 * 16])
+        } else {
+            writer.set_video_config(avc.avcc_record.clone());
+            sample.clone()
+        };
+        let sound = writer.add_audio(AudioTrackSpec::aac(
+            "", *b"eng", 48_000, 1, encoder.audio_specific_config(),
+        ));
+        for _ in durations {
+            writer.write_video_sample(&frame, true).unwrap();
+        }
+        writer.set_video_durations(&durations).unwrap();
+        for packet in &packets {
+            writer.write_audio_sample_with_duration(sound, &packet.data, 1024).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let output = home.join(format!("sketched-{depth}.{extension}"));
+        let result = cli_ok(&home, &json!({"source": source, "output": output}));
+        assert_eq!(result["audio_preserved"], true);
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!((video.width, video.height), (32, 16));
+        assert_eq!(video.timescale, 90_000);
+        assert_eq!(video.sample_durations, durations);
+        let audio = tracks.iter().find(|t| t.handler == *b"soun").unwrap();
+        assert_eq!(audio.timescale, 48_000);
+        assert_eq!(audio.sample_durations, [1024; 6]);
+        let mut file = fs::File::open(&output).unwrap();
+        for (i, packet) in packets.iter().enumerate() {
+            assert_eq!(mp4::read_sample(&mut file, audio, i).unwrap(), packet.data);
+        }
+    }
 }
 
 /// A real encoded clip sketched over the command line: every frame of the
