@@ -2779,10 +2779,10 @@ fn run(
         )?;
         let effective_sync_ms = mixed.effective_sync_offset_ms;
         let sync_smoothing_ms = mixed.sync_smoothing_ms;
-        program_aligner.update_sync_offset_ms(effective_sync_ms, sync_smoothing_ms);
-        stream_aligner.update_sync_offset_ms(effective_sync_ms, sync_smoothing_ms);
+        program_aligner.update_sync_offset_ms(effective_sync_ms, sync_smoothing_ms)?;
+        stream_aligner.update_sync_offset_ms(effective_sync_ms, sync_smoothing_ms)?;
         for aligner in extra_track_aligners.values_mut() {
-            aligner.update_sync_offset_ms(effective_sync_ms, sync_smoothing_ms);
+            aligner.update_sync_offset_ms(effective_sync_ms, sync_smoothing_ms)?;
         }
         let mix_channels = audio_dsp.channel_count.max(1);
         let raw_samples = mixed.program.as_ref().map_or(0, |audio| audio.samples.len());
@@ -2797,8 +2797,14 @@ fn run(
             stream_bytes,
             vod_replay_bytes,
         ) = if align_app_sync {
-            let program = mixed.program.and_then(|c| program_aligner.align_chunk(c));
-            let stream = mixed.stream_override.and_then(|c| stream_aligner.align_chunk(c));
+            let program = match mixed.program {
+                Some(c) => program_aligner.align_chunk(c)?,
+                None => None,
+            };
+            let stream = match mixed.stream_override {
+                Some(c) => stream_aligner.align_chunk(c)?,
+                None => None,
+            };
             let chunk = program.as_ref().map(|(_, c)| c.clone());
             let stream_chunk = stream.as_ref().map(|(_, c)| c.clone());
             let bytes = stream_chunk.as_ref().map(super::encoder::audio_packet_bytes);
@@ -2818,18 +2824,20 @@ fn run(
             if raw_block_frames > 0 && !extra_track_aligners.is_empty() {
                 for (&tid, aligner) in extra_track_aligners.iter_mut() {
                     if let Some(aligned_chunk) =
-                        aligner.process_block(mixed.recorded_tracks.get(&tid), raw_block_frames)
+                        aligner.process_block(mixed.recorded_tracks.get(&tid), raw_block_frames)?
                     {
                         aligned_extra_tracks.insert(tid, aligned_chunk);
                     }
                 }
             }
-            let aligned_program = mixed
-                .program
-                .and_then(|c| program_aligner.align_chunk(c));
-            let aligned_stream = mixed
-                .stream_override
-                .and_then(|c| stream_aligner.align_chunk(c));
+            let aligned_program = match mixed.program {
+                Some(c) => program_aligner.align_chunk(c)?,
+                None => None,
+            };
+            let aligned_stream = match mixed.stream_override {
+                Some(c) => stream_aligner.align_chunk(c)?,
+                None => None,
+            };
             let chunk = aligned_program.as_ref().map(|(_, c)| c.clone());
             let stream_bytes = aligned_stream
                 .as_ref()
@@ -3268,13 +3276,15 @@ fn run(
                         audio_dsp.vod_track_enabled && tid == audio_dsp.vod_track_index;
                     let chunk = if is_vod_archive {
                         if audio_dsp.stream_audio_track > 1 {
-                            drain_archive_tail(&mut audio_dsp_state, &audio_dsp, ch)?
-                                .and_then(|c| aligner.align_pre_delayed_tail(c))
+                            match drain_archive_tail(&mut audio_dsp_state, &audio_dsp, ch)? {
+                                Some(c) => aligner.align_pre_delayed_tail(c)?,
+                                None => None,
+                            }
                         } else {
                             tail_stream_override.clone()
                         }
                     } else {
-                        aligner.drain_tail()
+                        aligner.drain_tail()?
                     };
                     if let Some(c) = chunk {
                         tail_tracks.insert(tid, c);
@@ -4645,42 +4655,85 @@ impl LiveAudioTimelineAligner {
     /// Update the active synchronization offset at runtime without resetting
     /// the monotonic PTS clock. Any change schedules a smooth crossfade over
     /// `smoothing_ms` to avoid audible clicks.
-    fn update_sync_offset_ms(&mut self, new_sync_offset_ms: f64, smoothing_ms: f64) {
+    fn update_sync_offset_ms(&mut self, new_sync_offset_ms: f64, smoothing_ms: f64) -> R<()> {
         if !new_sync_offset_ms.is_finite() {
-            return;
+            return Err("sync_offset_ms must be a finite number of milliseconds".into());
         }
         let sr = f64::from(self.sample_rate.max(1));
-        let target_sync_frames = (new_sync_offset_ms * 0.001 * sr).round() as i128;
+        let target_f = (new_sync_offset_ms * 0.001 * sr).round();
+        let max_frames = (isize::MAX as usize / std::mem::size_of::<i16>()) as f64;
+        if !target_f.is_finite() || target_f.abs() > max_frames {
+            return Err(format!(
+                "Timeline sync offset ({new_sync_offset_ms} ms at {} Hz) overflows addressable frame count",
+                self.sample_rate
+            ));
+        }
+        let target_sync_frames = target_f as i128;
         let delta = target_sync_frames - self.applied_sync_frames;
         if delta == 0 {
-            return;
+            return Ok(());
         }
-        self.applied_sync_frames = target_sync_frames;
         let smooth_frames = if self.emitted_frames > 0 && smoothing_ms.is_finite() && smoothing_ms > 0.0 {
-            (smoothing_ms * 0.001 * sr).round() as usize
+            let sf = (smoothing_ms * 0.001 * sr).round();
+            if !sf.is_finite() || sf >= usize::MAX as f64 {
+                usize::MAX
+            } else {
+                sf.max(0.0) as usize
+            }
         } else {
             0
         };
+        let mut next_drop = self.drop_frames;
+        let mut next_prepend = self.prepend_frames;
         if delta > 0 {
-            let mut add = delta.min(usize::MAX as i128) as usize;
-            let cancel = add.min(self.drop_frames);
-            self.drop_frames -= cancel;
+            let mut add = usize::try_from(delta).map_err(|_| {
+                "Timeline sync prepend frame count overflows addressable capacity".to_owned()
+            })?;
+            let cancel = add.min(next_drop);
+            next_drop -= cancel;
             add -= cancel;
-            self.prepend_frames = self.prepend_frames.saturating_add(add);
+            next_prepend = next_prepend.checked_add(add).ok_or_else(|| {
+                "Timeline sync prepend frame count overflows addressable capacity".to_owned()
+            })?;
         } else {
-            let mut sub = (-delta).min(usize::MAX as i128) as usize;
-            let cancel = sub.min(self.prepend_frames);
-            self.prepend_frames -= cancel;
+            let mut sub = usize::try_from(-delta).map_err(|_| {
+                "Timeline sync advance frame count overflows addressable capacity".to_owned()
+            })?;
+            let cancel = sub.min(next_prepend);
+            next_prepend -= cancel;
             sub -= cancel;
-            self.drop_frames = self.drop_frames.saturating_add(sub);
+            next_drop = next_drop.checked_add(sub).ok_or_else(|| {
+                "Timeline sync advance frame count overflows addressable capacity".to_owned()
+            })?;
         }
+        if next_prepend > 0 {
+            let prepend_bytes = (next_prepend as u64)
+                .checked_mul(self.channels.max(1) as u64)
+                .and_then(|s| s.checked_mul(std::mem::size_of::<i16>() as u64))
+                .ok_or_else(|| {
+                    "Timeline sync prepend buffer overflows memory accounting".to_owned()
+                })?;
+            let policy = disc_library::memory_budget::effective_config()
+                .to_policy(disc_library::memory_budget::measure_system());
+            if !policy.mode.is_yolo() && policy.bounded() && prepend_bytes > policy.system_ceiling() {
+                return Err(format!(
+                    "Timeline sync offset ({new_sync_offset_ms} ms) requires {prepend_bytes} bytes of prepend audio buffer, exceeding the active {} memory budget ceiling ({} bytes); reduce sync_offset_ms, raise memory_budget.ceiling_bytes, or switch to Performance or YOLO mode",
+                    policy.mode.label(),
+                    policy.system_ceiling()
+                ));
+            }
+        }
+        self.applied_sync_frames = target_sync_frames;
+        self.drop_frames = next_drop;
+        self.prepend_frames = next_prepend;
         if smooth_frames > 1 {
             self.fade_in_total = smooth_frames;
             self.fade_in_remaining = smooth_frames;
         }
+        Ok(())
     }
 
-    fn align_chunk(&mut self, chunk: AudioChunk) -> Option<(u64, AudioChunk)> {
+    fn align_chunk(&mut self, chunk: AudioChunk) -> R<Option<(u64, AudioChunk)>> {
         let ch = usize::from(chunk.channels).max(1);
         if self.channels != ch {
             self.channels = ch;
@@ -4688,7 +4741,7 @@ impl LiveAudioTimelineAligner {
         }
         let total_frames = chunk.samples.len() / ch;
         if total_frames == 0 {
-            return None;
+            return Ok(None);
         }
         let mut start_frame = 0usize;
         if self.drop_frames > 0 {
@@ -4698,12 +4751,34 @@ impl LiveAudioTimelineAligner {
         }
         let remaining = &chunk.samples[start_frame * ch..];
         if remaining.is_empty() && self.prepend_frames == 0 {
-            return None;
+            return Ok(None);
         }
         let mut out_samples = if self.prepend_frames > 0 {
             let lead = self.prepend_frames;
+            let lead_samples = lead.checked_mul(ch).ok_or_else(|| {
+                "Timeline sync prepend sample count overflows addressable capacity".to_owned()
+            })?;
+            let total_samples = lead_samples.checked_add(remaining.len()).ok_or_else(|| {
+                "Timeline sync prepend buffer overflows addressable capacity".to_owned()
+            })?;
+            let total_bytes = (total_samples as u64)
+                .checked_mul(std::mem::size_of::<i16>() as u64)
+                .ok_or_else(|| {
+                    "Timeline sync prepend buffer overflows memory accounting".to_owned()
+                })?;
+            let _prepend_lease = disc_library::memory_budget::BudgetLease::reserve(
+                "studio_audio.timeline_prepend",
+                total_bytes,
+                false,
+            )?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(total_samples).map_err(|err| {
+                format!(
+                    "Could not allocate timeline sync prepend buffer ({total_bytes} bytes): {err}"
+                )
+            })?;
+            buf.resize(total_samples, 0i16);
             self.prepend_frames = 0;
-            let mut buf = vec![0i16; lead * ch + remaining.len()];
             // If we are inserting silence mid-stream (runtime positive offset
             // jump), ramp the previous frame down smoothly at the front of the
             // inserted span so there is no step discontinuity.
@@ -4722,7 +4797,7 @@ impl LiveAudioTimelineAligner {
                     self.last_emitted_frame[c] = 0.0;
                 }
             }
-            buf[lead * ch..].copy_from_slice(remaining);
+            buf[lead_samples..].copy_from_slice(remaining);
             if self.emitted_frames > 0 && self.fade_in_total > 1 && !remaining.is_empty() {
                 let rem_frames = remaining.len() / ch;
                 let ramp = rem_frames.min(self.fade_in_total);
@@ -4743,13 +4818,13 @@ impl LiveAudioTimelineAligner {
             remaining.to_vec()
         };
         if out_samples.is_empty() {
-            return None;
+            return Ok(None);
         }
         let aligned_len = (out_samples.len() / ch) * ch;
         out_samples.truncate(aligned_len);
         let out_frames = out_samples.len() / ch;
         if out_frames == 0 {
-            return None;
+            return Ok(None);
         }
         if self.fade_in_remaining > 0 && self.fade_in_total > 1 {
             let done_before = self.fade_in_total.saturating_sub(self.fade_in_remaining);
@@ -4777,14 +4852,14 @@ impl LiveAudioTimelineAligner {
         };
         self.last_pts_ms = Some(pts_ms);
         self.emitted_frames = self.emitted_frames.saturating_add(out_frames as u64);
-        Some((
+        Ok(Some((
             pts_ms,
             AudioChunk {
                 sample_rate: chunk.sample_rate,
                 channels: chunk.channels,
                 samples: out_samples,
             },
-        ))
+        )))
     }
 }
 
@@ -4841,9 +4916,9 @@ impl ExtraTrackTimelineAligner {
         &mut self,
         maybe_chunk: Option<&AudioChunk>,
         block_frames: usize,
-    ) -> Option<AudioChunk> {
+    ) -> R<Option<AudioChunk>> {
         if block_frames == 0 {
-            return None;
+            return Ok(None);
         }
         let ch = self.channels;
         let needed = block_frames * ch;
@@ -4873,12 +4948,12 @@ impl ExtraTrackTimelineAligner {
             channels: ch as u16,
             samples: delayed,
         };
-        self.aligner.align_chunk(chunk).map(|(_, c)| c)
+        Ok(self.aligner.align_chunk(chunk)?.map(|(_, c)| c))
     }
 
-    fn drain_tail(&mut self) -> Option<AudioChunk> {
+    fn drain_tail(&mut self) -> R<Option<AudioChunk>> {
         if self.delay_buf.is_empty() {
-            return None;
+            return Ok(None);
         }
         let samples: Vec<i16> = self.delay_buf.drain(..).collect();
         let chunk = AudioChunk {
@@ -4886,16 +4961,16 @@ impl ExtraTrackTimelineAligner {
             channels: self.channels as u16,
             samples,
         };
-        self.aligner.align_chunk(chunk).map(|(_, c)| c)
+        Ok(self.aligner.align_chunk(chunk)?.map(|(_, c)| c))
     }
 
-    fn align_pre_delayed_tail(&mut self, chunk: AudioChunk) -> Option<AudioChunk> {
-        self.aligner.align_chunk(chunk).map(|(_, c)| c)
+    fn align_pre_delayed_tail(&mut self, chunk: AudioChunk) -> R<Option<AudioChunk>> {
+        Ok(self.aligner.align_chunk(chunk)?.map(|(_, c)| c))
     }
 
-    fn update_sync_offset_ms(&mut self, new_sync_offset_ms: f64, smoothing_ms: f64) {
+    fn update_sync_offset_ms(&mut self, new_sync_offset_ms: f64, smoothing_ms: f64) -> R<()> {
         self.aligner
-            .update_sync_offset_ms(new_sync_offset_ms, smoothing_ms);
+            .update_sync_offset_ms(new_sync_offset_ms, smoothing_ms)
     }
 }
 
@@ -5402,10 +5477,10 @@ fn apply_source_balance_sync_chunk(
     causal_delay_ms: f64,
     out_channels: usize,
     dsp_state: &mut AudioMixDspState,
-) -> AudioChunk {
+) -> R<AudioChunk> {
     let already_active = dsp_state.source_balance_processors.contains_key(state_key);
     if !already_active && cfg.is_identity() && causal_delay_ms.abs() < 1e-9 {
-        return chunk;
+        return Ok(chunk);
     }
     // Expand mono sources into stereo/multichannel before balance/pan so a
     // mono microphone or mono clip can pan smoothly across left/right.
@@ -5414,16 +5489,20 @@ fn apply_source_balance_sync_chunk(
     }
     let ch = usize::from(chunk.channels).max(1);
     let sr = chunk.sample_rate.max(1);
+    if !dsp_state.source_balance_processors.contains_key(state_key) {
+        let mut init = cfg;
+        init.sync_offset_ms = causal_delay_ms;
+        let created = SourceBalanceSyncProcessor::new(ch, sr, init)?;
+        dsp_state
+            .source_balance_processors
+            .insert(state_key.to_owned(), created);
+    }
     let proc = dsp_state
         .source_balance_processors
-        .entry(state_key.to_owned())
-        .or_insert_with(|| {
-            let mut init = cfg;
-            init.sync_offset_ms = causal_delay_ms;
-            SourceBalanceSyncProcessor::new(ch, sr, init)
-        });
-    proc.process_interleaved_i16(&mut chunk.samples, ch, sr, cfg, causal_delay_ms);
-    chunk
+        .get_mut(state_key)
+        .ok_or("Missing source balance/sync processor")?;
+    proc.process_interleaved_i16(&mut chunk.samples, ch, sr, cfg, causal_delay_ms)?;
+    Ok(chunk)
 }
 
 #[allow(dead_code)]
@@ -5709,7 +5788,7 @@ fn mix_scene_audio_with_balance(
             desktop_causal_delay_ms,
             out_channels,
             dsp_state,
-        );
+        )?;
         if auto_levels {
             dsp_state.desktop.balance(&mut audio, -22.0);
         }
@@ -5759,7 +5838,7 @@ fn mix_scene_audio_with_balance(
             mic_causal_delay_ms,
             out_channels,
             dsp_state,
-        );
+        )?;
         if auto_levels {
             dsp_state.microphone.balance(&mut mic_audio, -17.0);
         }
@@ -5808,7 +5887,7 @@ fn mix_scene_audio_with_balance(
             src_causal_delay_ms,
             out_channels,
             dsp_state,
-        );
+        )?;
         if auto_levels {
             dsp_state.sources.entry(id.clone()).or_default().balance(&mut audio, -22.0);
         }
@@ -5898,45 +5977,57 @@ fn mix_scene_audio_with_balance(
     let master_balance_active =
         !master_bus_cfg.is_identity() || dsp_state.master_balance_processor.is_some();
     if master_balance_active {
-        dsp_state
-            .master_balance_processor
-            .get_or_insert_with(|| {
-                SourceBalanceSyncProcessor::new(out_channels, out_sample_rate, master_bus_cfg)
-            })
-            .process_interleaved_f64(
+        if dsp_state.master_balance_processor.is_none() {
+            dsp_state.master_balance_processor = Some(SourceBalanceSyncProcessor::new(
+                out_channels,
+                out_sample_rate,
+                master_bus_cfg,
+            )?);
+        }
+        if let Some(proc) = dsp_state.master_balance_processor.as_mut() {
+            proc.process_interleaved_f64(
                 &mut samples,
                 out_channels,
                 out_sample_rate,
                 master_bus_cfg,
                 0.0,
-            );
+            )?;
+        }
         if need_separate_stream {
-            dsp_state
-                .stream_balance_processor
-                .get_or_insert_with(|| {
-                    SourceBalanceSyncProcessor::new(out_channels, out_sample_rate, master_bus_cfg)
-                })
-                .process_interleaved_f64(
+            if dsp_state.stream_balance_processor.is_none() {
+                dsp_state.stream_balance_processor = Some(SourceBalanceSyncProcessor::new(
+                    out_channels,
+                    out_sample_rate,
+                    master_bus_cfg,
+                )?);
+            }
+            if let Some(proc) = dsp_state.stream_balance_processor.as_mut() {
+                proc.process_interleaved_f64(
                     &mut stream_samples,
                     out_channels,
                     out_sample_rate,
                     master_bus_cfg,
                     0.0,
-                );
+                )?;
+            }
         }
         if need_dedicated_vod_archive {
-            dsp_state
-                .vod_balance_processor
-                .get_or_insert_with(|| {
-                    SourceBalanceSyncProcessor::new(out_channels, out_sample_rate, master_bus_cfg)
-                })
-                .process_interleaved_f64(
+            if dsp_state.vod_balance_processor.is_none() {
+                dsp_state.vod_balance_processor = Some(SourceBalanceSyncProcessor::new(
+                    out_channels,
+                    out_sample_rate,
+                    master_bus_cfg,
+                )?);
+            }
+            if let Some(proc) = dsp_state.vod_balance_processor.as_mut() {
+                proc.process_interleaved_f64(
                     &mut vod_archive_samples,
                     out_channels,
                     out_sample_rate,
                     master_bus_cfg,
                     0.0,
-                );
+                )?;
+            }
         }
     }
 
@@ -6512,12 +6603,15 @@ fn drain_audio_dsp_tail(
         apply_live_audio_restoration(&mut program, ch, rate, &dsp.restoration_preset);
         program_dynamics(&mut program, ch, rate, dsp, state, &Default::default());
     }
-    let prog_tail = finish_audio_bus(program, &mut state.voice_chain, &mut state.program_limiter, dsp, ch)?
-        .and_then(|chunk| program_aligner.align_chunk(chunk));
+    let prog_tail = match finish_audio_bus(program, &mut state.voice_chain, &mut state.program_limiter, dsp, ch)? {
+        Some(chunk) => program_aligner.align_chunk(chunk)?,
+        None => None,
+    };
     let stream = voice_tail(&mut state.voice_stream_chain, rate, ch)?;
-    let stream_tail = finish_audio_bus(stream, &mut state.voice_stream_chain, &mut state.stream_limiter, dsp, ch)?
-        .and_then(|chunk| stream_aligner.align_chunk(chunk))
-        .map(|(_, chunk)| chunk);
+    let stream_tail = match finish_audio_bus(stream, &mut state.voice_stream_chain, &mut state.stream_limiter, dsp, ch)? {
+        Some(chunk) => stream_aligner.align_chunk(chunk)?.map(|(_, chunk)| chunk),
+        None => None,
+    };
     Ok(prog_tail.map(|(pts_ms, chunk)| (pts_ms, chunk, stream_tail)))
 }
 
@@ -11314,18 +11408,18 @@ mod tests {
         let mixed = mix_scene_audio(&mut session, 0, Some(desktop), Some(chunk(-700)),
             &Default::default(), &Default::default(), &dsp, &mut state, None).unwrap();
         let mut tracks = std::collections::BTreeMap::new();
-        program.align_chunk(mixed.program.unwrap()).unwrap();
-        let (_, selected) = stream.align_chunk(mixed.stream_override.unwrap()).unwrap();
+        program.align_chunk(mixed.program.unwrap()).unwrap().unwrap();
+        let (_, selected) = stream.align_chunk(mixed.stream_override.unwrap()).unwrap().unwrap();
         let selected = super::super::encoder::audio_packet_bytes(&selected);
         assert!(replay_archive_bytes(&dsp, &tracks, Some(&selected)).is_none());
-        tracks.insert(2, archive.process_block(mixed.recorded_tracks.get(&2), frames).unwrap());
+        tracks.insert(2, archive.process_block(mixed.recorded_tracks.get(&2), frames).unwrap().unwrap());
         let mut bytes = replay_archive_bytes(&dsp, &tracks, Some(&selected)).unwrap();
         assert_ne!(bytes, selected);
         let (_, _, separate) = drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream)
             .unwrap().unwrap();
         let selected = super::super::encoder::audio_packet_bytes(&separate.unwrap());
         let tail = drain_archive_tail(&mut state, &dsp, 2).unwrap().unwrap();
-        tracks.insert(2, archive.align_pre_delayed_tail(tail).unwrap());
+        tracks.insert(2, archive.align_pre_delayed_tail(tail).unwrap().unwrap());
         bytes.extend(replay_archive_bytes(&dsp, &tracks, Some(&selected)).unwrap());
         assert_eq!(bytes, expected);
         dsp.vod_track_enabled = false;
@@ -11355,15 +11449,15 @@ mod tests {
                 &Default::default(), &Default::default(), &dsp, &mut state, None).unwrap();
             let aligner = || LiveAudioTimelineAligner::new(dsp.lookahead_frames(), 0, 2, 48_000);
             let (mut program, mut stream, mut archive) = (aligner(), aligner(), aligner());
-            assert!(program.align_chunk(mixed.program.unwrap()).is_none());
-            assert!(stream.align_chunk(mixed.stream_override.unwrap()).is_none());
-            assert!(archive.align_chunk(mixed.recorded_tracks[&2].clone()).is_none());
+            assert!(program.align_chunk(mixed.program.unwrap()).unwrap().is_none());
+            assert!(stream.align_chunk(mixed.stream_override.unwrap()).unwrap().is_none());
+            assert!(archive.align_chunk(mixed.recorded_tracks[&2].clone()).unwrap().is_none());
             let (pts, main, separate) = drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream).unwrap().unwrap();
             assert_eq!(pts, 0);
             assert_eq!(main.samples, pcm);
             assert_eq!(separate.unwrap().samples, pcm);
             let vod = drain_archive_tail(&mut state, &dsp, 2).unwrap().unwrap();
-            assert_eq!(archive.align_chunk(vod).unwrap().1.samples, pcm);
+            assert_eq!(archive.align_chunk(vod).unwrap().unwrap().1.samples, pcm);
             assert!(drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream).unwrap().is_none());
         }
     }
@@ -11987,7 +12081,7 @@ mod tests {
                 )
                 .unwrap();
                 if let Some((apts, chunk)) =
-                    mixed.program.and_then(|c| prog_aligner.align_chunk(c))
+                    mixed.program.and_then(|c| prog_aligner.align_chunk(c).unwrap())
                 {
                     first_pts_ms.get_or_insert(apts);
                     for pair in chunk.samples.chunks_exact(2) {
@@ -12056,7 +12150,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(mixed.program.and_then(|c| prog_aligner.align_chunk(c)).is_none());
+        assert!(mixed.program.and_then(|c| prog_aligner.align_chunk(c).unwrap()).is_none());
         let (tail_pts, tail_chunk, _) =
             drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner).unwrap()
                 .expect("short capture must emit all frames at drain");
@@ -12109,7 +12203,7 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::<[i16; 2]>::new();
-        if let Some((_, c)) = mixed.program.and_then(|c| aligner.align_chunk(c)) {
+        if let Some((_, c)) = mixed.program.and_then(|c| aligner.align_chunk(c).unwrap()) {
             out.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
         if let Some((_, c, _)) =
@@ -12156,7 +12250,7 @@ mod tests {
         )
         .unwrap();
         let mut out_neg = Vec::<[i16; 2]>::new();
-        if let Some((_, c)) = mixed_neg.program.and_then(|c| aligner_neg.align_chunk(c)) {
+        if let Some((_, c)) = mixed_neg.program.and_then(|c| aligner_neg.align_chunk(c).unwrap()) {
             out_neg.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
         if let Some((_, c, _)) =
@@ -12839,14 +12933,14 @@ mod tests {
                 let mut aligned_extras = std::collections::BTreeMap::new();
                 for (&tid, aligner) in extra_aligners.iter_mut() {
                     if let Some(ch) =
-                        aligner.process_block(mixed.recorded_tracks.get(&tid), raw_frames)
+                        aligner.process_block(mixed.recorded_tracks.get(&tid), raw_frames).unwrap()
                     {
                         aligned_extras.insert(tid, ch);
                     }
                 }
                 let aligned_prog = mixed
                     .program
-                    .and_then(|c| program_aligner.align_chunk(c));
+                    .and_then(|c| program_aligner.align_chunk(c).unwrap());
                 owned_sink
                     .write_packet(&Packet {
                         kind: if blk == 0 {
@@ -12884,7 +12978,7 @@ mod tests {
             ).unwrap() {
                 let mut tail_extras = std::collections::BTreeMap::new();
                 for (&tid, aligner) in extra_aligners.iter_mut() {
-                    if let Some(c) = aligner.drain_tail() {
+                    if let Some(c) = aligner.drain_tail().unwrap() {
                         tail_extras.insert(tid, c);
                     }
                 }
@@ -15315,24 +15409,28 @@ mod tests {
             }
 
             program_aligner
-                .update_sync_offset_ms(mixed.effective_sync_offset_ms, mixed.sync_smoothing_ms);
+                .update_sync_offset_ms(mixed.effective_sync_offset_ms, mixed.sync_smoothing_ms)
+                .unwrap();
             stream_aligner
-                .update_sync_offset_ms(mixed.effective_sync_offset_ms, mixed.sync_smoothing_ms);
+                .update_sync_offset_ms(mixed.effective_sync_offset_ms, mixed.sync_smoothing_ms)
+                .unwrap();
             extra_track3_aligner
-                .update_sync_offset_ms(mixed.effective_sync_offset_ms, mixed.sync_smoothing_ms);
+                .update_sync_offset_ms(mixed.effective_sync_offset_ms, mixed.sync_smoothing_ms)
+                .unwrap();
 
             let aligned_prog = mixed
                 .program
                 .as_ref()
                 .cloned()
-                .and_then(|c| program_aligner.align_chunk(c));
+                .and_then(|c| program_aligner.align_chunk(c).unwrap());
             let aligned_stream = mixed
                 .stream_override
                 .as_ref()
                 .cloned()
-                .and_then(|c| stream_aligner.align_chunk(c));
+                .and_then(|c| stream_aligner.align_chunk(c).unwrap());
             let aligned_extra = extra_track3_aligner
-                .process_block(mixed.recorded_tracks.get(&3), block_frames);
+                .process_block(mixed.recorded_tracks.get(&3), block_frames)
+                .unwrap();
 
             if let Some((pts, prog)) = aligned_prog {
                 // Timestamps remain strictly monotonic across runtime negative/positive changes.
@@ -15372,5 +15470,119 @@ mod tests {
             max_runtime_step < 4_000,
             "runtime sync offset transition must crossfade smoothly without click, max_step={max_runtime_step}"
         );
+    }
+
+    #[test]
+    fn live_capture_sync_delay_and_aligner_enforce_memory_budget_and_recover() {
+        use disc_library::memory_budget::{
+            apply_shared_config, BudgetConfig, Ceiling, ResourceMode, SharedBudgetTestGuard,
+        };
+        use disc_library::studio_audio_mixer::{PanLaw, SourceBalanceSyncConfig};
+
+        let _guard = SharedBudgetTestGuard::lock();
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(8 * 1024 * 1024), // 8 MiB Standard ceiling
+            reserve: None,
+        });
+
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.limiter_enabled = false;
+        dsp.lookahead_ms = 0.0;
+        let mut state = AudioMixDspState::default();
+        let tracks = std::collections::BTreeMap::new();
+        let solo = std::collections::BTreeSet::new();
+
+        // Seed a valid live block with a small 10 ms offset.
+        let mut valid_balance = std::collections::BTreeMap::new();
+        valid_balance.insert(
+            3u64,
+            SourceBalanceSyncConfig {
+                balance: 0.0,
+                pan_law: PanLaw::Balance,
+                mono_downmix: false,
+                sync_offset_ms: 10.0,
+                smoothing_ms: 5.0,
+            },
+        );
+        let chunk = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![1_000i16; 960 * 2],
+        };
+        if let Err(err) = mix_scene_audio_with_balance(
+            &mut session,
+            20,
+            Some(chunk.clone()),
+            None,
+            &tracks,
+            &solo,
+            &valid_balance,
+            &dsp,
+            &mut state,
+            None,
+        ) {
+            panic!("small 10 ms live sync offset must succeed: {err}");
+        }
+
+        // Over-budget per-source sync delay (30 s -> ~23 MiB f64 > 8 MiB) returns a scoped error.
+        let mut over_balance = std::collections::BTreeMap::new();
+        over_balance.insert(
+            3u64,
+            SourceBalanceSyncConfig {
+                sync_offset_ms: 30_000.0,
+                smoothing_ms: 5.0,
+                ..Default::default()
+            },
+        );
+        let err = match mix_scene_audio_with_balance(
+            &mut session,
+            40,
+            Some(chunk.clone()),
+            None,
+            &tracks,
+            &solo,
+            &over_balance,
+            &dsp,
+            &mut state,
+            None,
+        ) {
+            Ok(_) => panic!("30 s delay must exceed 8 MiB Standard budget"),
+            Err(err) => err,
+        };
+        assert!(err.contains("memory") || err.contains("budget"), "{err}");
+
+        // Subsequent valid block recovers cleanly on the same AudioMixDspState.
+        if let Err(err) = mix_scene_audio_with_balance(
+            &mut session,
+            60,
+            Some(chunk.clone()),
+            None,
+            &tracks,
+            &solo,
+            &valid_balance,
+            &dsp,
+            &mut state,
+            None,
+        ) {
+            panic!("live mixer must recover after scoped refusal: {err}");
+        }
+
+        // Timeline aligner refuses over-budget positive prepend and overflowing offsets cleanly.
+        let mut aligner = LiveAudioTimelineAligner::new(0, 0, 2, 48_000);
+        let align_err = aligner
+            .update_sync_offset_ms(120_000.0, 5.0) // 120 s i16 stereo = ~23 MiB > 8 MiB
+            .expect_err("120 s timeline prepend must exceed 8 MiB Standard budget");
+        assert!(align_err.contains("memory budget"), "{align_err}");
+        let overflow_err = aligner
+            .update_sync_offset_ms(1e18, 5.0)
+            .expect_err("overflowing timeline offset must fail cleanly");
+        assert!(overflow_err.contains("overflow"), "{overflow_err}");
+        // Aligner still processes valid chunks cleanly afterward.
+        let emitted = aligner
+            .align_chunk(chunk)
+            .expect("aligner must remain healthy after refused update");
+        assert!(emitted.is_some());
     }
 }

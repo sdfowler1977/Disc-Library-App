@@ -4,10 +4,10 @@
 //! way a host drives it: sources in, two mixes out, and the numbers the desk
 //! reports checked against what the signal path has to produce.
 
-#[path = "../src/studio_audio_mixer.rs"]
-mod studio_audio_mixer;
-
-use studio_audio_mixer::*;
+use disc_library::memory_budget::{
+    apply_shared_config, shared_status, BudgetConfig, Ceiling, ResourceMode, SharedBudgetTestGuard,
+};
+use disc_library::studio_audio_mixer::*;
 
 const RATE: u32 = 48_000;
 
@@ -915,7 +915,8 @@ fn smooth_runtime_transitions_eliminate_clicks_for_balance_mono_and_sync() {
             sync_offset_ms: 0.0,
             smoothing_ms: 10.0,
         },
-    );
+    )
+    .expect("initial processor allocation must succeed");
     let make_block = |start: usize| -> Vec<f64> {
         let mut out = Vec::with_capacity(block_frames * 2);
         for i in 0..block_frames {
@@ -935,7 +936,8 @@ fn smooth_runtime_transitions_eliminate_clicks_for_balance_mono_and_sync() {
         sync_offset_ms: 0.0,
         smoothing_ms: 10.0,
     };
-    proc.process_interleaved_f64(&mut b0, 2, RATE, init_cfg, 0.0);
+    proc.process_interleaved_f64(&mut b0, 2, RATE, init_cfg, 0.0)
+        .expect("initial zero-delay block");
 
     // Mid-stream jump: hard left -> hard right, constant-power, mono downmix on, +12 ms delay.
     let mut b1 = make_block(block_frames);
@@ -946,9 +948,12 @@ fn smooth_runtime_transitions_eliminate_clicks_for_balance_mono_and_sync() {
         sync_offset_ms: 12.0,
         smoothing_ms: 10.0,
     };
-    proc.process_interleaved_f64(&mut b1, 2, RATE, next_cfg, 12.0);
+    proc.process_interleaved_f64(&mut b1, 2, RATE, next_cfg, 12.0)
+        .expect("12 ms smooth delay transition");
     assert!(proc.held_delay_frames() > 500);
-    let drained = proc.drain_interleaved_f64(64, next_cfg, 12.0);
+    let drained = proc
+        .drain_interleaved_f64(64, next_cfg, 12.0)
+        .expect("drain 64 frames");
     assert_eq!(drained.len(), 128);
 
     // Check continuity across the block boundary and throughout the transition window.
@@ -1018,4 +1023,243 @@ fn group_sync_delays_and_application_inputs_validate_cleanly() {
     let b1 = mixer.mix_buses(&[block]).expect("second bus mix");
     let step = (b1[0].samples()[0] - b0[0].samples()[510]).abs();
     assert!(step < 0.05, "mixer bus smoothing must avoid click, got {step}");
+}
+
+#[test]
+fn sync_delay_enforces_active_memory_budget_and_recovers_without_fixed_cap() {
+    let _guard = SharedBudgetTestGuard::lock();
+    let ceiling = 16 * 1024 * 1024; // 16 MiB Standard ceiling
+    apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(ceiling),
+        reserve: None,
+    });
+
+    // 1. A small valid offset succeeds and reserves live delay-line bytes in the R16 ledger.
+    let mut proc_a = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 50.0,
+            smoothing_ms: 5.0,
+            ..Default::default()
+        },
+    )
+    .expect("50 ms stereo delay fits in 16 MiB");
+    let reserved_a = proc_a.reserved_delay_bytes();
+    assert!(
+        reserved_a >= 38_400,
+        "50 ms stereo f64 delay must reserve at least 38,400 bytes, got {reserved_a}"
+    );
+    assert!(
+        shared_status().resident_system >= reserved_a,
+        "shared R16 ledger must account for live delay-line reservation"
+    );
+
+    // 2. Requesting a 60 s stereo delay (~46 MiB) exceeds the 16 MiB Standard budget,
+    // returns a scoped error, and preserves proc_a's prior 50 ms state untouched.
+    let mut block = vec![0.25f64; 128 * 2];
+    let err = proc_a
+        .process_interleaved_f64(
+            &mut block,
+            2,
+            RATE,
+            SourceBalanceSyncConfig {
+                sync_offset_ms: 60_000.0,
+                smoothing_ms: 5.0,
+                ..Default::default()
+            },
+            60_000.0,
+        )
+        .expect_err("60 s delay (~46 MiB) must be refused under 16 MiB Standard budget");
+    assert!(
+        err.contains("memory") || err.contains("budget"),
+        "error must truthfully explain memory budget refusal: {err}"
+    );
+    assert_eq!(
+        proc_a.held_delay_frames(),
+        2_400,
+        "refused delay increase must preserve prior 50 ms delay"
+    );
+    // Subsequent valid processing continues cleanly without corruption.
+    proc_a
+        .process_interleaved_f64(
+            &mut block,
+            2,
+            RATE,
+            SourceBalanceSyncConfig {
+                sync_offset_ms: 50.0,
+                smoothing_ms: 5.0,
+                ..Default::default()
+            },
+            50.0,
+        )
+        .expect("processor must remain usable after scoped budget refusal");
+
+    // 3. Multiple valid sources share the same active Standard budget:
+    // 1 second of 48 kHz stereo f64 delay history is 768,000 bytes (~0.73 MiB).
+    // Source 1 holds 12 s (~9.22 MB), so source 2 requesting 15 s (~11.52 MB;
+    // combined ~20.74 MB > 16 MiB = 16.78 MB) is refused until source 1 shrinks.
+    let mut src1 = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 12_000.0,
+            smoothing_ms: 0.0,
+            ..Default::default()
+        },
+    )
+    .expect("12 s delay (~9.22 MB) fits in 16 MiB");
+    let src1_bytes = src1.reserved_delay_bytes();
+    assert!(src1_bytes >= 9_000_000, "12 s stereo f64 delay must reserve > 9 MB, got {src1_bytes}");
+
+    let err_second = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 15_000.0,
+            smoothing_ms: 0.0,
+            ..Default::default()
+        },
+    )
+    .expect_err("second source pushing combined residency (~20.7 MB) over 16 MiB must be refused");
+    assert!(
+        err_second.contains("memory") || err_second.contains("budget"),
+        "{err_second}"
+    );
+
+    // Lowering src1 back to 0 ms immediately shrinks and returns its budget.
+    let mut small = vec![0.0f64; 32 * 2];
+    src1.process_interleaved_f64(
+        &mut small,
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 0.0,
+            smoothing_ms: 0.0,
+            ..Default::default()
+        },
+        0.0,
+    )
+    .expect("shrinking delay to 0 ms must succeed");
+    assert!(
+        src1.reserved_delay_bytes() < 4_096,
+        "shrinking back to 0 ms must release delay bytes, got {}",
+        src1.reserved_delay_bytes()
+    );
+    drop(src1);
+    drop(proc_a);
+
+    // 4. YOLO mode lifts software budget caps (no arbitrary fixed millisecond cap!):
+    // a 30 s stereo delay (~23 MiB, larger than the prior 16 MiB Standard ceiling) succeeds.
+    apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Yolo,
+        ceiling: Ceiling::Bytes(ceiling),
+        reserve: None,
+    });
+    let mut yolo_proc = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 30_000.0,
+            smoothing_ms: 0.0,
+            ..Default::default()
+        },
+    )
+    .expect("YOLO mode must allow delays exceeding the prior 16 MiB Standard ceiling");
+    assert_eq!(yolo_proc.held_delay_frames(), 1_440_000);
+    assert_eq!(
+        yolo_proc.reserved_delay_bytes(),
+        0,
+        "YOLO mode lifts software ledger caps"
+    );
+
+    // 5. Even in YOLO mode, impossible finite offsets return a truthful scoped
+    // allocation/overflow error without aborting or disturbing existing state.
+    for huge_ms in [1e10_f64, 1e12_f64, 1e18_f64, f64::MAX] {
+        let mut s = vec![0.1f64; 16 * 2];
+        let huge_err = yolo_proc
+            .process_interleaved_f64(
+                &mut s,
+                2,
+                RATE,
+                SourceBalanceSyncConfig {
+                    sync_offset_ms: huge_ms,
+                    smoothing_ms: 0.0,
+                    ..Default::default()
+                },
+                huge_ms,
+            )
+            .expect_err("impossible finite delay must fail fallibly instead of aborting");
+        assert!(
+            huge_err.contains("overflow")
+                || huge_err.contains("allocate")
+                || huge_err.contains("capacity")
+                || huge_err.contains("finite"),
+            "unexpected error for {huge_ms}: {huge_err}"
+        );
+    }
+    assert_eq!(
+        yolo_proc.held_delay_frames(),
+        1_440_000,
+        "prior valid YOLO delay state must remain intact after fallible allocation error"
+    );
+}
+
+#[test]
+fn mixer_streaming_sync_delay_refuses_over_budget_and_preserves_state() {
+    let _guard = SharedBudgetTestGuard::lock();
+    apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(16 * 1024 * 1024),
+        reserve: None,
+    });
+
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.smoothing_ms = 5.0;
+    settings.sync_offset_ms = 10.0;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    let t0 = mixer.add_track(settings.clone()).expect("10 ms track fits");
+
+    let block = stereo_of(&vec![0.5; 128]);
+    mixer.mix(&[block.clone()]).expect("initial mix succeeds");
+
+    // Over-budget streaming delay on track 0 must fail cleanly and preserve track 0 settings.
+    let mut too_large = settings.clone();
+    too_large.sync_offset_ms = 60_000.0; // ~46 MiB > 16 MiB
+    let err = mixer
+        .set_track_settings(t0, too_large)
+        .expect_err("60 s smoothed track delay must exceed 16 MiB Standard budget");
+    assert!(matches!(err, MixerError::MemoryBudgetExceeded { .. }), "{err:?}");
+    assert_eq!(mixer.track_settings(t0).unwrap().sync_offset_ms, 10.0);
+
+    // Two tracks whose individual delays fit (~9.22 MB each < 16 MiB) fail when combined
+    // in mix() (~18.43 MB > 16 MiB) because both streaming delay lines pin resident bytes
+    // in the shared R16 ledger.
+    let mut t1_settings = settings.clone();
+    t1_settings.sync_offset_ms = 12_000.0;
+    let t1 = mixer.add_track(t1_settings).expect("first 12 s track fits individually");
+    let mut t0_large = settings.clone();
+    t0_large.sync_offset_ms = 12_000.0;
+    mixer
+        .set_track_settings(t0, t0_large)
+        .expect("second 12 s track fits individually before concurrent residency");
+    let combined_err = mixer
+        .mix(&[block.clone(), block.clone()])
+        .expect_err("two concurrent 12 s stereo f64 delay lines (~18.4 MB) must exceed 16 MiB Standard budget");
+    assert!(
+        matches!(combined_err, MixerError::MemoryBudgetExceeded { .. }),
+        "{combined_err:?}"
+    );
+
+    // Lowering track 1 back to 10 ms lets the desk recover cleanly.
+    let mut recovered = settings;
+    recovered.sync_offset_ms = 10.0;
+    mixer.set_track_settings(t0, recovered.clone()).unwrap();
+    mixer.set_track_settings(t1, recovered).unwrap();
+    mixer
+        .mix(&[block.clone(), block])
+        .expect("mixer must recover cleanly after scoped budget refusal");
 }

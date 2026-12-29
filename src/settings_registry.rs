@@ -4555,6 +4555,89 @@ pub fn canvas_frame_bytes(registry: &SettingsRegistry) -> u64 {
     width.saturating_mul(height).saturating_mul(4)
 }
 
+fn audio_sync_channel_count(registry: &SettingsRegistry) -> usize {
+    match registry.get_text("audio.channels").ok().as_deref() {
+        Some("mono") => 1,
+        Some("surround_2_1") => 3,
+        Some("surround_4_0") => 4,
+        Some("surround_5_1") => 6,
+        Some("surround_7_1") => 8,
+        _ => 2,
+    }
+}
+
+fn audio_sync_sample_rate(registry: &SettingsRegistry) -> u32 {
+    registry
+        .get_int("audio.sample_rate_hz")
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(48_000)
+}
+
+fn validate_audio_sync_setting(
+    registry: &SettingsRegistry,
+    key: &str,
+    value: &SettingValue,
+) -> Result<(), String> {
+    let policy = memory_budget_policy(registry);
+    let sample_rate = audio_sync_sample_rate(registry);
+    let channels = audio_sync_channel_count(registry);
+
+    let global_sync_ms: i128 = if key == "audio.sync_offset_ms" {
+        value
+            .as_int()
+            .ok_or_else(|| "audio.sync_offset_ms must be an integer".to_owned())?
+    } else {
+        i128::from(registry.get_int("audio.sync_offset_ms").unwrap_or(0))
+    };
+    let raw_json = if key == "audio.source_balance_sync_json" {
+        value
+            .as_text()
+            .ok_or_else(|| "audio.source_balance_sync_json must be JSON text".to_owned())?
+            .to_owned()
+    } else {
+        registry
+            .get_text("audio.source_balance_sync_json")
+            .unwrap_or_default()
+    };
+
+    let mut master_entry_ms = 0.0_f64;
+    let mut source_offsets: Vec<f64> = Vec::new();
+    let trimmed = raw_json.trim();
+    if !trimmed.is_empty() {
+        validate_source_balance_sync_json(trimmed)?;
+        let parsed: BTreeMap<String, disc_library::studio_audio_mixer::SourceBalanceSyncConfig> =
+            serde_json::from_str(trimmed)
+                .map_err(|e| format!("Invalid audio.source_balance_sync_json: {e}"))?;
+        if let Some(cfg) = parsed.get("track:1").or_else(|| parsed.get("master")) {
+            master_entry_ms = cfg.sync_offset_ms;
+        }
+        for (source_key, cfg) in &parsed {
+            if source_key == "track:1" || source_key == "master" {
+                continue;
+            }
+            source_offsets.push(cfg.sync_offset_ms);
+        }
+    }
+    if source_offsets.iter().any(|&off| off < 0.0)
+        && !source_offsets.iter().any(|&off| off >= 0.0)
+    {
+        // A negative per-source offset causes other active capture sources at
+        // 0 ms to buffer |offset| ms of causal delay history.
+        source_offsets.push(0.0);
+    }
+    let master_offset_ms = (global_sync_ms as f64) + master_entry_ms;
+    disc_library::studio_audio_mixer::validate_sync_delay_group_against_budget(
+        &source_offsets,
+        master_offset_ms,
+        sample_rate,
+        channels,
+        &policy,
+    )?;
+    Ok(())
+}
+
 fn validate_render_delay_setting(
     registry: &SettingsRegistry,
     field: &str,
@@ -5097,6 +5180,17 @@ impl SettingsRegistry {
         if strict_write {
             if let Some(field) = descriptor.key.strip_prefix("render_delay.") {
                 validate_render_delay_setting(self, field, value).map_err(|reason| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason,
+                    }
+                })?;
+            }
+            if matches!(
+                descriptor.key,
+                "audio.sync_offset_ms" | "audio.source_balance_sync_json"
+            ) {
+                validate_audio_sync_setting(self, descriptor.key, value).map_err(|reason| {
                     RegistryError::Refused {
                         key: descriptor.key.to_owned(),
                         reason,

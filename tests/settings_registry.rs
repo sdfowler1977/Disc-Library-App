@@ -3009,3 +3009,84 @@ fn library_search_settings_validate_the_default_sort_and_saved_path() {
         1024
     );
 }
+
+#[test]
+fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
+    let mut reg = SettingsRegistry::new();
+    reg.set_user("memory_budget.mode", SettingValue::Text("standard".into()))
+        .unwrap();
+    reg.set_user(
+        "memory_budget.ceiling_bytes",
+        SettingValue::Int(16 * 1024 * 1024),
+    )
+    .unwrap();
+    reg.set_user("audio.sample_rate_hz", SettingValue::Int(48_000))
+        .unwrap();
+    reg.set_user("audio.channels", SettingValue::Text("stereo".into()))
+        .unwrap();
+
+    // Small positive and negative offsets fit within 16 MiB.
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(250))
+        .expect("250 ms master sync fits");
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(r#"{"mic":{"sync_offset_ms":-150.0},"desktop":{"sync_offset_ms":100.0}}"#.into()),
+    )
+    .expect("small per-source sync offsets fit");
+
+    // 1 hour positive master offset (~691 MiB i16 prepend) exceeds 16 MiB Standard ceiling.
+    let err_master = reg
+        .set_user("audio.sync_offset_ms", SettingValue::Int(3_600_000))
+        .expect_err("1 hour master sync offset must be refused under 16 MiB Standard ceiling");
+    assert!(
+        err_master.to_string().contains("memory budget"),
+        "{err_master}"
+    );
+    assert_eq!(
+        reg.get_int("audio.sync_offset_ms").unwrap(),
+        250,
+        "refused write must leave previous audio.sync_offset_ms intact"
+    );
+
+    // Per-source 60 s delay (~46 MiB f64 history) or negative -60 s peer delay exceeds 16 MiB.
+    for payload in [
+        r#"{"mic":{"sync_offset_ms":60000.0}}"#,
+        r#"{"mic":{"sync_offset_ms":-60000.0}}"#,
+        r#"{"mic":{"sync_offset_ms":15000.0},"desktop":{"sync_offset_ms":15000.0}}"#,
+    ] {
+        let err = reg
+            .set_user(
+                "audio.source_balance_sync_json",
+                SettingValue::Text(payload.into()),
+            )
+            .expect_err("over-budget per-source sync JSON must be refused");
+        assert!(err.to_string().contains("memory budget"), "{payload}: {err}");
+    }
+
+    // Switching to YOLO lifts the software ceiling so the same large offset is accepted
+    // without any arbitrary fixed millisecond cap.
+    reg.set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+        .unwrap();
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(3_600_000))
+        .expect("YOLO mode must accept 1 hour master sync offset without artificial fixed cap");
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(r#"{"mic":{"sync_offset_ms":60000.0}}"#.into()),
+    )
+    .expect("YOLO mode must accept 60 s per-source sync offset");
+
+    // Address-space overflow values are still refused cleanly even in YOLO mode.
+    assert!(
+        reg.set_user("audio.sync_offset_ms", SettingValue::Int(i128::from(i64::MAX)))
+            .is_err(),
+        "overflowing master sync_offset_ms must be refused even in YOLO mode"
+    );
+    assert!(
+        reg.set_user(
+            "audio.source_balance_sync_json",
+            SettingValue::Text(r#"{"mic":{"sync_offset_ms":1e18}}"#.into()),
+        )
+        .is_err(),
+        "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
+    );
+}

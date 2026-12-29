@@ -778,3 +778,165 @@ fn widget_diagnostics_and_operations_descriptor_verify_cleanly() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+#[test]
+fn large_sync_offset_budget_refusal_and_yolo_recovery_e2e() {
+    let dir = ScratchDir::new("large-sync-budget");
+    let sr = 48_000u32;
+    let wav_in = dir.path.join("tone.wav");
+    let mut pcm = Vec::with_capacity(4800 * 2);
+    for i in 0..4800 {
+        let s = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / sr as f64).sin() * 12_000.0;
+        pcm.push(s.round() as i16);
+        pcm.push(s.round() as i16);
+    }
+    write_wav_i16(&wav_in, sr, 2, &pcm);
+
+    let server = ServedStudio::start(&dir.path, &wav_in);
+
+    // 1. Configure a tight 16 MiB Standard memory budget via served RPC.
+    server.mcp_tool(
+        "settings_set",
+        json!({"key": "memory_budget.mode", "value": "standard"}),
+    );
+    server.mcp_tool(
+        "settings_set",
+        json!({"key": "memory_budget.ceiling_bytes", "value": 16_777_216}),
+    );
+
+    // Seed valid live track 2 state.
+    let seeded = server.mcp_tool(
+        "audio_source_mix",
+        json!({
+            "track": 2,
+            "balance": -0.25,
+            "pan_law": "constant_power",
+            "mono_downmix": false,
+            "sync_offset_ms": 20.0
+        }),
+    );
+    assert_eq!(seeded["sync_offset_ms"], 20.0);
+
+    // 2. Oversized live RPC sync offset (60 s stereo f64 = ~46 MiB > 16 MiB) must return
+    // a scoped operation error without mutating track 2 or harming backend readiness.
+    let err_rpc = server
+        .mcp_tool_result(
+            "audio_sync_offset",
+            json!({"track": 2, "sync_offset_ms": 60_000.0}),
+        )
+        .expect_err("60 s sync offset must be refused under 16 MiB Standard ceiling");
+    assert!(
+        err_rpc.contains("memory budget") || err_rpc.contains("ceiling"),
+        "expected memory budget refusal, got: {err_rpc}"
+    );
+
+    // Oversized settings writes (master + per-source JSON) must also fail with scoped errors.
+    let err_master_setting = server
+        .mcp_tool_result(
+            "settings_set",
+            json!({"key": "audio.sync_offset_ms", "value": 3_600_000}),
+        )
+        .expect_err("1 hour master sync_offset_ms must be refused under 16 MiB Standard ceiling");
+    assert!(
+        err_master_setting.contains("memory budget"),
+        "{err_master_setting}"
+    );
+
+    let err_json_setting = server
+        .mcp_tool_result(
+            "settings_set",
+            json!({
+                "key": "audio.source_balance_sync_json",
+                "value": r#"{"mic":{"sync_offset_ms":60000.0}}"#
+            }),
+        )
+        .expect_err("60 s per-source sync JSON must be refused under 16 MiB Standard ceiling");
+    assert!(
+        err_json_setting.contains("memory budget"),
+        "{err_json_setting}"
+    );
+
+    // Oversized file-backed studio_audio_mixer with smoothing must fail cleanly without creating output.
+    let refused_out = dir.path.join("over_budget_sync.wav");
+    let err_file = server
+        .mcp_tool_result(
+            "studio_audio_mixer",
+            json!({
+                "source": wav_in,
+                "output": refused_out,
+                "sync_offset_ms": 60_000.0,
+                "smoothing_ms": 10.0
+            }),
+        )
+        .expect_err("60 s smoothed studio_audio_mixer sync delay must be refused under 16 MiB");
+    assert!(
+        err_file.contains("memory budget") || err_file.contains("ceiling"),
+        "{err_file}"
+    );
+    assert!(
+        !refused_out.exists(),
+        "over-budget operation must not leave an output file"
+    );
+
+    // 3. Verify complete scoped-failure isolation: track 2 still holds 20.0 ms,
+    // studio_status is healthy, and an ordinary real-media mix succeeds cleanly.
+    let status = server.mcp_tool("studio_status", json!({}));
+    let t2 = status["audio_tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["track"] == 2)
+        .unwrap();
+    assert_eq!(t2["sync_offset_ms"], 20.0);
+    assert_eq!(t2["balance"], -0.25);
+
+    let ok_out = dir.path.join("ordinary_after_budget_refusal.wav");
+    let ok_res = server.mcp_tool(
+        "studio_audio_mixer",
+        json!({
+            "source": wav_in,
+            "output": ok_out,
+            "balance": 0.35,
+            "pan_law": "constant_power",
+            "sync_offset_ms": 10.0,
+            "smoothing_ms": 5.0
+        }),
+    );
+    assert_eq!(ok_res["detail"]["sync_offset_ms"], 10.0);
+    assert!(ok_out.exists() && fs::metadata(&ok_out).unwrap().len() > 44);
+
+    // 4. Switching to YOLO lifts the software budget ceiling (no arbitrary fixed cap):
+    // 60 s sync offset is now accepted on track 2, while an overflowing finite value
+    // (1e18 ms) is still refused cleanly without crashing the server.
+    server.mcp_tool(
+        "settings_set",
+        json!({"key": "memory_budget.mode", "value": "yolo"}),
+    );
+    let yolo_ok = server.mcp_tool(
+        "audio_sync_offset",
+        json!({"track": 2, "sync_offset_ms": 60_000.0}),
+    );
+    assert_eq!(yolo_ok["sync_offset_ms"], 60_000.0);
+
+    let err_overflow = server
+        .mcp_tool_result(
+            "audio_sync_offset",
+            json!({"track": 2, "sync_offset_ms": 1e18}),
+        )
+        .expect_err("overflowing finite sync_offset_ms must be refused even in YOLO mode");
+    assert!(
+        err_overflow.contains("overflow") || err_overflow.contains("capacity"),
+        "{err_overflow}"
+    );
+    let status_after = server.mcp_tool("studio_status", json!({}));
+    let t2_after = status_after["audio_tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["track"] == 2)
+        .unwrap();
+    assert_eq!(
+        t2_after["sync_offset_ms"], 60_000.0,
+        "server must stay healthy with prior YOLO sync offset intact after overflow refusal"
+    );
+}

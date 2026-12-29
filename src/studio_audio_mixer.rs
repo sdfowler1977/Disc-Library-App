@@ -286,11 +286,181 @@ pub fn compute_group_sync_delays(
     (effective_master_align_ms, causal_delays)
 }
 
+const DELAY_LINE_MARGIN_FRAMES: usize = 9;
+const SYNC_DELAY_LEASE_SCOPE: &str = "studio_audio_mixer.sync_delay";
+
+fn max_addressable_delay_frames() -> usize {
+    (isize::MAX as usize / std::mem::size_of::<f64>()).saturating_sub(DELAY_LINE_MARGIN_FRAMES)
+}
+
+fn ceil_delay_frames_checked(delay_frames: f64) -> Result<usize, String> {
+    if !delay_frames.is_finite() {
+        return Err("Sync delay frame count must be finite".to_owned());
+    }
+    let clamped = delay_frames.max(0.0);
+    let ceiled = clamped.ceil();
+    let max_frames = max_addressable_delay_frames();
+    if !ceiled.is_finite() || ceiled > max_frames as f64 {
+        return Err(format!(
+            "Sync delay ({clamped:.0} frames) overflows addressable delay-line capacity"
+        ));
+    }
+    let frames = ceiled as usize;
+    if frames > max_frames {
+        return Err(format!(
+            "Sync delay ({frames} frames) overflows addressable delay-line capacity"
+        ));
+    }
+    Ok(frames)
+}
+
+/// Convert a non-negative delay in milliseconds at `sample_rate` Hz into
+/// fractional frames, rejecting non-finite values and address-space overflows
+/// without imposing an arbitrary fixed time cap.
+pub fn sync_delay_frames_from_ms(delay_ms: f64, sample_rate: u32) -> Result<f64, String> {
+    if !delay_ms.is_finite() {
+        return Err("sync_offset_ms must be a finite number of milliseconds".to_owned());
+    }
+    let clamped = delay_ms.max(0.0);
+    let sr = f64::from(sample_rate.max(1));
+    let frames = clamped * 0.001 * sr;
+    let _ = ceil_delay_frames_checked(frames)?;
+    Ok(frames)
+}
+
+/// Estimate resident `f64` delay-line bytes required for a causal delay of
+/// `delay_ms` milliseconds across `channels` at `sample_rate` Hz.
+pub fn estimated_sync_delay_bytes(
+    delay_ms: f64,
+    sample_rate: u32,
+    channels: usize,
+) -> Result<u64, String> {
+    let frames = sync_delay_frames_from_ms(delay_ms, sample_rate)?;
+    if channels == 0 || frames <= 1e-9 {
+        return Ok(0);
+    }
+    let base_frames = ceil_delay_frames_checked(frames)? as u64;
+    let per_channel_elems = base_frames
+        .checked_add(DELAY_LINE_MARGIN_FRAMES as u64)
+        .ok_or_else(|| "Sync delay frame count overflows memory accounting".to_owned())?;
+    let per_channel_bytes = per_channel_elems
+        .checked_mul(std::mem::size_of::<f64>() as u64)
+        .ok_or_else(|| "Sync delay byte count overflows memory accounting".to_owned())?;
+    per_channel_bytes
+        .checked_mul(channels as u64)
+        .ok_or_else(|| "Multichannel sync delay byte count overflows memory accounting".to_owned())
+}
+
+/// Estimate resident `i16` prepend buffer bytes required by a positive live
+/// timeline alignment shift of `offset_ms` milliseconds at `sample_rate` Hz.
+pub fn estimated_timeline_prepend_bytes(
+    offset_ms: f64,
+    sample_rate: u32,
+    channels: usize,
+) -> Result<u64, String> {
+    if !offset_ms.is_finite() {
+        return Err("sync_offset_ms must be a finite number of milliseconds".to_owned());
+    }
+    let sr = f64::from(sample_rate.max(1));
+    let shifted = (offset_ms * 0.001 * sr).round();
+    let max_i16_frames = isize::MAX as usize / std::mem::size_of::<i16>();
+    if !shifted.is_finite() || shifted.abs() > max_i16_frames as f64 {
+        return Err(format!(
+            "Sync offset ({offset_ms} ms at {sample_rate} Hz) overflows addressable timeline frame count"
+        ));
+    }
+    if shifted <= 0.0 || channels == 0 {
+        return Ok(0);
+    }
+    let frames = shifted as u64;
+    frames
+        .checked_mul(channels as u64)
+        .and_then(|samples| samples.checked_mul(std::mem::size_of::<i16>() as u64))
+        .ok_or_else(|| "Timeline sync prepend buffer overflows memory accounting".to_owned())
+}
+
+/// Validate a single causal sync delay against the active R16 memory policy.
+///
+/// Standard and Performance modes enforce the active memory ceiling without
+/// any arbitrary fixed millisecond cap; YOLO mode lifts software budget caps
+/// while still rejecting arithmetic and address-space overflows.
+pub fn validate_sync_delay_against_budget(
+    delay_ms: f64,
+    sample_rate: u32,
+    channels: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> Result<u64, String> {
+    let bytes = estimated_sync_delay_bytes(delay_ms, sample_rate, channels)?;
+    if bytes == 0 || policy.mode.is_yolo() || !policy.bounded() {
+        return Ok(bytes);
+    }
+    let ceiling = policy.system_ceiling();
+    if bytes > ceiling {
+        return Err(format!(
+            "Sync offset delay ({delay_ms} ms at {sample_rate} Hz, {channels} ch) requires {bytes} bytes of resident delay history, exceeding the active {} memory budget ceiling ({ceiling} bytes); reduce sync_offset_ms, raise memory_budget.ceiling_bytes, or switch to Performance or YOLO mode",
+            policy.mode.label()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Validate a full live capture sync-offset group (per-source offsets plus
+/// master offset) against the active R16 memory policy.
+pub fn validate_sync_delay_group_against_budget(
+    source_offsets_ms: &[f64],
+    master_offset_ms: f64,
+    sample_rate: u32,
+    channels: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> Result<u64, String> {
+    if !master_offset_ms.is_finite() {
+        return Err("Master sync_offset_ms must be a finite number of milliseconds".to_owned());
+    }
+    for &offset in source_offsets_ms {
+        if !offset.is_finite() {
+            return Err("Source sync_offset_ms must be a finite number of milliseconds".to_owned());
+        }
+    }
+    let (effective_master_align_ms, causal_delays) =
+        compute_group_sync_delays(source_offsets_ms, master_offset_ms);
+    if !effective_master_align_ms.is_finite() {
+        return Err("Combined sync offset overflows finite milliseconds".to_owned());
+    }
+    let mut total_bytes =
+        estimated_timeline_prepend_bytes(effective_master_align_ms, sample_rate, channels)?;
+    for causal_ms in causal_delays {
+        let source_bytes = estimated_sync_delay_bytes(causal_ms, sample_rate, channels)?;
+        total_bytes = total_bytes.checked_add(source_bytes).ok_or_else(|| {
+            "Combined capture sync delay buffers overflow memory accounting".to_owned()
+        })?;
+    }
+    if total_bytes == 0 || policy.mode.is_yolo() || !policy.bounded() {
+        return Ok(total_bytes);
+    }
+    let ceiling = policy.system_ceiling();
+    if total_bytes > ceiling {
+        return Err(format!(
+            "Configured audio sync offsets require an estimated {total_bytes} bytes of resident delay memory at {sample_rate} Hz ({channels} ch), exceeding the active {} memory budget ceiling ({ceiling} bytes); reduce sync_offset_ms, raise memory_budget.ceiling_bytes, or switch to Performance or YOLO mode",
+            policy.mode.label()
+        ));
+    }
+    Ok(total_bytes)
+}
+
 /// Continuous fractional delay line with smooth raised-cosine dual-tap
 /// crossfading when delay changes at runtime.
-#[derive(Clone, Debug)]
+///
+/// Resident ring-buffer memory is pinned in the shared R16 residency ledger via
+/// [`crate::memory_budget::BudgetLease`] and grown exclusively via fallible
+/// allocation so over-budget or unallocatable sync offsets return a scoped
+/// error without disturbing existing state.
+#[derive(Debug)]
 struct SyncDelayLine {
+    // Declared before `lease` so ring buffers release heap memory before
+    // dropping their ledger reservation.
     history: Vec<VecDeque<f64>>,
+    lease: crate::memory_budget::BudgetLease,
+    budget_epoch: u64,
     current_delay: f64,
     fade_from_delay: f64,
     fade_to_delay: f64,
@@ -304,6 +474,8 @@ impl SyncDelayLine {
         let ch = channels.max(1);
         Self {
             history: (0..ch).map(|_| VecDeque::new()).collect(),
+            lease: crate::memory_budget::BudgetLease::empty(),
+            budget_epoch: crate::memory_budget::budget_config_epoch(),
             current_delay: 0.0,
             fade_from_delay: 0.0,
             fade_to_delay: 0.0,
@@ -317,10 +489,33 @@ impl SyncDelayLine {
         let ch = channels.max(1);
         if self.history.len() != ch {
             self.history = (0..ch).map(|_| VecDeque::new()).collect();
+            self.lease.release();
+            self.budget_epoch = crate::memory_budget::budget_config_epoch();
+            self.current_delay = 0.0;
+            self.fade_from_delay = 0.0;
+            self.fade_to_delay = 0.0;
             self.initialized = false;
             self.fade_len = 0;
             self.fade_pos = 0;
         }
+    }
+
+    fn live_bytes(&self) -> Result<u64, String> {
+        let elem_bytes = std::mem::size_of::<f64>() as u64;
+        let mut total = 0u64;
+        for ring in &self.history {
+            let cap_bytes = (ring.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| "Sync delay ring capacity overflows memory accounting".to_owned())?;
+            total = total
+                .checked_add(cap_bytes)
+                .ok_or_else(|| "Sync delay live bytes overflow memory accounting".to_owned())?;
+        }
+        Ok(total)
+    }
+
+    fn reserved_bytes(&self) -> u64 {
+        self.lease.reserved_bytes()
     }
 
     fn active_target(&self) -> f64 {
@@ -331,38 +526,164 @@ impl SyncDelayLine {
         }
     }
 
-    fn set_target(&mut self, target_delay_frames: f64, smoothing_frames: usize) {
+    fn sync_lease_best_effort(&mut self) {
+        if let Ok(live) = self.live_bytes() {
+            let _ = self.lease.resize(SYNC_DELAY_LEASE_SCOPE, live, false);
+        }
+        self.budget_epoch = crate::memory_budget::budget_config_epoch();
+    }
+
+    fn check_policy_if_epoch_changed(&mut self, bytes: u64) -> Result<(), String> {
+        let current_epoch = crate::memory_budget::budget_config_epoch();
+        if self.budget_epoch == current_epoch {
+            return Ok(());
+        }
+        if bytes > 0 && !crate::memory_budget::effective_config().mode.is_yolo() {
+            let policy = crate::memory_budget::effective_config()
+                .to_policy(crate::memory_budget::measure_system());
+            if policy.bounded() && bytes > policy.system_ceiling() {
+                return Err(format!(
+                    "{SYNC_DELAY_LEASE_SCOPE} needs {bytes} bytes of resident memory and the active {} memory budget allows {}",
+                    policy.mode.label(),
+                    policy.system_ceiling()
+                ));
+            }
+        }
+        if bytes != self.lease.reserved_bytes() || crate::memory_budget::effective_config().mode.is_yolo() {
+            self.lease.resize(SYNC_DELAY_LEASE_SCOPE, bytes, false)?;
+        }
+        self.budget_epoch = current_epoch;
+        Ok(())
+    }
+
+    fn reserve_rings_for(&mut self, reserve_cap: usize) -> Result<(), String> {
+        let elem_bytes = std::mem::size_of::<f64>() as u64;
+        let mut est_bytes = 0u64;
+        for ring in &self.history {
+            let target_cap = ring.capacity().max(reserve_cap);
+            let ring_bytes = (target_cap as u64)
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| "Sync delay byte count overflows memory accounting".to_owned())?;
+            est_bytes = est_bytes
+                .checked_add(ring_bytes)
+                .ok_or_else(|| "Sync delay byte count overflows memory accounting".to_owned())?;
+        }
+
+        // Enforce active R16 memory policy BEFORE touching any ring buffer.
+        self.check_policy_if_epoch_changed(est_bytes)?;
+        self.lease.resize(SYNC_DELAY_LEASE_SCOPE, est_bytes, false)?;
+
+        let prev_lens: Vec<usize> = self.history.iter().map(VecDeque::len).collect();
+        for (idx, ring) in self.history.iter_mut().enumerate() {
+            if ring.capacity() < reserve_cap {
+                let additional = reserve_cap.saturating_sub(ring.len());
+                if let Err(err) = ring.try_reserve_exact(additional) {
+                    // Roll back any rings grown earlier in this loop so failed
+                    // allocation leaves no lingering memory and keeps prior state.
+                    for (rollback_idx, prev_len) in prev_lens.iter().copied().enumerate().take(idx + 1) {
+                        self.history[rollback_idx].shrink_to(prev_len);
+                    }
+                    self.sync_lease_best_effort();
+                    return Err(format!(
+                        "Could not allocate sync delay buffer ({est_bytes} bytes): {err}"
+                    ));
+                }
+            }
+        }
+
+        // Reconcile the lease against actual live allocator capacity (for example
+        // VecDeque's power-of-two rounding) and roll back cleanly if live capacity
+        // exceeds the active budget.
+        let actual_live_bytes = match self.live_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                for (rollback_idx, prev_len) in prev_lens.iter().copied().enumerate() {
+                    self.history[rollback_idx].shrink_to(prev_len);
+                }
+                self.sync_lease_best_effort();
+                return Err(err);
+            }
+        };
+        if let Err(err) = self
+            .lease
+            .resize(SYNC_DELAY_LEASE_SCOPE, actual_live_bytes, false)
+        {
+            for (rollback_idx, prev_len) in prev_lens.iter().copied().enumerate() {
+                self.history[rollback_idx].shrink_to(prev_len);
+            }
+            self.sync_lease_best_effort();
+            return Err(err);
+        }
+        self.budget_epoch = crate::memory_budget::budget_config_epoch();
+        Ok(())
+    }
+
+    fn shrink_if_oversized(&mut self, keep: usize) {
+        let shrink_threshold = keep.saturating_mul(2).saturating_add(64);
+        let mut shrank = false;
+        for ring in &mut self.history {
+            if ring.capacity() > shrink_threshold {
+                ring.shrink_to(keep.saturating_add(1));
+                shrank = true;
+            }
+        }
+        if shrank {
+            self.sync_lease_best_effort();
+        }
+    }
+
+    fn set_target(&mut self, target_delay_frames: f64, smoothing_frames: usize) -> Result<(), String> {
+        let target_ceil = ceil_delay_frames_checked(target_delay_frames)?;
         let target = target_delay_frames.max(0.0);
         if !self.initialized {
-            self.current_delay = target;
-            self.fade_from_delay = target;
-            self.fade_to_delay = target;
-            self.fade_pos = 0;
-            self.fade_len = 0;
-            let prefill = (target.ceil() as usize).saturating_add(4);
+            let prefill = target_ceil
+                .checked_add(4)
+                .ok_or_else(|| "Sync delay prefill overflows addressable capacity".to_owned())?;
+            let reserve_cap = target_ceil
+                .checked_add(DELAY_LINE_MARGIN_FRAMES)
+                .ok_or_else(|| "Sync delay capacity overflows addressable capacity".to_owned())?;
+            self.reserve_rings_for(reserve_cap)?;
             for ring in &mut self.history {
                 ring.clear();
                 ring.resize(prefill, 0.0);
             }
-            self.initialized = true;
-            return;
-        }
-        if (target - self.active_target()).abs() <= 1e-6 {
-            return;
-        }
-        if smoothing_frames <= 1 {
             self.current_delay = target;
             self.fade_from_delay = target;
             self.fade_to_delay = target;
             self.fade_pos = 0;
             self.fade_len = 0;
-            let need = (target.ceil() as usize).saturating_add(4);
+            self.initialized = true;
+            return Ok(());
+        }
+        if (target - self.active_target()).abs() <= 1e-6 {
+            let live = self.live_bytes()?;
+            self.check_policy_if_epoch_changed(live)?;
+            return Ok(());
+        }
+        if smoothing_frames <= 1 {
+            let need = target_ceil
+                .checked_add(4)
+                .ok_or_else(|| "Sync delay prefill overflows addressable capacity".to_owned())?;
+            let reserve_cap = target_ceil
+                .checked_add(DELAY_LINE_MARGIN_FRAMES)
+                .ok_or_else(|| "Sync delay capacity overflows addressable capacity".to_owned())?;
+            self.reserve_rings_for(reserve_cap)?;
             for ring in &mut self.history {
                 while ring.len() < need {
                     ring.push_front(0.0);
                 }
+                let keep = target_ceil.saturating_add(8);
+                while ring.len() > keep {
+                    ring.pop_front();
+                }
             }
-            return;
+            self.current_delay = target;
+            self.fade_from_delay = target;
+            self.fade_to_delay = target;
+            self.fade_pos = 0;
+            self.fade_len = 0;
+            self.shrink_if_oversized(target_ceil.saturating_add(8));
+            return Ok(());
         }
         let start_delay = if self.fade_len > 0 && self.fade_pos < self.fade_len {
             let t = self.fade_pos as f64 / self.fade_len as f64;
@@ -370,16 +691,24 @@ impl SyncDelayLine {
         } else {
             self.current_delay
         };
-        self.fade_from_delay = start_delay;
-        self.fade_to_delay = target;
-        self.fade_pos = 0;
-        self.fade_len = smoothing_frames;
-        let max_need = (start_delay.max(target).ceil() as usize).saturating_add(4);
+        let max_ceil = ceil_delay_frames_checked(start_delay.max(target))?;
+        let max_need = max_ceil
+            .checked_add(4)
+            .ok_or_else(|| "Sync delay crossfade buffer overflows addressable capacity".to_owned())?;
+        let reserve_cap = max_ceil
+            .checked_add(DELAY_LINE_MARGIN_FRAMES)
+            .ok_or_else(|| "Sync delay crossfade capacity overflows addressable capacity".to_owned())?;
+        self.reserve_rings_for(reserve_cap)?;
         for ring in &mut self.history {
             while ring.len() < max_need {
                 ring.push_front(0.0);
             }
         }
+        self.fade_from_delay = start_delay;
+        self.fade_to_delay = target;
+        self.fade_pos = 0;
+        self.fade_len = smoothing_frames;
+        Ok(())
     }
 
     fn read_tap(ring: &VecDeque<f64>, delay: f64) -> f64 {
@@ -426,9 +755,9 @@ impl SyncDelayLine {
             0.0
         };
         let keep = if fading {
-            self.fade_from_delay.max(self.fade_to_delay).ceil() as usize + 8
+            (self.fade_from_delay.max(self.fade_to_delay).ceil() as usize).saturating_add(8)
         } else {
-            self.current_delay.ceil() as usize + 8
+            (self.current_delay.ceil() as usize).saturating_add(8)
         };
         for c in 0..ch {
             let ring = &mut self.history[c];
@@ -451,6 +780,13 @@ impl SyncDelayLine {
                 self.current_delay = self.fade_to_delay;
                 self.fade_pos = 0;
                 self.fade_len = 0;
+                let final_keep = (self.current_delay.ceil() as usize).saturating_add(8);
+                for ring in &mut self.history {
+                    while ring.len() > final_keep {
+                        ring.pop_front();
+                    }
+                }
+                self.shrink_if_oversized(final_keep);
             }
         }
     }
@@ -463,7 +799,7 @@ impl SyncDelayLine {
 /// Stateful per-source real-time processor for click-free left/right balance,
 /// constant-power panning, multichannel-aware mono downmix, and continuous
 /// per-source synchronization delay.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SourceBalanceSyncProcessor {
     sample_rate: u32,
     channels: usize,
@@ -475,22 +811,28 @@ pub struct SourceBalanceSyncProcessor {
 }
 
 impl SourceBalanceSyncProcessor {
-    pub fn new(channels: usize, sample_rate: u32, initial: SourceBalanceSyncConfig) -> Self {
+    pub fn new(
+        channels: usize,
+        sample_rate: u32,
+        initial: SourceBalanceSyncConfig,
+    ) -> Result<Self, String> {
+        initial.validate()?;
         let ch = channels.max(1);
+        let sr = sample_rate.max(1);
         let (left, right) = pan_gains(initial.balance, initial.pan_law);
         let mono = if initial.mono_downmix { 1.0 } else { 0.0 };
         let mut delay = SyncDelayLine::new(ch);
-        let init_delay = initial.sync_offset_ms.max(0.0) * 0.001 * f64::from(sample_rate.max(1));
-        delay.set_target(init_delay, 0);
-        Self {
-            sample_rate: sample_rate.max(1),
+        let init_delay = sync_delay_frames_from_ms(initial.sync_offset_ms, sr)?;
+        delay.set_target(init_delay, 0)?;
+        Ok(Self {
+            sample_rate: sr,
             channels: ch,
             initialized: true,
             current_left: left,
             current_right: right,
             current_mono: mono,
             delay,
-        }
+        })
     }
 
     /// Reconfigure sample rate or channel count if the incoming stream format changes.
@@ -520,16 +862,25 @@ impl SourceBalanceSyncProcessor {
         sample_rate: u32,
         target: SourceBalanceSyncConfig,
         target_delay_ms: f64,
-    ) {
+    ) -> Result<(), String> {
+        target.validate()?;
         let ch = channels.max(1);
+        let sr_u32 = sample_rate.max(1);
+        let sr = f64::from(sr_u32);
+        let smooth_f = (target.smoothing_ms.max(0.0) * 0.001 * sr).round();
+        let smooth_frames = if !smooth_f.is_finite() || smooth_f >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            smooth_f.max(0.0) as usize
+        };
+        let delay_frames = sync_delay_frames_from_ms(target_delay_ms, sr_u32)?;
         if samples.len() < ch {
-            return;
+            self.ensure_format(ch, sr_u32, target);
+            self.delay.set_target(delay_frames, smooth_frames)?;
+            return Ok(());
         }
-        self.ensure_format(ch, sample_rate, target);
-        let sr = f64::from(self.sample_rate);
-        let smooth_frames = (target.smoothing_ms.max(0.0) * 0.001 * sr).round() as usize;
-        let delay_frames = target_delay_ms.max(0.0) * 0.001 * sr;
-        self.delay.set_target(delay_frames, smooth_frames);
+        self.ensure_format(ch, sr_u32, target);
+        self.delay.set_target(delay_frames, smooth_frames)?;
 
         let (target_left, target_right) = pan_gains(target.balance, target.pan_law);
         let target_mono = if target.mono_downmix { 1.0 } else { 0.0 };
@@ -613,6 +964,10 @@ impl SourceBalanceSyncProcessor {
                 }
             }
         }
+        if !need_delay {
+            self.delay.shrink_if_oversized(8);
+        }
+        Ok(())
     }
 
     /// Process interleaved `i16` multichannel PCM in place using full `f64`
@@ -624,22 +979,33 @@ impl SourceBalanceSyncProcessor {
         sample_rate: u32,
         target: SourceBalanceSyncConfig,
         target_delay_ms: f64,
-    ) {
+    ) -> Result<(), String> {
         let ch = channels.max(1);
         let usable = (samples.len() / ch) * ch;
         if usable == 0 {
-            return;
+            let mut empty = [];
+            return self.process_interleaved_f64(&mut empty, ch, sample_rate, target, target_delay_ms);
         }
-        let mut buf: Vec<f64> = samples[..usable].iter().map(|&s| f64::from(s)).collect();
-        self.process_interleaved_f64(&mut buf, ch, sample_rate, target, target_delay_ms);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(usable)
+            .map_err(|err| format!("Could not allocate audio balance scratch buffer: {err}"))?;
+        buf.extend(samples[..usable].iter().map(|&s| f64::from(s)));
+        self.process_interleaved_f64(&mut buf, ch, sample_rate, target, target_delay_ms)?;
         for (dst, &val) in samples[..usable].iter_mut().zip(buf.iter()) {
             *dst = val.round().clamp(-32768.0, 32767.0) as i16;
         }
+        Ok(())
     }
 
     /// Number of delayed frames currently buffered in this source's delay line.
     pub fn held_delay_frames(&self) -> usize {
         self.delay.held_delay_frames()
+    }
+
+    /// Bytes currently reserved in the shared R16 residency ledger by this
+    /// processor's delay line.
+    pub fn reserved_delay_bytes(&self) -> u64 {
+        self.delay.reserved_bytes()
     }
 
     /// Drain `frames` of remaining buffered tail by feeding silence.
@@ -648,10 +1014,24 @@ impl SourceBalanceSyncProcessor {
         frames: usize,
         target: SourceBalanceSyncConfig,
         target_delay_ms: f64,
-    ) -> Vec<f64> {
-        let mut buf = vec![0.0f64; frames.saturating_mul(self.channels)];
-        self.process_interleaved_f64(&mut buf, self.channels, self.sample_rate, target, target_delay_ms);
-        buf
+    ) -> Result<Vec<f64>, String> {
+        let total = frames
+            .checked_mul(self.channels)
+            .ok_or_else(|| "Drain sample count overflows addressable capacity".to_owned())?;
+        let bytes = (total as u64)
+            .checked_mul(std::mem::size_of::<f64>() as u64)
+            .ok_or_else(|| "Drain buffer byte count overflows memory accounting".to_owned())?;
+        let _drain_lease = crate::memory_budget::BudgetLease::reserve(
+            "studio_audio_mixer.sync_drain",
+            bytes,
+            false,
+        )?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(total)
+            .map_err(|err| format!("Could not allocate sync delay drain buffer ({bytes} bytes): {err}"))?;
+        buf.resize(total, 0.0);
+        self.process_interleaved_f64(&mut buf, self.channels, self.sample_rate, target, target_delay_ms)?;
+        Ok(buf)
     }
 }
 
@@ -1296,6 +1676,12 @@ pub enum MixerError {
         /// Why it was refused.
         reason: &'static str,
     },
+    /// A delay line or working buffer exceeded the active memory budget or
+    /// failed fallible allocation.
+    MemoryBudgetExceeded {
+        /// Why the allocation or memory-budget admission was refused.
+        reason: String,
+    },
 }
 
 impl fmt::Display for MixerError {
@@ -1323,6 +1709,7 @@ impl fmt::Display for MixerError {
                 "the source of track {track} carries {found} frames, the other sources carry {expected}"
             ),
             MixerError::InvalidSetting { field, reason } => write!(f, "{field}: {reason}"),
+            MixerError::MemoryBudgetExceeded { reason } => write!(f, "{reason}"),
         }
     }
 }
@@ -1587,6 +1974,17 @@ impl Mixer {
         settings: TrackSettings,
     ) -> Result<(), MixerError> {
         validate_track_settings(&settings)?;
+        if settings.smoothing_ms > 0.0 && settings.sync_offset_ms > 0.0 {
+            let policy = crate::memory_budget::effective_config()
+                .to_policy(crate::memory_budget::measure_system());
+            validate_sync_delay_against_budget(
+                settings.sync_offset_ms,
+                self.sample_rate,
+                settings.channels,
+                &policy,
+            )
+            .map_err(|reason| MixerError::MemoryBudgetExceeded { reason })?;
+        }
         let track = self
             .tracks
             .get_mut(index)
@@ -1627,6 +2025,17 @@ impl Mixer {
     /// Adds a track and returns its index.
     pub fn add_track(&mut self, settings: TrackSettings) -> Result<usize, MixerError> {
         validate_track_settings(&settings)?;
+        if settings.smoothing_ms > 0.0 && settings.sync_offset_ms > 0.0 {
+            let policy = crate::memory_budget::effective_config()
+                .to_policy(crate::memory_budget::measure_system());
+            validate_sync_delay_against_budget(
+                settings.sync_offset_ms,
+                self.sample_rate,
+                settings.channels,
+                &policy,
+            )
+            .map_err(|reason| MixerError::MemoryBudgetExceeded { reason })?;
+        }
         self.tracks.push(Track::new(&settings, self.sample_rate));
         Ok(self.tracks.len() - 1)
     }
@@ -1708,7 +2117,7 @@ impl Mixer {
 
         // Every track is processed on its own. The tracks are independent, so
         // they are spread over the cores the machine has.
-        let signals = self.process_tracks(sources, &keys, frames);
+        let signals = self.process_tracks(sources, &keys, frames)?;
 
         // Snapshot per-track smooth transition start/end trajectories before
         // bus accumulation so every bus reads identical smooth curves.
@@ -1879,8 +2288,9 @@ impl Mixer {
         sources: &[Block],
         keys: &[Option<Vec<f64>>],
         frames: usize,
-    ) -> Vec<Vec<Vec<f64>>> {
+    ) -> Result<Vec<Vec<Vec<f64>>>, MixerError> {
         let sample_rate = self.sample_rate;
+        let local_budget = crate::memory_budget::local_config();
         let tracks = &mut self.tracks;
         let track_count = tracks.len();
         let workers = worker_count(track_count);
@@ -1892,10 +2302,13 @@ impl Mixer {
             base += chunk_size;
         }
         let mut signals: Vec<Vec<Vec<f64>>> = Vec::with_capacity(track_count);
+        let mut first_error: Option<MixerError> = None;
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunks.len());
             for (base, chunk) in chunks {
                 handles.push(scope.spawn(move || {
+                    let _local_guard =
+                        local_budget.map(crate::memory_budget::enter_local_config);
                     let mut produced = Vec::with_capacity(chunk.len());
                     for (offset, track) in chunk.iter_mut().enumerate() {
                         let index = base + offset;
@@ -1905,17 +2318,26 @@ impl Mixer {
                             keys.get(index).and_then(|entry| entry.as_ref()),
                             frames,
                             sample_rate,
-                        ));
+                        )?);
                     }
-                    produced
+                    Ok::<Vec<Vec<Vec<f64>>>, MixerError>(produced)
                 }));
             }
             for handle in handles {
-                let produced = handle.join().expect("a track worker finished");
-                signals.extend(produced);
+                match handle.join().expect("a track worker finished") {
+                    Ok(produced) => signals.extend(produced),
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
             }
         });
-        signals
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(signals)
     }
 
     /// Runs the limiter of a mix, when the mix has one.
@@ -1967,7 +2389,7 @@ fn process_track(
     key: Option<&Vec<f64>>,
     frames: usize,
     sample_rate: u32,
-) -> Vec<Vec<f64>> {
+) -> Result<Vec<Vec<f64>>, MixerError> {
     let channels = track.settings.channels;
     let mut signal = vec![vec![0.0; frames]; channels];
     if let Some(source) = source {
@@ -1979,13 +2401,20 @@ fn process_track(
     }
     if track.settings.smoothing_ms > 0.0 && track.settings.sync_offset_ms >= 0.0 {
         let rate = f64::from(sample_rate.max(1));
-        let delay_frames = track.settings.sync_offset_ms * 0.001 * rate;
-        let smooth_frames = (track.settings.smoothing_ms * 0.001 * rate).round() as usize;
+        let delay_frames = sync_delay_frames_from_ms(track.settings.sync_offset_ms, sample_rate)
+            .map_err(|reason| MixerError::MemoryBudgetExceeded { reason })?;
+        let smooth_f = (track.settings.smoothing_ms * 0.001 * rate).round();
+        let smooth_frames = if !smooth_f.is_finite() || smooth_f >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            smooth_f.max(0.0) as usize
+        };
         let line = track
             .streaming_delay
             .get_or_insert_with(|| SyncDelayLine::new(channels));
         line.ensure_channels(channels);
-        line.set_target(delay_frames, smooth_frames);
+        line.set_target(delay_frames, smooth_frames)
+            .map_err(|reason| MixerError::MemoryBudgetExceeded { reason })?;
         let mut scratch = vec![0.0f64; channels];
         for frame in 0..frames {
             for c in 0..channels {
@@ -2011,7 +2440,7 @@ fn process_track(
     if let Some(sidechain) = &mut track.sidechain {
         sidechain.process(&mut signal, key);
     }
-    signal
+    Ok(signal)
 }
 
 /// Places a source on the timeline.
@@ -2047,7 +2476,7 @@ fn apply_sync_offset(signal: &mut [Vec<f64>], offset_ms: f64, sample_rate: u32) 
 /// around it. A position outside the signal reads as silence.
 fn interpolate(samples: &[f64], position: f64) -> f64 {
     let last = samples.len() as isize - 1;
-    if position < 0.0 || position > last as f64 {
+    if !position.is_finite() || position < 0.0 || position > last as f64 {
         return 0.0;
     }
     let base = position.floor() as isize;

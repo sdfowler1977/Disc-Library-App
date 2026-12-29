@@ -863,10 +863,21 @@ fn output_samples(frames: usize, channels: usize) -> Result<Vec<f32>, String> {
     let count = frames
         .checked_mul(channels)
         .ok_or("Output length overflow")?;
+    let bytes = (count as u64)
+        .checked_mul(std::mem::size_of::<f32>() as u64)
+        .ok_or("Output buffer byte count overflows memory accounting")?;
+    let policy = disc_library::memory_budget::shared_system_policy();
+    if !policy.mode.is_yolo() && policy.bounded() && bytes > policy.system_ceiling() {
+        return Err(format!(
+            "Mixer output buffer ({frames} frames x {channels} ch) requires {bytes} bytes, exceeding the active {} memory budget ceiling ({} bytes); reduce sync_offset_ms, raise memory_budget.ceiling_bytes, or switch to Performance or YOLO mode",
+            policy.mode.label(),
+            policy.system_ceiling()
+        ));
+    }
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(count)
-        .map_err(|_| "Output allocation failed")?;
+        .map_err(|err| format!("Output allocation failed ({bytes} bytes): {err}"))?;
     samples.resize(count, 0.0);
     Ok(samples)
 }
@@ -911,6 +922,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
     let input = source(x)?;
     match name {
         "studio_audio_mixer" | "mixer_widgets" => {
+            crate::engine_cli::sync_memory_budget_settings()?;
             let pan = parse_mixer_balance(x)?;
             let pan_law = parse_mixer_pan_law(x)?;
             let mono_downmix = parse_optional_bool(x, "mono_downmix", false)?;
@@ -2763,6 +2775,7 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
     }
     let result: Clip = match name {
         "studio_audio_mixer" | "mixer_widgets" => {
+            crate::engine_cli::sync_memory_budget_settings()?;
             let tracks = x.get("tracks").and_then(Value::as_array);
             let mut specs: Vec<&Value> = tracks
                 .map(|tracks| tracks.iter().collect())
@@ -2833,7 +2846,7 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                     }
                     let sync_ms = number(spec, "sync_offset_ms", 0.0)?;
                     let total_shift_frames = (offset * rate as f64 + sync_ms * 0.001 * rate as f64).round();
-                    if !total_shift_frames.is_finite() || total_shift_frames > usize::MAX as f64 {
+                    if !total_shift_frames.is_finite() || total_shift_frames.abs() > isize::MAX as f64 {
                         return Err("Track offset overflow".into());
                     }
                     let end_frames = if total_shift_frames >= 0.0 {

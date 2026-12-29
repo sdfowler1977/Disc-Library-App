@@ -1475,6 +1475,64 @@ fn find_scene(scenes: &SceneSet, target: &str) -> Option<usize> {
     scenes.scenes.iter().position(|s| s.name == target)
 }
 
+fn validate_live_track_sync_budget(
+    st: &StudioState,
+    policy: &disc_library::memory_budget::BudgetPolicy,
+    track: u64,
+    sync_offset_ms: f64,
+) -> R<()> {
+    let sample_rate = st
+        .limits
+        .get_int("audio.sample_rate_hz")
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(48_000);
+    let channels = match st.limits.get_text("audio.channels").ok().as_deref() {
+        Some("mono") => 1,
+        Some("surround_2_1") => 3,
+        Some("surround_4_0") => 4,
+        Some("surround_5_1") => 6,
+        Some("surround_7_1") => 8,
+        _ => 2,
+    };
+    let global_sync_ms = st.limits.get_int("audio.sync_offset_ms").unwrap_or(0) as f64;
+    let master_track_ms = if track == 1 {
+        sync_offset_ms
+    } else {
+        st.audio.get(&1).map_or(0.0, |s| s.sync_offset_ms)
+    };
+    let mut source_offsets: Vec<f64> = Vec::new();
+    let mut saw_target = track == 1;
+    for (&tid, state) in &st.audio {
+        if tid <= 1 {
+            continue;
+        }
+        if tid == track {
+            source_offsets.push(sync_offset_ms);
+            saw_target = true;
+        } else {
+            source_offsets.push(state.sync_offset_ms);
+        }
+    }
+    if !saw_target {
+        source_offsets.push(sync_offset_ms);
+    }
+    if source_offsets.iter().any(|&off| off < 0.0)
+        && !source_offsets.iter().any(|&off| off >= 0.0)
+    {
+        source_offsets.push(0.0);
+    }
+    disc_library::studio_audio_mixer::validate_sync_delay_group_against_budget(
+        &source_offsets,
+        global_sync_ms + master_track_ms,
+        sample_rate,
+        channels,
+        policy,
+    )?;
+    Ok(())
+}
+
 fn audio_track(st: &mut StudioState, track: u64) -> R<&mut AudioTrackState> {
     let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
     if track == 0 || (configured > 0 && track > st.track_count) {
@@ -4974,8 +5032,15 @@ impl Studio {
                 return Err("smoothing_ms must be a finite non-negative number".into());
             }
         }
+        let policy = crate::engine_cli::effective_memory_budget_policy()
+            .unwrap_or_else(|_| disc_library::memory_budget::shared_system_policy());
         let (result, event) = {
             let mut st = self.lock();
+            let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
+            if track == 0 || (configured > 0 && track > st.track_count) {
+                return Err(format!("The studio carries {} audio tracks numbered from 1", st.track_count));
+            }
+            validate_live_track_sync_budget(&st, &policy, track, sync_offset_ms)?;
             let state = audio_track(&mut st, track)?;
             state.sync_offset_ms = sync_offset_ms;
             if let Some(ms) = smoothing_ms {
@@ -5061,6 +5126,14 @@ impl Studio {
                 return Err("smoothing_ms must be a finite non-negative number".into());
             }
         }
+        let policy = if sync_offset_ms.is_some() {
+            Some(
+                crate::engine_cli::effective_memory_budget_policy()
+                    .unwrap_or_else(|_| disc_library::memory_budget::shared_system_policy()),
+            )
+        } else {
+            None
+        };
         let (result, event) = {
             let mut st = self.lock();
             if let Some(g) = gain_db {
@@ -5068,6 +5141,13 @@ impl Studio {
                 let options = serde_json::from_str(&defaults)
                     .map_err(|e| format!("studio.json: studio_audio_mixer: {e}"))?;
                 crate::sound::check_gain(&options, g)?;
+            }
+            if let (Some(off), Some(policy)) = (sync_offset_ms, policy.as_ref()) {
+                let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
+                if track == 0 || (configured > 0 && track > st.track_count) {
+                    return Err(format!("The studio carries {} audio tracks numbered from 1", st.track_count));
+                }
+                validate_live_track_sync_budget(&st, policy, track, off)?;
             }
             let state = audio_track(&mut st, track)?;
             if let Some(g) = gain_db {
