@@ -8131,6 +8131,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::tiff_sequence::operation_with_cancel(&x, Some(cancel))
         }
+        "tga_sequence_export" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::tga_sequence::operation_with_cancel(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
