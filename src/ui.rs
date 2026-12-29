@@ -2648,6 +2648,8 @@ impl App {
             || key.starts_with("lib:convert-")
             || key == "lib:stream"
             || key.starts_with("lib:stream-")
+            || key.starts_with("lib:radio-")
+            || key.starts_with("lib:edit:radio-")
             || key == "lib:resync"
             || key.starts_with("lib:resync-")
             || (self.lib.convert_view
@@ -9805,3 +9807,4 @@ audio_mute track=3 mute=true
 
 include!("conversion_controls.rs");
 include!("library_ui.rs");
+include!("radio_ui.rs");
