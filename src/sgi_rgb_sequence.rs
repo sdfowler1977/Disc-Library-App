@@ -288,13 +288,8 @@ impl SequenceConfig {
     }
 
     /// Effective R16 resource mode for this run.
-    #[allow(dead_code)]
     pub fn effective_resource_mode(&self) -> ResourceMode {
-        if self.yolo {
-            return ResourceMode::Yolo;
-        }
-        self.resource_mode
-            .unwrap_or_else(|| shared_config().mode)
+        resolve_resource_mode(self.resource_mode, self.yolo)
     }
 }
 
@@ -519,17 +514,17 @@ fn parse_budget_overrides(fields: &Map<String, Value>) -> R<(Option<ResourceMode
     Ok((parsed_mode, memory_budget_bytes, yolo))
 }
 
+/// Resolve the effective R16 resource mode from explicit per-request overrides
+/// and the process-wide `shared_config()` default.
+fn resolve_resource_mode(resource_mode: Option<ResourceMode>, yolo: bool) -> ResourceMode {
+    if yolo {
+        return ResourceMode::Yolo;
+    }
+    resource_mode.unwrap_or_else(|| shared_config().mode)
+}
+
 /// Resolve the active R16 mode, effective byte ceiling, and uncapped flag.
-fn resolve_budget_ceiling(
-    resource_mode: Option<ResourceMode>,
-    memory_budget_bytes: u64,
-    yolo: bool,
-) -> (ResourceMode, u64, bool) {
-    let mode = if yolo {
-        ResourceMode::Yolo
-    } else {
-        resource_mode.unwrap_or_else(|| shared_config().mode)
-    };
+fn resolve_budget_ceiling(mode: ResourceMode, memory_budget_bytes: u64) -> (ResourceMode, u64, bool) {
     let shared = shared_config();
     let ceiling = if memory_budget_bytes > 0 {
         Ceiling::Bytes(memory_budget_bytes)
@@ -664,7 +659,7 @@ pub struct StreamBudget {
 impl StreamBudget {
     /// Plan streaming concurrency, queue depth, and reader cache size from the
     /// active R16 resource mode and configured memory budget without artificial caps.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn plan(
         config: &SequenceConfig,
         width: u32,
@@ -698,7 +693,7 @@ impl StreamBudget {
         manifest_entry_bytes: u64,
     ) -> R<Self> {
         let (mode, effective_bytes, uncapped) =
-            resolve_budget_ceiling(config.resource_mode, config.memory_budget_bytes, config.yolo);
+            resolve_budget_ceiling(config.effective_resource_mode(), config.memory_budget_bytes);
 
         let pixels = u64::from(width)
             .checked_mul(u64::from(height))
@@ -860,8 +855,10 @@ impl ProbeBudget {
         memory_budget_bytes: u64,
         yolo: bool,
     ) -> R<Self> {
-        let (mode, effective_bytes, uncapped) =
-            resolve_budget_ceiling(resource_mode, memory_budget_bytes, yolo);
+        let (mode, effective_bytes, uncapped) = resolve_budget_ceiling(
+            resolve_resource_mode(resource_mode, yolo),
+            memory_budget_bytes,
+        );
 
         let total_samples = u64::from(width)
             .checked_mul(u64::from(height))
@@ -1574,7 +1571,7 @@ fn encode_frame(
 }
 
 /// The facts a decoded SGI file carries.
-#[allow(dead_code)]
+#[cfg(test)]
 pub struct Decoded {
     /// Whether the file carries the standard 512-byte SGI header block.
     pub headered: bool,
@@ -2394,57 +2391,6 @@ fn decode_bytes_with_label(bytes: &[u8], hints: &ProbeHints, label: &str) -> R<D
             samples,
         })
     }
-}
-
-/// Reads a standard SGI file (or headerless `.rgb` file) from disk by streaming
-/// scanlines without holding a whole-file raw byte copy in memory.
-#[allow(dead_code)]
-pub fn decode_file(path: &Path, hints: &ProbeHints) -> R<Decoded> {
-    let label = path.display().to_string();
-    let meta = inspect_sgi_file(path, hints, &label)?;
-    let total_samples = (meta.width as usize)
-        .checked_mul(meta.height as usize)
-        .and_then(|area| area.checked_mul(usize::from(meta.channels)))
-        .ok_or("the image is larger than memory can index")?;
-    let mut samples = vec![0u16; total_samples];
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (offset, datasize, _) = stream_sgi_scanlines(
-        &mut file,
-        &meta,
-        &label,
-        None,
-        |stored_plane, stored_row, row_samples| {
-            scatter_scanline_into_samples(
-                row_samples,
-                stored_plane,
-                stored_row,
-                meta.width,
-                meta.height,
-                meta.channels,
-                meta.orientation,
-                &mut samples,
-            );
-        },
-    )?;
-    Ok(Decoded {
-        headered: meta.headered,
-        width: meta.width,
-        height: meta.height,
-        channels: meta.channels,
-        bpc: meta.bpc,
-        bit_depth: meta.bit_depth,
-        dimension: meta.dimension,
-        storage: meta.storage,
-        pixmin: meta.pixmin,
-        pixmax: meta.pixmax,
-        image_name: meta.image_name,
-        colormap: meta.colormap,
-        imasize: meta.imasize,
-        datasize,
-        offset,
-        orientation: meta.orientation,
-        samples,
-    })
 }
 
 /// Byte footprint of a decoded `Picture`.
@@ -3588,7 +3534,7 @@ fn export_source_action(input: &Value) -> R<Value> {
     let output = PathBuf::from(&output_dir);
     let path = Path::new(&source);
     let (_, effective_bytes, uncapped) =
-        resolve_budget_ceiling(config.resource_mode, config.memory_budget_bytes, config.yolo);
+        resolve_budget_ceiling(config.effective_resource_mode(), config.memory_budget_bytes);
     let max_index_bytes = if uncapped { None } else { Some(effective_bytes) };
     let need_alpha = config.channels == 2 || config.channels == 4;
 
@@ -3779,7 +3725,7 @@ fn export_timeline_action(input: &Value) -> R<Value> {
     }
     let output = PathBuf::from(&output_dir);
     let (_, effective_bytes, uncapped) =
-        resolve_budget_ceiling(config.resource_mode, config.memory_budget_bytes, config.yolo);
+        resolve_budget_ceiling(config.effective_resource_mode(), config.memory_budget_bytes);
     let max_index_bytes = if uncapped { None } else { Some(effective_bytes) };
 
     let text = match fields.get("timeline_text").and_then(Value::as_str) {
@@ -4060,7 +4006,7 @@ mod tests {
         decode_bytes_with_label(file, hints, "test-memory.sgi").expect("the file decodes")
     }
 
-    /// Independent spec-derived SGI parser (does NOT share code with `decode_file`)
+    /// Independent spec-derived SGI parser (does NOT share code with the module decoder)
     /// used to verify files emitted by `encode_frame`.
     fn independent_parse_standard_sgi(bytes: &[u8]) -> (u8, u8, u16, u16, u16, u16, String, Vec<u16>) {
         assert!(bytes.len() >= 512, "standard SGI file must have 512-byte header");
@@ -4231,12 +4177,20 @@ mod tests {
         verbatim_1x1[24..33].copy_from_slice(b"ext-rgb8\0");
         verbatim_1x1.extend_from_slice(&[0x10, 0x80, 0xf0]); // R, G, B planes
         let decoded = decode_bytes(&verbatim_1x1, &ProbeHints::default());
+        assert!(decoded.headered);
         assert_eq!(decoded.width, 1);
         assert_eq!(decoded.height, 1);
         assert_eq!(decoded.channels, 3);
         assert_eq!(decoded.bpc, 1);
         assert_eq!(decoded.bit_depth, 8);
         assert_eq!(decoded.dimension, 3);
+        assert_eq!(decoded.pixmin, 0);
+        assert_eq!(decoded.pixmax, 255);
+        assert_eq!(decoded.colormap, 0);
+        assert_eq!(decoded.imasize, 3);
+        assert_eq!(decoded.datasize, 0);
+        assert_eq!(decoded.offset, HEADER_LEN as u64);
+        assert_eq!(decoded.orientation, DEFAULT_ORIENTATION);
         assert_eq!(decoded.image_name, "ext-rgb8");
         assert_eq!(decoded.samples, vec![0x10 * 257, 0x80 * 257, 0xf0 * 257]);
 
@@ -5268,6 +5222,89 @@ mod tests {
         let overflow_err = frames_in_source(u64::MAX / 2, (1, 1), (u32::MAX, 1))
             .expect_err("u128 -> u64 overflow in frames_in_source must fail");
         assert!(overflow_err.contains("64-bit"), "{overflow_err}");
+    }
+
+    #[test]
+    fn effective_resource_mode_precedence_drives_stream_budget_and_exports() {
+        let default_cfg = SequenceConfig::default();
+        assert_eq!(default_cfg.effective_resource_mode(), shared_config().mode);
+
+        for mode in [
+            ResourceMode::Standard,
+            ResourceMode::Performance,
+            ResourceMode::Yolo,
+        ] {
+            let explicit = SequenceConfig {
+                resource_mode: Some(mode),
+                yolo: false,
+                ..Default::default()
+            };
+            assert_eq!(explicit.effective_resource_mode(), mode);
+
+            let yolo_override = SequenceConfig {
+                resource_mode: Some(mode),
+                yolo: true,
+                ..Default::default()
+            };
+            assert_eq!(yolo_override.effective_resource_mode(), ResourceMode::Yolo);
+        }
+
+        // StreamBudget::plan_detailed honors effective_resource_mode() when yolo overrides Standard.
+        let std_overridden = SequenceConfig {
+            resource_mode: Some(ResourceMode::Standard),
+            memory_budget_bytes: 128,
+            yolo: true,
+            ..Default::default()
+        };
+        let budget = StreamBudget::plan_detailed(&std_overridden, 64, 48, 4, 4, false, 0, 256)
+            .expect("yolo=true overriding Standard lifts memory cap");
+        assert_eq!(budget.mode, ResourceMode::Yolo);
+        assert!(budget.uncapped);
+        assert_eq!(budget.effective_bytes, UNBOUNDED_CEILING);
+
+        // End-to-end export_source_action honors effective_resource_mode() precedence.
+        let root = std::env::temp_dir().join(format!(
+            "sgi-rgb-effective-mode-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root dir");
+        let pic = test_picture();
+        let src_path = root.join("src.sgi");
+        let encoded = encode_frame(&pic, &SequenceConfig::default(), "src", false)
+            .expect("source encodes");
+        fs::write(&src_path, &encoded).expect("writes src.sgi");
+
+        let refused_out = root.join("refused");
+        let err = operation(&json!({
+            "action": "export",
+            "source": src_path.to_string_lossy(),
+            "output_dir": refused_out.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": 128,
+            "yolo": false,
+        }))
+        .expect_err("Standard with 128-byte budget and yolo=false must fail");
+        assert!(err.contains("exceeding"), "{err}");
+        assert!(!refused_out.exists(), "refused export must not create output_dir");
+
+        let ok_out = root.join("yolo-override");
+        let ok = operation(&json!({
+            "action": "export",
+            "source": src_path.to_string_lossy(),
+            "output_dir": ok_out.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": 128,
+            "yolo": true,
+        }))
+        .expect("yolo=true overriding resource_mode=standard must succeed");
+        assert_eq!(ok["resource_mode"], json!("yolo"));
+        assert_eq!(ok["memory_budget_uncapped"], json!(true));
+        assert_eq!(ok["yolo"], json!(true));
+        assert_eq!(ok["frames"], json!(1));
+        assert!(ok_out.join("src_0001.sgi").is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

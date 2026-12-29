@@ -2286,3 +2286,136 @@ fn frame_digits_above_twelve_exports_cleanly_and_narrowing_overflows_fail_across
     let probe_parsed: Value = serde_json::from_str(probe_text).expect("RPC probe JSON");
     assert_samples(&probe_parsed, &expected_samples(2, 3, 8), "13-digit RPC export");
 }
+
+#[test]
+fn yolo_flag_overrides_explicit_standard_resource_mode_on_cli_and_rpc() {
+    let scratch = Scratch::new("effective-resource-mode-precedence");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // 1. CLI: resource_mode=standard with a tiny 128-byte budget and yolo=false fails cleanly.
+    let cli_refused = root.join("cli-refused");
+    let err = cli_fails(
+        &data,
+        &[
+            "--sgi-rgb-sequence",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output_dir": cli_refused.to_string_lossy(),
+                "resource_mode": "standard",
+                "memory_budget_bytes": 128,
+                "yolo": false,
+                "frame_start": 0,
+                "frame_end": 0,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("exceeding"),
+        "Standard mode with 128-byte budget must fail cleanly, got: {err}"
+    );
+    assert!(
+        !cli_refused.exists(),
+        "over-budget Standard export must fail before creating output_dir"
+    );
+
+    // 2. CLI: yolo=true overrides resource_mode=standard and lifts the 128-byte budget cap.
+    let cli_yolo = root.join("cli-yolo-override");
+    let cli_answer = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": cli_yolo.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": 128,
+            "yolo": true,
+            "frame_start": 1,
+            "frame_end": 1,
+        }),
+    );
+    assert_eq!(cli_answer["resource_mode"], json!("yolo"));
+    assert_eq!(cli_answer["memory_budget_uncapped"], json!(true));
+    assert_eq!(cli_answer["yolo"], json!(true));
+    assert_eq!(cli_answer["frames"], json!(1));
+    let cli_file = cli_yolo.join("source_0001.sgi");
+    assert!(cli_file.is_file());
+    let cli_probed = probe(&data, &cli_file);
+    assert_samples(
+        &cli_probed,
+        &expected_samples(1, 3, 8),
+        "CLI yolo override of standard mode",
+    );
+
+    // 3. Served RPC: same precedence check and healthy follow-up on the same server.
+    let server = Server::start(&data);
+    let rpc_refused = root.join("rpc-refused");
+    let (status, resp) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 71,
+        "method": "tools/call",
+        "params": {
+            "name": "sgi_rgb_sequence",
+            "arguments": {
+                "source": source.to_string_lossy(),
+                "output_dir": rpc_refused.to_string_lossy(),
+                "resource_mode": "standard",
+                "memory_budget_bytes": 128,
+                "yolo": false,
+                "frame_start": 0,
+                "frame_end": 0,
+            }
+        }
+    }));
+    assert_eq!(status, 200);
+    assert!(
+        resp.get("error").is_some() || resp["result"]["isError"] == json!(true),
+        "RPC over-budget Standard export must return scoped error: {resp}"
+    );
+    assert!(
+        !rpc_refused.exists(),
+        "RPC over-budget export must not create output_dir"
+    );
+
+    let rpc_yolo = root.join("rpc-yolo-override");
+    let rpc_ok = server.call(
+        "sgi_rgb_sequence",
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": rpc_yolo.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": 128,
+            "yolo": true,
+            "frame_start": 2,
+            "frame_end": 2,
+        }),
+    );
+    let rpc_text = rpc_ok["content"][0]["text"].as_str().expect("RPC text");
+    let rpc_parsed: Value = serde_json::from_str(rpc_text).expect("RPC JSON");
+    assert_eq!(rpc_parsed["resource_mode"], json!("yolo"));
+    assert_eq!(rpc_parsed["memory_budget_uncapped"], json!(true));
+    assert_eq!(rpc_parsed["yolo"], json!(true));
+    let rpc_file = rpc_yolo.join("source_0001.sgi");
+    assert!(rpc_file.is_file());
+    let rpc_probe = server.call(
+        "sgi_rgb_sequence",
+        json!({
+            "action": "probe",
+            "source": rpc_file.to_string_lossy(),
+            "resource_mode": "standard",
+            "memory_budget_bytes": 128,
+            "yolo": true,
+        }),
+    );
+    let probe_text = rpc_probe["content"][0]["text"].as_str().expect("RPC probe text");
+    let probe_parsed: Value = serde_json::from_str(probe_text).expect("RPC probe JSON");
+    assert_eq!(probe_parsed["resource_mode"], json!("yolo"));
+    assert_eq!(probe_parsed["memory_budget_uncapped"], json!(true));
+    assert_samples(
+        &probe_parsed,
+        &expected_samples(2, 3, 8),
+        "RPC yolo override of standard mode",
+    );
+}
