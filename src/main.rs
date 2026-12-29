@@ -10,6 +10,7 @@ mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
 mod audio_monitor;
+mod audio_routing;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;

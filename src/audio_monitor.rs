@@ -347,6 +347,8 @@ pub struct MonitorConfig {
     pub default_mode: MonitorMode,
     /// The per-track monitoring configuration.
     pub tracks: Vec<TrackConfig>,
+    /// The output audio tracks each source is carried on.
+    pub source_routes: Vec<crate::audio_routing::SourceRoute>,
 }
 
 impl Default for MonitorConfig {
@@ -360,6 +362,7 @@ impl Default for MonitorConfig {
             muted: false,
             default_mode: MonitorMode::Off,
             tracks: Vec::new(),
+            source_routes: Vec::new(),
         }
     }
 }
@@ -404,6 +407,7 @@ impl Bus {
 pub struct LiveMonitorRouting {
     pub default_mode: MonitorMode,
     pub track_modes: BTreeMap<u64, MonitorMode>,
+    pub source_routes: BTreeMap<u64, std::collections::BTreeSet<u64>>,
     pub volume_db: f64,
     pub muted: bool,
     pub running: bool,
@@ -415,6 +419,7 @@ impl Default for LiveMonitorRouting {
         Self {
             default_mode: MonitorMode::Off,
             track_modes: BTreeMap::new(),
+            source_routes: BTreeMap::new(),
             volume_db: 0.0,
             muted: false,
             running: false,
@@ -461,6 +466,67 @@ pub fn live_level() -> Option<(f64, bool)> {
     routing.running.then_some((routing.volume_db, routing.muted))
 }
 
+/// Read the mixer track a route names, refusing a track outside the mixer.
+fn route_track(input: &Value) -> R<u64> {
+    let track = object_field(input, "track")?
+        .as_u64()
+        .ok_or("The audio route track must be a whole number")?;
+    if track == 0 || track > crate::audio_routing::MAX_MIXER_TRACK {
+        return Err(format!(
+            "The audio route track must sit between 1 and {}",
+            crate::audio_routing::MAX_MIXER_TRACK
+        ));
+    }
+    Ok(track)
+}
+
+/// Read the output audio tracks a route names, refusing an empty list, a
+/// duplicate, or a track outside the output audio track range.
+fn route_output_tracks(input: &Value) -> R<std::collections::BTreeSet<u64>> {
+    let entries = match input.get("output_tracks") {
+        None | Some(Value::Null) => {
+            return Err("The audio route names no output audio tracks".into())
+        }
+        Some(value) => value
+            .as_array()
+            .ok_or("The audio route output tracks must be an array")?,
+    };
+    let mut selected = std::collections::BTreeSet::new();
+    for value in entries {
+        let audio_track = value
+            .as_u64()
+            .ok_or("The audio route output tracks must be whole numbers")?;
+        if audio_track == 0 || audio_track > crate::audio_routing::MAX_AUDIO_TRACK {
+            return Err(format!(
+                "The audio route output tracks must sit between 1 and {}",
+                crate::audio_routing::MAX_AUDIO_TRACK
+            ));
+        }
+        if !selected.insert(audio_track) {
+            return Err(format!(
+                "The audio route names output audio track {audio_track} twice"
+            ));
+        }
+    }
+    if selected.is_empty() {
+        return Err("The audio route names no output audio tracks".into());
+    }
+    Ok(selected)
+}
+
+/// The live output routes, as the routing table holds them.
+pub fn live_source_routes() -> Vec<crate::audio_routing::SourceRoute> {
+    let guard = routing_cell().read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .source_routes
+        .iter()
+        .map(|(track, tracks)| crate::audio_routing::SourceRoute {
+            track: *track,
+            tracks: tracks.clone(),
+        })
+        .collect()
+}
+
 /// Update a single track's live monitoring mode in the authoritative live
 /// routing table (and running [`MonitorEngine`], if active), bumping
 /// [`routing_revision`] only when the track's mode actually changes.
@@ -504,6 +570,75 @@ pub fn set_live_track_mode(track: u64, mode: MonitorMode) {
     guard.revision = rev;
 }
 
+/// Update one source's live output route in the authoritative live routing
+/// table (and running [`MonitorEngine`], if active), bumping
+/// [`routing_revision`] only when the route actually changes.
+///
+/// The route names the output audio tracks the source is carried on, the way
+/// OBS Studio assigns a source to its output tracks. A source that is not
+/// routed to the program mix stays out of the recording and the stream.
+pub fn set_live_source_route(track: u64, tracks: std::collections::BTreeSet<u64>) {
+    let mut cell = lock_live();
+    if let Some(engine) = cell.as_mut().filter(|e| e.running()) {
+        let changed = match engine
+            .config
+            .source_routes
+            .iter_mut()
+            .find(|route| route.track == track)
+        {
+            Some(route) if route.tracks == tracks => false,
+            Some(route) => {
+                route.tracks = tracks;
+                true
+            }
+            None => {
+                engine
+                    .config
+                    .source_routes
+                    .push(crate::audio_routing::SourceRoute { track, tracks });
+                engine
+                    .config
+                    .source_routes
+                    .sort_by_key(|route| route.track);
+                true
+            }
+        };
+        if changed {
+            engine.sync_live_params();
+        }
+        return;
+    }
+    drop(cell);
+    let mut guard = routing_cell().write().unwrap_or_else(|e| e.into_inner());
+    if guard.source_routes.get(&track) == Some(&tracks) {
+        return;
+    }
+    guard.source_routes.insert(track, tracks);
+    let rev = ROUTING_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    guard.revision = rev;
+}
+
+/// Drop one source's live output route, so it falls back to the default
+/// route: the program mix plus the isolated bus that belongs to it.
+pub fn clear_live_source_route(track: u64) {
+    let mut cell = lock_live();
+    if let Some(engine) = cell.as_mut().filter(|e| e.running()) {
+        let before = engine.config.source_routes.len();
+        engine.config.source_routes.retain(|route| route.track != track);
+        if engine.config.source_routes.len() != before {
+            engine.sync_live_params();
+        }
+        return;
+    }
+    drop(cell);
+    let mut guard = routing_cell().write().unwrap_or_else(|e| e.into_inner());
+    if guard.source_routes.remove(&track).is_none() {
+        return;
+    }
+    let rev = ROUTING_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    guard.revision = rev;
+}
+
 /// Synchronise the live routing mirror from a parsed [`MonitorConfig`] (for
 /// example when loading persisted studio settings before a recording starts).
 pub fn sync_routing_from_config(config: &MonitorConfig) {
@@ -518,6 +653,7 @@ pub fn sync_routing_from_config(config: &MonitorConfig) {
     for track in &config.tracks {
         guard.track_modes.insert(track.track, track.mode);
     }
+    guard.source_routes = crate::audio_routing::routes_table(&config.source_routes);
     guard.volume_db = config.volume_db;
     guard.muted = config.muted;
     let rev = ROUTING_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
@@ -527,6 +663,7 @@ pub fn sync_routing_from_config(config: &MonitorConfig) {
 fn publish_routing(
     default_mode: MonitorMode,
     tracks: &[TrackConfig],
+    source_routes: &[crate::audio_routing::SourceRoute],
     volume_db: f64,
     muted: bool,
     running: bool,
@@ -538,6 +675,7 @@ fn publish_routing(
     for track in tracks {
         guard.track_modes.insert(track.track, track.mode);
     }
+    guard.source_routes = crate::audio_routing::routes_table(source_routes);
     guard.volume_db = volume_db;
     guard.muted = muted;
     guard.running = running;
@@ -1843,6 +1981,7 @@ impl MonitorEngine {
         publish_routing(
             self.config.default_mode,
             &self.config.tracks,
+            &self.config.source_routes,
             self.config.volume_db,
             self.config.muted,
             true,
@@ -1891,6 +2030,7 @@ impl MonitorEngine {
         publish_routing(
             self.config.default_mode,
             &self.config.tracks,
+            &self.config.source_routes,
             self.config.volume_db,
             self.config.muted,
             false,
@@ -1971,6 +2111,7 @@ impl MonitorEngine {
         publish_routing(
             self.config.default_mode,
             &self.config.tracks,
+            &self.config.source_routes,
             self.config.volume_db,
             self.config.muted,
             self.running,
@@ -2111,6 +2252,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "muted",
     "default_mode",
     "tracks",
+    "routes",
 ];
 
 /// Validate a saved `audio_monitor` defaults object before persisting it to
@@ -2172,6 +2314,7 @@ pub fn parse_config(input: &Value) -> R<MonitorConfig> {
             .ok_or_else(|| format!("The audio monitor default mode {mode:?} is not recognised"))?;
     }
     config.tracks = parse_tracks(input.get("tracks"), config.default_mode)?;
+    config.source_routes = crate::audio_routing::parse_routes(input.get("routes"))?;
     Ok(config)
 }
 
@@ -2331,11 +2474,13 @@ fn parse_source(track: u64, value: Option<&Value>) -> R<TrackSource> {
 // ---------------------------------------------------------------------------
 
 /// The actions this operation answers, in the order the panel lists them.
-pub const ACTIONS: [&str; 7] = [
+pub const ACTIONS: [&str; 9] = [
     "devices",
     "start",
     "stop",
     "set_track_mode",
+    "set_source_route",
+    "clear_source_route",
     "set_volume",
     "status",
     "render_monitor",
@@ -2442,6 +2587,7 @@ pub(crate) fn operation_with_fields(input: &Value, requested: impl Fn(&str) -> b
                 publish_routing(
                     config.default_mode,
                     &tracks,
+                    &config.source_routes,
                     config.volume_db,
                     config.muted,
                     false,
@@ -2453,6 +2599,28 @@ pub(crate) fn operation_with_fields(input: &Value, requested: impl Fn(&str) -> b
                 "track": track,
                 "mode": mode.as_str(),
                 "tracks": result_tracks,
+            }))
+        }
+        "set_source_route" => {
+            let track = route_track(input)?;
+            let selected = route_output_tracks(input)?;
+            set_live_source_route(track, selected.clone());
+            let routes = live_source_routes();
+            Ok(json!({
+                "action": "set_source_route",
+                "track": track,
+                "output_tracks": selected.iter().copied().collect::<Vec<u64>>(),
+                "routes": crate::audio_routing::routes_json(&routes),
+            }))
+        }
+        "clear_source_route" => {
+            let track = route_track(input)?;
+            clear_live_source_route(track);
+            let routes = live_source_routes();
+            Ok(json!({
+                "action": "clear_source_route",
+                "track": track,
+                "routes": crate::audio_routing::routes_json(&routes),
             }))
         }
         "set_volume" => {
@@ -2479,6 +2647,7 @@ pub(crate) fn operation_with_fields(input: &Value, requested: impl Fn(&str) -> b
                 publish_routing(
                     config.default_mode,
                     &config.tracks,
+                    &config.source_routes,
                     config.volume_db,
                     config.muted,
                     false,
@@ -2493,9 +2662,9 @@ pub(crate) fn operation_with_fields(input: &Value, requested: impl Fn(&str) -> b
         }
         "status" => {
             let cell = lock_live();
-            match cell.as_ref() {
+            let mut receipt = match cell.as_ref() {
                 // The engine reports the configuration it actually runs under.
-                Some(engine) if engine.running() => Ok(engine.status()),
+                Some(engine) if engine.running() => engine.status(),
                 _ => {
                     let mut receipt = json!({
                         "action": "status",
@@ -2513,9 +2682,11 @@ pub(crate) fn operation_with_fields(input: &Value, requested: impl Fn(&str) -> b
                     receipt["muted"] = json!(config.muted);
                     receipt["default_mode"] = json!(config.default_mode.as_str());
                     receipt["tracks"] = json!(tracks_json(&config.tracks));
-                    Ok(receipt)
+                    receipt
                 }
-            }
+            };
+            receipt["routes"] = json!(crate::audio_routing::routes_json(&live_source_routes()));
+            Ok(receipt)
         }
         "render_monitor" => {
             let output = required_text(input, "output")?;
