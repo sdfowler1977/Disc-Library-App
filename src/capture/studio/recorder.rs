@@ -19,7 +19,11 @@ use std::time::{Duration, Instant};
 
 use disc_os_ffi::capture_devices::{self as devices, CaptureRect};
 
-use super::super::analysis::{analyze_frame, AudioChunk, FrameAnalysis, VisualKind};
+use super::super::analysis::{
+    analyze_frame_with_config, AudioChunk, FrameAnalysis, FrameAnalysisConfig, VisualKind,
+};
+#[cfg(test)]
+use super::super::analysis::analyze_frame;
 use super::super::config::{EngineSettings, GuidedInput};
 use super::guidance;
 use super::super::frame::{Frame, R};
@@ -32,7 +36,7 @@ use disc_os_ffi::encode_settings::{
     VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind, SourceRegistry, ColorSource};
+use super::sources::{ColorSource, FrameSource, SourceKind, SourceRegistry};
 use super::sources::application_audio::{self, ApplicationFrame, ApplicationSources};
 use disc_library::studio_audio_mixer::application_inputs;
 use super::stream::{
@@ -363,6 +367,524 @@ pub struct LiveProgramAudioFrame {
     pub tracks: Vec<Vec<i16>>,
 }
 
+pub const DEFAULT_AD_SKIP_ENTER_FRAMES: u64 =
+    super::super::config::DEFAULT_AD_SKIP_ENTER_FRAMES;
+pub const DEFAULT_AD_SKIP_RESUME_FRAMES: u64 =
+    super::super::config::DEFAULT_AD_SKIP_RESUME_FRAMES;
+
+/// Runtime debounce counts for live commercial ad-skip and chapter boundary tracking.
+/// Any positive frame count is accepted with no upper ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdSkipDebounceConfig {
+    /// Consecutive `CommercialAd` frames required before entering an ad break.
+    pub enter_frames: u64,
+    /// Consecutive `ActiveVideo` frames required before exiting an ad break.
+    pub resume_frames: u64,
+}
+
+impl Default for AdSkipDebounceConfig {
+    fn default() -> Self {
+        Self {
+            enter_frames: DEFAULT_AD_SKIP_ENTER_FRAMES,
+            resume_frames: DEFAULT_AD_SKIP_RESUME_FRAMES,
+        }
+    }
+}
+
+impl AdSkipDebounceConfig {
+    pub fn new(enter_frames: u64, resume_frames: u64) -> Self {
+        Self {
+            enter_frames: enter_frames.max(1),
+            resume_frames: resume_frames.max(1),
+        }
+    }
+
+    fn parse_top_layer(cli_key: &str, env_key: &str) -> Option<u64> {
+        if let Some((_, raw)) = crate::overrides::get_cli_override(cli_key) {
+            if let Ok(n) = raw.trim().parse::<u64>() {
+                if n >= 1 {
+                    return Some(n);
+                }
+            }
+        }
+        if let Ok(raw) = std::env::var(env_key) {
+            if let Ok(n) = raw.trim().parse::<u64>() {
+                if n >= 1 {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve effective live ad-skip debounce counts across built-in defaults,
+    /// persisted `studio.json` settings, CLI/environment overrides, and explicit
+    /// per-session `StudioSettings` values.
+    pub fn resolve(
+        settings: &super::super::config::StudioSettings,
+        registry: Option<&disc_library::settings_registry::SettingsRegistry>,
+    ) -> Self {
+        let mut enter = registry
+            .and_then(|r| r.get_int("capture.ad_skip_enter_frames").ok())
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_AD_SKIP_ENTER_FRAMES);
+        let mut resume = registry
+            .and_then(|r| r.get_int("capture.ad_skip_resume_frames").ok())
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_AD_SKIP_RESUME_FRAMES);
+
+        if let Some(n) =
+            Self::parse_top_layer("capture_ad_skip_enter_frames", "DISC_CAPTURE_AD_SKIP_ENTER_FRAMES")
+        {
+            enter = n;
+        }
+        if let Some(n) =
+            Self::parse_top_layer("capture_ad_skip_resume_frames", "DISC_CAPTURE_AD_SKIP_RESUME_FRAMES")
+        {
+            resume = n;
+        }
+
+        if settings.ad_skip_enter_frames_explicit && settings.ad_skip_enter_frames >= 1 {
+            enter = settings.ad_skip_enter_frames;
+        }
+        if settings.ad_skip_resume_frames_explicit && settings.ad_skip_resume_frames >= 1 {
+            resume = settings.ad_skip_resume_frames;
+        }
+        Self::new(enter, resume)
+    }
+}
+
+/// Pure debounced commercial ad-skip and chapter boundary state machine used by
+/// the live Studio recorder loop. Connects live classification to the broader
+/// offline `ad_breaks::analysis` cues (audio level/7-band Haar spectrum, 4-corner
+/// logo loss, histogram scene cuts, and black/silence separators) alongside live
+/// dark, grayscale, low-saturation, static slate, and bright-saturated cues.
+#[derive(Clone, Debug)]
+pub struct LiveAdSkipTracker {
+    config: AdSkipDebounceConfig,
+    analysis_config: FrameAnalysisConfig,
+    offline_thresholds: crate::ad_breaks::Thresholds,
+    auto_skip_ads: bool,
+    auto_chapter_markers: bool,
+    ad_streak: u64,
+    content_streak: u64,
+    in_ad_break: bool,
+    ads_skipped_frames: u64,
+    last_visual_kind: Option<VisualKind>,
+    prog_audio_count: u64,
+    prog_audio_db_sum: i64,
+    prog_audio_bands_sum: [u64; crate::ad_breaks::analysis::BANDS],
+    prog_logo_frames: u32,
+    prog_corner_counts: [[u32; 64]; 4],
+    prev_histogram: Option<Vec<u32>>,
+    recent_scene_cuts: std::collections::VecDeque<bool>,
+    sep_black_ms: Option<u64>,
+    sep_silence_ms: Option<u64>,
+    last_score: u32,
+    last_cues: Vec<&'static str>,
+}
+
+impl LiveAdSkipTracker {
+    pub fn new(
+        config: AdSkipDebounceConfig,
+        auto_skip_ads: bool,
+        auto_chapter_markers: bool,
+    ) -> Self {
+        Self::with_thresholds(
+            config,
+            FrameAnalysisConfig::default(),
+            crate::ad_breaks::Thresholds::default(),
+            auto_skip_ads,
+            auto_chapter_markers,
+        )
+    }
+
+    pub fn with_thresholds(
+        config: AdSkipDebounceConfig,
+        analysis_config: FrameAnalysisConfig,
+        offline_thresholds: crate::ad_breaks::Thresholds,
+        auto_skip_ads: bool,
+        auto_chapter_markers: bool,
+    ) -> Self {
+        Self {
+            config: AdSkipDebounceConfig::new(config.enter_frames, config.resume_frames),
+            analysis_config,
+            offline_thresholds,
+            auto_skip_ads,
+            auto_chapter_markers,
+            ad_streak: 0,
+            content_streak: 0,
+            in_ad_break: false,
+            ads_skipped_frames: 0,
+            last_visual_kind: None,
+            prog_audio_count: 0,
+            prog_audio_db_sum: 0,
+            prog_audio_bands_sum: [0; crate::ad_breaks::analysis::BANDS],
+            prog_logo_frames: 0,
+            prog_corner_counts: [[0; 64]; 4],
+            prev_histogram: None,
+            recent_scene_cuts: std::collections::VecDeque::new(),
+            sep_black_ms: None,
+            sep_silence_ms: None,
+            last_score: 0,
+            last_cues: Vec::new(),
+        }
+    }
+
+    pub fn config(&self) -> AdSkipDebounceConfig {
+        self.config
+    }
+
+    pub fn set_config(&mut self, config: AdSkipDebounceConfig) {
+        self.config = AdSkipDebounceConfig::new(config.enter_frames, config.resume_frames);
+    }
+
+    pub fn analysis_config(&self) -> FrameAnalysisConfig {
+        self.analysis_config
+    }
+
+    pub fn set_analysis_config(&mut self, analysis_config: FrameAnalysisConfig) {
+        self.analysis_config = analysis_config;
+    }
+
+    pub fn set_offline_thresholds(&mut self, offline_thresholds: crate::ad_breaks::Thresholds) {
+        self.offline_thresholds = offline_thresholds;
+    }
+
+    pub fn in_ad_break(&self) -> bool {
+        self.in_ad_break
+    }
+
+    pub fn ads_skipped_frames(&self) -> u64 {
+        self.ads_skipped_frames
+    }
+
+    pub fn last_score(&self) -> u32 {
+        self.last_score
+    }
+
+    pub fn last_cues(&self) -> &[&'static str] {
+        &self.last_cues
+    }
+
+    /// Classify one live frame by combining configurable `FrameAnalysisConfig`
+    /// measurements with the offline `ad_breaks::analysis` cues (7-band Haar
+    /// audio level/spectrum shift, 4-corner station-bug logo loss, histogram
+    /// scene changes, and black/silence separators) plus dark, grayscale,
+    /// low-saturation, and static-slate ad detection.
+    pub fn classify_frame(
+        &mut self,
+        frame: &Frame,
+        prev: Option<&Frame>,
+        audio: Option<&AudioChunk>,
+        pts_ms: u64,
+    ) -> FrameAnalysis {
+        let mut analysis = analyze_frame_with_config(frame, prev, audio, &self.analysis_config);
+        let pic = crate::ad_breaks::analysis::picture_from_bgra(
+            &frame.bgra,
+            frame.width as usize,
+            frame.height as usize,
+        );
+        let vis = crate::ad_breaks::analysis::picture_features(&pic, &self.offline_thresholds);
+        let sound = audio.filter(|a| !a.samples.is_empty()).map(|a| {
+            crate::ad_breaks::analysis::sound_i16(&a.samples, usize::from(a.channels.max(1)))
+        });
+
+        let scene_cut = self.prev_histogram.as_ref().is_some_and(|prev_hist| {
+            crate::ad_breaks::analysis::picture_histogram_distance(prev_hist, &vis.histogram)
+                >= self.offline_thresholds.scene_percent
+        });
+        self.prev_histogram = Some(vis.histogram);
+
+        let is_black = analysis.visual == VisualKind::Black || vis.black;
+        if let Some(a) = sound {
+            if a.db <= self.offline_thresholds.silence_db {
+                self.sep_silence_ms = Some(pts_ms);
+            }
+        }
+        if is_black {
+            self.sep_black_ms = Some(pts_ms);
+            analysis.visual = VisualKind::Black;
+            self.last_score = 0;
+            self.last_cues.clear();
+            return analysis;
+        }
+        if analysis.visual == VisualKind::ScrollingCredits {
+            self.last_score = 0;
+            self.last_cues.clear();
+            return analysis;
+        }
+
+        if self.recent_scene_cuts.len() >= 90 {
+            self.recent_scene_cuts.pop_front();
+        }
+        self.recent_scene_cuts.push_back(scene_cut);
+
+        let sep_active = |sep: Option<u64>| {
+            sep.is_some_and(|t| {
+                self.in_ad_break || self.ad_streak > 0 || pts_ms.saturating_sub(t) <= 2_000
+            })
+        };
+
+        let mut score = 0u32;
+        let mut cues: Vec<&'static str> = Vec::new();
+        let mut changed = false;
+
+        if sep_active(self.sep_black_ms) {
+            score += 20;
+            cues.push("black");
+        }
+        if sep_active(self.sep_silence_ms) {
+            score += 20;
+            cues.push("silence");
+        }
+        if analysis.visual == VisualKind::CommercialAd {
+            score = score.max(self.offline_thresholds.score);
+            cues.push("bright_saturated");
+            changed = true;
+        }
+
+        let baseline_audio = (self.prog_audio_count >= 2).then(|| {
+            crate::ad_breaks::analysis::Audio {
+                db: (self.prog_audio_db_sum / self.prog_audio_count as i64) as i32,
+                bands: self
+                    .prog_audio_bands_sum
+                    .map(|sum| (sum / self.prog_audio_count) as u8),
+            }
+        });
+
+        if let Some(a) = sound {
+            if a.db > self.offline_thresholds.silence_db {
+                let mut level_jump = false;
+                if let Some(base) = baseline_audio {
+                    let (level_diff, spec_diff) =
+                        crate::ad_breaks::analysis::difference(base, a);
+                    if level_diff >= self.offline_thresholds.level_db {
+                        score += 25;
+                        cues.push("audio_level");
+                        changed = true;
+                        level_jump = true;
+                    }
+                    if spec_diff >= self.offline_thresholds.spectrum_percent {
+                        score += 25;
+                        cues.push("audio_spectrum");
+                        changed = true;
+                    }
+                }
+                if analysis.is_loud_audio(&self.analysis_config) {
+                    if level_jump {
+                        score += 20;
+                        cues.push("audio_loud");
+                        changed = true;
+                    } else if baseline_audio.is_none() {
+                        score += 25;
+                        cues.push("audio_loud");
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if self.prog_logo_frames >= 3 {
+            let mut logo_lost = false;
+            for corner in 0..4 {
+                let mut stable_mask = 0u64;
+                for bit in 0..64 {
+                    if self.prog_corner_counts[corner][bit] * 5 >= self.prog_logo_frames * 4 {
+                        stable_mask |= 1u64 << bit;
+                    }
+                }
+                if stable_mask.count_ones() >= 4 {
+                    let seen = u64::from((vis.corners[corner] & stable_mask).count_ones());
+                    let possible = u64::from(stable_mask.count_ones());
+                    if (possible - seen) * 100
+                        >= possible * u64::from(self.offline_thresholds.logo_percent)
+                    {
+                        logo_lost = true;
+                        break;
+                    }
+                }
+            }
+            if logo_lost {
+                score += 45;
+                cues.push("logo_loss");
+                changed = true;
+            }
+        }
+
+        let recent_cuts = self.recent_scene_cuts.iter().filter(|&&c| c).count();
+        if recent_cuts >= 3 {
+            score += 20;
+            cues.push("scene");
+            changed = true;
+        } else if scene_cut {
+            score += 15;
+            cues.push("scene_cut");
+        }
+
+        let is_dark = analysis.is_dark_scene(&self.analysis_config);
+        let is_gray = analysis.is_grayscale(&self.analysis_config);
+        let is_low_sat = analysis.is_low_saturation(&self.analysis_config);
+        let is_static_slate =
+            prev.is_some() && analysis.motion_energy <= self.analysis_config.static_motion_max;
+        if changed && (is_dark || is_gray || is_low_sat || is_static_slate) {
+            score += 20;
+            if is_dark {
+                cues.push("dark");
+            }
+            if is_gray {
+                cues.push("grayscale");
+            }
+            if is_low_sat {
+                cues.push("low_saturation");
+            }
+            if is_static_slate {
+                cues.push("static_slate");
+            }
+        }
+
+        if changed && score >= self.offline_thresholds.score {
+            analysis.visual = VisualKind::CommercialAd;
+        } else if !self.in_ad_break
+            && self.ad_streak == 0
+            && analysis.visual == VisualKind::ActiveVideo
+        {
+            // Update rolling program baseline only on confident non-ad program frames.
+            if let Some(a) = sound {
+                if a.db > self.offline_thresholds.silence_db {
+                    if self.prog_audio_count >= 300 {
+                        self.prog_audio_count /= 2;
+                        self.prog_audio_db_sum /= 2;
+                        for b in &mut self.prog_audio_bands_sum {
+                            *b /= 2;
+                        }
+                    }
+                    self.prog_audio_count += 1;
+                    self.prog_audio_db_sum += i64::from(a.db);
+                    for (sum, band) in self.prog_audio_bands_sum.iter_mut().zip(a.bands) {
+                        *sum += u64::from(band);
+                    }
+                }
+            }
+            if self.prog_logo_frames >= 300 {
+                self.prog_logo_frames /= 2;
+                for corner in &mut self.prog_corner_counts {
+                    for count in corner.iter_mut() {
+                        *count /= 2;
+                    }
+                }
+            }
+            self.prog_logo_frames += 1;
+            for corner in 0..4 {
+                let mask = vis.corners[corner];
+                for bit in 0..64 {
+                    if (mask >> bit) & 1 != 0 {
+                        self.prog_corner_counts[corner][bit] += 1;
+                    }
+                }
+            }
+        }
+
+        self.last_score = score.min(100);
+        self.last_cues = cues;
+        analysis
+    }
+
+    /// Analyze a live capture frame with offline cues + configurable thresholds
+    /// and advance the debounced ad-skip & chapter-marker state machine.
+    pub fn observe_frame(
+        &mut self,
+        frame: &Frame,
+        prev: Option<&Frame>,
+        audio: Option<&AudioChunk>,
+        pts_ms: u64,
+        chapter_markers: &mut Vec<CaptureChapterMarker>,
+    ) -> (FrameAnalysis, Option<bool>) {
+        let analysis = self.classify_frame(frame, prev, audio, pts_ms);
+        let gate = self.observe(analysis.visual, pts_ms, chapter_markers);
+        if gate == Some(false) {
+            self.sep_black_ms = None;
+            self.sep_silence_ms = None;
+            self.recent_scene_cuts.clear();
+        }
+        (analysis, gate)
+    }
+
+    /// Observe one analyzed frame and return `Some(true)` when ad-skip gating
+    /// turns on, `Some(false)` when ad-skip gating turns off, or `None` when
+    /// the gate state is unchanged.
+    pub fn observe(
+        &mut self,
+        visual: VisualKind,
+        pts_ms: u64,
+        chapter_markers: &mut Vec<CaptureChapterMarker>,
+    ) -> Option<bool> {
+        let mut gate_change = None;
+        match visual {
+            VisualKind::CommercialAd => {
+                self.ad_streak = self.ad_streak.saturating_add(1);
+                self.content_streak = 0;
+                if !self.in_ad_break && self.ad_streak >= self.config.enter_frames {
+                    self.in_ad_break = true;
+                    if self.auto_skip_ads {
+                        gate_change = Some(true);
+                    }
+                    if self.auto_chapter_markers {
+                        chapter_markers.push(CaptureChapterMarker {
+                            pts_ms,
+                            label: if self.auto_skip_ads {
+                                "Commercial Break (Auto-Skipped)".into()
+                            } else {
+                                "Commercial Break Detected".into()
+                            },
+                            kind: "commercial_start".into(),
+                        });
+                    }
+                }
+            }
+            VisualKind::ActiveVideo => {
+                self.content_streak = self.content_streak.saturating_add(1);
+                self.ad_streak = 0;
+                if self.in_ad_break && self.content_streak >= self.config.resume_frames {
+                    self.in_ad_break = false;
+                    gate_change = Some(false);
+                    if self.auto_chapter_markers {
+                        chapter_markers.push(CaptureChapterMarker {
+                            pts_ms,
+                            label: "Program Resumed".into(),
+                            kind: "program_resume".into(),
+                        });
+                    }
+                } else if self.auto_chapter_markers
+                    && self.last_visual_kind == Some(VisualKind::Black)
+                    && pts_ms > 3_000
+                    && chapter_markers
+                        .last()
+                        .is_none_or(|m| pts_ms.saturating_sub(m.pts_ms) >= 15_000)
+                {
+                    let idx = chapter_markers.len() + 1;
+                    chapter_markers.push(CaptureChapterMarker {
+                        pts_ms,
+                        label: format!("Chapter {idx}"),
+                        kind: "black_transition".into(),
+                    });
+                }
+            }
+            VisualKind::Black | VisualKind::Static | VisualKind::ScrollingCredits => {
+                self.ad_streak = 0;
+                self.content_streak = 0;
+            }
+        }
+        if self.in_ad_break && self.auto_skip_ads {
+            self.ads_skipped_frames = self.ads_skipped_frames.saturating_add(1);
+        }
+        self.last_visual_kind = Some(visual);
+        gate_change
+    }
+}
+
 #[derive(Default)]
 pub struct LiveCaptureControl {
     program_recorders: usize,
@@ -383,6 +905,9 @@ pub struct LiveCaptureControl {
     pub pending_scene_switches: Vec<disc_library::hotkey_macros::SceneSwitch>,
     pub chapter_markers: Vec<CaptureChapterMarker>,
     pub ads_skipped_frames: u64,
+    pub ad_skip_debounce: Option<AdSkipDebounceConfig>,
+    pub ad_skip_analysis: Option<FrameAnalysisConfig>,
+    pub ad_skip_offline_thresholds: Option<crate::ad_breaks::Thresholds>,
     pub window_title: String,
     pub window_process: String,
     pub camera: super::program_camera::Camera,
@@ -1600,6 +2125,9 @@ fn run(
         .as_ref()
         .and_then(|r| r.get_bool("capture.auto_chapter_markers").ok())
         .unwrap_or(true);
+    let ad_skip_debounce = AdSkipDebounceConfig::resolve(&settings.studio, runtime_reg.as_ref());
+    let ad_skip_analysis = FrameAnalysisConfig::resolve(&settings.studio, runtime_reg.as_ref());
+    let ad_skip_offline = crate::ad_breaks::thresholds_from_registry(runtime_reg.as_ref());
     let dynamic_stream_bitrate = runtime_reg
         .as_ref()
         .and_then(|r| r.get_bool("stream.dynamic_bitrate").ok())
@@ -2132,12 +2660,14 @@ fn run(
     let mut last_window_probe_ms: Option<u64> = None;
     let mut os_window_title = String::new();
     let mut os_window_process = String::new();
-    let mut ad_streak: u32 = 0;
-    let mut content_streak: u32 = 0;
-    let mut in_ad_break = false;
-    let mut ads_skipped_frames: u64 = 0;
+    let mut ad_skip_tracker = LiveAdSkipTracker::with_thresholds(
+        ad_skip_debounce,
+        ad_skip_analysis,
+        ad_skip_offline,
+        auto_skip_ads,
+        auto_chapter_markers,
+    );
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
-    let mut last_visual_kind: Option<VisualKind> = None;
     let mut step_iters = 0u64;
     let mut delay_applied: Option<(u64, usize)> = None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
@@ -2415,60 +2945,30 @@ fn run(
                 );
             }
         }
-        let analysis = analyze_frame(&frame.canvas, prev_canvas.as_deref(), chunk.as_ref());
-        // Debounced commercial ad auto-skip & chapter boundary detection.
-        if analysis.visual == VisualKind::CommercialAd {
-            ad_streak = ad_streak.saturating_add(1);
-            content_streak = 0;
-            if !in_ad_break && ad_streak >= 6 {
-                in_ad_break = true;
-                if auto_skip_ads {
-                    ad_skip_gate.store(true, Ordering::Relaxed);
+        if let Some(control) = &control {
+            if let Ok(ctrl) = control.lock() {
+                if let Some(updated) = ctrl.ad_skip_debounce {
+                    ad_skip_tracker.set_config(updated);
                 }
-                if auto_chapter_markers {
-                    chapter_markers.push(CaptureChapterMarker {
-                        pts_ms: pts,
-                        label: if auto_skip_ads {
-                            "Commercial Break (Auto-Skipped)".into()
-                        } else {
-                            "Commercial Break Detected".into()
-                        },
-                        kind: "commercial_start".into(),
-                    });
+                if let Some(updated_analysis) = ctrl.ad_skip_analysis {
+                    ad_skip_tracker.set_analysis_config(updated_analysis);
+                }
+                if let Some(ref updated_offline) = ctrl.ad_skip_offline_thresholds {
+                    ad_skip_tracker.set_offline_thresholds(updated_offline.clone());
                 }
             }
-        } else if analysis.visual == VisualKind::ActiveVideo {
-            content_streak = content_streak.saturating_add(1);
-            ad_streak = 0;
-            if in_ad_break && content_streak >= 4 {
-                in_ad_break = false;
-                ad_skip_gate.store(false, Ordering::Relaxed);
-                if auto_chapter_markers {
-                    chapter_markers.push(CaptureChapterMarker {
-                        pts_ms: pts,
-                        label: "Program Resumed".into(),
-                        kind: "program_resume".into(),
-                    });
-                }
-            } else if auto_chapter_markers
-                && last_visual_kind == Some(VisualKind::Black)
-                && pts > 3_000
-                && chapter_markers
-                    .last()
-                    .is_none_or(|m| pts.saturating_sub(m.pts_ms) >= 15_000)
-            {
-                let idx = chapter_markers.len() + 1;
-                chapter_markers.push(CaptureChapterMarker {
-                    pts_ms: pts,
-                    label: format!("Chapter {idx}"),
-                    kind: "black_transition".into(),
-                });
-            }
         }
-        if in_ad_break && auto_skip_ads {
-            ads_skipped_frames += 1;
+        // Debounced multi-cue commercial ad auto-skip & chapter boundary detection.
+        let (analysis, gate_change) = ad_skip_tracker.observe_frame(
+            &frame.canvas,
+            prev_canvas.as_deref(),
+            chunk.as_ref(),
+            pts,
+            &mut chapter_markers,
+        );
+        if let Some(gate) = gate_change {
+            ad_skip_gate.store(gate, Ordering::Relaxed);
         }
-        last_visual_kind = Some(analysis.visual);
 
         if matches!(analysis.visual, VisualKind::Static | VisualKind::Black) && !analysis.audio_active {
             idle_since_ms.get_or_insert(pts);
@@ -2595,7 +3095,7 @@ fn run(
                     });
                 }
                 ctrl.chapter_markers = chapter_markers.clone();
-                ctrl.ads_skipped_frames = ads_skipped_frames;
+                ctrl.ads_skipped_frames = ad_skip_tracker.ads_skipped_frames();
                 if !os_window_title.is_empty() || !os_window_process.is_empty() {
                     ctrl.window_title = os_window_title.clone();
                     ctrl.window_process = os_window_process.clone();
@@ -2817,7 +3317,7 @@ fn run(
             .collect();
         let payload = serde_json::json!({
             "recording": output.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-            "ads_skipped_frames": ads_skipped_frames,
+            "ads_skipped_frames": ad_skip_tracker.ads_skipped_frames(),
             "chapters": entries,
         });
         match serde_json::to_string_pretty(&payload)
@@ -10722,39 +11222,57 @@ mod tests {
     #[test]
     fn ad_gate_sink_skips_commercial_packets_while_preserving_config_and_resume() {
         struct CountSink {
-            configs: u32,
-            media: u32,
-            finished: bool,
+            configs: Arc<AtomicU64>,
+            media: Arc<AtomicU64>,
+            dropped: Arc<AtomicU64>,
+            finished: Arc<AtomicBool>,
         }
         impl PacketSink for CountSink {
             fn write_packet(&mut self, packet: &Packet) -> R<()> {
                 if packet.kind == PacketKind::Config {
-                    self.configs += 1;
+                    self.configs.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    self.media += 1;
+                    self.media.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(())
             }
             fn finish(&mut self) -> R<()> {
-                self.finished = true;
+                self.finished.store(true, Ordering::Relaxed);
                 Ok(())
             }
+            fn discard_dropped_packet(&mut self, _kind: PacketKind) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        let configs = Arc::new(AtomicU64::new(0));
+        let media = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let mut gate = AdGateSink {
-            inner: Box::new(CountSink { configs: 0, media: 0, finished: false }),
+            inner: Box::new(CountSink {
+                configs: configs.clone(),
+                media: media.clone(),
+                dropped: dropped.clone(),
+                finished: finished.clone(),
+            }),
             paused: paused.clone(),
         };
         let cfg = Packet { kind: PacketKind::Config, pts_ms: 0, bytes: vec![1] };
         let key = Packet { kind: PacketKind::KeyFrame, pts_ms: 33, bytes: vec![2] };
         gate.write_packet(&cfg).unwrap();
         gate.write_packet(&key).unwrap();
-        paused.store(true, Ordering::Relaxed);
+        paused.store(true, Ordering::Release);
         gate.write_packet(&cfg).unwrap(); // Config always passes
         gate.write_packet(&key).unwrap(); // Dropped during commercial ad break
-        paused.store(false, Ordering::Relaxed);
+        paused.store(false, Ordering::Release);
         gate.write_packet(&key).unwrap(); // Resumes after commercial ad break
         gate.finish().unwrap();
+
+        assert_eq!(configs.load(Ordering::Acquire), 2, "Config packets must always pass through AdGateSink");
+        assert_eq!(media.load(Ordering::Acquire), 2, "Only pre-ad and resumed media packets should pass");
+        assert_eq!(dropped.load(Ordering::Acquire), 1, "Commercial media packet must be discarded");
+        assert!(finished.load(Ordering::Acquire), "finish() must propagate to inner sink");
     }
 
     #[test]
@@ -13376,5 +13894,901 @@ mod tests {
                 assert!(e.contains("display"), "unexpected error: {e}");
             }
         }
+    }
+
+    #[test]
+    fn live_ad_skip_debounce_honors_custom_uncapped_and_live_updated_counts_on_real_frames() {
+        fn active_frame(seed: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = 60 + (((state >> 24) % 160) as u8) / 2;
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+            frame
+        }
+        fn ad_frame(toggle: bool, pts_ms: u64) -> Frame {
+            // Both alternating BGRA colours must be bright (Rec. 601 mean luma > 90)
+            // and highly saturated (chroma > 125) with high inter-frame delta so every
+            // frame in an alternating commercial sequence classifies as CommercialAd.
+            //   toggle=true:  [60, 200, 255, 255] -> luma 200, chroma 195
+            //   toggle=false: [255, 190, 50, 255] -> luma 155, chroma 205
+            let px = if toggle {
+                [60, 200, 255, 255]
+            } else {
+                [255, 190, 50, 255]
+            };
+            Frame::solid(px, 64, 64, pts_ms)
+        }
+
+        // Verify real frame analysis produces ActiveVideo and CommercialAd on these frames,
+        // including the dim-to-bright commercial pair where the current frame has mean luma > 90.
+        let p0 = active_frame(1, 0);
+        let p1 = active_frame(2, 33);
+        assert_eq!(analyze_frame(&p1, Some(&p0), None).visual, VisualKind::ActiveVideo);
+        let dim_prev = Frame::solid([255, 60, 60, 255], 64, 64, 33);
+        let a0 = ad_frame(false, 66);
+        let a1 = ad_frame(true, 100);
+        let dim_to_bright = analyze_frame(&a1, Some(&dim_prev), None);
+        assert_eq!(dim_to_bright.visual, VisualKind::CommercialAd);
+        assert!(dim_to_bright.mean_luma > 90);
+        let pair_ab = analyze_frame(&a1, Some(&a0), None);
+        assert_eq!(pair_ab.visual, VisualKind::CommercialAd);
+        assert!(pair_ab.mean_luma > 90);
+        let pair_ba = analyze_frame(&a0, Some(&a1), None);
+        assert_eq!(pair_ba.visual, VisualKind::CommercialAd);
+        assert!(pair_ba.mean_luma > 90);
+
+        // 1. Default debounce remains 6 enter / 4 resume.
+        let mut default_tracker =
+            LiveAdSkipTracker::new(AdSkipDebounceConfig::default(), true, true);
+        let mut default_markers = Vec::new();
+        let mut prev = active_frame(10, 0);
+        for i in 1..=5u64 {
+            let cur = ad_frame(i % 2 == 1, i * 33);
+            let analysis = analyze_frame(&cur, Some(&prev), None);
+            assert_eq!(analysis.visual, VisualKind::CommercialAd);
+            assert_eq!(
+                default_tracker.observe(analysis.visual, i * 33, &mut default_markers),
+                None,
+                "default config must not enter ad break before frame 6"
+            );
+            prev = cur;
+        }
+        let cur6 = ad_frame(false, 6 * 33);
+        let analysis6 = analyze_frame(&cur6, Some(&prev), None);
+        assert_eq!(analysis6.visual, VisualKind::CommercialAd);
+        assert_eq!(
+            default_tracker.observe(analysis6.visual, 6 * 33, &mut default_markers),
+            Some(true)
+        );
+        assert!(default_tracker.in_ad_break());
+        prev = cur6;
+        for i in 1..=3u64 {
+            let cur = active_frame(20 + i as u32, (6 + i) * 33);
+            let analysis = analyze_frame(&cur, Some(&prev), None);
+            assert_eq!(analysis.visual, VisualKind::ActiveVideo);
+            assert_eq!(
+                default_tracker.observe(analysis.visual, (6 + i) * 33, &mut default_markers),
+                None,
+                "default config must not resume before frame 4"
+            );
+            prev = cur;
+        }
+        let cur_res = active_frame(99, 10 * 33);
+        let analysis_res = analyze_frame(&cur_res, Some(&prev), None);
+        assert_eq!(analysis_res.visual, VisualKind::ActiveVideo);
+        assert_eq!(
+            default_tracker.observe(analysis_res.visual, 10 * 33, &mut default_markers),
+            Some(false)
+        );
+        assert!(!default_tracker.in_ad_break());
+
+        // 2. Custom short counts (enter=2, resume=1) enter and resume immediately at 2 and 1.
+        let mut fast = LiveAdSkipTracker::new(AdSkipDebounceConfig::new(2, 1), true, true);
+        let mut fast_markers = Vec::new();
+        let prev = active_frame(100, 0);
+        let ad1 = ad_frame(false, 33);
+        let a1_an = analyze_frame(&ad1, Some(&prev), None);
+        assert_eq!(a1_an.visual, VisualKind::CommercialAd);
+        assert_eq!(fast.observe(a1_an.visual, 33, &mut fast_markers), None);
+        let ad2 = ad_frame(true, 66);
+        let a2_an = analyze_frame(&ad2, Some(&ad1), None);
+        assert_eq!(a2_an.visual, VisualKind::CommercialAd);
+        assert_eq!(fast.observe(a2_an.visual, 66, &mut fast_markers), Some(true));
+        assert!(fast.in_ad_break());
+        assert_eq!(fast.ads_skipped_frames(), 1);
+        let prog1 = active_frame(101, 100);
+        let p1_an = analyze_frame(&prog1, Some(&ad2), None);
+        assert_eq!(p1_an.visual, VisualKind::ActiveVideo);
+        assert_eq!(fast.observe(p1_an.visual, 100, &mut fast_markers), Some(false));
+        assert!(!fast.in_ad_break());
+        assert_eq!(fast_markers.len(), 2);
+        assert_eq!(fast_markers[0].kind, "commercial_start");
+        assert_eq!(fast_markers[1].kind, "program_resume");
+
+        // 3. High / uncapped counts (enter=12, resume=8; and 100_000 / 50_000) never trigger at 6/4.
+        let mut slow = LiveAdSkipTracker::new(AdSkipDebounceConfig::new(12, 8), true, true);
+        let mut slow_markers = Vec::new();
+        let mut slow_prev = active_frame(200, 0);
+        for i in 1..=11u64 {
+            let cur = ad_frame(i % 2 == 1, i * 33);
+            let analysis = analyze_frame(&cur, Some(&slow_prev), None);
+            assert_eq!(analysis.visual, VisualKind::CommercialAd);
+            assert_eq!(slow.observe(analysis.visual, i * 33, &mut slow_markers), None);
+            slow_prev = cur;
+        }
+        assert!(!slow.in_ad_break());
+        let slow_ad12 = ad_frame(false, 12 * 33);
+        let slow_ad12_an = analyze_frame(&slow_ad12, Some(&slow_prev), None);
+        assert_eq!(slow_ad12_an.visual, VisualKind::CommercialAd);
+        assert_eq!(slow.observe(slow_ad12_an.visual, 12 * 33, &mut slow_markers), Some(true));
+        slow_prev = slow_ad12;
+        for i in 1..=7u64 {
+            let cur = active_frame(220 + i as u32, (12 + i) * 33);
+            let analysis = analyze_frame(&cur, Some(&slow_prev), None);
+            assert_eq!(analysis.visual, VisualKind::ActiveVideo);
+            assert_eq!(slow.observe(analysis.visual, (12 + i) * 33, &mut slow_markers), None);
+            slow_prev = cur;
+        }
+        assert!(slow.in_ad_break());
+        let slow_res8 = active_frame(299, 20 * 33);
+        let slow_res8_an = analyze_frame(&slow_res8, Some(&slow_prev), None);
+        assert_eq!(slow_res8_an.visual, VisualKind::ActiveVideo);
+        assert_eq!(slow.observe(slow_res8_an.visual, 20 * 33, &mut slow_markers), Some(false));
+
+        let uncapped = AdSkipDebounceConfig::new(100_000, 50_000);
+        assert_eq!(uncapped.enter_frames, 100_000);
+        assert_eq!(uncapped.resume_frames, 50_000);
+
+        // 4. Runtime live update mid-session changes thresholds on subsequent real frames.
+        slow.set_config(AdSkipDebounceConfig::new(1, 2));
+        let dyn_ad = ad_frame(true, 700);
+        let dyn_ad_an = analyze_frame(&dyn_ad, Some(&slow_res8), None);
+        assert_eq!(dyn_ad_an.visual, VisualKind::CommercialAd);
+        assert_eq!(slow.observe(dyn_ad_an.visual, 700, &mut slow_markers), Some(true));
+        let dyn_p1 = active_frame(301, 733);
+        let dyn_p1_an = analyze_frame(&dyn_p1, Some(&dyn_ad), None);
+        assert_eq!(dyn_p1_an.visual, VisualKind::ActiveVideo);
+        assert_eq!(slow.observe(dyn_p1_an.visual, 733, &mut slow_markers), None);
+        let dyn_p2 = active_frame(302, 766);
+        let dyn_p2_an = analyze_frame(&dyn_p2, Some(&dyn_p1), None);
+        assert_eq!(dyn_p2_an.visual, VisualKind::ActiveVideo);
+        assert_eq!(slow.observe(dyn_p2_an.visual, 766, &mut slow_markers), Some(false));
+    }
+
+    #[test]
+    fn live_ad_skip_debounce_resolves_settings_cli_env_and_explicit_precedence() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        std::env::remove_var("DISC_CAPTURE_AD_SKIP_ENTER_FRAMES");
+        std::env::remove_var("DISC_CAPTURE_AD_SKIP_RESUME_FRAMES");
+
+        let default_studio = super::super::super::config::StudioSettings::default();
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&default_studio, None),
+            AdSkipDebounceConfig::new(6, 4)
+        );
+
+        let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+        reg.set_user(
+            "capture.ad_skip_enter_frames",
+            disc_library::settings_registry::SettingValue::Int(11),
+        )
+        .unwrap();
+        reg.set_user(
+            "capture.ad_skip_resume_frames",
+            disc_library::settings_registry::SettingValue::Int(7),
+        )
+        .unwrap();
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&default_studio, Some(&reg)),
+            AdSkipDebounceConfig::new(11, 7)
+        );
+
+        // CLI overrides outrank persisted studio.json settings with no upper cap.
+        crate::overrides::set_cli_override(
+            "capture_ad_skip_enter_frames",
+            "--capture-ad-skip-enter-frames",
+            "25000",
+        );
+        crate::overrides::set_cli_override(
+            "capture_ad_skip_resume_frames",
+            "--capture-ad-skip-resume-frames",
+            "15000",
+        );
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&default_studio, Some(&reg)),
+            AdSkipDebounceConfig::new(25_000, 15_000)
+        );
+
+        // Explicit per-session StudioSettings outrank both registry and CLI (even back to 6/4).
+        let mut explicit_studio = super::super::super::config::StudioSettings::default();
+        explicit_studio.ad_skip_enter_frames = 6;
+        explicit_studio.ad_skip_enter_frames_explicit = true;
+        explicit_studio.ad_skip_resume_frames = 4;
+        explicit_studio.ad_skip_resume_frames_explicit = true;
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&explicit_studio, Some(&reg)),
+            AdSkipDebounceConfig::new(6, 4)
+        );
+
+        // Non-explicit StudioSettings values must NOT override CLI even if non-default.
+        let mut non_explicit_studio = super::super::super::config::StudioSettings::default();
+        non_explicit_studio.ad_skip_enter_frames = 11;
+        non_explicit_studio.ad_skip_enter_frames_explicit = false;
+        non_explicit_studio.ad_skip_resume_frames = 7;
+        non_explicit_studio.ad_skip_resume_frames_explicit = false;
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&non_explicit_studio, Some(&reg)),
+            AdSkipDebounceConfig::new(25_000, 15_000)
+        );
+
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn live_ad_skip_debounce_breaks_enter_and_resume_streaks_on_neutral_visual_classes() {
+        fn active_frame(seed: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = 60 + (((state >> 24) % 160) as u8) / 2;
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+            frame
+        }
+        fn ad_frame(toggle: bool, pts_ms: u64) -> Frame {
+            let px = if toggle {
+                [60, 200, 255, 255]
+            } else {
+                [255, 190, 50, 255]
+            };
+            Frame::solid(px, 64, 64, pts_ms)
+        }
+        fn black_frame(pts_ms: u64) -> Frame {
+            Frame::solid([0, 0, 0, 255], 64, 64, pts_ms)
+        }
+        fn credits_frame(band_y: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::solid([4, 4, 4, 255], 64, 64, pts_ms);
+            for y in band_y..(band_y + 8).min(64) {
+                for x in 0..64 {
+                    frame.set_pixel(x, y, [240, 240, 240, 255]);
+                }
+            }
+            frame
+        }
+
+        // Verify each neutral class (Black, Static, ScrollingCredits) breaks BOTH
+        // the CommercialAd enter streak and the ActiveVideo resume streak on real frames.
+        for neutral_kind in [
+            VisualKind::Black,
+            VisualKind::Static,
+            VisualKind::ScrollingCredits,
+        ] {
+            let mut tracker = LiveAdSkipTracker::new(AdSkipDebounceConfig::new(2, 2), true, true);
+            let mut markers = Vec::new();
+            let mut pts = 0u64;
+            let mut prev = active_frame(1, pts);
+
+            // 1) Ad #1 -> streak = 1 (not entered).
+            pts += 33;
+            let ad1 = ad_frame(false, pts);
+            let a1 = analyze_frame(&ad1, Some(&prev), None);
+            assert_eq!(a1.visual, VisualKind::CommercialAd);
+            assert_eq!(tracker.observe(a1.visual, pts, &mut markers), None);
+            assert!(!tracker.in_ad_break());
+            prev = ad1;
+
+            // 2) Neutral frame MUST reset ad_streak back to 0.
+            pts += 33;
+            let neutral = match neutral_kind {
+                VisualKind::Black => black_frame(pts),
+                VisualKind::Static => {
+                    let mut dup = prev.clone();
+                    dup.pts_ms = pts;
+                    dup
+                }
+                VisualKind::ScrollingCredits => credits_frame(20, pts),
+                _ => unreachable!(),
+            };
+            let an = analyze_frame(&neutral, Some(&prev), None);
+            assert_eq!(an.visual, neutral_kind, "fixture must classify as {neutral_kind:?}");
+            assert_eq!(tracker.observe(an.visual, pts, &mut markers), None);
+            assert!(!tracker.in_ad_break());
+            prev = neutral;
+
+            // 3) Single Ad frame after neutral MUST NOT enter (requires 2 consecutive).
+            pts += 33;
+            let ad2 = ad_frame(true, pts);
+            let a2 = analyze_frame(&ad2, Some(&prev), None);
+            assert_eq!(a2.visual, VisualKind::CommercialAd);
+            assert_eq!(
+                tracker.observe(a2.visual, pts, &mut markers),
+                None,
+                "{neutral_kind:?} must break the CommercialAd enter streak"
+            );
+            assert!(!tracker.in_ad_break());
+            prev = ad2;
+
+            // 4) Second consecutive Ad frame enters the ad break.
+            pts += 33;
+            let ad3 = ad_frame(false, pts);
+            let a3 = analyze_frame(&ad3, Some(&prev), None);
+            assert_eq!(a3.visual, VisualKind::CommercialAd);
+            assert_eq!(tracker.observe(a3.visual, pts, &mut markers), Some(true));
+            assert!(tracker.in_ad_break());
+            prev = ad3;
+
+            // 5) ActiveVideo #1 -> content_streak = 1 (still in ad break).
+            pts += 33;
+            let p1 = active_frame(10, pts);
+            let pa1 = analyze_frame(&p1, Some(&prev), None);
+            assert_eq!(pa1.visual, VisualKind::ActiveVideo);
+            assert_eq!(tracker.observe(pa1.visual, pts, &mut markers), None);
+            assert!(tracker.in_ad_break());
+            prev = p1;
+
+            // 6) Neutral frame MUST reset content_streak back to 0 while remaining in ad break.
+            pts += 33;
+            let neutral2 = match neutral_kind {
+                VisualKind::Black => black_frame(pts),
+                VisualKind::Static => {
+                    let mut dup = prev.clone();
+                    dup.pts_ms = pts;
+                    dup
+                }
+                VisualKind::ScrollingCredits => credits_frame(28, pts),
+                _ => unreachable!(),
+            };
+            let an2 = analyze_frame(&neutral2, Some(&prev), None);
+            assert_eq!(an2.visual, neutral_kind, "resume fixture must classify as {neutral_kind:?}");
+            assert_eq!(tracker.observe(an2.visual, pts, &mut markers), None);
+            assert!(tracker.in_ad_break());
+            prev = neutral2;
+
+            // 7) Single ActiveVideo after neutral MUST NOT resume (requires 2 consecutive).
+            pts += 33;
+            let p2 = active_frame(11, pts);
+            let pa2 = analyze_frame(&p2, Some(&prev), None);
+            assert_eq!(pa2.visual, VisualKind::ActiveVideo);
+            assert_eq!(
+                tracker.observe(pa2.visual, pts, &mut markers),
+                None,
+                "{neutral_kind:?} must break the ActiveVideo resume streak"
+            );
+            assert!(tracker.in_ad_break());
+            prev = p2;
+
+            // 8) Second consecutive ActiveVideo resumes program recording.
+            pts += 33;
+            let p3 = active_frame(12, pts);
+            let pa3 = analyze_frame(&p3, Some(&prev), None);
+            assert_eq!(pa3.visual, VisualKind::ActiveVideo);
+            assert_eq!(tracker.observe(pa3.visual, pts, &mut markers), Some(false));
+            assert!(!tracker.in_ad_break());
+        }
+    }
+
+    #[test]
+    fn live_ad_skip_auto_skip_omits_detected_ad_and_retains_program_in_real_mp4_container() {
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
+        };
+        use crate::media_pipeline::h264::BaselineH264Decoder;
+        use crate::media_pipeline::mp4::{read_sample, read_tracks};
+
+        fn program_frame(seed: u32, base_luma: u8, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let jitter = ((state >> 24) % 32) as u8;
+                    let v = base_luma.saturating_add(jitter);
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+            frame
+        }
+        fn commercial_frame(toggle: bool, pts_ms: u64) -> Frame {
+            let px = if toggle {
+                [60, 200, 255, 255]
+            } else {
+                [255, 190, 50, 255]
+            };
+            Frame::solid(px, 64, 64, pts_ms)
+        }
+        fn decode_mp4_video_stats(path: &Path) -> (Vec<(f64, f64)>, u64) {
+            let tracks = read_tracks(path).expect("read finalized MP4 tracks");
+            let video = tracks
+                .iter()
+                .find(|t| t.is_video())
+                .expect("MP4 contains video track");
+            let audio = tracks
+                .iter()
+                .find(|t| t.is_audio())
+                .expect("MP4 contains audio track");
+            assert!(!video.avcc_record.is_empty(), "MP4 video track carries avcC config");
+            let mut file = std::fs::File::open(path).expect("open MP4 for sample reads");
+            let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)
+                .expect("create H.264 decoder from MP4 avcC");
+            let mut stats = Vec::with_capacity(video.sizes.len());
+            for i in 0..video.sizes.len() {
+                let sample = read_sample(&mut file, video, i).expect("read MP4 video sample");
+                let decoded = decoder
+                    .decode_avcc_sample(&sample)
+                    .expect("decode H.264 sample from finalized MP4");
+                assert_eq!((decoded.width, decoded.height), (64, 64));
+                let mean_y = decoded.y.iter().map(|&v| f64::from(v)).sum::<f64>()
+                    / (decoded.y.len().max(1) as f64);
+                let chroma_dev = decoded
+                    .u
+                    .iter()
+                    .zip(decoded.v.iter())
+                    .map(|(&u, &v)| (f64::from(u) - 128.0).abs() + (f64::from(v) - 128.0).abs())
+                    .sum::<f64>()
+                    / (decoded.u.len().max(1) as f64);
+                stats.push((mean_y, chroma_dev));
+            }
+            (stats, audio.duration_ticks)
+        }
+
+        // Build a deterministic 26-frame timeline:
+        //   0..8:   Pre-ad program frames (dark neutral gray, ActiveVideo)
+        //   8..18:  Commercial break (10 bright highly saturated alternating frames, CommercialAd)
+        //   18..26: Post-ad program frames (bright neutral gray, ActiveVideo)
+        let mut timeline: Vec<(Frame, VisualKind, i16)> = Vec::with_capacity(26);
+        for i in 0..8u64 {
+            timeline.push((program_frame(10 + i as u32, 54, i * 33), VisualKind::ActiveVideo, 3_000));
+        }
+        for i in 0..10u64 {
+            timeline.push((
+                commercial_frame(i % 2 == 1, (8 + i) * 33),
+                VisualKind::CommercialAd,
+                22_000,
+            ));
+        }
+        for i in 0..8u64 {
+            timeline.push((
+                program_frame(100 + i as u32, 150, (18 + i) * 33),
+                VisualKind::ActiveVideo,
+                4_000,
+            ));
+        }
+
+        let scratch_root = std::env::temp_dir().join(format!(
+            "dl-adskip-mp4-proof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch_root).unwrap();
+
+        let record_run = |file_name: &str, auto_skip_ads: bool| -> (PathBuf, Vec<CaptureChapterMarker>, u64) {
+            let out_path = scratch_root.join(file_name);
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                64,
+                (30, 1),
+                1_200,
+                Some((48_000, 2)),
+            );
+            opts.profile = "baseline".into();
+            opts.audio_codec = RecordingAudioCodec::Aac;
+            opts.audio_bitrate_kbps = 128;
+            let container_sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+            let ad_gate = Arc::new(AtomicBool::new(false));
+            let mut sink = AdGateSink {
+                inner: Box::new(OwnedContainerSink {
+                    sink: Some(container_sink),
+                    audio_channels: 2,
+                    extra_track_ids: Vec::new(),
+                    extra_track_bus: None,
+                }),
+                paused: ad_gate.clone(),
+            };
+            let mut tracker = LiveAdSkipTracker::new(
+                AdSkipDebounceConfig::new(2, 2),
+                auto_skip_ads,
+                true,
+            );
+            let mut markers = Vec::new();
+            let mut prev: Option<Frame> = None;
+
+            for (idx, (frame, expected_visual, amp)) in timeline.iter().enumerate() {
+                let audio_chunk = stereo_block([*amp, -*amp], 1_600);
+                // Match production recorder loop: write current frame through AdGateSink,
+                // then analyze and update gate state for subsequent frames.
+                sink.write_packet(&Packet {
+                    kind: if idx == 0 {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms: frame.pts_ms,
+                    bytes: frame.bgra.clone(),
+                })
+                .unwrap();
+                sink.write_packet(&Packet {
+                    kind: PacketKind::Audio,
+                    pts_ms: frame.pts_ms,
+                    bytes: super::super::encoder::audio_packet_bytes(&audio_chunk),
+                })
+                .unwrap();
+
+                let analysis = analyze_frame(frame, prev.as_ref(), Some(&audio_chunk));
+                assert_eq!(
+                    analysis.visual, *expected_visual,
+                    "frame {idx} must classify as {expected_visual:?}"
+                );
+                if let Some(gate) = tracker.observe(analysis.visual, frame.pts_ms, &mut markers) {
+                    ad_gate.store(gate, Ordering::Release);
+                }
+                prev = Some(frame.clone());
+            }
+            sink.finish().unwrap();
+            (out_path, markers, tracker.ads_skipped_frames())
+        };
+
+        let (control_path, control_markers, control_skipped) =
+            record_run("control_no_skip.mp4", false);
+        let (skipped_path, skipped_markers, auto_skipped) =
+            record_run("auto_skip_enabled.mp4", true);
+
+        assert_eq!(control_skipped, 0);
+        assert!(auto_skipped >= 8, "tracker must account for skipped ad frames, got {auto_skipped}");
+        assert!(control_markers.iter().any(|m| m.kind == "commercial_start"));
+        assert!(skipped_markers
+            .iter()
+            .any(|m| m.kind == "commercial_start" && m.label.contains("Auto-Skipped")));
+        assert!(skipped_markers.iter().any(|m| m.kind == "program_resume"));
+
+        let (control_frames, control_audio_ticks) = decode_mp4_video_stats(&control_path);
+        let (skipped_frames, skipped_audio_ticks) = decode_mp4_video_stats(&skipped_path);
+
+        // Control MP4 contains all 26 frames (8 pre-ad + 10 ad + 8 post-ad).
+        assert_eq!(control_frames.len(), 26);
+        let control_ad_frames = control_frames
+            .iter()
+            .filter(|&&(_, chroma_dev)| chroma_dev > 50.0)
+            .count();
+        assert_eq!(
+            control_ad_frames, 10,
+            "control MP4 must preserve all 10 commercial ad frames"
+        );
+
+        // Auto-skipped MP4 omits the 8 post-debounce ad frames + 2 resume-debounce frames
+        // (26 - 10 = 16 frames total: 8 pre-ad + 2 enter-debounce lead-in + 6 post-ad).
+        assert_eq!(
+            skipped_frames.len(),
+            16,
+            "auto-skipped MP4 must omit the detected ad while keeping surrounding program frames"
+        );
+        assert!(
+            skipped_audio_ticks < control_audio_ticks,
+            "auto-skipped MP4 audio track ({skipped_audio_ticks}) must be shorter than control ({control_audio_ticks})"
+        );
+
+        // Verify decoded content of auto-skipped MP4:
+        // - Pre-ad program frames (0..8) retained: low chroma, darker neutral luma (~55..90).
+        for (i, &(mean_y, chroma_dev)) in skipped_frames[..8].iter().enumerate() {
+            assert!(
+                chroma_dev < 15.0 && (45.0..=95.0).contains(&mean_y),
+                "pre-ad frame {i} must retain dark-neutral program content, got y={mean_y:.1} chroma_dev={chroma_dev:.1}"
+            );
+        }
+        // - Detected ad body is omitted (only the 2 enter-debounce confirmation frames appear before gate activates).
+        let skipped_ad_frames = skipped_frames
+            .iter()
+            .filter(|&&(_, chroma_dev)| chroma_dev > 50.0)
+            .count();
+        assert_eq!(
+            skipped_ad_frames, 2,
+            "auto-skipped MP4 must omit the 8 gated commercial ad frames"
+        );
+        // - Post-ad resumed program frames (10..16) retained: low chroma, brighter neutral luma (~145..185).
+        for (i, &(mean_y, chroma_dev)) in skipped_frames[10..16].iter().enumerate() {
+            assert!(
+                chroma_dev < 15.0 && (140.0..=190.0).contains(&mean_y),
+                "post-ad frame {i} must retain bright-neutral resumed program content, got y={mean_y:.1} chroma_dev={chroma_dev:.1}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&scratch_root);
+    }
+
+    #[test]
+    fn live_ad_skip_detects_dark_grayscale_low_saturation_and_static_ads_via_offline_cues_in_real_mp4() {
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
+        };
+        use crate::media_pipeline::h264::BaselineH264Decoder;
+        use crate::media_pipeline::mp4::{read_sample, read_tracks};
+
+        fn stamp_station_bug(frame: &mut Frame) {
+            // High-contrast top-right corner bug matching offline 4-corner edge detection.
+            for y in 2..14 {
+                for x in 48..62 {
+                    let v = if ((x + y) % 2) == 0 { 235 } else { 15 };
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+        }
+        fn program_frame(seed: u32, with_bug: bool, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let jitter = ((state >> 24) % 28) as u8;
+                    let v = 90u8.saturating_add(jitter);
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+            if with_bug {
+                stamp_station_bug(&mut frame);
+            }
+            frame
+        }
+        fn dark_ad_frame(seed: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(1_103_515_245).wrapping_add(7);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let j = ((state >> 24) % 16) as u8;
+                    frame.set_pixel(x, y, [32 + j, 36 + j, 44 + j, 255]);
+                }
+            }
+            frame
+        }
+        fn grayscale_ad_frame(seed: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            // Smooth moving monochrome scene (real motion, zero chroma, no station bug).
+            let phase = (seed as i32 * 7) % 64;
+            for y in 0..64 {
+                for x in 0..64 {
+                    let band = ((x as i32 + y as i32 + phase) / 16) % 2;
+                    let v = if band == 0 { 110u8 } else { 155u8 };
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+            frame
+        }
+        fn low_sat_ad_frame(seed: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(3_266_489_917).wrapping_add(11);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let j = ((state >> 24) % 20) as u8;
+                    // Chroma ~ 28 (low saturation, far below legacy 125 chroma floor).
+                    frame.set_pixel(x, y, [100 + j, 114 + j, 128 + j, 255]);
+                }
+            }
+            frame
+        }
+        fn prog_audio() -> AudioChunk {
+            // Low-frequency calm program speech/dialogue band (~ -22 dBFS).
+            let mut samples = Vec::with_capacity(1600 * 2);
+            for i in 0..1600usize {
+                let s: i16 = if i % 64 < 32 { 2_400 } else { -2_400 };
+                samples.push(s);
+                samples.push(-s);
+            }
+            AudioChunk { sample_rate: 48_000, channels: 2, samples }
+        }
+        fn ad_audio_shifted() -> AudioChunk {
+            // Louder, high-frequency commercial jingle (~ -4 dBFS, spectrally distinct).
+            let mut samples = Vec::with_capacity(1600 * 2);
+            for i in 0..1600usize {
+                let s: i16 = if i % 4 < 2 { 20_000 } else { -20_000 };
+                samples.push(s);
+                samples.push(-s);
+            }
+            AudioChunk { sample_rate: 48_000, channels: 2, samples }
+        }
+
+        // Verify negative control: dark, grayscale, and low-saturation program scenes
+        // with matching program audio and intact station bug stay ActiveVideo.
+        {
+            let mut ctrl_tracker = LiveAdSkipTracker::new(
+                AdSkipDebounceConfig::new(2, 2),
+                true,
+                true,
+            );
+            let mut markers = Vec::new();
+            let mut prev = None;
+            let pa = prog_audio();
+            for i in 0..8u64 {
+                let mut f = if i < 4 {
+                    program_frame(i as u32 + 1, true, i * 33)
+                } else if i < 6 {
+                    let mut d = dark_ad_frame(i as u32, i * 33);
+                    stamp_station_bug(&mut d);
+                    d
+                } else {
+                    let mut l = low_sat_ad_frame(i as u32, i * 33);
+                    stamp_station_bug(&mut l);
+                    l
+                };
+                let (an, gate) = ctrl_tracker.observe_frame(&f, prev.as_ref(), Some(&pa), i * 33, &mut markers);
+                assert_eq!(an.visual, VisualKind::ActiveVideo, "frame {i} normal program must not false-trigger (cues={:?})", ctrl_tracker.last_cues());
+                assert!(gate.is_none());
+                f.pts_ms = i * 33;
+                prev = Some(f);
+            }
+            assert!(!ctrl_tracker.in_ad_break());
+        }
+
+        // Verify all 4 missed ad classes (dark, grayscale logo-loss, low-saturation, static slate)
+        // in real product-encoded H.264/AAC MP4 files through AdGateSink.
+        let scratch_root = std::env::temp_dir().join(format!(
+            "dl-adskip-broad-cues-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch_root).unwrap();
+
+        let static_slate = Frame::solid([125, 125, 125, 255], 64, 64, 0);
+        let scenarios: [(&str, &str, Vec<(Frame, AudioChunk)>); 4] = [
+            (
+                "dark_audio_ad",
+                "dark",
+                (0..10u64).map(|i| (dark_ad_frame(50 + i as u32, (6 + i) * 33), ad_audio_shifted())).collect(),
+            ),
+            (
+                "grayscale_logo_loss_ad",
+                "logo_loss",
+                // Grayscale ad with SAME program audio — caught purely via offline corner logo loss + grayscale!
+                (0..10u64).map(|i| (grayscale_ad_frame(70 + i as u32, (6 + i) * 33), prog_audio())).collect(),
+            ),
+            (
+                "low_sat_audio_ad",
+                "low_saturation",
+                (0..10u64).map(|i| (low_sat_ad_frame(90 + i as u32, (6 + i) * 33), ad_audio_shifted())).collect(),
+            ),
+            (
+                "static_slate_audio_ad",
+                "static_slate",
+                (0..10u64)
+                    .map(|i| {
+                        let mut f = static_slate.clone();
+                        f.pts_ms = (6 + i) * 33;
+                        (f, ad_audio_shifted())
+                    })
+                    .collect(),
+            ),
+        ];
+
+        for (label, expected_cue, ad_segment) in scenarios {
+            let mut timeline: Vec<(Frame, AudioChunk)> = Vec::with_capacity(22);
+            for i in 0..6u64 {
+                timeline.push((program_frame(10 + i as u32, true, i * 33), prog_audio()));
+            }
+            timeline.extend(ad_segment);
+            for i in 0..6u64 {
+                timeline.push((program_frame(200 + i as u32, true, (16 + i) * 33), prog_audio()));
+            }
+
+            let out_path = scratch_root.join(format!("{label}.mp4"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                64,
+                (30, 1),
+                1_200,
+                Some((48_000, 2)),
+            );
+            opts.profile = "baseline".into();
+            opts.audio_codec = RecordingAudioCodec::Aac;
+            opts.audio_bitrate_kbps = 128;
+            let container_sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+            let ad_gate = Arc::new(AtomicBool::new(false));
+            let mut sink = AdGateSink {
+                inner: Box::new(OwnedContainerSink {
+                    sink: Some(container_sink),
+                    audio_channels: 2,
+                    extra_track_ids: Vec::new(),
+                    extra_track_bus: None,
+                }),
+                paused: ad_gate.clone(),
+            };
+            let mut tracker = LiveAdSkipTracker::new(
+                AdSkipDebounceConfig::new(2, 2),
+                true,
+                true,
+            );
+            let mut markers = Vec::new();
+            let mut prev: Option<Frame> = None;
+            let mut saw_expected_cue = false;
+
+            for (idx, (frame, audio_chunk)) in timeline.iter().enumerate() {
+                sink.write_packet(&Packet {
+                    kind: if idx == 0 { PacketKind::KeyFrame } else { PacketKind::DeltaFrame },
+                    pts_ms: frame.pts_ms,
+                    bytes: frame.bgra.clone(),
+                })
+                .unwrap();
+                sink.write_packet(&Packet {
+                    kind: PacketKind::Audio,
+                    pts_ms: frame.pts_ms,
+                    bytes: super::super::encoder::audio_packet_bytes(audio_chunk),
+                })
+                .unwrap();
+
+                let (analysis, gate) = tracker.observe_frame(
+                    frame,
+                    prev.as_ref(),
+                    Some(audio_chunk),
+                    frame.pts_ms,
+                    &mut markers,
+                );
+                if (6..16).contains(&idx) {
+                    assert_eq!(
+                        analysis.visual,
+                        VisualKind::CommercialAd,
+                        "{label}: ad frame {idx} must classify as CommercialAd (score={}, cues={:?})",
+                        tracker.last_score(),
+                        tracker.last_cues()
+                    );
+                    if tracker.last_cues().contains(&expected_cue) {
+                        saw_expected_cue = true;
+                    }
+                }
+                if let Some(g) = gate {
+                    ad_gate.store(g, Ordering::Release);
+                }
+                prev = Some(frame.clone());
+            }
+            sink.finish().unwrap();
+
+            assert!(saw_expected_cue, "{label}: expected cue {expected_cue:?} to fire");
+            assert!(
+                markers.iter().any(|m| m.kind == "commercial_start"),
+                "{label}: must emit commercial_start marker"
+            );
+            assert!(
+                markers.iter().any(|m| m.kind == "program_resume"),
+                "{label}: must emit program_resume marker after break"
+            );
+            assert!(
+                tracker.ads_skipped_frames() >= 8,
+                "{label}: must skip detected ad frames, got {}",
+                tracker.ads_skipped_frames()
+            );
+
+            // Reopen the finalized MP4 and decode every retained H.264 frame to verify
+            // the ad was genuinely omitted and the output container is valid.
+            let tracks = read_tracks(&out_path).unwrap();
+            let video = tracks.iter().find(|t| t.is_video()).unwrap();
+            assert_eq!(
+                video.sizes.len(),
+                12,
+                "{label}: 22-frame stream minus 10 gated frames must keep 12 decoded MP4 frames"
+            );
+            let mut file = std::fs::File::open(&out_path).unwrap();
+            let mut dec = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+            for i in 0..video.sizes.len() {
+                let sample = read_sample(&mut file, video, i).unwrap();
+                let pic = dec.decode_avcc_sample(&sample).unwrap();
+                assert_eq!((pic.width, pic.height), (64, 64));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&scratch_root);
     }
 }

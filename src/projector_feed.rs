@@ -20,7 +20,8 @@ use crate::screen_capture::studio::compositor::render_scene;
 use crate::screen_capture::studio::recorder::DisplaySource;
 use crate::screen_capture::studio::scene::{Layer, Scene, SceneSet, SourceSpec};
 use crate::screen_capture::studio::sources::{
-    FrameSource, NetworkStreamFrameSource, SourceKind, SrtFrameSource, WebPageFrameSource,
+    BrowserFrameSource, FrameSource, ImageFrameSource, NetworkStreamFrameSource, SourceKind,
+    SrtFrameSource, WebPageFrameSource,
 };
 use crate::screen_capture::studio::stream::{Endpoint, SrtStreamSource};
 use crate::screen_capture::studio::whep::{
@@ -869,8 +870,17 @@ impl ProjectorFeed {
                 if let Some(cached) = self.media_cache.get(&spec.id) {
                     return Ok(Some(cached.clone()));
                 }
-                let mut src = crate::screen_capture::studio::scene_sources::ImageFrameSource::open_spec(&spec.id)?;
-                if let Some(frame) = src.read_frame()? {
+                let frame = match crate::screen_capture::studio::scene_sources::ImageFrameSource::open_spec(&spec.id) {
+                    Ok(mut src) => src.read_frame()?,
+                    Err(spec_err) => {
+                        let path = Path::new(spec.id.strip_prefix("image:").unwrap_or(&spec.id).trim());
+                        match ImageFrameSource::open(path) {
+                            Ok(mut src) => src.read_frame()?,
+                            Err(_) => return Err(spec_err),
+                        }
+                    }
+                };
+                if let Some(frame) = frame {
                     self.media_cache.insert(spec.id.clone(), frame.clone());
                     return Ok(Some(frame));
                 }
@@ -882,6 +892,10 @@ impl ProjectorFeed {
                     canvas_w,
                     canvas_h,
                 );
+                src.read_frame()
+            }
+            SourceKind::Browser => {
+                let mut src = BrowserFrameSource::from_spec_id(&spec.id, canvas_w, canvas_h)?;
                 src.read_frame()
             }
             SourceKind::NestedScene | SourceKind::Group => {
@@ -1221,5 +1235,34 @@ mod feed_unit_tests {
 
         let mut net_feed = make_feed(SourceKind::NetworkStream, "ftp://unsupported.invalid/stream");
         assert!(net_feed.raw_picture_for("program").is_err());
+    }
+
+    #[test]
+    fn game_capture_spec_opens_dedicated_game_capture_source_not_window_rect() {
+        let mut scene = Scene::new("GameStage", 32, 32);
+        let spec = SourceSpec {
+            kind: SourceKind::GameCapture,
+            id: "exe:nonexistent-game-target.exe".into(),
+        };
+        scene
+            .layers
+            .push(Layer::full_canvas("Game", spec.clone(), 32, 32));
+        let feed = ProjectorFeed::from_scenes(
+            SceneSet {
+                scenes: vec![scene],
+                active: 0,
+            },
+            None,
+        );
+        // `resolve_window_rect` would fail for an unmatched `exe:` target, whereas
+        // the dedicated `GameCaptureSource` opens with `capture_rect: None` and
+        // dynamically tracks the matching process/window on capture ticks.
+        let handle = feed
+            .open_live_handle(&spec)
+            .expect("GameCapture must construct GameCaptureSource");
+        assert!(
+            handle.capture_rect.is_none(),
+            "GameCaptureSource must not route through static DisplaySource capture_rect"
+        );
     }
 }

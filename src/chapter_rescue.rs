@@ -1332,7 +1332,7 @@ impl Job {
             0.84,
             0.16,
             |_report| {
-                crate::media_pipeline::analysis::count_decoded_frames(&temp).map(|_| ())
+                crate::media_pipeline::video_track::count_decoded_frames(&temp).map(|_| ())
             },
         )?;
         let info = crate::media_pipeline::source::probe(&temp)?;

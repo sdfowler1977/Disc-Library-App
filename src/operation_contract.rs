@@ -16,6 +16,19 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "target_quality_encoding" => {
+            props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
+            for (key, min, max) in [
+                ("min_qp", 0, 51), ("max_qp", 0, 51), ("qp_step", 1, 51),
+                ("keyframe_interval", 1, u32::MAX), ("audio_kbps", 1, u32::MAX),
+                ("histogram_bins", 4, 256), ("block_delta", 0, 255),
+                ("block_change_percent", 0, 100), ("hard_cut_percent", 0, 100),
+            ] {
+                props[key] = json!({"type":"integer", "minimum":min, "maximum":max});
+            }
+            props["block_size"]["minimum"] = json!(2);
+            props["adaptive_window"]["minimum"] = json!(4);
+        }
         "webp_sequence" => {
             props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
             props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
@@ -131,6 +144,68 @@ fn properties(name: &str, props: &mut Value) {
             props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
+        }
+        "halftone_print" => {
+            props["cell_size"] = json!({"type":"integer","minimum":1});
+            props["angle"] = json!({"type":"number","minimum":0,"maximum":180});
+            props["angle_step"] = json!({"type":"number","minimum":-180,"maximum":180});
+            props["dither_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["intensity"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["black_generation"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            for key in ["ink", "paper"] {
+                props[key] = json!({"type":"string","minLength":0,"maxLength":7});
+            }
+        }
+        "psd_sequence" => {
+            props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
+            props["color_mode"] = json!({
+                "type": "string",
+                "enum": [
+                    "bitmap",
+                    "grayscale",
+                    "indexed",
+                    "rgb",
+                    "cmyk",
+                    "multichannel",
+                    "duotone",
+                    "lab"
+                ]
+            });
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            props["codec"] = json!({"type":"string","enum":["lossless","h264"]});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+            props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+            props["queue_depth"] = json!({"type":"integer","minimum":0});
+        }
+        "dds_sequence" => {
+            props["compression"] = json!({
+                "type":"string",
+                "enum":[
+                    "uncompressed_rgba",
+                    "uncompressed_rgba16",
+                    "uncompressed_rgba16f",
+                    "bc1",
+                    "bc2",
+                    "bc3",
+                    "bc4",
+                    "bc5",
+                    "bc6",
+                    "bc7"
+                ]
+            });
+            props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+            props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
+            props["import_codec"] = json!({
+                "type":"string",
+                "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+            });
+            props["bitrate_kbps"] = uint.clone();
+            props["read_cache_frames"] = uint.clone();
+            props["memory_budget_mb"] = uint.clone();
+            props["folder"] = text.clone();
         }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
@@ -302,6 +377,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "target_quality_encoding" {
+        schema["required"] = json!(["source", "output"]);
+    }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
@@ -591,5 +669,36 @@ mod tests {
                     .unwrap_or_else(|e| panic!("valid={valid} defaults={defaults}: {e}"));
             }
         }
+    }
+
+    #[test]
+    fn halftone_print_contract_has_no_artificial_64_cap_on_workers_or_cell_size() {
+        let entry = direct("halftone_print", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "halftone_print.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        assert!(
+            props["cell_size"].get("maximum").is_none(),
+            "halftone_print.cell_size must not carry an artificial maximum: {}",
+            props["cell_size"]
+        );
+        check(
+            "halftone_print",
+            &json!({"source": "in.ppm", "output": "out.ppm", "cell_size": 128, "workers": 96}),
+            false,
+        )
+        .expect("contract accepts cell_size > 64 and workers > 64");
+        assert!(
+            check(
+                "halftone_print",
+                &json!({"source": "in.ppm", "output": "out.ppm", "cell_size": 0}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse cell_size == 0"
+        );
     }
 }
