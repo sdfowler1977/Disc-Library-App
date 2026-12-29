@@ -1071,12 +1071,35 @@ fn escape_xml_text(value: &str, attribute: bool) -> String {
     escaped
 }
 
-fn write_portable_element(element: &PortableElement, depth: usize, out: &mut String) {
+// XML 1.0 NameStartChar and NameChar. Names cannot be escaped like text:
+// a single saved attribute key could otherwise become several attributes.
+fn valid_xml_name(name: &str) -> bool {
+    fn start(c: char) -> bool {
+        matches!(c, ':' | 'A'..='Z' | '_' | 'a'..='z'
+            | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}'
+            | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}'
+            | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
+    }
+    let mut chars = name.chars();
+    chars.next().is_some_and(start)
+        && chars.all(|c| {
+            start(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
+        })
+}
+
+fn write_portable_element(element: &PortableElement, depth: usize, out: &mut String) -> R<()> {
+    if !valid_xml_name(&element.name) {
+        return Err("Invalid XML element name in collection metadata.".into());
+    }
     let indent = "  ".repeat(depth);
     out.push_str(&indent);
     out.push('<');
     out.push_str(&element.name);
     for (name, value) in &element.attributes {
+        if !valid_xml_name(name) {
+            return Err("Invalid XML attribute name in collection metadata.".into());
+        }
         out.push(' ');
         out.push_str(name);
         out.push_str("=\"");
@@ -1085,7 +1108,7 @@ fn write_portable_element(element: &PortableElement, depth: usize, out: &mut Str
     }
     if element.children.is_empty() && element.text.is_empty() {
         out.push_str(" />\n");
-        return;
+        return Ok(());
     }
     out.push('>');
     if element.children.is_empty() {
@@ -1093,19 +1116,20 @@ fn write_portable_element(element: &PortableElement, depth: usize, out: &mut Str
         out.push_str("</");
         out.push_str(&element.name);
         out.push_str(">\n");
-        return;
+        return Ok(());
     }
     if !element.text.trim().is_empty() {
         out.push_str(&escape_xml_text(&element.text, false));
     }
     out.push('\n');
     for child in &element.children {
-        write_portable_element(child, depth + 1, out);
+        write_portable_element(child, depth + 1, out)?;
     }
     out.push_str(&indent);
     out.push_str("</");
     out.push_str(&element.name);
     out.push_str(">\n");
+    Ok(())
 }
 
 fn collection_set(name: &str) -> PortableElement {
@@ -1215,6 +1239,12 @@ fn update_nfo_bytes(
         }
         document.children.push(replacement);
     } else if let Some(previous) = &item.previous_set {
+        if !previous.name.eq_ignore_ascii_case("set") {
+            return Err(format!(
+                "Cannot update {}: expected a saved XML set element.",
+                nfo_path.display()
+            ));
+        }
         document.children.push(previous.clone());
     }
     let only_product_title_remains = item.created_nfo
@@ -1225,7 +1255,11 @@ fn update_nfo_bytes(
         return Ok((nfo_path, None));
     }
     let mut text = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    write_portable_element(&document, 0, &mut text);
+    // Check the complete sidecar with the library reader before staging any
+    // bytes, including character data, duplicate attributes and nesting depth.
+    write_portable_element(&document, 0, &mut text)
+        .and_then(|()| crate::library_export::parse_xml(text.as_bytes()))
+        .map_err(|error| format!("Cannot update {}: {error}", nfo_path.display()))?;
     Ok((nfo_path, Some(text.into_bytes())))
 }
 
@@ -1988,6 +2022,40 @@ mod collection_tests {
         );
         assert_eq!(fs::read(&first).unwrap(), first_bytes);
         assert_eq!(fs::read(&second).unwrap(), second_bytes);
+    }
+
+    #[test]
+    fn automatic_removal_refuses_malformed_nested_set_metadata() {
+        let _lock = crate::overrides::test_env_lock();
+        let (_data, root) = library("library-collections-saved-set");
+        let nfo = root.join("Solo.nfo");
+        let original = b"<movie><title>Solo</title><set>Held</set></movie>";
+        fs::write(&nfo, original).unwrap();
+        let state_path = collection_state_path(&root);
+        for child in [
+            json!({"name":""}),
+            json!({"name":"1name"}),
+            json!({"name":"name><extra/"}),
+            json!({"name":"\u{0301}name"}),
+            json!({"name":"name", "attributes":[["bad key", "x"]]}),
+            json!({"name":"name", "attributes":[["id", "1"], ["id", "2"]]}),
+            json!({"name":"name", "attributes":[["id", "\u{0000}"]]}),
+            json!({"name":"name", "text":"bad\u{0001}text"}),
+        ] {
+            let state = serde_json::to_vec(&json!({"collections":[{
+                "name":"Held", "automatic":true, "items":[{
+                    "path":"Solo.mp4", "previous_set":{
+                        "name":"set", "children":[{"name":"details", "children":[child]}]
+                    }
+                }]
+            }]}))
+            .unwrap();
+            fs::write(&state_path, &state).unwrap();
+            let error = auto_group_franchises(&root).unwrap_err();
+            assert!(error.contains("Solo.nfo"), "{child}: {error}");
+            assert_eq!(fs::read(&nfo).unwrap(), original);
+            assert_eq!(fs::read(&state_path).unwrap(), state);
+        }
     }
 
     #[test]

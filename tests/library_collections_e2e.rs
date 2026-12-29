@@ -543,6 +543,86 @@ fn a_movie_that_leaves_a_collection_gets_its_own_metadata_back() {
     );
 }
 
+#[test]
+fn malformed_saved_set_refuses_delete_and_removal_before_any_sidecar_changes() {
+    let scratch = Scratch::new();
+    let media = library_tree(&scratch.library);
+    let first = scratch.media("Movies/Journey 2.mp4");
+    let second = scratch.media("Movies/Journey 3.mp4");
+    let generated = first.with_extension("nfo");
+    let existing = second.with_extension("nfo");
+    fs::write(
+        &existing,
+        r#"<movie><title>Journey 3</title><set><name>Prior &amp; Co</name><détails xml:lang="es">Viaje</détails></set></movie>"#,
+    )
+    .unwrap();
+    scratch.operation(json!({
+        "action": "create_collection", "root": scratch.library, "name": "Held"
+    }));
+    let items = [first, second];
+    scratch.operation(json!({
+        "action": "assign_items", "root": scratch.library, "collection": "Held", "items": items
+    }));
+    let valid = scratch.state_bytes();
+    let before = [fs::read(&generated).unwrap(), fs::read(&existing).unwrap()];
+    let assert_unchanged = |state: &[u8]| {
+        assert_eq!(scratch.state_bytes(), state);
+        assert_eq!(fs::read(&generated).unwrap(), before[0]);
+        assert_eq!(fs::read(&existing).unwrap(), before[1]);
+        for (relative, bytes) in &media {
+            assert_eq!(fs::read(scratch.media(relative)).unwrap(), *bytes);
+        }
+    };
+
+    // The first sidecar is pending deletion when restoration of the second fails.
+    let mut state: Value = serde_json::from_slice(&valid).unwrap();
+    state["collections"][0]["items"][1]["previous_set"]["name"] = json!("set><evil>bad</evil><set");
+    let corrupt = serde_json::to_vec(&state).unwrap();
+    fs::write(scratch.state_path(), &corrupt).unwrap();
+    let error = scratch.operation_error(json!({
+        "action": "delete_collection", "root": scratch.library, "collection": "Held"
+    }));
+    assert!(error.contains("Journey 3.nfo"), "{error}");
+    assert_unchanged(&corrupt);
+
+    // This invalid attribute name would produce two individually parseable attributes.
+    let mut state: Value = serde_json::from_slice(&valid).unwrap();
+    let saved = &mut state["collections"][0]["items"][1]["previous_set"];
+    saved["children"][1]["attributes"][0][0] = json!(r#"lang="en" extra"#);
+    let corrupt = serde_json::to_vec(&state).unwrap();
+    fs::write(scratch.state_path(), &corrupt).unwrap();
+    let server = LiveServer::start(&scratch.data);
+    let remove = json!({
+        "action": "remove_items", "root": scratch.library, "collection": "Held", "items": items
+    });
+    let refusal = server.call_error(OPERATION, remove.clone());
+    assert!(refusal.to_string().contains("Journey 3.nfo"), "{refusal}");
+    assert_unchanged(&corrupt);
+
+    let search = server.call_direct(
+        "library_search",
+        json!({"action": "search", "root": scratch.library, "query": "Journey"}),
+    );
+    assert_eq!(search["indexed_files"], 3);
+    assert_eq!(search["matched"], 2);
+    fs::write(scratch.state_path(), valid).unwrap();
+    assert_eq!(server.call_direct(OPERATION, remove)["removed"], 2);
+    assert!(!generated.exists());
+    let read = server.call_direct(
+        "library_export",
+        json!({"action": "read", "source": existing}),
+    );
+    assert_eq!(read["success"], true);
+    let set = &read["documents"][0]["document"]["children"][1];
+    assert_eq!(set["name"], "set");
+    assert_eq!(set["children"][0]["text"], "Prior & Co");
+    assert_eq!(set["children"][1]["name"], "détails");
+    assert_eq!(
+        set["children"][1]["attributes"],
+        json!([{"key": "xml:lang", "value": "es"}])
+    );
+}
+
 /// Sequels of one film are grouped into a portable collection on their
 /// own, without a media file being moved and without a ceiling on the
 /// number of the sequel.
@@ -690,7 +770,7 @@ fn a_refused_collection_action_changes_no_state_no_metadata_and_no_media() {
 fn the_served_request_surface_offers_the_same_collection_actions() {
     let scratch = Scratch::new();
     library_tree(&scratch.library);
-    let mut server = LiveServer::start(&scratch.data);
+    let server = LiveServer::start(&scratch.data);
 
     let created = server.call_direct(
         OPERATION,
@@ -747,13 +827,10 @@ fn the_served_request_surface_offers_the_same_collection_actions() {
         after["collections"][0]["items"][0]["relative_path"], "Movies/Solo.2024.mkv",
         "the refused call left the members alone"
     );
-
-    server.stop();
 }
 
 /// A real served process speaking the product's own request protocol.
 struct LiveServer {
-    data: PathBuf,
     child: Child,
     port: u16,
     key: String,
@@ -802,12 +879,7 @@ impl LiveServer {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(!key.is_empty(), "the served key was written");
-        Self {
-            data: data.to_path_buf(),
-            child,
-            port,
-            key,
-        }
+        Self { child, port, key }
     }
 
     fn request(&self, method: &str, params: Value) -> Value {
@@ -873,15 +945,12 @@ impl LiveServer {
         );
         response
     }
+}
 
-    fn stop(&mut self) {
+impl Drop for LiveServer {
+    fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_dir_all(
-            self.data
-                .parent()
-                .expect("the scratch root holds the data folder"),
-        );
     }
 }
 
