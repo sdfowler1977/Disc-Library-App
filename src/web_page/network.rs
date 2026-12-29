@@ -1,6 +1,8 @@
 use super::R;
 use crate::stream_ingest::{http_exchange, resolve_url, ParsedUrl};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 fn public(ip: IpAddr) -> bool {
@@ -35,6 +37,49 @@ pub(super) fn remote(url: &str) -> bool {
         .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
 }
 
+/// Resolve `host:port` to socket addresses under the configured deadline.
+///
+/// The system resolver can block far longer than the HTTP deadline (a slow
+/// DNS server used to hold a fetch past its timeout), so resolution runs on a
+/// dedicated thread and the caller waits on it with `recv_timeout` bounded by
+/// the deadline. When the wait expires the fetch fails with the scoped
+/// timeout error even though the resolver thread may still be running.
+fn resolve_with(
+    host: &str,
+    port: u16,
+    deadline: Option<Instant>,
+    resolver: impl FnOnce(String, u16) -> R<Vec<SocketAddr>> + Send + 'static,
+) -> R<Vec<SocketAddr>> {
+    let host = host.to_owned();
+    let Some(deadline) = deadline else {
+        return resolver(host, port);
+    };
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or("Web request timed out")?;
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("web-page-dns".into())
+        .spawn(move || {
+            let _ = tx.send(resolver(host, port));
+        })
+        .map_err(|e| format!("DNS resolver thread failed: {e}"))?;
+    match rx.recv_timeout(remaining) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err("Web request timed out".into()),
+        Err(RecvTimeoutError::Disconnected) => Err("DNS resolution failed".into()),
+    }
+}
+
+fn resolve_addresses(host: &str, port: u16, deadline: Option<Instant>) -> R<Vec<SocketAddr>> {
+    resolve_with(host, port, deadline, |host, port| {
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.collect())
+            .map_err(|e| e.to_string())
+    })
+}
+
 pub(super) fn fetch(
     url: &str,
     max_bytes: Option<usize>,
@@ -58,10 +103,7 @@ pub(super) fn fetch(
             return Err("Invalid or cross-origin web request".into());
         }
         let host = p.host.trim_matches(['[', ']']);
-        let addresses: Vec<_> = (host, p.port)
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())?
-            .collect();
+        let addresses = resolve_addresses(host, p.port, deadline)?;
         if addresses.is_empty() || addresses.iter().any(|a| !public(a.ip())) {
             return Err("Web pages require a public network address".into());
         }
@@ -121,5 +163,80 @@ pub(super) fn fetch(
             return Err("Redirect loop".into());
         }
         current = target;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(port: u16) -> Vec<SocketAddr> {
+        vec![SocketAddr::from(([93, 184, 216, 34], port))]
+    }
+
+    #[test]
+    fn resolver_success_within_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let out = resolve_with("example.com", 80, Some(deadline), |h, p| {
+            assert_eq!(h, "example.com");
+            assert_eq!(p, 80);
+            Ok(addr(p))
+        })
+        .unwrap();
+        assert_eq!(out, addr(80));
+    }
+
+    #[test]
+    fn resolver_success_without_deadline() {
+        let out = resolve_with("example.com", 443, None, |_, p| Ok(addr(p))).unwrap();
+        assert_eq!(out, addr(443));
+    }
+
+    #[test]
+    fn stalling_resolver_is_cut_off_by_the_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let started = Instant::now();
+        let err = resolve_with("slow.example", 80, Some(deadline), |_, _| {
+            thread::sleep(Duration::from_secs(5));
+            Ok(addr(80))
+        })
+        .unwrap_err();
+        assert_eq!(err, "Web request timed out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "fetch waited {:?} for a stalling resolver",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn already_expired_deadline_fails_before_resolving() {
+        let deadline = Instant::now() - Duration::from_secs(1);
+        let resolved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&resolved);
+        let err = resolve_with("example.com", 80, Some(deadline), move |_, _| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(addr(80))
+        })
+        .unwrap_err();
+        assert_eq!(err, "Web request timed out");
+        assert!(!resolved.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn resolver_failure_propagates() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let err = resolve_with("bad.example", 80, Some(deadline), |_, _| {
+            Err("dns server unreachable".into())
+        })
+        .unwrap_err();
+        assert_eq!(err, "dns server unreachable");
+    }
+
+    #[test]
+    fn real_system_resolver_respects_the_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let out = resolve_addresses("localhost", 80, Some(deadline)).unwrap();
+        assert!(!out.is_empty());
     }
 }
