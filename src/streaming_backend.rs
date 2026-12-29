@@ -56,11 +56,9 @@ use crate::screen_capture::studio::stream::{
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
-// ---------------------------------------------------------------------------
-// Persistent process-wide virtual camera sink (backed by disc_library::streaming_outputs)
-// ---------------------------------------------------------------------------
+mod camera;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -161,7 +159,6 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         };
         let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
             .map_or(0, |r| r.frames_published);
-        let format = config.preferred_format;
         let bgra_bytes = match live_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
                 frame.bgra
@@ -182,27 +179,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 i420_to_bgra(i420.as_slice(), config.width, config.height)
             }
         };
-        let frame_pixels = match format {
-            PixelFormat::Rgba => {
-                let mut rgba = Vec::with_capacity(bgra_bytes.len());
-                for px in bgra_bytes.chunks_exact(4) {
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-                }
-                rgba
-            }
-            PixelFormat::I420 => bgra_to_i420(&bgra_bytes, config.width, config.height),
-            PixelFormat::Nv12 => {
-                let i420 = bgra_to_i420(&bgra_bytes, config.width, config.height);
-                i420_to_nv12(&i420, config.width, config.height)
-            }
-        };
         let at_ms = now_ms();
-        let receipt = disc_library::streaming_outputs::publish_live_vcam_frame_with_config(
-            config,
-            at_ms,
-            frame_pixels,
-            &bgra_bytes,
-        )?;
+        let receipt = camera::publish_frame(config, at_ms, &bgra_bytes)?;
 
         if let Some(studio) = self.live_studio {
             studio.record_vcam_publish(receipt.sink_status.clone());
@@ -628,7 +606,8 @@ impl SendLiveEncoder {
         match self {
             Self::Software(sw) => {
                 let pts_us = pts_ms.saturating_mul(1_000);
-                let (compressed, _receipt) = sw.encode_yuv420p(topo, y, u, v, pts_us, force_key);
+                let (compressed, _receipt) =
+                    sw.try_encode_yuv420p(topo, y, u, v, pts_us, force_key)?;
                 let config_record = compressed.keyframe.then(|| sw.avcc_record());
                 Ok(vec![EncodedVideoFrame {
                     codec: LiveVideoCodec::H264,

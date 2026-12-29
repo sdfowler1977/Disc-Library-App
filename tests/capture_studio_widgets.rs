@@ -228,7 +228,25 @@ fn both_declarations_carry_the_five_positional_slots() {
             catalog.get("catalog").and_then(|v| v.as_str()),
             Some("slot_catalog.widget")
         );
-        assert_eq!(catalog.get("schema_version").and_then(|v| v.as_u64()), Some(2));
+        assert!(
+            catalog.get("schema_version").is_none(),
+            "{widget} active neutral declaration must not carry numbered schema_version"
+        );
+        assert!(
+            document
+                .get("host_contract")
+                .and_then(|h| h.get("host_version"))
+                .is_none(),
+            "{widget} active neutral declaration must not carry versioned host_version"
+        );
+        assert_eq!(
+            document.get("format").and_then(|v| v.as_str()),
+            Some(capture_studio_widgets::WIDGET_FORMAT)
+        );
+        let low = source.to_ascii_lowercase();
+        assert!(!low.contains("dazzle"), "{widget} active source must not carry branded format tokens");
+        assert!(!low.contains("component.v3"), "{widget} active source must not carry numbered component.v3 tokens");
+        assert!(!low.contains("stream-deck"), "{widget} active source must not carry stream-deck identifier");
         // The host contract binds the catalog's five slots, in order.
         let bound: Vec<String> = catalog
             .get("slots")
@@ -1248,14 +1266,14 @@ fn the_product_modes_parse_and_label() {
 #[test]
 fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(CAPTURE_STUDIO_WIDGET, "widget.disc-library.capture-studio");
-    assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.stream-deck-pad");
+    assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.macro-pad");
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
         "design/widgets/widget.disc-library.capture-studio.dzv3"
     );
     assert_eq!(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
+        "design/widgets/widget.disc-library.macro-pad.dzv3"
     );
     assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
     // The declared text fields bind the declared fields.
@@ -1533,7 +1551,7 @@ fn operations_and_pad_declarations_are_clean_and_uncapped() {
     let pad: Value = serde_json::from_str(STREAM_DECK_PAD_SOURCE).expect("pad parses");
     let clip_node = nodes_of(&pad["object_tree"])
         .into_iter()
-        .find(|n| n["id"] == "widget.disc-library.stream-deck-pad.content.clip-window")
+        .find(|n| n["id"] == "widget.disc-library.macro-pad.content.clip-window")
         .expect("clip-window node");
     assert!(
         clip_node["properties"].get("minimum").is_none(),
@@ -1757,11 +1775,21 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait until real Studio capture encodes H.264 frames into ReplayBuffer, then save clip
-    // via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
+    // Wait for the recorder to publish real frames before saving the ring.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let status = call1("studio_status", json!({}));
+        if status["structuredContent"]["capture"]["frames"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "No replay frames: {status}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window),
+    // retrying briefly until ReplayBuffer has flushed an encoded keyframe.
     let mut saved_clip = Value::Null;
     for _ in 0..25 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
         saved_clip = call1(
             "capture_studio_widgets",
             json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
@@ -1769,6 +1797,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         if saved_clip["isError"] == false {
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
     assert_eq!(saved_clip["isError"], false, "press_key clip save failed: {saved_clip}");
     let clip_path = saved_clip["structuredContent"]["studio_sync"]["bound"][0]["studio"]["result"]
@@ -1925,9 +1954,8 @@ fn assert_widget_entrypoints(
     assert!(std::fs::metadata(snapshot).unwrap().len() > 0);
 }
 
-#[test]
-fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
-    let root = scratch_dir("relocated-bin");
+fn relocated_widget_fixture(label: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let root = scratch_dir(label);
     let data = root.join("data");
     let reloc = root.join("install");
     let widgets_dir = reloc.join("design").join("widgets");
@@ -1936,23 +1964,18 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
     std::fs::create_dir_all(&widgets_dir).unwrap();
     std::fs::create_dir_all(&outside_cwd).unwrap();
     enable_mcp_settings(&data);
-
     let src_bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let reloc_bin = reloc.join(src_bin.file_name().unwrap());
     std::fs::copy(src_bin, &reloc_bin).unwrap();
-    std::fs::write(
-        widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
-        CAPTURE_STUDIO_SOURCE,
-    )
-    .unwrap();
-    std::fs::write(
-        widgets_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
-        STREAM_DECK_PAD_SOURCE,
-    )
-    .unwrap();
+    std::fs::write(widgets_dir.join("widget.disc-library.capture-studio.dzv3"), CAPTURE_STUDIO_SOURCE).unwrap();
+    std::fs::write(widgets_dir.join("widget.disc-library.macro-pad.dzv3"), STREAM_DECK_PAD_SOURCE).unwrap();
+    (root, data, widgets_dir, outside_cwd, reloc_bin)
+}
 
-    assert_widget_entrypoints(&reloc_bin, &data, &outside_cwd, &root.join("capture-ok.png"));
-
+#[test]
+fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
+    let (root, data, widgets_dir, outside_cwd, reloc_bin) = relocated_widget_fixture("relocated-local-audit");
+    assert_widget_entrypoints(&reloc_bin, &data, &outside_cwd, &root.join("capture-valid.png"));
     let document = widgets_dir.join("widget.disc-library.capture-studio.dzv3");
     std::fs::write(&document, "{corrupt-widget-json").unwrap();
     assert!(validate_declaration(
@@ -1961,6 +1984,108 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
         &CAPTURE_STUDIO_COMMANDS,
     ).is_err());
     assert_widget_entrypoints(&reloc_bin, &data, &outside_cwd, &root.join("capture-fallback.png"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn relocated_binary_keeps_cli_serve_and_gui_available_with_broken_widget_files() {
+    let (root, data, widgets_dir, outside_cwd, reloc_bin) = relocated_widget_fixture("relocated-bin");
+
+    let snap_ok = std::process::Command::new(&reloc_bin)
+        .current_dir(&outside_cwd)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--snapshot",
+            root.join("capture-ok.png").to_str().unwrap(),
+            "capture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        snap_ok.status.success(),
+        "relocated GUI snapshot failed: {}",
+        String::from_utf8_lossy(&snap_ok.stderr)
+    );
+
+    // 2. Corrupt on-disk declarations MUST NOT block live CLI, --serve, or GUI startup
+    // (R5/R8 closure-gate eradication: live surfaces bind embedded declarations), while
+    // explicit offline declaration validation still detects corrupt documents.
+    std::fs::write(
+        widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
+        "{corrupt-widget-json",
+    )
+    .unwrap();
+    std::fs::write(
+        widgets_dir.join("widget.disc-library.macro-pad.dzv3"),
+        "{corrupt-pad-json",
+    )
+    .unwrap();
+    std::fs::write(
+        widgets_dir.join("widget.disc-library.capture-monitor-picker.dzv3"),
+        "{corrupt-picker-json",
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(widgets_dir.join("widget.disc-library.capture-studio.dzv3")).unwrap();
+    assert!(
+        capture_studio_widgets::validate_declaration(
+            &text,
+            CAPTURE_STUDIO_WIDGET,
+            &CAPTURE_STUDIO_COMMANDS,
+        )
+        .is_err(),
+        "offline validator must reject corrupt widget JSON"
+    );
+    let pad_text = std::fs::read_to_string(widgets_dir.join("widget.disc-library.macro-pad.dzv3")).unwrap();
+    assert!(
+        capture_studio_widgets::validate_declaration(
+            &pad_text,
+            STREAM_DECK_PAD_WIDGET,
+            &STREAM_DECK_PAD_COMMANDS,
+        )
+        .is_err(),
+        "offline validator must reject corrupt macro pad declaration"
+    );
+    let cli_ok = std::process::Command::new(&reloc_bin)
+        .current_dir(&outside_cwd)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--capture-studio-widgets", r#"{"commands":[{"command":"set_frame_rate","parameter":"48"}]}"#])
+        .output()
+        .unwrap();
+    assert!(
+        cli_ok.status.success(),
+        "CLI must not be gated by corrupt on-disk widget file: {}",
+        String::from_utf8_lossy(&cli_ok.stderr)
+    );
+    let (serve_corrupt, port_c, key_c) = start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
+    let tools_c = rpc_call(port_c, &key_c, "tools/list", json!({}));
+    assert!(tools_c["tools"].as_array().is_some_and(|a| !a.is_empty()));
+    let state_c = rpc_call(
+        port_c,
+        &key_c,
+        "tools/call",
+        json!({"name": "capture_studio_widgets", "arguments": {}}),
+    );
+    assert_eq!(
+        state_c["structuredContent"]["state"][CAPTURE_STUDIO_WIDGET]["frame_rate"], 48,
+        "{state_c}"
+    );
+    drop(serve_corrupt);
+    let gui_ok = std::process::Command::new(&reloc_bin)
+        .current_dir(&outside_cwd)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--snapshot",
+            root.join("capture-corrupt-cwd.png").to_str().unwrap(),
+            "capture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gui_ok.status.success(),
+        "GUI must not be gated by corrupt on-disk widget file: {}",
+        String::from_utf8_lossy(&gui_ok.stderr)
+    );
+    assert!(root.join("capture-corrupt-cwd.png").is_file());
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2089,7 +2214,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
 }
 
 #[test]
-fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
+fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution() {
     let root = scratch_dir("cwd-widgets-no-fallthrough");
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -2098,10 +2223,50 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
-    // The auditor must identify the local tree even when files are missing.
-    // Production entrypoints can still use the built-in controls.
-    let check_runtime = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
-        assert_widget_entrypoints(binary, &data, cwd, &root.join(format!("snap-{label}.png")));
+    // Helper: assert live CLI, --serve, and GUI (--snapshot) all operate cleanly from
+    // embedded runtime declarations even when CWD has empty/incomplete/broken `design/widgets`
+    // (R5/R8 closure-gate eradication).
+    let assert_all_entrypoints_succeed = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
+        let cli = std::process::Command::new(binary)
+            .current_dir(cwd)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(["--capture-studio-widgets", "{}"])
+            .output()
+            .unwrap();
+        assert!(
+            cli.status.success(),
+            "CLI was blocked by non-safety design/widgets state ({label}): {}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let (serve, port, key) = start_serve_process(binary, &data, Some(cwd), &[]);
+        let tools = rpc_call(port, &key, "tools/list", json!({}));
+        assert!(
+            tools["tools"].as_array().is_some_and(|a| !a.is_empty()),
+            "--serve failed for {label}"
+        );
+        let keymap = rpc_call(port, &key, "tools/call", json!({
+            "name": "dvd_remote", "arguments": {"action": "keymap"}
+        }));
+        assert_eq!(keymap["structuredContent"]["keymap"]["select"], "enter", "{keymap}");
+        let settings = rpc_call(port, &key, "settings.get", json!({"key": "audio.attack_ms"}));
+        assert_eq!(settings["value"], 1.0, "{label}: {settings}");
+        drop(serve);
+        let gui = std::process::Command::new(binary)
+            .current_dir(cwd)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args([
+                "--snapshot",
+                root.join(format!("snap-{label}.png")).to_str().unwrap(),
+                "capture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            gui.status.success(),
+            "GUI was blocked by non-safety design/widgets state ({label}): {}",
+            String::from_utf8_lossy(&gui.stderr)
+        );
+        assert!(root.join(format!("snap-{label}.png")).is_file());
     };
 
     let empty_cwd = root.join("empty-widgets");
@@ -2114,9 +2279,9 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
         Some(empty_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
         "empty CWD design/widgets must not fall through to manifest"
     );
-    check_runtime(bin, &empty_cwd, "empty-cwd");
+    assert_all_entrypoints_succeed(bin, &empty_cwd, "empty-cwd");
 
-    // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
+    // 2. Incomplete CWD design/widgets (only capture-studio present, macro-pad missing).
     let incomplete_pad = root.join("incomplete-pad");
     let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
@@ -2133,18 +2298,18 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
         Some(incomplete_pad.join(STREAM_DECK_PAD_DOCUMENT_PATH)),
         "incomplete CWD design/widgets must not fall through for missing pad declaration"
     );
-    check_runtime(bin, &incomplete_pad, "incomplete-pad");
+    assert_all_entrypoints_succeed(bin, &incomplete_pad, "incomplete-pad");
 
-    // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
+    // 3. Incomplete CWD design/widgets (only macro-pad present, capture-studio missing).
     let incomplete_studio = root.join("incomplete-studio");
     let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
     std::fs::write(
-        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        incomplete_studio_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
-    check_runtime(bin, &incomplete_studio, "incomplete-studio");
+    assert_all_entrypoints_succeed(bin, &incomplete_studio, "incomplete-studio");
 
     // 4. Non-directory file at CWD design/widgets remains visible to the auditor.
     let file_cwd = root.join("file-widgets");
@@ -2158,7 +2323,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
         Some(file_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
         "regular file at CWD design/widgets must not fall through to manifest"
     );
-    check_runtime(bin, &file_cwd, "file-widgets");
+    assert_all_entrypoints_succeed(bin, &file_cwd, "file-widgets");
 
     // 5. Dangling symlink at CWD design/widgets remains visible to the auditor.
     #[cfg(unix)]
@@ -2178,7 +2343,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
             Some(broken_link_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
             "dangling symlink at CWD design/widgets must not fall through to manifest"
         );
-        check_runtime(bin, &broken_link_cwd, "broken-link-widgets");
+        assert_all_entrypoints_succeed(bin, &broken_link_cwd, "broken-link-widgets");
     }
 
     // 6. Standalone relocated binary also works with empty CWD
@@ -2189,7 +2354,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     std::fs::create_dir_all(&clean_cwd).unwrap();
     let standalone_bin = standalone_dir.join(bin.file_name().unwrap());
     std::fs::copy(bin, &standalone_bin).unwrap();
-    check_runtime(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
+    assert_all_entrypoints_succeed(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
     assert_eq!(
         capture_studio_widgets::resolve_widget_document_path_in(
             &[standalone_dir, clean_cwd],
@@ -2199,5 +2364,46 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
         "standalone roots without any design/widgets legitimately fall back to embedded"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
+    let root = scratch_dir("local-widget-audit");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    enable_mcp_settings(&data);
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // The local tree wins for diagnostics even if one declaration is missing.
+    let cwd = root.join("incomplete");
+    let widgets = cwd.join("design").join("widgets");
+    std::fs::create_dir_all(&widgets).unwrap();
+    std::fs::write(widgets.join("widget.disc-library.capture-studio.dzv3"), CAPTURE_STUDIO_SOURCE).unwrap();
+    assert_eq!(
+        capture_studio_widgets::resolve_widget_document_path_in(
+            &[cwd.clone(), manifest.clone()],
+            STREAM_DECK_PAD_DOCUMENT_PATH,
+        ),
+        Some(cwd.join(STREAM_DECK_PAD_DOCUMENT_PATH)),
+    );
+    assert_widget_entrypoints(bin, &data, &cwd, &root.join("incomplete.png"));
+
+    // An absent local tree is diagnosable, while the embedded controls still run.
+    let standalone = root.join("standalone");
+    let clean_cwd = root.join("clean-cwd");
+    std::fs::create_dir_all(&standalone).unwrap();
+    std::fs::create_dir_all(&clean_cwd).unwrap();
+    let standalone_bin = standalone.join(bin.file_name().unwrap());
+    std::fs::copy(bin, &standalone_bin).unwrap();
+    assert_eq!(
+        capture_studio_widgets::resolve_widget_document_path_in(
+            &[standalone, clean_cwd.clone()],
+            CAPTURE_STUDIO_DOCUMENT_PATH,
+        ),
+        None,
+    );
+    assert_widget_entrypoints(&standalone_bin, &data, &clean_cwd, &root.join("embedded.png"));
     let _ = std::fs::remove_dir_all(&root);
 }

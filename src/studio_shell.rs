@@ -13,8 +13,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::capture_studio_widgets::{
-    canonical_digest, forbidden_label, validate_declaration, version_number, well_formed_stable_id,
-    BindingError, HOST_FORMAT, HOST_ID, HOST_VERSION, WIDGET_FORMAT,
+    canonical_digest, forbidden_label,
+    legacy_compat::{
+        LEGACY_HOST_FORMAT as HOST_FORMAT, LEGACY_HOST_ID as HOST_ID,
+        LEGACY_HOST_VERSION as HOST_VERSION, LEGACY_WIDGET_FORMAT as WIDGET_FORMAT,
+    },
+    validate_declaration, version_number, well_formed_stable_id, BindingError,
 };
 
 // ---------------------------------------------------------------------------
