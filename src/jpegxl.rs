@@ -2697,27 +2697,15 @@ fn encode_modular_squeeze_tile(
         }
     }
 
-    // Channel order after forward Squeeze in ISO/IEC 18181-1:
-    // Base channels `0..channels.len()` (coarsest DC image FIRST!), followed by
-    // residuals in REVERSE order of forward steps (coarsest detail -> finest detail)!
-    // Wait: during forward squeeze, step 0 produced finest residuals, step N-1 produced
-    // coarsest residuals; in the Modular channel list, each forward step appends its
-    // residuals at the end (Wait: inverse squeeze pops from the END in reverse order,
-    // so the channel list is `[base_0..base_c, step0_res..., ..., stepLast_res...]` —
-    // wait: NO! Let's check ISO/IEC 18181-1 Annex H.6.1:
-    // In `Transform::MetaApply(Squeeze)`: for each `sp` in `squeezes` (in forward order):
-    // it inserts the residual channel at `insert_at = end_c + 1` (or appends to the end?),
-    // and `InverseSqueeze` walks `squeezes` in REVERSE order, popping from the END!
-    // Wait: if `MetaApply` inserts at the END in forward order:
-    // Step 0 appends `res_finest` at index C, Step 1 appends `res_mid` at index C+1,
-    // Step last appends `res_coarsest` at index C+k.
-    // Wait: NO! In `libjxl` `squeeze.cc` `MetaSqueeze`:
-    //   `input.channel.insert(input.channel.begin() + sp.begin_c + sp.num_c, residual_channel)`!
-    // Look what inserting at `begin_c + num_c` does:
-    //   - Step 0 (finest): inserts `res_0` right after base -> `[base, res_0]`
-    //   - Step 1 (medium): inserts `res_1` right after base -> `[base, res_1, res_0]`
-    //   - Step 2 (coarsest): inserts `res_2` right after base -> `[base, res_2, res_1, res_0]`!
-    // THAT'S WHY `base`, THEN `coarsest`, THEN `medium`, THEN `finest` ARE IN PROGRESSIVE ORDER!!
+    // Channel order after forward Squeeze in ISO/IEC 18181-1 Annex H.6.1:
+    // Each in-place forward step inserts its residual channels immediately
+    // after `begin_c + num_c`, placing the coarsest residual directly after
+    // the base DC channels and the finest residual last:
+    //   - Step 0 (finest):   `[base, res_0]`
+    //   - Step 1 (medium):   `[base, res_1, res_0]`
+    //   - Step 2 (coarsest): `[base, res_2, res_1, res_0]`
+    // That ordering puts base DC, coarsest detail, medium detail, and finest
+    // detail in progressive decoding order.
     let mut ordered: Vec<SqueezeChannel> = Vec::with_capacity(channels.len() + residuals.len());
     ordered.extend(channels);
     // Reverse the groups of `num_c` residuals so coarsest comes right after base, finest last!
@@ -3787,7 +3775,8 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
     })
 }
 
-/// Decodes one modular tile into `planes`.
+/// Decodes one modular tile into `planes` (supporting both direct Modular
+/// tiles and progressive Haar Squeeze tiles per ISO/IEC 18181-1 Annex H.6).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn decode_modular_tile(
@@ -3806,40 +3795,726 @@ fn decode_modular_tile(
     }
     let _default_wp = body.read_bool()?;
     let transforms = body.read_u32([(0, 0), (1, 0), (2, 4), (18, 8)])?;
-    if transforms != 0 {
-        return Err("the modular tree carries transforms".to_owned());
+    if transforms == 0 {
+        let (body, predictor) = read_tree_with_predictor(body)?;
+        let mut coder = EntropyReader::new(body, 1)?;
+        let modulus = 1i64 << bit_depth;
+        for plane in planes.iter_mut() {
+            let mut state = PredictorState::new(tw);
+            for dy in 0..th {
+                let row = (y0 + dy) * stride + x0;
+                for dx in 0..tw {
+                    let residual = coder.read_value()?;
+                    let pred = if predictor == 5 { state.predict() } else { 0 };
+                    let sample = (pred + residual).rem_euclid(modulus) as u32;
+                    plane[row + dx] = sample;
+                    state.record(sample);
+                }
+            }
+        }
+        return Ok(());
     }
-    let body = read_tree(body)?;
+    if transforms != 1 {
+        return Err(format!("unsupported modular transform count {transforms}"));
+    }
+    let transform_id = body.read_bits(2)?;
+    if transform_id != 2 {
+        return Err(format!("unsupported modular transform id {transform_id}"));
+    }
+    let num_sq = body.read_u32([(0, 0), (1, 4), (9, 6), (41, 8)])? as usize;
+    let mut steps = Vec::with_capacity(num_sq);
+    for _ in 0..num_sq {
+        let horizontal = body.read_bool()?;
+        let in_place = body.read_bool()?;
+        if !in_place {
+            return Err("non-in-place squeeze is not supported by test decoder".to_owned());
+        }
+        let begin_c = body.read_u32([(0, 3), (8, 6), (72, 10), (1096, 13)])? as usize;
+        let num_c = body.read_u32([(1, 0), (2, 0), (3, 0), (4, 4)])? as usize;
+        steps.push((horizontal, begin_c, num_c));
+    }
+
+    // Track per-channel dimensions across forward squeeze steps to determine
+    // the exact subband geometries coded in the bitstream.
+    let num_channels = planes.len();
+    let mut dims = vec![(tw, th); num_channels];
+    let mut step_res_dims: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(steps.len());
+    for &(horizontal, begin_c, num_c) in &steps {
+        let mut res_for_step = Vec::new();
+        for c in begin_c..begin_c + num_c {
+            let (w, h) = dims[c];
+            if horizontal {
+                if w <= 1 {
+                    continue;
+                }
+                dims[c] = (w.div_ceil(2), h);
+                res_for_step.push((c, w / 2, h));
+            } else {
+                if h <= 1 {
+                    continue;
+                }
+                dims[c] = (w, h.div_ceil(2));
+                res_for_step.push((c, w, h / 2));
+            }
+        }
+        step_res_dims.push(res_for_step);
+    }
+
+    let (body, predictor) = read_tree_with_predictor(body)?;
+    if predictor != 0 {
+        return Err(format!(
+            "unexpected squeeze predictor {predictor} (expected 0)"
+        ));
+    }
     let mut coder = EntropyReader::new(body, 1)?;
+
+    // Read base (coarsest DC) channels first.
+    let mut cur: Vec<(usize, usize, Vec<i64>)> = Vec::with_capacity(num_channels);
+    for &(w, h) in &dims {
+        let mut data = Vec::with_capacity(w * h);
+        for _ in 0..w * h {
+            data.push(coder.read_value()?);
+        }
+        cur.push((w, h, data));
+    }
+
+    // Read residuals in reverse step order (coarsest detail -> finest detail).
+    let mut step_residuals: Vec<Vec<(usize, usize, usize, Vec<i64>)>> =
+        vec![Vec::new(); steps.len()];
+    for g in (0..steps.len()).rev() {
+        let mut group = Vec::with_capacity(step_res_dims[g].len());
+        for &(c, rw, rh) in &step_res_dims[g] {
+            let mut data = Vec::with_capacity(rw * rh);
+            for _ in 0..rw * rh {
+                data.push(coder.read_value()?);
+            }
+            group.push((c, rw, rh, data));
+        }
+        step_residuals[g] = group;
+    }
+
+    // Apply inverse Haar Squeeze in reverse step order (coarsest -> finest).
+    for g in (0..steps.len()).rev() {
+        let horizontal = steps[g].0;
+        for (c, rw, rh, res) in &step_residuals[g] {
+            let (aw, ah, avg) = &cur[*c];
+            if horizontal {
+                let (out, out_w) = inverse_hsqueeze(avg, *aw, *ah, res, *rw);
+                cur[*c] = (out_w, *ah, out);
+            } else {
+                let (out, out_h) = inverse_vsqueeze(avg, *aw, *ah, res, *rh);
+                cur[*c] = (*aw, out_h, out);
+            }
+        }
+    }
+
     let modulus = 1i64 << bit_depth;
-    for plane in planes.iter_mut() {
-        let mut state = PredictorState::new(tw);
+    for (c, plane) in planes.iter_mut().enumerate() {
+        let (w, h, ref data) = cur[c];
+        if w != tw || h != th {
+            return Err(format!(
+                "inverse squeeze dimensions ({w}x{h}) disagree with tile ({tw}x{th})"
+            ));
+        }
         for dy in 0..th {
             let row = (y0 + dy) * stride + x0;
             for dx in 0..tw {
-                let residual = coder.read_value()?;
-                let sample = (state.predict() + residual).rem_euclid(modulus) as u32;
-                plane[row + dx] = sample;
-                state.record(sample);
+                plane[row + dx] = data[dy * tw + dx].rem_euclid(modulus) as u32;
             }
         }
     }
     Ok(())
 }
 
-/// Reads the single leaf meta adaptive tree, giving the stream back positioned
-/// after it.
+/// Inverse horizontal reversible Haar Squeeze step (ISO/IEC 18181-1 Annex H.6.2).
 #[cfg(test)]
-fn read_tree(reader: BitReader) -> Result<BitReader, String> {
+fn inverse_hsqueeze(
+    avg: &[i64],
+    w_avg: usize,
+    h: usize,
+    res: &[i64],
+    w_res: usize,
+) -> (Vec<i64>, usize) {
+    let w = w_avg + w_res;
+    let mut out = vec![0i64; w * h];
+    for y in 0..h {
+        let a_row = &avg[y * w_avg..(y + 1) * w_avg];
+        let r_row = &res[y * w_res..(y + 1) * w_res];
+        let o_row = &mut out[y * w..(y + 1) * w];
+        for x in 0..w_res {
+            let prev = if x == 0 { a_row[0] } else { o_row[2 * x - 1] };
+            let next = if x + 1 < w_avg { a_row[x + 1] } else { a_row[x] };
+            let tend = squeeze_smooth_tendency(prev, a_row[x], next);
+            let diff = r_row[x] + tend;
+            let first = a_row[x] + (diff / 2);
+            let second = first - diff;
+            o_row[2 * x] = first;
+            o_row[2 * x + 1] = second;
+        }
+        if w_avg > w_res {
+            o_row[w - 1] = a_row[w_res];
+        }
+    }
+    (out, w)
+}
+
+/// Inverse vertical reversible Haar Squeeze step (ISO/IEC 18181-1 Annex H.6.2).
+#[cfg(test)]
+fn inverse_vsqueeze(
+    avg: &[i64],
+    w: usize,
+    h_avg: usize,
+    res: &[i64],
+    h_res: usize,
+) -> (Vec<i64>, usize) {
+    let h = h_avg + h_res;
+    let mut out = vec![0i64; w * h];
+    for y in 0..h_res {
+        for x in 0..w {
+            let prev = if y == 0 {
+                avg[x]
+            } else {
+                out[(2 * y - 1) * w + x]
+            };
+            let next = if y + 1 < h_avg {
+                avg[(y + 1) * w + x]
+            } else {
+                avg[y * w + x]
+            };
+            let tend = squeeze_smooth_tendency(prev, avg[y * w + x], next);
+            let diff = res[y * w + x] + tend;
+            let first = avg[y * w + x] + (diff / 2);
+            let second = first - diff;
+            out[(2 * y) * w + x] = first;
+            out[(2 * y + 1) * w + x] = second;
+        }
+    }
+    if h_avg > h_res {
+        out[(h - 1) * w..h * w].copy_from_slice(&avg[h_res * w..(h_res + 1) * w]);
+    }
+    (out, h)
+}
+
+/// Reads the single leaf meta adaptive tree, returning both the reader positioned
+/// after it and the leaf predictor id.
+#[cfg(test)]
+fn read_tree_with_predictor(reader: BitReader) -> Result<(BitReader, u32), String> {
     let mut coder = EntropyReader::new(reader, 6)?;
-    // The leaf marker, the predictor, the offset, the multiplier scale and the
-    // multiplier shift.
     let _marker = coder.read_token()?;
-    let _predictor = coder.read_token()?;
+    let predictor = coder.read_token()?;
     let _offset = coder.read_token()?;
     let _scale = coder.read_token()?;
     let _shift = coder.read_token()?;
-    Ok(coder.into_reader())
+    Ok((coder.into_reader(), predictor))
+}
+
+/// Decodes a signed modular subimage written by `encode_modular_signed_subimage`.
+#[cfg(test)]
+fn decode_modular_signed_subimage<'a>(
+    mut reader: BitReader<'a>,
+    dims: &[(usize, usize)],
+) -> Result<(BitReader<'a>, Vec<Vec<i64>>), String> {
+    if reader.read_bool()? {
+        return Err("signed modular subimage requested global tree".to_owned());
+    }
+    let _wp_default = reader.read_bool()?;
+    let transforms = reader.read_u32([(0, 0), (1, 0), (2, 4), (18, 8)])?;
+    if transforms != 0 {
+        return Err(format!("unexpected subimage transforms {transforms}"));
+    }
+    let (reader, predictor) = read_tree_with_predictor(reader)?;
+    let mut coder = EntropyReader::new(reader, 1)?;
+    let mut out = Vec::with_capacity(dims.len());
+    for &(w, h) in dims {
+        let mut plane = vec![0i64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let residual = coder.read_value()?;
+                let pred = if predictor == 5 {
+                    let left = if x > 0 { plane[y * w + (x - 1)] } else { 0 };
+                    let top = if y > 0 { plane[(y - 1) * w + x] } else { 0 };
+                    let top_left = if x > 0 && y > 0 {
+                        plane[(y - 1) * w + (x - 1)]
+                    } else {
+                        0
+                    };
+                    if x == 0 && y == 0 {
+                        0
+                    } else if y == 0 {
+                        left
+                    } else if x == 0 {
+                        top
+                    } else {
+                        (left + top - top_left).clamp(left.min(top), left.max(top))
+                    }
+                } else {
+                    0
+                };
+                plane[y * w + x] = pred + residual;
+            }
+        }
+        out.push(plane);
+    }
+    Ok((coder.into_reader(), out))
+}
+
+/// Decodes a single-group VarDCT codestream (single-pass or multi-pass progressive,
+/// RGB or RGBA) back to 8-bit sRGB(A) samples using ISO/IEC 18181-1 inverse DCT-II
+/// and inverse XYB colour transform, returning `(Picture, num_passes)`.
+#[cfg(test)]
+fn decode_vardct_for_test(data: &[u8]) -> Result<(Picture, usize), String> {
+    let mut reader = BitReader::new(data);
+    if reader.read_bits(16)? != CODESTREAM_SIGNATURE {
+        return Err("missing JPEG XL codestream signature".to_owned());
+    }
+    let div8 = reader.read_bool()?;
+    let height = if div8 {
+        (reader.read_bits(5)? + 1) * 8
+    } else {
+        reader.read_u32([(1, 9), (1, 13), (1, 18), (1, 30)])?
+    } as usize;
+    if reader.read_bits(3)? != 0 {
+        return Err("unexpected aspect ratio".to_owned());
+    }
+    let width = if div8 {
+        (reader.read_bits(5)? + 1) * 8
+    } else {
+        reader.read_u32([(1, 9), (1, 13), (1, 18), (1, 30)])?
+    } as usize;
+
+    let all_default = reader.read_bool()?;
+    let mut extra_fields = false;
+    if !all_default {
+        extra_fields = reader.read_bool()?;
+    }
+    if extra_fields {
+        let _orientation = reader.read_bits(3)?;
+        if reader.read_bool()? || reader.read_bool()? || reader.read_bool()? {
+            return Err("unexpected intrinsic_size/preview/animation".to_owned());
+        }
+    }
+    let mut extra_channels = 0usize;
+    let mut colour_profile = ColourProfile::srgb();
+    let mut tone_mapping = ToneMapping::sdr_default();
+    let bit_depth = if all_default {
+        8
+    } else {
+        let depth = read_bit_depth(&mut reader)?;
+        let _mod16 = reader.read_bool()?;
+        extra_channels = reader.read_u32([(0, 0), (1, 0), (2, 4), (1, 12)])? as usize;
+        for _ in 0..extra_channels {
+            let d_alpha = reader.read_bool()?;
+            if !d_alpha {
+                let ec_type = reader.read_u32([(0, 0), (1, 0), (2, 4), (18, 6)])?;
+                if ec_type != 0 {
+                    return Err(format!("unsupported extra channel type {ec_type}"));
+                }
+                let _ec_depth = read_bit_depth(&mut reader)?;
+                let _dim_shift = reader.read_u32([(0, 0), (3, 0), (4, 0), (1, 3)])?;
+                let _name = reader.read_name()?;
+                let _alpha_associated = reader.read_bool()?;
+            }
+        }
+        let xyb_encoded = reader.read_bool()?;
+        if !xyb_encoded {
+            return Err("expected xyb_encoded=true for VarDCT codestream".to_owned());
+        }
+        let (parsed_profile, want_icc) = read_colour_encoding(&mut reader)?;
+        colour_profile = parsed_profile;
+        if extra_fields {
+            tone_mapping = read_tone_mapping(&mut reader)?;
+        }
+        let _ext = reader.read_u64()?;
+        if !reader.read_bool()? {
+            return Err("unexpected custom transform data".to_owned());
+        }
+        if want_icc {
+            let (icc, next_reader) = read_icc_profile(reader)?;
+            reader = next_reader;
+            colour_profile = ColourProfile::Icc(icc);
+        }
+        depth
+    };
+    let rem = reader.position() % 8;
+    if rem != 0 && reader.read_bits((8 - rem) as u32)? != 0 {
+        return Err("non-zero padding bits before VarDCT FrameHeader".to_owned());
+    }
+
+    // VarDCT FrameHeader.
+    if reader.read_bool()? {
+        return Err("unexpected all_default VarDCT FrameHeader".to_owned());
+    }
+    let frame_type = reader.read_bits(2)?;
+    let encoding = reader.read_bits(1)?;
+    if frame_type != 0 || encoding != 0 {
+        return Err(format!(
+            "expected RegularFrame VarDCT (0, 0), got ({frame_type}, {encoding})"
+        ));
+    }
+    let _flags = reader.read_u64()?;
+    let _upsampling = reader.read_u32([(1, 0), (2, 0), (4, 0), (8, 0)])?;
+    for _ in 0..extra_channels {
+        let _ec_up = reader.read_u32([(1, 0), (2, 0), (4, 0), (8, 0)])?;
+    }
+    let x_qm_scale = reader.read_bits(3)?;
+    let b_qm_scale = reader.read_bits(3)?;
+    if x_qm_scale != 2 || b_qm_scale != 2 {
+        return Err(format!("unexpected qm scales ({x_qm_scale}, {b_qm_scale})"));
+    }
+    let num_passes = reader.read_u32([(1, 0), (2, 0), (3, 0), (4, 3)])? as usize;
+    if num_passes > 1 {
+        let num_ds = reader.read_u32([(0, 0), (1, 0), (2, 0), (3, 1)])? as usize;
+        if num_ds != 0 {
+            return Err(format!("unexpected num_ds {num_ds}"));
+        }
+        for _ in 0..(num_passes - 1) {
+            let _shift = reader.read_bits(2)?;
+        }
+    }
+    if reader.read_bool()? {
+        return Err("unexpected custom_size_or_origin".to_owned());
+    }
+    let _blending = reader.read_bits(2)?;
+    for _ in 0..extra_channels {
+        let _ec_blending = reader.read_bits(2)?;
+    }
+    if !reader.read_bool()? {
+        return Err("expected is_last=true".to_owned());
+    }
+    let _name = reader.read_name()?;
+    if !reader.read_bool()? {
+        let gab = reader.read_bool()?;
+        let epf_iters = reader.read_bits(2)?;
+        if gab || epf_iters != 0 {
+            return Err("unexpected loop filter enabled in VarDCT test frame".to_owned());
+        }
+        let _rf_ext = reader.read_u64()?;
+    }
+    let _fh_ext = reader.read_u64()?;
+
+    let xsize_groups = width.div_ceil(VARDCT_GROUP_DIM);
+    let ysize_groups = height.div_ceil(VARDCT_GROUP_DIM);
+    let num_groups = xsize_groups * ysize_groups;
+    if num_groups != 1 {
+        return Err("decode_vardct_for_test expects single-group fixture".to_owned());
+    }
+    let single_section = num_passes == 1;
+    let toc_entries = if single_section { 1 } else { 3 + num_passes };
+    if reader.read_bool()? {
+        return Err("permuted TOC not expected".to_owned());
+    }
+    reader.skip_to_byte();
+    let mut sizes = Vec::with_capacity(toc_entries);
+    for _ in 0..toc_entries {
+        sizes.push(reader.read_u32([(0, 10), (1024, 14), (17408, 22), (4211712, 30)])? as usize);
+    }
+    reader.skip_to_byte();
+    let mut offset = reader.position() / 8;
+    let mut sections = Vec::with_capacity(toc_entries);
+    for &sz in &sizes {
+        let end = offset + sz;
+        if end > data.len() {
+            return Err("VarDCT TOC exceeds codestream length".to_owned());
+        }
+        sections.push(&data[offset..end]);
+        offset = end;
+    }
+    if offset != data.len() {
+        return Err(format!(
+            "VarDCT TOC ended at {offset} but codestream length is {}",
+            data.len()
+        ));
+    }
+
+    let bx_total = width.div_ceil(8);
+    let by_total = height.div_ceil(8);
+    let total_blocks = bx_total * by_total;
+
+    // Helper functions to parse LfGlobal, LfGroup[0], HfGlobal.
+    fn parse_lf_global<'a>(
+        mut r: BitReader<'a>,
+        extra_channels: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<(BitReader<'a>, u32, u32, Vec<Vec<i64>>), String> {
+        if !r.read_bool()? {
+            return Err("expected default LfChannelDequantization".to_owned());
+        }
+        let global_scale = r.read_u32([(1, 11), (2049, 11), (4097, 12), (8193, 16)])?;
+        let quant_dc = r.read_u32([(16, 0), (1, 5), (1, 8), (1, 16)])?;
+        if !r.read_bool()? || !r.read_bool()? {
+            return Err("expected default BlockCtxMap and ColorCorrelation".to_owned());
+        }
+        if r.read_bool()? {
+            return Err("unexpected GlobalModular tree".to_owned());
+        }
+        let mut alpha = Vec::new();
+        if extra_channels > 0 {
+            let dims = vec![(width, height); extra_channels];
+            let (next_r, decoded) = decode_modular_signed_subimage(r, &dims)?;
+            r = next_r;
+            alpha = decoded;
+        }
+        Ok((r, global_scale, quant_dc, alpha))
+    }
+
+    fn parse_lf_group<'a>(
+        mut r: BitReader<'a>,
+        bx_total: usize,
+        by_total: usize,
+        total_blocks: usize,
+    ) -> Result<(BitReader<'a>, [Vec<i64>; 3], Vec<u32>), String> {
+        let extra_prec = r.read_bits(2)?;
+        if extra_prec != 0 {
+            return Err(format!("unexpected DC extra_precision {extra_prec}"));
+        }
+        let (mut r, dc_yxb) = decode_modular_signed_subimage(
+            r,
+            &[(bx_total, by_total), (bx_total, by_total), (bx_total, by_total)],
+        )?;
+        let nb_bits = ceil_log2(total_blocks);
+        let nb_blocks = if nb_bits > 0 {
+            r.read_bits(nb_bits)? as usize + 1
+        } else {
+            1
+        };
+        if nb_blocks != total_blocks {
+            return Err(format!("HFMetadata nb_blocks {nb_blocks} != {total_blocks}"));
+        }
+        let cf_w = bx_total.div_ceil(8);
+        let cf_h = by_total.div_ceil(8);
+        let (r, hf_meta) = decode_modular_signed_subimage(
+            r,
+            &[
+                (cf_w, cf_h),
+                (cf_w, cf_h),
+                (total_blocks, 2),
+                (bx_total, by_total),
+            ],
+        )?;
+        let qf: Vec<u32> = (0..total_blocks)
+            .map(|i| (hf_meta[2][total_blocks + i] + 1) as u32)
+            .collect();
+        let dc_xyb = [dc_yxb[1].clone(), dc_yxb[0].clone(), dc_yxb[2].clone()];
+        Ok((r, dc_xyb, qf))
+    }
+
+    fn parse_hf_global<'a>(
+        mut r: BitReader<'a>,
+        num_passes: usize,
+    ) -> Result<(BitReader<'a>, Vec<(PrefixCode, IntegerConfig)>), String> {
+        if !r.read_bool()? {
+            return Err("expected default HfGlobal DequantMatrices".to_owned());
+        }
+        let mut tables = Vec::with_capacity(num_passes);
+        for _ in 0..num_passes {
+            let order_sel = r.read_bits(2)?;
+            if order_sel != 2 {
+                return Err(format!("unexpected used_orders selector {order_sel}"));
+            }
+            let er = EntropyReader::new(r, 495 * 15)?;
+            let code = er.code;
+            let config = er.config;
+            r = er.reader;
+            tables.push((code, config));
+        }
+        Ok((r, tables))
+    }
+
+    let mut ac_q: [Vec<[i32; 64]>; 3] = [
+        vec![[0i32; 64]; total_blocks],
+        vec![[0i32; 64]; total_blocks],
+        vec![[0i32; 64]; total_blocks],
+    ];
+
+    let read_pass_tokens = |mut r: BitReader<'_>,
+                            code: &PrefixCode,
+                            config: &IntegerConfig,
+                            ac_q: &mut [Vec<[i32; 64]>; 3]|
+     -> Result<(), String> {
+        for blk in 0..total_blocks {
+            for c in [1usize, 0, 2] {
+                let sym = code.read_symbol(&mut r)?;
+                let nzeros = config.read(&mut r, sym)?;
+                let mut rem = nzeros;
+                let mut k = 1usize;
+                while rem > 0 && k < 64 {
+                    let vsym = code.read_symbol(&mut r)?;
+                    let tok = config.read(&mut r, vsym)?;
+                    let v = unpack_signed(tok);
+                    ac_q[c][blk][k] += v;
+                    if v != 0 {
+                        rem -= 1;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let (global_scale, quant_dc, alpha_planes, dc_xyb, qf) = if single_section {
+        let r = BitReader::new(sections[0]);
+        let (r, gs, qdc, alpha) = parse_lf_global(r, extra_channels, width, height)?;
+        let (r, dc, qf) = parse_lf_group(r, bx_total, by_total, total_blocks)?;
+        let (r, tables) = parse_hf_global(r, num_passes)?;
+        read_pass_tokens(r, &tables[0].0, &tables[0].1, &mut ac_q)?;
+        (gs, qdc, alpha, dc, qf)
+    } else {
+        let (_, gs, qdc, alpha) =
+            parse_lf_global(BitReader::new(sections[0]), extra_channels, width, height)?;
+        let (_, dc, qf) =
+            parse_lf_group(BitReader::new(sections[1]), bx_total, by_total, total_blocks)?;
+        let (_, tables) = parse_hf_global(BitReader::new(sections[2]), num_passes)?;
+        for pass in 0..num_passes {
+            read_pass_tokens(
+                BitReader::new(sections[3 + pass]),
+                &tables[pass].0,
+                &tables[pass].1,
+                &mut ac_q,
+            )?;
+        }
+        (gs, qdc, alpha, dc, qf)
+    };
+
+    // Inverse 8x8 DCT-II basis (exact inverse of `jxl_dct8_matrix`).
+    let mut idct = [[0.0f32; 8]; 8];
+    for u in 0..8 {
+        let scale = if u == 0 { 1.0f64 } else { 2.0f64.sqrt() };
+        for x in 0..8 {
+            idct[u][x] =
+                (scale * ((2 * x + 1) as f64 * (u as f64) * std::f64::consts::PI / 16.0).cos())
+                    as f32;
+        }
+    }
+
+    let inv_global_scale = 65_536.0f32 / (global_scale as f32);
+    let dc_scale = inv_global_scale / (quant_dc as f32);
+    let mut xyb_planes = [
+        vec![0.0f32; width * height],
+        vec![0.0f32; width * height],
+        vec![0.0f32; width * height],
+    ];
+
+    for by in 0..by_total {
+        for bx in 0..bx_total {
+            let blk = by * bx_total + bx;
+            let ac_scale = inv_global_scale / (qf[blk] as f32);
+            for c in 0..3 {
+                let mut coeff = [0.0f32; 64];
+                coeff[0] = (dc_xyb[c][blk] as f32) * DEFAULT_DC_QUANT[c] * dc_scale;
+                for k in 1..64 {
+                    let pos = VARDCT_ZIGZAG_8X8[k];
+                    coeff[pos] = (ac_q[c][blk][k] as f32) * DCT8_DEQUANT_WEIGHTS[c][pos] * ac_scale;
+                }
+                // 2D inverse DCT: spatial[y][x] = sum_{u,v} idct[u][y] * coeff[u][v] * idct[v][x]
+                let mut tmp = [0.0f32; 64];
+                for u in 0..8 {
+                    for x in 0..8 {
+                        let mut sum = 0.0f32;
+                        for v in 0..8 {
+                            sum += coeff[u * 8 + v] * idct[v][x];
+                        }
+                        tmp[u * 8 + x] = sum;
+                    }
+                }
+                for dy in 0..8 {
+                    let py = by * 8 + dy;
+                    if py >= height {
+                        continue;
+                    }
+                    for dx in 0..8 {
+                        let px = bx * 8 + dx;
+                        if px >= width {
+                            continue;
+                        }
+                        let mut sum = 0.0f32;
+                        for u in 0..8 {
+                            sum += idct[u][dy] * tmp[u * 8 + dx];
+                        }
+                        xyb_planes[c][py * width + px] = sum;
+                    }
+                }
+            }
+        }
+    }
+
+    // Invert the 3x3 Opsin matrix (matching `jxl_linear_rgb_to_xyb`).
+    let m: [[f64; 3]; 3] = [
+        [0.30, 0.622, 0.078],
+        [0.23, 0.692, 0.078],
+        [0.243_422_69, 0.204_767_44, 0.551_809_9],
+    ];
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    let inv = [
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) / det,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) / det,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) / det,
+        ],
+        [
+            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) / det,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) / det,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) / det,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) / det,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) / det,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) / det,
+        ],
+    ];
+
+    let linear_to_srgb = |v: f64| -> u32 {
+        let c = v.clamp(0.0, 1.0);
+        let s = if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u32
+    };
+
+    let n = width * height;
+    let mut planes = vec![vec![0u32; n]; 3 + extra_channels];
+    let bias = 0.003_793_073_3f64;
+    let cbrt_bias = 0.155_954_2f64;
+    for i in 0..n {
+        let x = f64::from(xyb_planes[0][i]);
+        let y = f64::from(xyb_planes[1][i]);
+        let b_decor = f64::from(xyb_planes[2][i]);
+        let lc = y + x + cbrt_bias;
+        let mc = y - x + cbrt_bias;
+        let sc = b_decor + y + cbrt_bias;
+        let l = lc * lc * lc - bias;
+        let mv = mc * mc * mc - bias;
+        let s = sc * sc * sc - bias;
+        let lin_r = inv[0][0] * l + inv[0][1] * mv + inv[0][2] * s;
+        let lin_g = inv[1][0] * l + inv[1][1] * mv + inv[1][2] * s;
+        let lin_b = inv[2][0] * l + inv[2][1] * mv + inv[2][2] * s;
+        planes[0][i] = linear_to_srgb(lin_r);
+        planes[1][i] = linear_to_srgb(lin_g);
+        planes[2][i] = linear_to_srgb(lin_b);
+    }
+    for (ec, a_plane) in alpha_planes.iter().enumerate() {
+        for i in 0..n {
+            planes[3 + ec][i] = a_plane[i].clamp(0, 255) as u32;
+        }
+    }
+
+    Ok((
+        Picture {
+            width,
+            height,
+            channels: 3 + extra_channels,
+            bit_depth,
+            planes,
+            colour_profile,
+            tone_mapping,
+        },
+        num_passes,
+    ))
 }
 
 /// Reads the bit depth bundle.
@@ -6317,93 +6992,71 @@ mod tests {
         let prog_mod_rgba =
             encode(&pic_rgba, &mod_prog_opts).expect("encode progressive Modular RGBA");
 
-        // Verify with ffmpeg (libjxl) when present on the host (development verification tool).
-        if std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            let tmp = std::env::temp_dir().join(format!(
-                "jxl-vardct-prog-check-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::create_dir_all(&tmp);
-            let cases: [(&str, &[u8], bool, bool); 6] = [
-                ("vardct_rgb", &vardct_rgb, false, false),
-                ("vardct_rgba", &vardct_rgba, true, false),
-                ("prog_vardct_rgb", &prog_vardct_rgb, false, false),
-                ("prog_vardct_rgba", &prog_vardct_rgba, true, false),
-                ("prog_mod_rgb", &prog_mod_rgb, false, true),
-                ("prog_mod_rgba", &prog_mod_rgba, true, true),
-            ];
-            let mut failures = Vec::new();
-            for (label, bytes, has_alpha, expect_exact) in cases {
-                let path = tmp.join(format!("{label}.jxl"));
-                std::fs::write(&path, bytes).unwrap();
-                let expected: Vec<u8> = if has_alpha {
-                    rgba_samples.iter().map(|&v| v as u8).collect()
-                } else {
-                    rgb_samples.iter().map(|&v| v as u8).collect()
-                };
-                let pix_fmt = if has_alpha { "rgba" } else { "rgb24" };
-                let out = std::process::Command::new("ffmpeg")
-                    .args([
-                        "-nostdin",
-                        "-hide_banner",
-                        "-v",
-                        "warning",
-                        "-xerror",
-                        "-i",
-                        path.to_str().unwrap(),
-                        "-f",
-                        "rawvideo",
-                        "-pix_fmt",
-                        pix_fmt,
-                        "-",
-                    ])
-                    .output()
-                    .expect("run ffmpeg");
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !out.status.success() || out.stdout.len() != expected.len() {
-                    let msg = format!(
-                        "FAIL {label}: status={:?} out_len={} expected={} stderr={stderr}",
-                        out.status,
-                        out.stdout.len(),
-                        expected.len()
+        // Verify every encoded codestream unconditionally with the in-house
+        // ISO/IEC 18181-1 decoder (VarDCT inverse DCT-II + inverse XYB, and
+        // Modular inverse Haar Squeeze).
+        let vardct_cases: [(&str, &[u8], bool, usize); 4] = [
+            ("vardct_rgb", &vardct_rgb, false, 1),
+            ("vardct_rgba", &vardct_rgba, true, 1),
+            ("prog_vardct_rgb", &prog_vardct_rgb, false, 3),
+            ("prog_vardct_rgba", &prog_vardct_rgba, true, 3),
+        ];
+        for (label, bytes, has_alpha, expected_passes) in vardct_cases {
+            let (decoded, passes) = decode_vardct_for_test(bytes)
+                .unwrap_or_else(|e| panic!("FAIL {label}: in-house VarDCT decode error: {e}"));
+            assert_eq!((decoded.width, decoded.height), (width, height), "{label} dims");
+            assert_eq!(passes, expected_passes, "{label} pass count");
+            assert_eq!(decoded.channels, if has_alpha { 4 } else { 3 }, "{label} channels");
+            let mut sq_err = 0u64;
+            let mut count = 0usize;
+            for i in 0..(width * height) {
+                let base = i * if has_alpha { 4 } else { 3 };
+                let src = if has_alpha { &rgba_samples } else { &rgb_samples };
+                for c in 0..3 {
+                    let d = (decoded.planes[c][i] as i64 - src[base + c] as i64).unsigned_abs();
+                    sq_err += d * d;
+                    count += 1;
+                }
+                if has_alpha {
+                    assert_eq!(
+                        decoded.planes[3][i],
+                        src[base + 3],
+                        "{label}: alpha sample mismatch at pixel {i}"
                     );
-                    eprintln!("{msg}");
-                    failures.push(msg);
-                    continue;
-                }
-                let mut max_err = 0u32;
-                let mut sq_err = 0u64;
-                for (&a, &b) in out.stdout.iter().zip(expected.iter()) {
-                    let d = a.abs_diff(b) as u32;
-                    max_err = max_err.max(d);
-                    sq_err += u64::from(d) * u64::from(d);
-                }
-                let mse = sq_err as f64 / expected.len() as f64;
-                let psnr = if mse == 0.0 {
-                    f64::INFINITY
-                } else {
-                    10.0 * (255.0 * 255.0 / mse).log10()
-                };
-                eprintln!(
-                    "PASS {label}: bytes={} max_err={max_err} psnr={psnr:.2} dB",
-                    bytes.len()
-                );
-                if expect_exact && max_err != 0 {
-                    failures.push(format!(
-                        "{label}: progressive Modular max_err={max_err} != 0"
-                    ));
-                } else if !expect_exact && psnr < 30.0 {
-                    failures.push(format!(
-                        "{label}: VarDCT PSNR too low ({psnr:.2} dB, max_err={max_err})"
-                    ));
                 }
             }
-            let _ = std::fs::remove_dir_all(&tmp);
-            assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+            let mse = sq_err as f64 / count as f64;
+            let psnr = if mse == 0.0 {
+                f64::INFINITY
+            } else {
+                10.0 * (255.0 * 255.0 / mse).log10()
+            };
+            assert!(
+                psnr >= 30.0,
+                "{label}: VarDCT PSNR too low ({psnr:.2} dB)"
+            );
+        }
+
+        let mod_cases: [(&str, &[u8], bool); 2] = [
+            ("prog_mod_rgb", &prog_mod_rgb, false),
+            ("prog_mod_rgba", &prog_mod_rgba, true),
+        ];
+        for (label, bytes, has_alpha) in mod_cases {
+            let decoded = decode(bytes)
+                .unwrap_or_else(|e| panic!("FAIL {label}: progressive Modular decode error: {e}"));
+            assert_eq!((decoded.width, decoded.height), (width, height), "{label} dims");
+            let ch = if has_alpha { 4 } else { 3 };
+            assert_eq!(decoded.channels, ch, "{label} channels");
+            let src = if has_alpha { &rgba_samples } else { &rgb_samples };
+            for i in 0..(width * height) {
+                for c in 0..ch {
+                    assert_eq!(
+                        decoded.planes[c][i],
+                        src[i * ch + c],
+                        "{label}: progressive Modular sample mismatch at pixel {i} channel {c}"
+                    );
+                }
+            }
         }
     }
 

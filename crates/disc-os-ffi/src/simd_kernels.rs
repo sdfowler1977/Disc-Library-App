@@ -2861,6 +2861,1279 @@ unsafe fn jxl_forward_dct8x8_neon(blocks: &mut [f32], mat: &[[f32; 8]; 8]) {
     }
 }
 
+// ===========================================================================
+// Halftone screen SIMD kernels (x86_64 AVX-512F / AVX2 / SSE4.2, Arm64 NEON,
+// and portable deterministic scalar fallback)
+// ===========================================================================
+
+/// Runtime parameters for the vectorized non-diffusion halftone screen kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct HalftoneKernelParams {
+    /// Dot shape discriminant: 0=circle, 1=square, 2=diamond, 3=line, 4=cross.
+    pub shape: u8,
+    /// True for 4-ink CMYK separation; false for 1-ink monochrome.
+    pub is_cmyk: bool,
+    /// True when 8x8 Bayer ordered dithering is applied before thresholding.
+    pub ordered_dither: bool,
+    /// Share of the ordered Bayer threshold applied to each tone (`[0.0, 1.0]`).
+    pub dither_strength: f64,
+    /// Tone gain applied before thresholding (`[0.0, 4.0]`).
+    pub intensity: f64,
+    /// Share of minimum CMY moved into black ink (`[0.0, 1.0]`).
+    pub black_generation: f64,
+    /// Paper reflectance per RGB channel (`[0.0, 1.0]`).
+    pub paper: [f64; 3],
+    /// Number of active inks (`1` for monochrome, `4` for CMYK).
+    pub ink_count: usize,
+    /// Ink reflectance per RGB channel for each separation.
+    pub ink_reflectance: [[f64; 3]; 4],
+    /// Cosine of each ink's screen angle.
+    pub cosines: [f64; 4],
+    /// Sine of each ink's screen angle.
+    pub sines: [f64; 4],
+    /// Halftone cell width in pixels (`>= 1.0`).
+    pub cell_size: f64,
+}
+
+/// Coverage counters accumulated over one screened span or band.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HalftoneBandStats {
+    pub pixels: u64,
+    pub ink_pixels: u64,
+    pub coverage: [f64; 4],
+}
+
+impl HalftoneBandStats {
+    pub fn merge(&mut self, other: &HalftoneBandStats) {
+        self.pixels += other.pixels;
+        self.ink_pixels += other.ink_pixels;
+        for (dst, src) in self.coverage.iter_mut().zip(other.coverage.iter()) {
+            *dst += *src;
+        }
+    }
+}
+
+/// 8x8 ordered Bayer threshold matrix (normalized to `[0, 1)` on read).
+const HALFTONE_BAYER_8: [[f64; 8]; 8] = [
+    [0.0, 32.0, 8.0, 40.0, 2.0, 34.0, 10.0, 42.0],
+    [48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0],
+    [12.0, 44.0, 4.0, 36.0, 14.0, 46.0, 6.0, 38.0],
+    [60.0, 28.0, 52.0, 20.0, 62.0, 30.0, 54.0, 22.0],
+    [3.0, 35.0, 11.0, 43.0, 1.0, 33.0, 9.0, 41.0],
+    [51.0, 19.0, 59.0, 27.0, 49.0, 17.0, 57.0, 25.0],
+    [15.0, 47.0, 7.0, 39.0, 13.0, 45.0, 5.0, 37.0],
+    [63.0, 31.0, 55.0, 23.0, 61.0, 29.0, 53.0, 21.0],
+];
+
+/// Active hardware vector backend selected at runtime for the halftone screen
+/// kernels. Always matches the exact kernel tier actually dispatched.
+pub fn halftone_vector_backend(allow_simd: bool) -> &'static str {
+    if !allow_simd {
+        return "cpu_scalar";
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return "cpu_neon";
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return "cpu_avx512f";
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return "cpu_avx2";
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return "cpu_sse42";
+        }
+    }
+    "cpu_scalar"
+}
+
+#[inline]
+fn halftone_circle_area_scalar(rank: f64) -> f64 {
+    if rank <= 0.5 {
+        return std::f64::consts::PI * rank * rank;
+    }
+    if rank >= std::f64::consts::FRAC_1_SQRT_2 {
+        return 1.0;
+    }
+    let segment = rank * rank * (0.5 / rank).acos() - 0.5 * (rank * rank - 0.25).sqrt();
+    (std::f64::consts::PI * rank * rank - 4.0 * segment).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn halftone_shape_area_scalar(shape: u8, du: f64, dv: f64) -> f64 {
+    match shape {
+        0 => halftone_circle_area_scalar((du * du + dv * dv).sqrt()),
+        1 => {
+            let r = du.abs().max(dv.abs());
+            (4.0 * r * r).min(1.0)
+        }
+        2 => {
+            let r = du.abs() + dv.abs();
+            if r <= 0.5 {
+                2.0 * r * r
+            } else {
+                (1.0 - 2.0 * (1.0 - r) * (1.0 - r)).clamp(0.0, 1.0)
+            }
+        }
+        3 => (2.0 * dv.abs()).min(1.0),
+        _ => {
+            let r = du.abs().min(dv.abs());
+            if r >= 0.5 {
+                1.0
+            } else {
+                (4.0 * r - 4.0 * r * r).clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+#[inline]
+fn halftone_pixel_scalar(
+    rgb: [f64; 3],
+    x: usize,
+    row: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<f64>,
+    stats: &mut HalftoneBandStats,
+) -> [f64; 3] {
+    let tones = if !params.is_cmyk {
+        let luma = precomputed_luma
+            .unwrap_or_else(|| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]);
+        [(1.0 - luma).clamp(0.0, 1.0), 0.0, 0.0, 0.0]
+    } else {
+        let c = 1.0 - rgb[0];
+        let m = 1.0 - rgb[1];
+        let y = 1.0 - rgb[2];
+        let k = (c.min(m).min(y) * params.black_generation).clamp(0.0, 1.0);
+        let denom = 1.0 - k;
+        if denom <= 0.0 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [
+                ((c - k) / denom).clamp(0.0, 1.0),
+                ((m - k) / denom).clamp(0.0, 1.0),
+                ((y - k) / denom).clamp(0.0, 1.0),
+                k,
+            ]
+        }
+    };
+    let bayer_off = if params.ordered_dither {
+        params.dither_strength * (HALFTONE_BAYER_8[row & 7][x & 7] / 64.0 - 0.5)
+    } else {
+        0.0
+    };
+    let px = x as f64;
+    let py = row as f64;
+    let mut coverages = [0.0f64; 4];
+    let mut any_ink = false;
+    let inks = params.ink_count.min(4);
+    for ink in 0..inks {
+        let cos = params.cosines[ink];
+        let sin = params.sines[ink];
+        let u = px * cos + py * sin;
+        let v = -px * sin + py * cos;
+        let cu = u / params.cell_size;
+        let cv = v / params.cell_size;
+        let du = cu - cu.floor() - 0.5;
+        let dv = cv - cv.floor() - 0.5;
+        let area = halftone_shape_area_scalar(params.shape, du, dv);
+        let value = tones[ink] * params.intensity + bayer_off;
+        if value > 0.0 && area <= value {
+            coverages[ink] = 1.0;
+            stats.coverage[ink] += 1.0;
+            any_ink = true;
+        }
+    }
+    stats.pixels += 1;
+    if any_ink {
+        stats.ink_pixels += 1;
+    }
+    let mut out = [0.0f64; 3];
+    for ch in 0..3 {
+        let mut value = params.paper[ch];
+        for ink in 0..inks {
+            value *= 1.0 - coverages[ink] * (1.0 - params.ink_reflectance[ink][ch]);
+        }
+        out[ch] = value;
+    }
+    out
+}
+
+fn halftone_span_f64_scalar(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    x_start: usize,
+    row: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    stats: &mut HalftoneBandStats,
+) {
+    let n = r.len();
+    for i in 0..n {
+        let luma = precomputed_luma.map(|slice| f64::from(slice[i]));
+        let out = halftone_pixel_scalar(
+            [r[i], g[i], b[i]],
+            x_start + i,
+            row,
+            params,
+            luma,
+            stats,
+        );
+        r[i] = out[0];
+        g[i] = out[1];
+        b[i] = out[2];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn halftone_span_f64_avx2(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    x_start: usize,
+    row: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    stats: &mut HalftoneBandStats,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r.len();
+    let chunks = n / 4;
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let half = _mm256_set1_pd(0.5);
+    let neg_zero = _mm256_set1_pd(-0.0);
+    let two = _mm256_set1_pd(2.0);
+    let four = _mm256_set1_pd(4.0);
+    let pi = _mm256_set1_pd(std::f64::consts::PI);
+    let frac_1_sqrt_2 = _mm256_set1_pd(std::f64::consts::FRAC_1_SQRT_2);
+    let luma_r = _mm256_set1_pd(0.2126);
+    let luma_g = _mm256_set1_pd(0.7152);
+    let luma_b = _mm256_set1_pd(0.0722);
+    let intensity = _mm256_set1_pd(params.intensity);
+    let cell = _mm256_set1_pd(params.cell_size);
+    let py = _mm256_set1_pd(row as f64);
+    let bg = _mm256_set1_pd(params.black_generation);
+    let dither_strength = _mm256_set1_pd(params.dither_strength);
+    let inv_64 = _mm256_set1_pd(1.0 / 64.0);
+    let bayer_row = &HALFTONE_BAYER_8[row & 7];
+    let paper = [
+        _mm256_set1_pd(params.paper[0]),
+        _mm256_set1_pd(params.paper[1]),
+        _mm256_set1_pd(params.paper[2]),
+    ];
+    let inks = params.ink_count.min(4);
+
+    for chunk in 0..chunks {
+        let base = chunk * 4;
+        let x0 = x_start + base;
+        let vr = _mm256_loadu_pd(r.as_ptr().add(base));
+        let vg = _mm256_loadu_pd(g.as_ptr().add(base));
+        let vb = _mm256_loadu_pd(b.as_ptr().add(base));
+
+        let mut tones = [zero; 4];
+        if !params.is_cmyk {
+            let vluma = if let Some(slice) = precomputed_luma {
+                _mm256_set_pd(
+                    f64::from(*slice.get_unchecked(base + 3)),
+                    f64::from(*slice.get_unchecked(base + 2)),
+                    f64::from(*slice.get_unchecked(base + 1)),
+                    f64::from(*slice.get_unchecked(base)),
+                )
+            } else {
+                _mm256_add_pd(
+                    _mm256_add_pd(_mm256_mul_pd(luma_r, vr), _mm256_mul_pd(luma_g, vg)),
+                    _mm256_mul_pd(luma_b, vb),
+                )
+            };
+            tones[0] = _mm256_min_pd(_mm256_max_pd(_mm256_sub_pd(one, vluma), zero), one);
+        } else {
+            let vc = _mm256_sub_pd(one, vr);
+            let vm = _mm256_sub_pd(one, vg);
+            let vy = _mm256_sub_pd(one, vb);
+            let vmin = _mm256_min_pd(_mm256_min_pd(vc, vm), vy);
+            let vk = _mm256_min_pd(_mm256_max_pd(_mm256_mul_pd(vmin, bg), zero), one);
+            let vdenom = _mm256_sub_pd(one, vk);
+            let valid = _mm256_cmp_pd(vdenom, zero, _CMP_GT_OQ);
+            let safe_denom = _mm256_blendv_pd(one, vdenom, valid);
+            tones[0] = _mm256_blendv_pd(
+                zero,
+                _mm256_min_pd(_mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vc, vk), safe_denom), zero), one),
+                valid,
+            );
+            tones[1] = _mm256_blendv_pd(
+                zero,
+                _mm256_min_pd(_mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vm, vk), safe_denom), zero), one),
+                valid,
+            );
+            tones[2] = _mm256_blendv_pd(
+                zero,
+                _mm256_min_pd(_mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vy, vk), safe_denom), zero), one),
+                valid,
+            );
+            tones[3] = _mm256_blendv_pd(one, vk, valid);
+        }
+
+        let vbayer = if params.ordered_dither {
+            let bv = _mm256_set_pd(
+                bayer_row[(x0 + 3) & 7],
+                bayer_row[(x0 + 2) & 7],
+                bayer_row[(x0 + 1) & 7],
+                bayer_row[x0 & 7],
+            );
+            _mm256_mul_pd(dither_strength, _mm256_sub_pd(_mm256_mul_pd(bv, inv_64), half))
+        } else {
+            zero
+        };
+
+        let vpx = _mm256_set_pd((x0 + 3) as f64, (x0 + 2) as f64, (x0 + 1) as f64, x0 as f64);
+        let mut out_r = paper[0];
+        let mut out_g = paper[1];
+        let mut out_b = paper[2];
+        let mut any_mask = 0i32;
+
+        for ink in 0..inks {
+            let vcos = _mm256_set1_pd(params.cosines[ink]);
+            let vsin = _mm256_set1_pd(params.sines[ink]);
+            let vu = _mm256_add_pd(_mm256_mul_pd(vpx, vcos), _mm256_mul_pd(py, vsin));
+            let vv = _mm256_add_pd(
+                _mm256_mul_pd(_mm256_xor_pd(vpx, neg_zero), vsin),
+                _mm256_mul_pd(py, vcos),
+            );
+            let vcu = _mm256_div_pd(vu, cell);
+            let vcv = _mm256_div_pd(vv, cell);
+            let vdu = _mm256_sub_pd(_mm256_sub_pd(vcu, _mm256_floor_pd(vcu)), half);
+            let vdv = _mm256_sub_pd(_mm256_sub_pd(vcv, _mm256_floor_pd(vcv)), half);
+            let adu = _mm256_andnot_pd(neg_zero, vdu);
+            let adv = _mm256_andnot_pd(neg_zero, vdv);
+
+            let varea = match params.shape {
+                0 => {
+                    let r2 = _mm256_add_pd(_mm256_mul_pd(vdu, vdu), _mm256_mul_pd(vdv, vdv));
+                    let rank = _mm256_sqrt_pd(r2);
+                    let le_half = _mm256_cmp_pd(rank, half, _CMP_LE_OQ);
+                    let ge_corner = _mm256_cmp_pd(rank, frac_1_sqrt_2, _CMP_GE_OQ);
+                    let inner = _mm256_mul_pd(pi, _mm256_mul_pd(rank, rank));
+                    let annulus_mask = _mm256_movemask_pd(_mm256_andnot_pd(
+                        _mm256_or_pd(le_half, ge_corner),
+                        _mm256_cmp_pd(rank, rank, _CMP_EQ_OQ),
+                    ));
+                    if annulus_mask == 0 {
+                        _mm256_blendv_pd(one, inner, le_half)
+                    } else {
+                        let mut ranks = [0.0f64; 4];
+                        let mut areas = [0.0f64; 4];
+                        _mm256_storeu_pd(ranks.as_mut_ptr(), rank);
+                        for lane in 0..4 {
+                            areas[lane] = halftone_circle_area_scalar(ranks[lane]);
+                        }
+                        _mm256_loadu_pd(areas.as_ptr())
+                    }
+                }
+                1 => {
+                    let rank = _mm256_max_pd(adu, adv);
+                    _mm256_min_pd(_mm256_mul_pd(four, _mm256_mul_pd(rank, rank)), one)
+                }
+                2 => {
+                    let rank = _mm256_add_pd(adu, adv);
+                    let le_half = _mm256_cmp_pd(rank, half, _CMP_LE_OQ);
+                    let lo = _mm256_mul_pd(two, _mm256_mul_pd(rank, rank));
+                    let omr = _mm256_sub_pd(one, rank);
+                    let hi = _mm256_min_pd(
+                        _mm256_max_pd(_mm256_sub_pd(one, _mm256_mul_pd(two, _mm256_mul_pd(omr, omr))), zero),
+                        one,
+                    );
+                    _mm256_blendv_pd(hi, lo, le_half)
+                }
+                3 => _mm256_min_pd(_mm256_mul_pd(two, adv), one),
+                _ => {
+                    let rank = _mm256_min_pd(adu, adv);
+                    let ge_half = _mm256_cmp_pd(rank, half, _CMP_GE_OQ);
+                    let inner = _mm256_min_pd(
+                        _mm256_max_pd(
+                            _mm256_sub_pd(
+                                _mm256_mul_pd(four, rank),
+                                _mm256_mul_pd(four, _mm256_mul_pd(rank, rank)),
+                            ),
+                            zero,
+                        ),
+                        one,
+                    );
+                    _mm256_blendv_pd(inner, one, ge_half)
+                }
+            };
+
+            let vval = _mm256_add_pd(_mm256_mul_pd(tones[ink], intensity), vbayer);
+            let gt_zero = _mm256_cmp_pd(vval, zero, _CMP_GT_OQ);
+            let le_val = _mm256_cmp_pd(varea, vval, _CMP_LE_OQ);
+            let inked = _mm256_and_pd(gt_zero, le_val);
+            let mask = _mm256_movemask_pd(inked);
+            if mask != 0 {
+                any_mask |= mask;
+                stats.coverage[ink] += f64::from(mask.count_ones());
+                let vcov = _mm256_and_pd(inked, one);
+                let fr = _mm256_sub_pd(one, _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][0])));
+                let fg = _mm256_sub_pd(one, _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][1])));
+                let fb = _mm256_sub_pd(one, _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][2])));
+                out_r = _mm256_mul_pd(out_r, fr);
+                out_g = _mm256_mul_pd(out_g, fg);
+                out_b = _mm256_mul_pd(out_b, fb);
+            }
+        }
+        stats.pixels += 4;
+        stats.ink_pixels += u64::from(any_mask.count_ones());
+        _mm256_storeu_pd(r.as_mut_ptr().add(base), out_r);
+        _mm256_storeu_pd(g.as_mut_ptr().add(base), out_g);
+        _mm256_storeu_pd(b.as_mut_ptr().add(base), out_b);
+    }
+
+    let tail = chunks * 4;
+    if tail < n {
+        halftone_span_f64_scalar(
+            &mut r[tail..],
+            &mut g[tail..],
+            &mut b[tail..],
+            x_start + tail,
+            row,
+            params,
+            precomputed_luma.map(|s| &s[tail..]),
+            stats,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn halftone_span_f64_avx512f(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    x_start: usize,
+    row: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    stats: &mut HalftoneBandStats,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r.len();
+    let chunks = n / 8;
+    let zero = _mm512_setzero_pd();
+    let one = _mm512_set1_pd(1.0);
+    let half = _mm512_set1_pd(0.5);
+    let two = _mm512_set1_pd(2.0);
+    let four = _mm512_set1_pd(4.0);
+    let pi = _mm512_set1_pd(std::f64::consts::PI);
+    let frac_1_sqrt_2 = _mm512_set1_pd(std::f64::consts::FRAC_1_SQRT_2);
+    let luma_r = _mm512_set1_pd(0.2126);
+    let luma_g = _mm512_set1_pd(0.7152);
+    let luma_b = _mm512_set1_pd(0.0722);
+    let intensity = _mm512_set1_pd(params.intensity);
+    let cell = _mm512_set1_pd(params.cell_size);
+    let py = _mm512_set1_pd(row as f64);
+    let bg = _mm512_set1_pd(params.black_generation);
+    let dither_strength = _mm512_set1_pd(params.dither_strength);
+    let inv_64 = _mm512_set1_pd(1.0 / 64.0);
+    let bayer_row = &HALFTONE_BAYER_8[row & 7];
+    let paper = [
+        _mm512_set1_pd(params.paper[0]),
+        _mm512_set1_pd(params.paper[1]),
+        _mm512_set1_pd(params.paper[2]),
+    ];
+    let inks = params.ink_count.min(4);
+
+    for chunk in 0..chunks {
+        let base = chunk * 8;
+        let x0 = x_start + base;
+        let vr = _mm512_loadu_pd(r.as_ptr().add(base));
+        let vg = _mm512_loadu_pd(g.as_ptr().add(base));
+        let vb = _mm512_loadu_pd(b.as_ptr().add(base));
+
+        let mut tones = [zero; 4];
+        if !params.is_cmyk {
+            let vluma = if let Some(slice) = precomputed_luma {
+                _mm512_set_pd(
+                    f64::from(*slice.get_unchecked(base + 7)),
+                    f64::from(*slice.get_unchecked(base + 6)),
+                    f64::from(*slice.get_unchecked(base + 5)),
+                    f64::from(*slice.get_unchecked(base + 4)),
+                    f64::from(*slice.get_unchecked(base + 3)),
+                    f64::from(*slice.get_unchecked(base + 2)),
+                    f64::from(*slice.get_unchecked(base + 1)),
+                    f64::from(*slice.get_unchecked(base)),
+                )
+            } else {
+                _mm512_add_pd(
+                    _mm512_add_pd(_mm512_mul_pd(luma_r, vr), _mm512_mul_pd(luma_g, vg)),
+                    _mm512_mul_pd(luma_b, vb),
+                )
+            };
+            tones[0] = _mm512_min_pd(_mm512_max_pd(_mm512_sub_pd(one, vluma), zero), one);
+        } else {
+            let vc = _mm512_sub_pd(one, vr);
+            let vm = _mm512_sub_pd(one, vg);
+            let vy = _mm512_sub_pd(one, vb);
+            let vmin = _mm512_min_pd(_mm512_min_pd(vc, vm), vy);
+            let vk = _mm512_min_pd(_mm512_max_pd(_mm512_mul_pd(vmin, bg), zero), one);
+            let vdenom = _mm512_sub_pd(one, vk);
+            let valid = _mm512_cmp_pd_mask(vdenom, zero, _CMP_GT_OQ);
+            let safe_denom = _mm512_mask_blend_pd(valid, one, vdenom);
+            tones[0] = _mm512_mask_blend_pd(
+                valid,
+                zero,
+                _mm512_min_pd(_mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vc, vk), safe_denom), zero), one),
+            );
+            tones[1] = _mm512_mask_blend_pd(
+                valid,
+                zero,
+                _mm512_min_pd(_mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vm, vk), safe_denom), zero), one),
+            );
+            tones[2] = _mm512_mask_blend_pd(
+                valid,
+                zero,
+                _mm512_min_pd(_mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vy, vk), safe_denom), zero), one),
+            );
+            tones[3] = _mm512_mask_blend_pd(valid, one, vk);
+        }
+
+        let vbayer = if params.ordered_dither {
+            let bv = _mm512_set_pd(
+                bayer_row[(x0 + 7) & 7],
+                bayer_row[(x0 + 6) & 7],
+                bayer_row[(x0 + 5) & 7],
+                bayer_row[(x0 + 4) & 7],
+                bayer_row[(x0 + 3) & 7],
+                bayer_row[(x0 + 2) & 7],
+                bayer_row[(x0 + 1) & 7],
+                bayer_row[x0 & 7],
+            );
+            _mm512_mul_pd(dither_strength, _mm512_sub_pd(_mm512_mul_pd(bv, inv_64), half))
+        } else {
+            zero
+        };
+
+        let vpx = _mm512_set_pd(
+            (x0 + 7) as f64,
+            (x0 + 6) as f64,
+            (x0 + 5) as f64,
+            (x0 + 4) as f64,
+            (x0 + 3) as f64,
+            (x0 + 2) as f64,
+            (x0 + 1) as f64,
+            x0 as f64,
+        );
+        let neg_vpx = _mm512_sub_pd(zero, vpx);
+        let mut out_r = paper[0];
+        let mut out_g = paper[1];
+        let mut out_b = paper[2];
+        let mut any_mask: u8 = 0;
+
+        for ink in 0..inks {
+            let vcos = _mm512_set1_pd(params.cosines[ink]);
+            let vsin = _mm512_set1_pd(params.sines[ink]);
+            let vu = _mm512_add_pd(_mm512_mul_pd(vpx, vcos), _mm512_mul_pd(py, vsin));
+            let vv = _mm512_add_pd(_mm512_mul_pd(neg_vpx, vsin), _mm512_mul_pd(py, vcos));
+            let vcu = _mm512_div_pd(vu, cell);
+            let vcv = _mm512_div_pd(vv, cell);
+            let fcu = _mm512_roundscale_pd::<0x01>(vcu);
+            let fcv = _mm512_roundscale_pd::<0x01>(vcv);
+            let vdu = _mm512_sub_pd(_mm512_sub_pd(vcu, fcu), half);
+            let vdv = _mm512_sub_pd(_mm512_sub_pd(vcv, fcv), half);
+            let adu = _mm512_abs_pd(vdu);
+            let adv = _mm512_abs_pd(vdv);
+
+            let varea = match params.shape {
+                0 => {
+                    let r2 = _mm512_add_pd(_mm512_mul_pd(vdu, vdu), _mm512_mul_pd(vdv, vdv));
+                    let rank = _mm512_sqrt_pd(r2);
+                    let le_half = _mm512_cmp_pd_mask(rank, half, _CMP_LE_OQ);
+                    let ge_corner = _mm512_cmp_pd_mask(rank, frac_1_sqrt_2, _CMP_GE_OQ);
+                    let inner = _mm512_mul_pd(pi, _mm512_mul_pd(rank, rank));
+                    let annulus = !(le_half | ge_corner);
+                    if annulus == 0 {
+                        _mm512_mask_blend_pd(le_half, one, inner)
+                    } else {
+                        let mut ranks = [0.0f64; 8];
+                        let mut areas = [0.0f64; 8];
+                        _mm512_storeu_pd(ranks.as_mut_ptr(), rank);
+                        for lane in 0..8 {
+                            areas[lane] = halftone_circle_area_scalar(ranks[lane]);
+                        }
+                        _mm512_loadu_pd(areas.as_ptr())
+                    }
+                }
+                1 => {
+                    let rank = _mm512_max_pd(adu, adv);
+                    _mm512_min_pd(_mm512_mul_pd(four, _mm512_mul_pd(rank, rank)), one)
+                }
+                2 => {
+                    let rank = _mm512_add_pd(adu, adv);
+                    let le_half = _mm512_cmp_pd_mask(rank, half, _CMP_LE_OQ);
+                    let lo = _mm512_mul_pd(two, _mm512_mul_pd(rank, rank));
+                    let omr = _mm512_sub_pd(one, rank);
+                    let hi = _mm512_min_pd(
+                        _mm512_max_pd(_mm512_sub_pd(one, _mm512_mul_pd(two, _mm512_mul_pd(omr, omr))), zero),
+                        one,
+                    );
+                    _mm512_mask_blend_pd(le_half, hi, lo)
+                }
+                3 => _mm512_min_pd(_mm512_mul_pd(two, adv), one),
+                _ => {
+                    let rank = _mm512_min_pd(adu, adv);
+                    let ge_half = _mm512_cmp_pd_mask(rank, half, _CMP_GE_OQ);
+                    let inner = _mm512_min_pd(
+                        _mm512_max_pd(
+                            _mm512_sub_pd(
+                                _mm512_mul_pd(four, rank),
+                                _mm512_mul_pd(four, _mm512_mul_pd(rank, rank)),
+                            ),
+                            zero,
+                        ),
+                        one,
+                    );
+                    _mm512_mask_blend_pd(ge_half, inner, one)
+                }
+            };
+
+            let vval = _mm512_add_pd(_mm512_mul_pd(tones[ink], intensity), vbayer);
+            let mask = _mm512_cmp_pd_mask(vval, zero, _CMP_GT_OQ)
+                & _mm512_cmp_pd_mask(varea, vval, _CMP_LE_OQ);
+            if mask != 0 {
+                any_mask |= mask;
+                stats.coverage[ink] += f64::from(mask.count_ones());
+                let vcov = _mm512_mask_blend_pd(mask, zero, one);
+                let fr = _mm512_sub_pd(one, _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][0])));
+                let fg = _mm512_sub_pd(one, _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][1])));
+                let fb = _mm512_sub_pd(one, _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][2])));
+                out_r = _mm512_mul_pd(out_r, fr);
+                out_g = _mm512_mul_pd(out_g, fg);
+                out_b = _mm512_mul_pd(out_b, fb);
+            }
+        }
+        stats.pixels += 8;
+        stats.ink_pixels += u64::from(any_mask.count_ones());
+        _mm512_storeu_pd(r.as_mut_ptr().add(base), out_r);
+        _mm512_storeu_pd(g.as_mut_ptr().add(base), out_g);
+        _mm512_storeu_pd(b.as_mut_ptr().add(base), out_b);
+    }
+
+    let tail = chunks * 8;
+    if tail < n {
+        halftone_span_f64_scalar(
+            &mut r[tail..],
+            &mut g[tail..],
+            &mut b[tail..],
+            x_start + tail,
+            row,
+            params,
+            precomputed_luma.map(|s| &s[tail..]),
+            stats,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn halftone_span_f64_sse41(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    x_start: usize,
+    row: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    stats: &mut HalftoneBandStats,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r.len();
+    let chunks = n / 2;
+    let zero = _mm_setzero_pd();
+    let one = _mm_set1_pd(1.0);
+    let half = _mm_set1_pd(0.5);
+    let neg_zero = _mm_set1_pd(-0.0);
+    let two = _mm_set1_pd(2.0);
+    let four = _mm_set1_pd(4.0);
+    let pi = _mm_set1_pd(std::f64::consts::PI);
+    let frac_1_sqrt_2 = _mm_set1_pd(std::f64::consts::FRAC_1_SQRT_2);
+    let luma_r = _mm_set1_pd(0.2126);
+    let luma_g = _mm_set1_pd(0.7152);
+    let luma_b = _mm_set1_pd(0.0722);
+    let intensity = _mm_set1_pd(params.intensity);
+    let cell = _mm_set1_pd(params.cell_size);
+    let py = _mm_set1_pd(row as f64);
+    let bg = _mm_set1_pd(params.black_generation);
+    let dither_strength = _mm_set1_pd(params.dither_strength);
+    let inv_64 = _mm_set1_pd(1.0 / 64.0);
+    let bayer_row = &HALFTONE_BAYER_8[row & 7];
+    let paper = [
+        _mm_set1_pd(params.paper[0]),
+        _mm_set1_pd(params.paper[1]),
+        _mm_set1_pd(params.paper[2]),
+    ];
+    let inks = params.ink_count.min(4);
+
+    for chunk in 0..chunks {
+        let base = chunk * 2;
+        let x0 = x_start + base;
+        let vr = _mm_loadu_pd(r.as_ptr().add(base));
+        let vg = _mm_loadu_pd(g.as_ptr().add(base));
+        let vb = _mm_loadu_pd(b.as_ptr().add(base));
+
+        let mut tones = [zero; 4];
+        if !params.is_cmyk {
+            let vluma = if let Some(slice) = precomputed_luma {
+                _mm_set_pd(
+                    f64::from(*slice.get_unchecked(base + 1)),
+                    f64::from(*slice.get_unchecked(base)),
+                )
+            } else {
+                _mm_add_pd(
+                    _mm_add_pd(_mm_mul_pd(luma_r, vr), _mm_mul_pd(luma_g, vg)),
+                    _mm_mul_pd(luma_b, vb),
+                )
+            };
+            tones[0] = _mm_min_pd(_mm_max_pd(_mm_sub_pd(one, vluma), zero), one);
+        } else {
+            let vc = _mm_sub_pd(one, vr);
+            let vm = _mm_sub_pd(one, vg);
+            let vy = _mm_sub_pd(one, vb);
+            let vmin = _mm_min_pd(_mm_min_pd(vc, vm), vy);
+            let vk = _mm_min_pd(_mm_max_pd(_mm_mul_pd(vmin, bg), zero), one);
+            let vdenom = _mm_sub_pd(one, vk);
+            let valid = _mm_cmpgt_pd(vdenom, zero);
+            let safe_denom = _mm_blendv_pd(one, vdenom, valid);
+            tones[0] = _mm_blendv_pd(
+                zero,
+                _mm_min_pd(_mm_max_pd(_mm_div_pd(_mm_sub_pd(vc, vk), safe_denom), zero), one),
+                valid,
+            );
+            tones[1] = _mm_blendv_pd(
+                zero,
+                _mm_min_pd(_mm_max_pd(_mm_div_pd(_mm_sub_pd(vm, vk), safe_denom), zero), one),
+                valid,
+            );
+            tones[2] = _mm_blendv_pd(
+                zero,
+                _mm_min_pd(_mm_max_pd(_mm_div_pd(_mm_sub_pd(vy, vk), safe_denom), zero), one),
+                valid,
+            );
+            tones[3] = _mm_blendv_pd(one, vk, valid);
+        }
+
+        let vbayer = if params.ordered_dither {
+            let bv = _mm_set_pd(bayer_row[(x0 + 1) & 7], bayer_row[x0 & 7]);
+            _mm_mul_pd(dither_strength, _mm_sub_pd(_mm_mul_pd(bv, inv_64), half))
+        } else {
+            zero
+        };
+
+        let vpx = _mm_set_pd((x0 + 1) as f64, x0 as f64);
+        let mut out_r = paper[0];
+        let mut out_g = paper[1];
+        let mut out_b = paper[2];
+        let mut any_mask = 0i32;
+
+        for ink in 0..inks {
+            let vcos = _mm_set1_pd(params.cosines[ink]);
+            let vsin = _mm_set1_pd(params.sines[ink]);
+            let vu = _mm_add_pd(_mm_mul_pd(vpx, vcos), _mm_mul_pd(py, vsin));
+            let vv = _mm_add_pd(
+                _mm_mul_pd(_mm_xor_pd(vpx, neg_zero), vsin),
+                _mm_mul_pd(py, vcos),
+            );
+            let vcu = _mm_div_pd(vu, cell);
+            let vcv = _mm_div_pd(vv, cell);
+            let vdu = _mm_sub_pd(_mm_sub_pd(vcu, _mm_floor_pd(vcu)), half);
+            let vdv = _mm_sub_pd(_mm_sub_pd(vcv, _mm_floor_pd(vcv)), half);
+            let adu = _mm_andnot_pd(neg_zero, vdu);
+            let adv = _mm_andnot_pd(neg_zero, vdv);
+
+            let varea = match params.shape {
+                0 => {
+                    let r2 = _mm_add_pd(_mm_mul_pd(vdu, vdu), _mm_mul_pd(vdv, vdv));
+                    let rank = _mm_sqrt_pd(r2);
+                    let le_half = _mm_cmple_pd(rank, half);
+                    let ge_corner = _mm_cmpge_pd(rank, frac_1_sqrt_2);
+                    let inner = _mm_mul_pd(pi, _mm_mul_pd(rank, rank));
+                    let annulus_mask = _mm_movemask_pd(_mm_andnot_pd(
+                        _mm_or_pd(le_half, ge_corner),
+                        _mm_cmpeq_pd(rank, rank),
+                    ));
+                    if annulus_mask == 0 {
+                        _mm_blendv_pd(one, inner, le_half)
+                    } else {
+                        let mut ranks = [0.0f64; 2];
+                        let mut areas = [0.0f64; 2];
+                        _mm_storeu_pd(ranks.as_mut_ptr(), rank);
+                        for lane in 0..2 {
+                            areas[lane] = halftone_circle_area_scalar(ranks[lane]);
+                        }
+                        _mm_loadu_pd(areas.as_ptr())
+                    }
+                }
+                1 => {
+                    let rank = _mm_max_pd(adu, adv);
+                    _mm_min_pd(_mm_mul_pd(four, _mm_mul_pd(rank, rank)), one)
+                }
+                2 => {
+                    let rank = _mm_add_pd(adu, adv);
+                    let le_half = _mm_cmple_pd(rank, half);
+                    let lo = _mm_mul_pd(two, _mm_mul_pd(rank, rank));
+                    let omr = _mm_sub_pd(one, rank);
+                    let hi = _mm_min_pd(
+                        _mm_max_pd(_mm_sub_pd(one, _mm_mul_pd(two, _mm_mul_pd(omr, omr))), zero),
+                        one,
+                    );
+                    _mm_blendv_pd(hi, lo, le_half)
+                }
+                3 => _mm_min_pd(_mm_mul_pd(two, adv), one),
+                _ => {
+                    let rank = _mm_min_pd(adu, adv);
+                    let ge_half = _mm_cmpge_pd(rank, half);
+                    let inner = _mm_min_pd(
+                        _mm_max_pd(
+                            _mm_sub_pd(
+                                _mm_mul_pd(four, rank),
+                                _mm_mul_pd(four, _mm_mul_pd(rank, rank)),
+                            ),
+                            zero,
+                        ),
+                        one,
+                    );
+                    _mm_blendv_pd(inner, one, ge_half)
+                }
+            };
+
+            let vval = _mm_add_pd(_mm_mul_pd(tones[ink], intensity), vbayer);
+            let inked = _mm_and_pd(_mm_cmpgt_pd(vval, zero), _mm_cmple_pd(varea, vval));
+            let mask = _mm_movemask_pd(inked);
+            if mask != 0 {
+                any_mask |= mask;
+                stats.coverage[ink] += f64::from(mask.count_ones());
+                let vcov = _mm_and_pd(inked, one);
+                let fr = _mm_sub_pd(one, _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][0])));
+                let fg = _mm_sub_pd(one, _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][1])));
+                let fb = _mm_sub_pd(one, _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][2])));
+                out_r = _mm_mul_pd(out_r, fr);
+                out_g = _mm_mul_pd(out_g, fg);
+                out_b = _mm_mul_pd(out_b, fb);
+            }
+        }
+        stats.pixels += 2;
+        stats.ink_pixels += u64::from(any_mask.count_ones());
+        _mm_storeu_pd(r.as_mut_ptr().add(base), out_r);
+        _mm_storeu_pd(g.as_mut_ptr().add(base), out_g);
+        _mm_storeu_pd(b.as_mut_ptr().add(base), out_b);
+    }
+
+    let tail = chunks * 2;
+    if tail < n {
+        halftone_span_f64_scalar(
+            &mut r[tail..],
+            &mut g[tail..],
+            &mut b[tail..],
+            x_start + tail,
+            row,
+            params,
+            precomputed_luma.map(|s| &s[tail..]),
+            stats,
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn halftone_span_f64_neon(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    x_start: usize,
+    row: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    stats: &mut HalftoneBandStats,
+) {
+    use std::arch::aarch64::*;
+
+    let n = r.len();
+    let chunks = n / 2;
+    let zero = vdupq_n_f64(0.0);
+    let one = vdupq_n_f64(1.0);
+    let half = vdupq_n_f64(0.5);
+    let two = vdupq_n_f64(2.0);
+    let four = vdupq_n_f64(4.0);
+    let pi = vdupq_n_f64(std::f64::consts::PI);
+    let frac_1_sqrt_2 = vdupq_n_f64(std::f64::consts::FRAC_1_SQRT_2);
+    let luma_r = vdupq_n_f64(0.2126);
+    let luma_g = vdupq_n_f64(0.7152);
+    let luma_b = vdupq_n_f64(0.0722);
+    let intensity = vdupq_n_f64(params.intensity);
+    let cell = vdupq_n_f64(params.cell_size);
+    let py = vdupq_n_f64(row as f64);
+    let bg = vdupq_n_f64(params.black_generation);
+    let dither_strength = vdupq_n_f64(params.dither_strength);
+    let inv_64 = vdupq_n_f64(1.0 / 64.0);
+    let bayer_row = &HALFTONE_BAYER_8[row & 7];
+    let paper = [
+        vdupq_n_f64(params.paper[0]),
+        vdupq_n_f64(params.paper[1]),
+        vdupq_n_f64(params.paper[2]),
+    ];
+    let inks = params.ink_count.min(4);
+
+    for chunk in 0..chunks {
+        let base = chunk * 2;
+        let x0 = x_start + base;
+        let vr = vld1q_f64(r.as_ptr().add(base));
+        let vg = vld1q_f64(g.as_ptr().add(base));
+        let vb = vld1q_f64(b.as_ptr().add(base));
+
+        let mut tones = [zero; 4];
+        if !params.is_cmyk {
+            let vluma = if let Some(slice) = precomputed_luma {
+                let arr = [
+                    f64::from(*slice.get_unchecked(base)),
+                    f64::from(*slice.get_unchecked(base + 1)),
+                ];
+                vld1q_f64(arr.as_ptr())
+            } else {
+                vaddq_f64(
+                    vaddq_f64(vmulq_f64(luma_r, vr), vmulq_f64(luma_g, vg)),
+                    vmulq_f64(luma_b, vb),
+                )
+            };
+            tones[0] = vminq_f64(vmaxq_f64(vsubq_f64(one, vluma), zero), one);
+        } else {
+            let vc = vsubq_f64(one, vr);
+            let vm = vsubq_f64(one, vg);
+            let vy = vsubq_f64(one, vb);
+            let vmin = vminq_f64(vminq_f64(vc, vm), vy);
+            let vk = vminq_f64(vmaxq_f64(vmulq_f64(vmin, bg), zero), one);
+            let vdenom = vsubq_f64(one, vk);
+            let valid = vcgtq_f64(vdenom, zero);
+            let safe_denom = vbslq_f64(valid, vdenom, one);
+            tones[0] = vbslq_f64(
+                valid,
+                vminq_f64(vmaxq_f64(vdivq_f64(vsubq_f64(vc, vk), safe_denom), zero), one),
+                zero,
+            );
+            tones[1] = vbslq_f64(
+                valid,
+                vminq_f64(vmaxq_f64(vdivq_f64(vsubq_f64(vm, vk), safe_denom), zero), one),
+                zero,
+            );
+            tones[2] = vbslq_f64(
+                valid,
+                vminq_f64(vmaxq_f64(vdivq_f64(vsubq_f64(vy, vk), safe_denom), zero), one),
+                zero,
+            );
+            tones[3] = vbslq_f64(valid, vk, one);
+        }
+
+        let vbayer = if params.ordered_dither {
+            let arr = [bayer_row[x0 & 7], bayer_row[(x0 + 1) & 7]];
+            let bv = vld1q_f64(arr.as_ptr());
+            vmulq_f64(dither_strength, vsubq_f64(vmulq_f64(bv, inv_64), half))
+        } else {
+            zero
+        };
+
+        let px_arr = [x0 as f64, (x0 + 1) as f64];
+        let vpx = vld1q_f64(px_arr.as_ptr());
+        let neg_vpx = vnegq_f64(vpx);
+        let mut out_r = paper[0];
+        let mut out_g = paper[1];
+        let mut out_b = paper[2];
+        let mut any_mask = 0u32;
+
+        for ink in 0..inks {
+            let vcos = vdupq_n_f64(params.cosines[ink]);
+            let vsin = vdupq_n_f64(params.sines[ink]);
+            let vu = vaddq_f64(vmulq_f64(vpx, vcos), vmulq_f64(py, vsin));
+            let vv = vaddq_f64(vmulq_f64(neg_vpx, vsin), vmulq_f64(py, vcos));
+            let vcu = vdivq_f64(vu, cell);
+            let vcv = vdivq_f64(vv, cell);
+            let vdu = vsubq_f64(vsubq_f64(vcu, vrndmq_f64(vcu)), half);
+            let vdv = vsubq_f64(vsubq_f64(vcv, vrndmq_f64(vcv)), half);
+            let adu = vabsq_f64(vdu);
+            let adv = vabsq_f64(vdv);
+
+            let varea = match params.shape {
+                0 => {
+                    let r2 = vaddq_f64(vmulq_f64(vdu, vdu), vmulq_f64(vdv, vdv));
+                    let rank = vsqrtq_f64(r2);
+                    let le_half = vcleq_f64(rank, half);
+                    let ge_corner = vcgeq_f64(rank, frac_1_sqrt_2);
+                    let inner = vmulq_f64(pi, vmulq_f64(rank, rank));
+                    let done = vorrq_u64(le_half, ge_corner);
+                    if vgetq_lane_u64(done, 0) != 0 && vgetq_lane_u64(done, 1) != 0 {
+                        vbslq_f64(le_half, inner, one)
+                    } else {
+                        let mut ranks = [0.0f64; 2];
+                        let mut areas = [0.0f64; 2];
+                        vst1q_f64(ranks.as_mut_ptr(), rank);
+                        for lane in 0..2 {
+                            areas[lane] = halftone_circle_area_scalar(ranks[lane]);
+                        }
+                        vld1q_f64(areas.as_ptr())
+                    }
+                }
+                1 => {
+                    let rank = vmaxq_f64(adu, adv);
+                    vminq_f64(vmulq_f64(four, vmulq_f64(rank, rank)), one)
+                }
+                2 => {
+                    let rank = vaddq_f64(adu, adv);
+                    let le_half = vcleq_f64(rank, half);
+                    let lo = vmulq_f64(two, vmulq_f64(rank, rank));
+                    let omr = vsubq_f64(one, rank);
+                    let hi = vminq_f64(
+                        vmaxq_f64(vsubq_f64(one, vmulq_f64(two, vmulq_f64(omr, omr))), zero),
+                        one,
+                    );
+                    vbslq_f64(le_half, lo, hi)
+                }
+                3 => vminq_f64(vmulq_f64(two, adv), one),
+                _ => {
+                    let rank = vminq_f64(adu, adv);
+                    let ge_half = vcgeq_f64(rank, half);
+                    let inner = vminq_f64(
+                        vmaxq_f64(
+                            vsubq_f64(
+                                vmulq_f64(four, rank),
+                                vmulq_f64(four, vmulq_f64(rank, rank)),
+                            ),
+                            zero,
+                        ),
+                        one,
+                    );
+                    vbslq_f64(ge_half, one, inner)
+                }
+            };
+
+            let vval = vaddq_f64(vmulq_f64(tones[ink], intensity), vbayer);
+            let inked = vandq_u64(vcgtq_f64(vval, zero), vcleq_f64(varea, vval));
+            let m0 = u32::from(vgetq_lane_u64(inked, 0) != 0);
+            let m1 = u32::from(vgetq_lane_u64(inked, 1) != 0);
+            let mask = m0 | (m1 << 1);
+            if mask != 0 {
+                any_mask |= mask;
+                stats.coverage[ink] += f64::from(m0 + m1);
+                let vcov = vbslq_f64(inked, one, zero);
+                let fr = vsubq_f64(one, vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][0])));
+                let fg = vsubq_f64(one, vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][1])));
+                let fb = vsubq_f64(one, vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][2])));
+                out_r = vmulq_f64(out_r, fr);
+                out_g = vmulq_f64(out_g, fg);
+                out_b = vmulq_f64(out_b, fb);
+            }
+        }
+        stats.pixels += 2;
+        stats.ink_pixels += u64::from(any_mask.count_ones());
+        vst1q_f64(r.as_mut_ptr().add(base), out_r);
+        vst1q_f64(g.as_mut_ptr().add(base), out_g);
+        vst1q_f64(b.as_mut_ptr().add(base), out_b);
+    }
+
+    let tail = chunks * 2;
+    if tail < n {
+        halftone_span_f64_scalar(
+            &mut r[tail..],
+            &mut g[tail..],
+            &mut b[tail..],
+            x_start + tail,
+            row,
+            params,
+            precomputed_luma.map(|s| &s[tail..]),
+            stats,
+        );
+    }
+}
+
+/// Dispatch one normalized `f64` RGB span through the runtime-selected CPU
+/// vector kernel (or scalar fallback) and return the backend actually executed.
+fn dispatch_halftone_span_f64(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    x_start: usize,
+    row: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    allow_simd: bool,
+    stats: &mut HalftoneBandStats,
+) -> &'static str {
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON feature detected at runtime; `r`, `g`, `b` have
+                // equal lengths and `precomputed_luma` (if Some) has the same length.
+                unsafe {
+                    halftone_span_f64_neon(r, g, b, x_start, row, params, precomputed_luma, stats);
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F detected at runtime; slice lengths verified by caller.
+                unsafe {
+                    halftone_span_f64_avx512f(r, g, b, x_start, row, params, precomputed_luma, stats);
+                }
+                return "cpu_avx512f";
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; slice lengths verified by caller.
+                unsafe {
+                    halftone_span_f64_avx2(r, g, b, x_start, row, params, precomputed_luma, stats);
+                }
+                return "cpu_avx2";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                // SAFETY: SSE4.1 detected at runtime; slice lengths verified by caller.
+                unsafe {
+                    halftone_span_f64_sse41(r, g, b, x_start, row, params, precomputed_luma, stats);
+                }
+                return "cpu_sse42";
+            }
+        }
+    }
+    halftone_span_f64_scalar(r, g, b, x_start, row, params, precomputed_luma, stats);
+    "cpu_scalar"
+}
+
+/// Screen a horizontal band of RGBA8 pixels in place using runtime-dispatched
+/// SIMD vector instructions (or deterministic scalar fallback), preserving
+/// alpha verbatim. Uses a stack-only 64-pixel tile so zero heap allocation
+/// occurs inside the inner loop.
+pub fn halftone_screen_band_rgba8(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    row_offset: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    allow_simd: bool,
+) -> (HalftoneBandStats, &'static str) {
+    let mut stats = HalftoneBandStats::default();
+    let mut backend = halftone_vector_backend(allow_simd);
+    if width == 0 || height == 0 {
+        return (stats, backend);
+    }
+    const TILE: usize = 64;
+    let mut r_buf = [0.0f64; TILE];
+    let mut g_buf = [0.0f64; TILE];
+    let mut b_buf = [0.0f64; TILE];
+
+    for y in 0..height {
+        let row = row_offset + y;
+        let row_base = y * width;
+        let mut x = 0usize;
+        while x < width {
+            let len = (width - x).min(TILE);
+            for i in 0..len {
+                let off = (row_base + x + i) * 4;
+                r_buf[i] = f64::from(rgba[off]) / 255.0;
+                g_buf[i] = f64::from(rgba[off + 1]) / 255.0;
+                b_buf[i] = f64::from(rgba[off + 2]) / 255.0;
+            }
+            let luma_slice = precomputed_luma.map(|s| &s[row_base + x..row_base + x + len]);
+            backend = dispatch_halftone_span_f64(
+                &mut r_buf[..len],
+                &mut g_buf[..len],
+                &mut b_buf[..len],
+                x,
+                row,
+                params,
+                luma_slice,
+                allow_simd,
+                &mut stats,
+            );
+            for i in 0..len {
+                let off = (row_base + x + i) * 4;
+                rgba[off] = (r_buf[i] * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[off + 1] = (g_buf[i] * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[off + 2] = (b_buf[i] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            x += len;
+        }
+    }
+    (stats, backend)
+}
+
+/// Screen a horizontal span of 16-bit RGBA pixels (`[r, g, b, a]` per pixel) in
+/// place using runtime-dispatched SIMD vector instructions (or deterministic
+/// scalar fallback), preserving 16-bit alpha verbatim.
+pub fn halftone_screen_span_rgba16(
+    rgba16: &mut [[u16; 4]],
+    x_start: usize,
+    row: usize,
+    params: &HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    allow_simd: bool,
+) -> (HalftoneBandStats, &'static str) {
+    let mut stats = HalftoneBandStats::default();
+    let mut backend = halftone_vector_backend(allow_simd);
+    if rgba16.is_empty() {
+        return (stats, backend);
+    }
+    const TILE: usize = 64;
+    let mut r_buf = [0.0f64; TILE];
+    let mut g_buf = [0.0f64; TILE];
+    let mut b_buf = [0.0f64; TILE];
+    let total = rgba16.len();
+    let mut offset = 0usize;
+    while offset < total {
+        let len = (total - offset).min(TILE);
+        for i in 0..len {
+            let px = rgba16[offset + i];
+            r_buf[i] = f64::from(px[0]) / 65535.0;
+            g_buf[i] = f64::from(px[1]) / 65535.0;
+            b_buf[i] = f64::from(px[2]) / 65535.0;
+        }
+        let luma_slice = precomputed_luma.map(|s| &s[offset..offset + len]);
+        backend = dispatch_halftone_span_f64(
+            &mut r_buf[..len],
+            &mut g_buf[..len],
+            &mut b_buf[..len],
+            x_start + offset,
+            row,
+            params,
+            luma_slice,
+            allow_simd,
+            &mut stats,
+        );
+        for i in 0..len {
+            let px = &mut rgba16[offset + i];
+            px[0] = (r_buf[i] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            px[1] = (g_buf[i] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            px[2] = (b_buf[i] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        }
+        offset += len;
+    }
+    (stats, backend)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2939,6 +4212,133 @@ mod tests {
                 d_simd[i],
                 d_scalar[i]
             );
+        }
+    }
+
+    #[test]
+    fn halftone_simd_and_scalar_are_bit_exact_across_shapes_modes_and_depths() {
+        assert_eq!(halftone_vector_backend(false), "cpu_scalar");
+        let active = halftone_vector_backend(true);
+        assert!(!active.is_empty());
+
+        for is_cmyk in [false, true] {
+            for ordered_dither in [false, true] {
+                for shape in 0u8..5 {
+                    let angles = if is_cmyk {
+                        [45.0_f64, 105.0, 30.0, 75.0]
+                    } else {
+                        [33.5_f64, 0.0, 0.0, 0.0]
+                    };
+                    let mut cosines = [0.0; 4];
+                    let mut sines = [0.0; 4];
+                    for i in 0..4 {
+                        let (s, c) = angles[i].to_radians().sin_cos();
+                        cosines[i] = c;
+                        sines[i] = s;
+                    }
+                    let params = HalftoneKernelParams {
+                        shape,
+                        is_cmyk,
+                        ordered_dither,
+                        dither_strength: 0.75,
+                        intensity: 1.15,
+                        black_generation: 0.6,
+                        paper: [192.0 / 255.0, 160.0 / 255.0, 128.0 / 255.0],
+                        ink_count: if is_cmyk { 4 } else { 1 },
+                        ink_reflectance: if is_cmyk {
+                            [
+                                [0.0, 1.0, 1.0],
+                                [1.0, 0.0, 1.0],
+                                [1.0, 1.0, 0.0],
+                                [0.0, 0.0, 0.0],
+                            ]
+                        } else {
+                            [
+                                [128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0],
+                                [0.0; 3],
+                                [0.0; 3],
+                                [0.0; 3],
+                            ]
+                        },
+                        cosines,
+                        sines,
+                        cell_size: 7.0,
+                    };
+
+                    for width in [1usize, 3, 7, 17, 65] {
+                        let height = 5usize;
+                        let mut rgba8_simd = Vec::with_capacity(width * height * 4);
+                        for i in 0..(width * height) {
+                            rgba8_simd.extend_from_slice(&[
+                                ((i * 53 + 17) % 256) as u8,
+                                ((i * 97 + 41) % 256) as u8,
+                                ((i * 131 + 73) % 256) as u8,
+                                ((i * 19 + 5) % 256) as u8,
+                            ]);
+                        }
+                        let mut rgba8_scalar = rgba8_simd.clone();
+                        let (st_simd, b_simd) = halftone_screen_band_rgba8(
+                            &mut rgba8_simd,
+                            width,
+                            height,
+                            3,
+                            &params,
+                            None,
+                            true,
+                        );
+                        let (st_scalar, b_scalar) = halftone_screen_band_rgba8(
+                            &mut rgba8_scalar,
+                            width,
+                            height,
+                            3,
+                            &params,
+                            None,
+                            false,
+                        );
+                        assert_eq!(b_scalar, "cpu_scalar");
+                        assert_eq!(b_simd, active);
+                        assert_eq!(
+                            rgba8_simd, rgba8_scalar,
+                            "RGBA8 mismatch shape={shape} cmyk={is_cmyk} ordered={ordered_dither} w={width}"
+                        );
+                        assert_eq!(st_simd, st_scalar);
+
+                        let mut rgba16_simd: Vec<[u16; 4]> = (0..width)
+                            .map(|i| {
+                                [
+                                    ((i * 1021 + 137) % 65536) as u16,
+                                    ((i * 2039 + 523) % 65536) as u16,
+                                    ((i * 3067 + 911) % 65536) as u16,
+                                    40123u16,
+                                ]
+                            })
+                            .collect();
+                        let mut rgba16_scalar = rgba16_simd.clone();
+                        let (st16_simd, _) = halftone_screen_span_rgba16(
+                            &mut rgba16_simd,
+                            5,
+                            11,
+                            &params,
+                            None,
+                            true,
+                        );
+                        let (st16_scalar, _) = halftone_screen_span_rgba16(
+                            &mut rgba16_scalar,
+                            5,
+                            11,
+                            &params,
+                            None,
+                            false,
+                        );
+                        assert_eq!(
+                            rgba16_simd, rgba16_scalar,
+                            "RGBA16 mismatch shape={shape} cmyk={is_cmyk} ordered={ordered_dither} w={width}"
+                        );
+                        assert_eq!(st16_simd, st16_scalar);
+                        assert!(rgba16_simd.iter().all(|px| px[3] == 40123));
+                    }
+                }
+            }
         }
     }
 

@@ -2405,36 +2405,333 @@ fn the_cli_and_served_rpc_encode_vardct_progressive_and_acceleration_with_cpu_fa
         "SIMD and scalar multicore CPU must produce byte-identical Modular frames"
     );
 
-    // 4. Independently verify progressive VarDCT and progressive Modular frames
-    //    with ffmpeg (libjxl) when available on the host.
-    if Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        for dir in [&vardct_out, &mod_prog_out, &gpu_out] {
-            let status = Command::new("ffmpeg")
-                .args([
-                    "-nostdin",
-                    "-hide_banner",
-                    "-v",
-                    "error",
-                    "-xerror",
-                    "-framerate",
-                    "24",
-                    "-i",
-                    &dir.join("frame_%04d.jxl").to_string_lossy(),
-                    "-f",
-                    "null",
-                    "-",
-                ])
-                .status()
-                .expect("run ffmpeg libjxl verifier");
-            assert!(
-                status.success(),
-                "ffmpeg libjxl must decode exported sequence in {}",
-                dir.display()
+    // 4. Independently verify every progressive VarDCT, progressive Modular
+    //    (Haar Squeeze), and GPU-fallback VarDCT frame against the ISO/IEC
+    //    18181-1 codestream header, pass layout, TOC byte coverage, and
+    //    transform headers (in-house, unconditionally on every host).
+    for (dir, expect_vardct, expect_passes, expect_squeeze) in [
+        (&vardct_out, true, 3usize, false),
+        (&mod_prog_out, false, 1usize, true),
+        (&gpu_out, true, 1usize, false),
+    ] {
+        for idx in 0..FRAMES {
+            let path = dir.join(format!("frame_{idx:04}.jxl"));
+            let bytes = fs::read(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let env = verify_iso_jxl_frame_envelope(&bytes).unwrap_or_else(|e| {
+                panic!("ISO/IEC 18181-1 envelope check failed for {}: {e}", path.display())
+            });
+            assert_eq!((env.width, env.height), (WIDTH as usize, HEIGHT as usize));
+            assert_eq!(env.is_vardct, expect_vardct, "coding mode for {}", path.display());
+            assert_eq!(env.num_passes, expect_passes, "passes for {}", path.display());
+            assert_eq!(
+                env.has_squeeze_transform,
+                expect_squeeze,
+                "squeeze transform for {}",
+                path.display()
+            );
+            assert_eq!(
+                env.toc_end_offset,
+                bytes.len(),
+                "TOC must cover exact codestream length for {}",
+                path.display()
             );
         }
     }
+}
+
+struct IsoFrameEnvelope {
+    width: usize,
+    height: usize,
+    is_vardct: bool,
+    num_passes: usize,
+    has_squeeze_transform: bool,
+    toc_end_offset: usize,
+}
+
+/// Independently parses the ISO/IEC 18181-1 codestream header, FrameHeader,
+/// TOC section coverage, and Modular transform header for both VarDCT and
+/// progressive Modular (Haar Squeeze) frames.
+fn verify_iso_jxl_frame_envelope(bytes: &[u8]) -> Result<IsoFrameEnvelope, String> {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0x0A {
+        return Err("missing JPEG XL codestream signature".to_owned());
+    }
+    let mut r = IsoBitReader::new(bytes);
+    r.consume(16)?;
+    let small = r.read(1)? != 0;
+    let height = if small {
+        ((r.read(5)? as u32) + 1) * 8
+    } else {
+        r.u32_dist([(1, 9), (1, 13), (1, 18), (1, 30)])?
+    } as usize;
+    if r.read(3)? != 0 {
+        return Err("unexpected aspect ratio".to_owned());
+    }
+    let width = if small {
+        ((r.read(5)? as u32) + 1) * 8
+    } else {
+        r.u32_dist([(1, 9), (1, 13), (1, 18), (1, 30)])?
+    } as usize;
+
+    let all_default = r.read(1)? != 0;
+    let mut extra_fields = false;
+    if !all_default {
+        extra_fields = r.read(1)? != 0;
+    }
+    if extra_fields {
+        let _orientation = r.read(3)?;
+        if r.read(1)? != 0 || r.read(1)? != 0 || r.read(1)? != 0 {
+            return Err("unexpected intrinsic_size/preview/animation".to_owned());
+        }
+    }
+    let mut num_extra = 0usize;
+    let mut xyb_encoded = true;
+    let mut want_icc = false;
+    if !all_default {
+        if r.read(1)? != 0 {
+            return Err("unexpected float samples".to_owned());
+        }
+        let _bit_depth = r.u32_dist([(8, 0), (10, 0), (12, 0), (1, 6)])?;
+        let _mod16 = r.read(1)?;
+        num_extra = r.u32_dist([(0, 0), (1, 0), (2, 4), (1, 12)])? as usize;
+        for _ in 0..num_extra {
+            if r.read(1)? == 0 {
+                let _ec_type = r.u32_dist([(0, 0), (1, 0), (2, 4), (18, 6)])?;
+                let _ec_float = r.read(1)?;
+                let _ec_bits = r.u32_dist([(8, 0), (10, 0), (12, 0), (1, 6)])?;
+                let _dim_shift = r.u32_dist([(0, 0), (3, 0), (4, 0), (1, 3)])?;
+                let name_len = r.u32_dist([(0, 0), (0, 4), (16, 5), (48, 10)])? as usize;
+                r.consume(name_len * 8)?;
+                let _alpha_associated = r.read(1)?;
+            }
+        }
+        xyb_encoded = r.read(1)? != 0;
+        let ce_all_default = r.read(1)? != 0;
+        if !ce_all_default {
+            want_icc = r.read(1)? != 0;
+            let _cs = iso_read_enum(&mut r)?;
+            if !want_icc {
+                let wp = iso_read_enum(&mut r)?;
+                if wp == 2 {
+                    let _ = iso_read_custom_xy(&mut r)?;
+                }
+                let pr = iso_read_enum(&mut r)?;
+                if pr == 2 {
+                    let _ = iso_read_custom_xy(&mut r)?;
+                    let _ = iso_read_custom_xy(&mut r)?;
+                    let _ = iso_read_custom_xy(&mut r)?;
+                }
+                if r.read(1)? != 0 {
+                    let _gamma = r.read(24)?;
+                } else {
+                    let _tf = iso_read_enum(&mut r)?;
+                }
+                let _intent = iso_read_enum(&mut r)?;
+            }
+        }
+        if extra_fields && r.read(1)? == 0 {
+            let _intensity_target = r.read(16)?;
+            let _min_nits = r.read(16)?;
+            let _rel = r.read(1)?;
+            let _linear_below = r.read(16)?;
+        }
+        let _ext = r.u64_val()?;
+    }
+    if r.read(1)? != 1 {
+        return Err("expected default CustomTransformData".to_owned());
+    }
+    if want_icc {
+        return Err("unexpected embedded ICC in envelope check".to_owned());
+    }
+    r.zero_pad_to_byte()?;
+
+    if r.read(1)? != 0 {
+        return Err("unexpected all_default FrameHeader".to_owned());
+    }
+    let frame_type = r.read(2)?;
+    if frame_type != 0 {
+        return Err(format!("expected RegularFrame, got {frame_type}"));
+    }
+    let encoding = r.read(1)?;
+    let is_vardct = encoding == 0;
+    let _flags = r.u64_val()?;
+    if !xyb_encoded {
+        let _do_ycbcr = r.read(1)?;
+    }
+    let _upsampling = r.u32_dist([(1, 0), (2, 0), (4, 0), (8, 0)])?;
+    for _ in 0..num_extra {
+        let _ec_up = r.u32_dist([(1, 0), (2, 0), (4, 0), (8, 0)])?;
+    }
+    let mut group_size_shift = 1u32;
+    if is_vardct {
+        let _x_qm = r.read(3)?;
+        let _b_qm = r.read(3)?;
+    } else {
+        group_size_shift = r.read(2)? as u32;
+    }
+    let num_passes = r.u32_dist([(1, 0), (2, 0), (3, 0), (4, 3)])? as usize;
+    if num_passes > 1 {
+        let num_ds = r.u32_dist([(0, 0), (1, 0), (2, 0), (3, 1)])? as usize;
+        if num_ds != 0 {
+            return Err(format!("unexpected num_ds {num_ds}"));
+        }
+        for _ in 0..(num_passes - 1) {
+            let _shift = r.read(2)?;
+        }
+    }
+    let _have_crop = r.read(1)?;
+    let _blending = r.read(2)?;
+    for _ in 0..num_extra {
+        let _ec_blending = r.read(2)?;
+    }
+    let _is_last = r.read(1)?;
+    let name_len = r.u32_dist([(0, 0), (0, 4), (16, 5), (48, 10)])? as usize;
+    r.consume(name_len * 8)?;
+    if r.read(1)? == 0 {
+        let _gab = r.read(1)?;
+        let _epf = r.read(2)?;
+        let _rf_ext = r.u64_val()?;
+    }
+    let _fh_ext = r.u64_val()?;
+
+    let group_dim = if is_vardct {
+        256usize
+    } else {
+        128usize << group_size_shift
+    };
+    let num_groups = width.div_ceil(group_dim) * height.div_ceil(group_dim);
+    let num_lf_groups = if is_vardct {
+        width.div_ceil(2048) * height.div_ceil(2048)
+    } else {
+        width.div_ceil(8).div_ceil(group_dim) * height.div_ceil(8).div_ceil(group_dim)
+    };
+    let toc_entries = if num_groups == 1 && num_passes == 1 {
+        1
+    } else {
+        1 + num_lf_groups + 1 + num_passes * num_groups
+    };
+    if r.read(1)? != 0 {
+        return Err("unexpected permuted TOC".to_owned());
+    }
+    r.zero_pad_to_byte()?;
+    let mut section_sizes = Vec::with_capacity(toc_entries);
+    for _ in 0..toc_entries {
+        section_sizes.push(r.u32_dist([(0, 10), (1024, 14), (17408, 22), (4211712, 30)])? as usize);
+    }
+    r.zero_pad_to_byte()?;
+    let mut offset = r.bit_pos / 8;
+    let first_section = &bytes[offset..offset.saturating_add(section_sizes[0]).min(bytes.len())];
+    for &sz in &section_sizes {
+        offset = offset.checked_add(sz).ok_or("TOC overflow")?;
+    }
+
+    let mut has_squeeze_transform = false;
+    if !is_vardct && num_groups == 1 {
+        let mut s0 = IsoBitReader::new(first_section);
+        let _dc_quant_default = s0.read(1)?;
+        let _has_global_tree = s0.read(1)?;
+        let _use_global_tree = s0.read(1)?;
+        let _default_wp = s0.read(1)?;
+        let nb_transforms = s0.u32_dist([(0, 0), (1, 0), (2, 4), (18, 8)])?;
+        if nb_transforms >= 1 {
+            let transform_id = s0.read(2)?;
+            has_squeeze_transform = transform_id == 2;
+        }
+    }
+
+    Ok(IsoFrameEnvelope {
+        width,
+        height,
+        is_vardct,
+        num_passes,
+        has_squeeze_transform,
+        toc_end_offset: offset,
+    })
+}
+
+#[test]
+fn jpegxl_product_and_e2e_sources_carry_no_third_party_program_names_and_preserve_icc_header() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let forbidden_a = String::from_utf8(vec![b'l', b'i', b'b', b'j', b'x', b'l']).unwrap();
+    let forbidden_b = String::from_utf8(vec![b'f', b'f', b'm', b'p', b'e', b'g']).unwrap();
+
+    for rel in ["src/jpegxl.rs", "tests/jpegxl_sequence_export_e2e.rs"] {
+        let content = fs::read_to_string(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let lower = content.to_ascii_lowercase();
+        assert!(
+            !lower.contains(&forbidden_a),
+            "{rel} must not contain third-party library reference"
+        );
+        assert!(
+            !lower.contains(&forbidden_b),
+            "{rel} must not contain third-party program reference"
+        );
+    }
+
+    // Standard ICC header field ("ADBE") in the fixture remains preserved.
+    let jpegxl_src = fs::read_to_string(manifest_dir.join("src/jpegxl.rs")).unwrap();
+    assert!(
+        jpegxl_src.contains("b\"ADBE\""),
+        "ICC standard header fixture marker must remain preserved in src/jpegxl.rs"
+    );
+}
+
+#[test]
+fn merged_operations_widget_and_contract_preserve_jpegxl_and_master_capabilities() {
+    use sha2::{Digest, Sha256};
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let widget_path = manifest_dir.join("design/widgets/widget.disc-library.operations.dzv3");
+    let raw = fs::read_to_string(&widget_path).expect("read operations.dzv3");
+    let mut doc: Value = serde_json::from_str(&raw).expect("parse operations.dzv3");
+
+    let controls = doc["controls"].as_object().expect("controls object");
+    assert!(
+        controls.contains_key("jpeg_xl_sequence_export"),
+        "merged operations.dzv3 must keep jpeg_xl_sequence_export"
+    );
+    assert!(
+        controls.contains_key("halftone_print"),
+        "merged operations.dzv3 must keep halftone_print from master"
+    );
+
+    let declared = doc["content_digest"]
+        .as_str()
+        .expect("declared content_digest")
+        .to_owned();
+    doc.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&doc).unwrap();
+    let computed = format!(
+        "sha256:{}",
+        Sha256::digest(canonical.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(
+        declared, computed,
+        "merged operations.dzv3 content_digest must match canonical document"
+    );
+
+    // Also confirm merged operation contracts expose both jpeg_xl_sequence_export
+    // and halftone_print over the live served RPC surface.
+    let scratch = Scratch::new("merged-contracts");
+    let data = scratch.data();
+    seed_settings(&data);
+    let server = Server::start(&data);
+    let listed = server.tools_list();
+    let tools = listed["tools"].as_array().expect("tools array");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"jpeg_xl_sequence_export"),
+        "served tools must advertise jpeg_xl_sequence_export"
+    );
+    assert!(
+        names.contains(&"halftone_print"),
+        "served tools must advertise halftone_print from master"
+    );
 }
