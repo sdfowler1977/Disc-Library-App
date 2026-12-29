@@ -16,7 +16,7 @@ use disc_library::audio_codecs::{
 };
 use disc_library::media_organizer::{probe_magic, MediaSignature};
 
-use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
+use crate::audio_mastering::{decode_wave, write_wave, Soundtrack, WaveFormat};
 use crate::media_pipeline::{
     aac::{encode_adts_aac, AacEncoder},
     aac_lc, ac3, active_topology, color,
@@ -165,15 +165,15 @@ fn read_isobmff_inner(
                     (*b"avc1", *b"avcC", "V_MPEG4/ISO/AVC".to_owned())
                 };
                 let mut samples = Vec::with_capacity(v.sizes.len());
-                for i in 0..v.sizes.len() {
-                    let raw = mp4::read_sample(&mut file, v, i)?;
+                mp4::visit_samples(path, (0..v.sizes.len()).map(|i| (v, i, ())), |(), raw| {
                     let cleaned = if is_hevc {
                         strip_hevc_non_playback_sei(&raw)
                     } else {
                         strip_non_playback_sei(&raw)
                     };
                     samples.push(cleaned);
-                }
+                    Ok(())
+                })?;
                 let durations = if v.sample_durations.len() == samples.len() {
                     v.sample_durations.clone()
                 } else {
@@ -234,7 +234,7 @@ fn read_isobmff_inner(
         (0..sound_tracks.len()).map(|idx| idx == 0).collect()
     };
 
-    let mut audio = decode_movie_audio(&mut file, sound_tracks)?;
+    let mut audio = decode_movie_audio(path, &mut file, sound_tracks)?;
     if reorder_english_first {
         validate_soundtracks(&mut audio)?;
     } else {
@@ -253,16 +253,19 @@ fn read_isobmff_inner(
 /// Decode in the supplied order. Channel routing uses physical track order,
 /// while the mastering workflow orders tracks by language before decoding.
 pub(crate) fn decode_movie_audio(
+    path: &Path,
     mut file: &mut fs::File,
     sound_tracks: Vec<&mp4::Mp4Track>,
 ) -> Result<Vec<Soundtrack>, String> {
     let mut audio = Vec::with_capacity(sound_tracks.len());
     for track in sound_tracks {
+        let packets = (0..track.sizes.len()).map(|i| (track, i, ()));
         let mut sound = if track.is_ac3 {
             let mut raw = Vec::new();
-            for i in 0..track.sizes.len() {
-                raw.extend(mp4::read_sample(&mut file, track, i)?);
-            }
+            mp4::visit_samples(path, packets, |(), frame| {
+                raw.extend(frame);
+                Ok(())
+            })?;
             crate::footage::pcm_from_ac3(&raw)?
         } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
             let raw = crate::footage::read_mp4_track_contiguous(&mut file, track)?;
@@ -275,16 +278,18 @@ pub(crate) fn decode_movie_audio(
                 usize::from(track.channels.max(1))
             };
             let mut pkts = Vec::with_capacity(track.sizes.len());
-            for i in 0..track.sizes.len() {
-                pkts.push(mp4::read_sample(&mut file, track, i)?);
-            }
+            mp4::visit_samples(path, packets, |(), frame| {
+                pkts.push(frame);
+                Ok(())
+            })?;
             let pcm = aac_lc::decode_audio_with_rate(&pkts, ch, rate)?;
             Soundtrack::new(rate, ch, pcm)
         } else if track.codec == "alac" {
             let mut pkts = Vec::with_capacity(track.sizes.len());
-            for i in 0..track.sizes.len() {
-                pkts.push(mp4::read_sample(&mut file, track, i)?);
-            }
+            mp4::visit_samples(path, packets, |(), frame| {
+                pkts.push(frame);
+                Ok(())
+            })?;
             pcm_to_soundtrack(alac::decode_alac_packets(&track.alac_cookie, &pkts)?)
         } else if matches!(
             track.codec.as_str(),
@@ -496,6 +501,8 @@ fn read_media_inner(
 ) -> Result<(MediaProgram, Vec<bool>), String> {
     use std::io::Read;
     refuse_parent_dir_segments(path, "source")?;
+    // File-backed readers need only a signature here. Holding another
+    // complete movie or waveform during decode wastes the capture budget.
     let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut head = [0u8; 16];
     let mut head_len = 0usize;
@@ -523,12 +530,12 @@ fn read_media_inner(
         Ok((MediaProgram::audio_only(audio), defaults))
     };
 
-    // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE) — stream directly without double-reading file bytes.
+    // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)
     if prefix.len() >= 12
         && (&prefix[..4] == b"RIFF" || &prefix[..4] == b"RF64")
         && &prefix[8..12] == b"WAVE"
     {
-        return finish_audio(vec![read_wave(path)?]);
+        return finish_audio(vec![decode_wave(&crate::conversion_resources::read(path)?)?]);
     }
 
     // 2. AIFF / AIFF-C (FORM....AIFF / AIFC)
@@ -536,19 +543,19 @@ fn read_media_inner(
         && &prefix[..4] == b"FORM"
         && (&prefix[8..12] == b"AIFF" || &prefix[8..12] == b"AIFC")
     {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(vec![pcm_to_soundtrack(aiff::decode_aiff(&bytes)?)]);
     }
 
     // 3. FLAC (fLaC)
     if &prefix[..4] == b"fLaC" {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(vec![pcm_to_soundtrack(flac::decode_flac(&bytes)?)]);
     }
 
     // 4. Ogg (Vorbis, Opus, Ogg FLAC — multi-track supported)
     if &prefix[..4] == b"OggS" {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = crate::conversion_resources::read(path)?;
         let audio: Vec<Soundtrack> = ogg::decode_ogg(&bytes)?
             .into_iter()
             .map(pcm_to_soundtrack)
@@ -574,13 +581,13 @@ fn read_media_inner(
 
     // 7. AC-3 elementary stream (0x0B77)
     if prefix.len() >= 7 && prefix[0] == 0x0B && prefix[1] == 0x77 {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(vec![crate::footage::pcm_from_ac3(&bytes)?]);
     }
 
     // 8. ID3v2-prefixed ADTS AAC or MPEG Audio Layer I / II / III
     if prefix.starts_with(b"ID3") {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = crate::conversion_resources::read(path)?;
         let off = crate::footage::skip_id3v2_prefix(&bytes);
         if bytes.len() >= off + 7
             && bytes[off] == 0xFF
@@ -598,13 +605,13 @@ fn read_media_inner(
         && (prefix[1] & 0xF0) == 0xF0
         && (prefix[1] & 0x06) == 0
     {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(vec![crate::footage::decode_adts(&bytes)?]);
     }
 
     // 10. Raw MPEG Audio Layer I / II / III (MPEG sync with layer != 0)
     if prefix[0] == 0xFF && (prefix[1] & 0xE0) == 0xE0 && (prefix[1] & 0x06) != 0 {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(vec![crate::footage::pcm_from_mp2(&bytes)?]);
     }
 
@@ -866,7 +873,7 @@ pub fn verify_output_file(
     expect_video: bool,
     expected_audio_tracks: usize,
 ) -> Result<usize, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Verification cannot read output: {e}"))?;
+    let bytes = crate::conversion_resources::read(path).map_err(|e| format!("Verification cannot read output: {e}"))?;
     if bytes.is_empty() {
         return Err("Output verification failed: file is empty".into());
     }
@@ -878,7 +885,7 @@ pub fn verify_output_file(
                     "WAV output verification failed: detected signature {sig:?}"
                 ));
             }
-            let decoded = read_wave(path)?;
+            let decoded = decode_wave(&bytes)?;
             if decoded.frames() == 0 {
                 return Err("WAV output verification failed: zero audio frames".into());
             }
@@ -1089,13 +1096,12 @@ pub fn verify_output_file(
 
 fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::fs::OpenOptions;
-    use std::io::Write;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(bytes)
+    crate::conversion_resources::write(&mut file, bytes)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())
 }
@@ -1110,7 +1116,7 @@ pub fn write_media(
     format_opt: Option<&str>,
     bitrate_kbps: u32,
 ) -> Result<WriteReceipt, String> {
-    write_media_inner(path, program, true, None, format_opt, bitrate_kbps)
+    write_media_scheduled(path, program, true, None, format_opt, bitrate_kbps)
 }
 
 /// Write a `MediaProgram` while preserving the caller's exact track order and
@@ -1123,11 +1129,49 @@ pub fn write_media_preserving_order(
     format_opt: Option<&str>,
     bitrate_kbps: u32,
 ) -> Result<WriteReceipt, String> {
-    write_media_inner(
+    write_media_scheduled(
         path,
         program,
         false,
         Some(default_flags),
+        format_opt,
+        bitrate_kbps,
+    )
+}
+
+fn write_media_scheduled(
+    path: &Path,
+    program: &MediaProgram,
+    reorder_english_first: bool,
+    default_flags: Option<&[bool]>,
+    format_opt: Option<&str>,
+    bitrate_kbps: u32,
+) -> Result<WriteReceipt, String> {
+    if crate::media_pipeline::compute::ConversionSchedule::current().is_none() {
+        let bytes = program
+            .audio
+            .iter()
+            .map(|tr| std::mem::size_of_val(&tr.samples[..]) as u64)
+            .fold(0u64, u64::saturating_add);
+        let profile =
+            crate::conversion_resources::Profile::current(crate::memory_budget::shared_config());
+        let job = profile.admit(bytes.saturating_mul(4), usize::MAX, bytes)?;
+        return job.schedule.run(|| {
+            write_media_inner(
+                path,
+                program,
+                reorder_english_first,
+                default_flags,
+                format_opt,
+                bitrate_kbps,
+            )
+        });
+    }
+    write_media_inner(
+        path,
+        program,
+        reorder_english_first,
+        default_flags,
         format_opt,
         bitrate_kbps,
     )

@@ -4133,3 +4133,328 @@ fn bs1770_overlap_lra_surround_roles_linked_dynamics_and_early_output_guards_e2e
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn conversion_profiles_remux_the_same_recording_through_the_cli() {
+    let dir = scratch("recording-profiles");
+    let input = dir.join("stereo.wav");
+    tone(&input, 48_000, 2, 2, 440.0, 0.3);
+    let server = serve(&dir);
+    let saved = server.call(
+        "replay_save",
+        json!({"duration_seconds":2, "width":64, "height":48,
+            "name":"recording", "source_wav":input}),
+    );
+    assert_eq!(saved["isError"], false, "{saved}");
+    let movie = PathBuf::from(saved["structuredContent"]["saved"].as_str().unwrap());
+    let mut reference = None;
+    for mode in ["standard", "performance", "yolo"] {
+        let output = dir.join(format!("{mode}.mkv"));
+        let run = process(&dir)
+            .arg("--convert")
+            .arg(&movie)
+            .arg(&output)
+            .args(["--lossless", "--memory-budget-mode", mode])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{log}");
+        let receipt: Value = serde_json::from_str(
+            log.lines()
+                .find_map(|s| s.strip_prefix("Conversion resources "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["mode"], mode);
+        assert!(receipt["workers_used"].as_u64().unwrap() > 0);
+        assert!(receipt["largest_transfer_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(decode_and_check(&dir, &output, 2, 1.5)["has_video"], true);
+        let bytes = fs::read(&output).unwrap();
+        assert!(reference.get_or_insert_with(|| bytes.clone()) == &bytes);
+    }
+    drop(server);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn conversion_profiles_follow_rpc_saved_settings_cli_precedence_and_real_audio_work() {
+    let dir = scratch("conversion-profiles");
+    let input = dir.join("source.wav");
+    tone(&input, 48_000, 2, 1, 440.0, 0.4);
+    let server = serve(&dir);
+    let mut reference = None;
+    let mut master = None;
+    let mut observed = Vec::new();
+    for mode in ["standard", "performance", "yolo"] {
+        let set = server.rpc(
+            "settings.set",
+            json!({"key":"memory_budget.mode", "value":mode}),
+        );
+        assert_eq!(set["value"], mode, "{set}");
+        let status = server.call("memory_budget", json!({"action":"status"}));
+        let budget = &status["structuredContent"];
+        assert_eq!(budget["conversion"]["mode"], mode, "{status}");
+        let converted = dir.join(format!("{mode}.flac"));
+        let run = process(&dir)
+            .arg("--convert")
+            .arg(&input)
+            .arg(&converted)
+            .args(["--bit-depth", "24"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{log}");
+        let receipt: Value = serde_json::from_str(
+            log.lines()
+                .find_map(|s| s.strip_prefix("Conversion resources "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["mode"], mode);
+        let workers = receipt["workers_used"].as_u64().unwrap();
+        assert!(workers > 0 && workers <= receipt["worker_slots"].as_u64().unwrap());
+        assert!(receipt["largest_transfer_bytes"].as_u64().unwrap() > 0);
+        observed.push(workers);
+        if mode == "yolo" {
+            assert!(receipt["ceiling_bytes"].is_null());
+            assert_eq!(receipt["software_caps_lifted"], true);
+            assert_eq!(
+                workers,
+                budget["runtime"]["cpu_cores"].as_u64().unwrap().min(12)
+            );
+        } else {
+            let ceiling = receipt["ceiling_bytes"].as_u64().unwrap();
+            let reserved = receipt["reserved_bytes"].as_u64().unwrap();
+            assert!(reserved <= ceiling && reserved <= receipt["headroom_bytes"].as_u64().unwrap());
+            if mode == "standard" {
+                let cpu_cores = budget["runtime"]["cpu_cores"].as_u64().unwrap();
+                let std_auto = cpu_cores
+                    .div_ceil(4)
+                    .max(if cpu_cores > 1 { 2 } else { 1 })
+                    .min(cpu_cores);
+                assert_eq!(
+                    ceiling,
+                    budget["measured"]["system_total"].as_u64().unwrap() / 2
+                );
+                assert!(workers <= std_auto && reserved < ceiling / 10);
+            }
+        }
+        let bytes = fs::read(converted).unwrap();
+        assert!(bytes.starts_with(b"fLaC"));
+        assert!(reference.get_or_insert_with(|| bytes.clone()) == &bytes);
+        let output = dir.join(format!("master-{mode}.wav"));
+        let params = json!({"source":input,"output":output,"target_lufs":-16.0});
+        let reply = server.call("audio_mastering", json!({"input":params.to_string()}));
+        assert_eq!(reply["isError"], false, "{reply}");
+        assert_eq!(reply["structuredContent"]["resource_budget"]["mode"], mode);
+        let bytes = fs::read(output).unwrap();
+        assert!(master.get_or_insert_with(|| bytes.clone()) == &bytes);
+    }
+    assert!(observed.windows(2).all(|pair| pair[0] <= pair[1]));
+    if observed[2] > 2 {
+        assert!(observed[0] < observed[1]);
+    }
+
+    // A per-call flag takes precedence over the saved mode. The tiny
+    // configured budget remains intact when the uncapped run finishes.
+    cli(&dir, &["--settings-set", "memory_budget.ceiling_bytes=1"]);
+    let dest = dir.join("protected.flac");
+    fs::write(&dest, b"prior output").unwrap();
+    let run = |flag| {
+        process(&dir)
+            .arg("--convert")
+            .arg(&input)
+            .arg(&dest)
+            .args(["--bit-depth", "24", flag])
+            .output()
+            .unwrap()
+    };
+    for flag in [
+        "--memory-budget-mode=standard",
+        "--memory-budget-mode=performance",
+    ] {
+        let result = run(flag);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("memory budget"));
+        assert_eq!(fs::read(&dest).unwrap(), b"prior output");
+    }
+    assert!(run("--yolo").status.success());
+    assert!(fs::read(&dest).unwrap() == reference.unwrap());
+    assert_eq!(
+        cli(&dir, &["--settings-get", "memory_budget.ceiling_bytes"])["value"],
+        1
+    );
+    drop(server);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn conversion_profiles_honor_parallel_encodes_and_io_chunk_settings_while_yolo_stays_uncapped() {
+    let dir = scratch("conversion-profiles-config");
+    let input = dir.join("source.wav");
+    // 2 seconds stereo 48 kHz 16-bit WAV (~384 KiB, 24 FLAC blocks of 4096 frames).
+    tone(&input, 48_000, 2, 2, 440.0, 0.35);
+    let input_len = fs::metadata(&input).unwrap().len();
+    assert!(input_len > 256 * 1024);
+
+    let parse_receipt = |out: &std::process::Output| -> Value {
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        serde_json::from_str(
+            log.lines()
+                .find_map(|s| s.strip_prefix("Conversion resources "))
+                .expect("Conversion resources line"),
+        )
+        .unwrap()
+    };
+
+    let server = serve(&dir);
+    let set_mode = server.rpc(
+        "settings.set",
+        json!({"key": "memory_budget.mode", "value": "performance"}),
+    );
+    assert_eq!(set_mode["value"], "performance", "{set_mode}");
+    let set_workers = server.rpc(
+        "settings.set",
+        json!({"key": "compute.parallel_encodes", "value": 1}),
+    );
+    assert_eq!(set_workers["value"], 1, "{set_workers}");
+    let set_io = server.rpc(
+        "settings.set",
+        json!({"key": "compute.io_chunk_bytes", "value": 8_192}),
+    );
+    assert_eq!(set_io["value"], 8_192, "{set_io}");
+
+    let status = server.call("memory_budget", json!({"action": "status"}));
+    let budget = &status["structuredContent"];
+    assert_eq!(budget["conversion"]["mode"], "performance", "{status}");
+    assert_eq!(budget["conversion"]["worker_slots"], 1, "{status}");
+    assert_eq!(budget["conversion"]["io_chunk_bytes"], 8_192, "{status}");
+
+    // Regression: Performance conversion must honor compute.parallel_encodes=1 and compute.io_chunk_bytes=8192.
+    let perf_out = dir.join("perf_one_worker.flac");
+    let perf_run = process(&dir)
+        .arg("--convert")
+        .arg(&input)
+        .arg(&perf_out)
+        .args(["--bit-depth", "24"])
+        .output()
+        .unwrap();
+    let perf_receipt = parse_receipt(&perf_run);
+    assert_eq!(perf_receipt["mode"], "performance", "{perf_receipt}");
+    assert_eq!(perf_receipt["worker_slots"], 1, "{perf_receipt}");
+    assert_eq!(perf_receipt["workers_used"], 1, "{perf_receipt}");
+    assert_eq!(perf_receipt["io_chunk_bytes"], 8_192, "{perf_receipt}");
+    assert_eq!(
+        perf_receipt["largest_transfer_bytes"], 8_192,
+        "{perf_receipt}"
+    );
+    let reference = fs::read(&perf_out).unwrap();
+    assert!(reference.starts_with(b"fLaC"));
+
+    // Per-call CLI flags override saved worker & I/O settings without mutating persisted studio.json.
+    let cli_out = dir.join("cli_override.flac");
+    let cli_run = process(&dir)
+        .arg("--convert")
+        .arg(&input)
+        .arg(&cli_out)
+        .args([
+            "--bit-depth",
+            "24",
+            "--parallel-encodes=2",
+            "--io-chunk-bytes=131072",
+        ])
+        .output()
+        .unwrap();
+    let cli_receipt = parse_receipt(&cli_run);
+    assert_eq!(cli_receipt["mode"], "performance", "{cli_receipt}");
+    assert_eq!(cli_receipt["worker_slots"], 2, "{cli_receipt}");
+    assert_eq!(cli_receipt["workers_used"], 2, "{cli_receipt}");
+    assert_eq!(cli_receipt["io_chunk_bytes"], 131_072, "{cli_receipt}");
+    assert_eq!(
+        cli_receipt["largest_transfer_bytes"], 32_768,
+        "{cli_receipt}"
+    );
+    assert!(fs::read(&cli_out).unwrap() == reference);
+
+    // Non-streaming FLAC -> WAV read uses the configured transfer chunk (bounded by file size).
+    let flac_len = fs::metadata(&perf_out).unwrap().len();
+    let expected_flac_chunk = flac_len.min(131_072);
+    let flac_wav = dir.join("cli_override_roundtrip.wav");
+    let flac_run = process(&dir)
+        .arg("--convert")
+        .arg(&perf_out)
+        .arg(&flac_wav)
+        .args([
+            "--bit-depth",
+            "24",
+            "--parallel-encodes=2",
+            "--io-chunk-bytes=131072",
+        ])
+        .output()
+        .unwrap();
+    let flac_receipt = parse_receipt(&flac_run);
+    assert_eq!(flac_receipt["worker_slots"], 2, "{flac_receipt}");
+    assert_eq!(
+        flac_receipt["io_chunk_bytes"], expected_flac_chunk,
+        "{flac_receipt}"
+    );
+    assert_eq!(
+        flac_receipt["largest_transfer_bytes"], expected_flac_chunk,
+        "{flac_receipt}"
+    );
+    assert_eq!(
+        cli(&dir, &["--settings-get", "compute.parallel_encodes"])["value"],
+        1
+    );
+    assert_eq!(
+        cli(&dir, &["--settings-get", "compute.io_chunk_bytes"])["value"],
+        8_192
+    );
+
+    // YOLO still lifts software worker and I/O caps even while parallel_encodes=1 and io_chunk_bytes=8192 are saved.
+    let cpu_cores = budget["runtime"]["cpu_cores"].as_u64().unwrap();
+    let yolo_out = dir.join("yolo_uncapped.flac");
+    let yolo_run = process(&dir)
+        .arg("--convert")
+        .arg(&input)
+        .arg(&yolo_out)
+        .args(["--bit-depth", "24", "--yolo"])
+        .output()
+        .unwrap();
+    let yolo_receipt = parse_receipt(&yolo_run);
+    assert_eq!(yolo_receipt["mode"], "yolo", "{yolo_receipt}");
+    assert_eq!(yolo_receipt["software_caps_lifted"], true, "{yolo_receipt}");
+    assert_eq!(
+        yolo_receipt["worker_slots"],
+        cpu_cores.min(24),
+        "{yolo_receipt}"
+    );
+    assert_eq!(
+        yolo_receipt["workers_used"],
+        cpu_cores.min(24),
+        "{yolo_receipt}"
+    );
+    assert_eq!(
+        yolo_receipt["io_chunk_bytes"],
+        16u64 << 20,
+        "{yolo_receipt}"
+    );
+    assert!(
+        yolo_receipt["largest_transfer_bytes"].as_u64().unwrap() > 8_192,
+        "{yolo_receipt}"
+    );
+    assert!(fs::read(&yolo_out).unwrap() == reference);
+
+    // Invalid CLI flag values are strictly refused.
+    for bad in ["--parallel-encodes=abc", "--io-chunk-bytes=-5"] {
+        let out = process(&dir)
+            .args(["--memory-budget-status", bad])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{bad} must fail");
+    }
+
+    drop(server);
+    fs::remove_dir_all(dir).unwrap();
+}
