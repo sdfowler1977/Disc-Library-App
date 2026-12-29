@@ -690,6 +690,67 @@ fn a_real_still_is_painted_and_the_receipt_describes_the_strokes() {
 }
 
 #[test]
+fn a_painted_photo_is_written_as_a_photo_the_engine_reads_back() {
+    let home = ScratchDir::new("photo");
+    let source = home.join("edge.ppm");
+    let (width, height) = (72usize, 54usize);
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+    let painted = home.join("painted.png");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": painted,
+            "brush_size": 6,
+            "stroke_length": 18,
+        }),
+    );
+    assert_eq!(result["format"], json!("png"));
+    assert_eq!(result["width"], json!(width));
+    assert_eq!(result["height"], json!(height));
+    assert!(painted.is_file(), "the painted photo was not written");
+
+    let bytes = fs::read(&painted).expect("read the painted photo");
+    assert_eq!(
+        &bytes[..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        "the painted photo must be a PNG file"
+    );
+
+    // The painted photo is a real picture the engine can read again, so the
+    // effect runs over its own output.
+    let repainted = home.join("repainted.ppm");
+    let again = cli_ok(
+        &home,
+        &json!({
+            "source": painted,
+            "output": repainted,
+            "brush_size": 4,
+            "stroke_length": 12,
+        }),
+    );
+    assert_eq!(again["format"], json!("ppm"));
+    assert_eq!(again["width"], json!(width));
+    assert_eq!(again["height"], json!(height));
+    let (_, _, pixels) = read_ppm(&repainted);
+    let darkest = pixels
+        .iter()
+        .map(|pixel| pixel[0])
+        .min()
+        .expect("a painted pixel");
+    let lightest = pixels
+        .iter()
+        .map(|pixel| pixel[0])
+        .max()
+        .expect("a painted pixel");
+    assert!(
+        lightest > darkest + 40,
+        "the painted photo must still carry the picture it was painted from: {darkest} to {lightest}"
+    );
+}
+
+#[test]
 fn a_blend_of_nothing_leaves_the_picture_alone_and_a_full_blend_replaces_it() {
     let home = ScratchDir::new("blend");
     let source = home.join("edge.ppm");
