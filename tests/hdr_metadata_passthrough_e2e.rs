@@ -885,7 +885,7 @@ fn the_served_surface_reproduces_ordinary_preserve_and_isolates_scoped_failure()
             "action": "export",
             "source": output,
             "output_dir": sheet_dir,
-            "mode": "count",
+            "sampling": "count",
             "frame_count": 2,
             "rows": 1,
             "columns": 2,
