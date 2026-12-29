@@ -2179,8 +2179,8 @@ fn cli_media_metadata_extracts_real_audio_and_scopes_read_failures() {
     assert_eq!(mp3["descriptive"]["track_number"], 3);
     assert_eq!(mp3["descriptive"]["track_total"], 12);
     assert_eq!(mp3["descriptive"]["year"], 2023);
-    assert_eq!(mp3["cover_art"]["mime"], "image/jpeg");
-    assert_eq!(mp3["cover_art"]["size_bytes"], 23);
+    assert_eq!(mp3["cover_art"][0]["mime"], "image/jpeg");
+    assert_eq!(mp3["cover_art"][0]["size_bytes"], 23);
     let mp3_duration = mp3["technical"]["duration_seconds"]
         .as_f64()
         .expect("the mp3 duration");
@@ -2197,7 +2197,7 @@ fn cli_media_metadata_extracts_real_audio_and_scopes_read_failures() {
     assert_eq!(flac["descriptive"]["title"], "Paper Lanterns");
     assert_eq!(flac["descriptive"]["composer"], "Iris Vale");
     assert_eq!(flac["descriptive"]["track_number"], 5);
-    assert_eq!(flac["cover_art"]["mime"], "image/jpeg");
+    assert_eq!(flac["cover_art"][0]["mime"], "image/jpeg");
     assert_eq!(flac["streams"][0]["codec"], "flac");
 
     let ogg = file_row("track02.ogg");

@@ -1428,6 +1428,9 @@ fn chap_seconds(raw: (u32, u32), file_size: usize, bitrate_bps: Option<u32>) -> 
 
 /// Walks the Ogg pages of one file, collecting the first two complete
 /// packets of the first logical stream and the highest granule position.
+/// The packet scan stops once two packets are complete, but the page walk
+/// continues to the end of the stream so the final page's granule — the
+/// total sample count — is seen.
 fn ogg_scan(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, u64)> {
     let mut pos = 0usize;
     let mut serial: Option<u32> = None;
@@ -1435,7 +1438,7 @@ fn ogg_scan(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, u64)> {
     let mut packets: Vec<Vec<u8>> = Vec::new();
     let mut payload: Vec<u8> = Vec::new();
     const PACKET_CAP: usize = 16 * 1024 * 1024;
-    while pos + 27 <= bytes.len() && packets.len() < 2 {
+    while pos + 27 <= bytes.len() {
         if &bytes[pos..pos + 4] != b"OggS" {
             break;
         }
@@ -1476,18 +1479,20 @@ fn ogg_scan(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, u64)> {
             max_granule = granule;
         }
         let _ = header_type;
-        let mut cursor = body_start;
-        for &segment in table {
-            let take = usize::from(segment);
-            payload.extend_from_slice(&bytes[cursor..cursor + take]);
-            cursor += take;
-            if segment < 255 {
-                packets.push(std::mem::take(&mut payload));
-                if packets.last().map(|p| p.len()).unwrap_or(0) > PACKET_CAP {
-                    packets.truncate(2);
-                }
-                if packets.len() >= 2 {
-                    break;
+        if packets.len() < 2 {
+            let mut cursor = body_start;
+            for &segment in table {
+                let take = usize::from(segment);
+                payload.extend_from_slice(&bytes[cursor..cursor + take]);
+                cursor += take;
+                if segment < 255 {
+                    packets.push(std::mem::take(&mut payload));
+                    if packets.last().map(|p| p.len()).unwrap_or(0) > PACKET_CAP {
+                        packets.truncate(2);
+                    }
+                    if packets.len() >= 2 {
+                        break;
+                    }
                 }
             }
         }
