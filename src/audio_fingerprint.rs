@@ -19,9 +19,13 @@
 //! scans of files and folders update the index in place, and batch work runs
 //! on a bounded set of CPU workers. All processing stays local.
 
+use crate::memory_budget::{AccountedVec, BudgetLease, BudgetPolicy};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// The marker every index record carries so a foreign JSONL file is refused
 /// instead of misread.
@@ -47,10 +51,11 @@ pub const DEFAULT_MAX_PEAKS_PER_FRAME: i64 = 8;
 /// another (0 retains every occurrence without truncation).
 pub const DEFAULT_MAX_TIMES_PER_HASH: i64 = 8;
 
-/// The fixed analysis rate every fingerprint is computed at. Each file is
-/// resampled to it before the transform, so a copy of one performance placed
-/// in another container or at another sample rate still lands on the same
-/// frequency bins and the same time buckets.
+/// The default analysis rate every fingerprint is computed at unless the user
+/// selects another sample rate in Hz. Each file is resampled to it before the
+/// transform, so a copy of one performance placed in another container or at
+/// another sample rate still lands on the same frequency bins and the same
+/// time buckets.
 pub const ANALYSIS_SAMPLE_RATE: u32 = 16_000;
 
 /// The fields a saved operation default may carry. The request-specific
@@ -59,6 +64,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "threshold_percent",
     "min_match_seconds",
     "index_path",
+    "analysis_sample_rate",
     "fft_size",
     "hop_samples",
     "max_peaks_per_frame",
@@ -83,6 +89,10 @@ const MAX_FREQ_FRACTION: f64 = 0.92;
 /// A peak must stand this far above the local average magnitude to count.
 /// The floor is relative, which is what makes the fingerprint gain-invariant.
 const RELATIVE_FLOOR: f64 = 0.30;
+/// A peak must also stand above -60 dB relative to the frame's strongest
+/// spectral bin so 16-bit PCM quantization noise never fills peak slots at
+/// higher analysis sample rates while preserving full gain invariance.
+const FRAME_DYNAMIC_FLOOR: f64 = 1e-3;
 /// The half-width of the local-maximum neighbourhood and of the local
 /// average, in bins.
 const PEAK_NEIGHBOURS: usize = 2;
@@ -91,6 +101,7 @@ const FLOOR_WINDOW_BINS: usize = 16;
 /// pairing uses. A constant frame distance keeps the time distance in the
 /// hash stable across copies.
 const PAIR_FRAME_DISTANCES: [usize; 3] = [1, 2, 4];
+const MAX_PAIR_FRAME_DISTANCE: usize = 4;
 /// How many spectral bins one frequency bucket spans. A lossy re-encode or a
 /// second resampling can land the same peak a bin or two away from where the
 /// source placed it; a bucket wide enough to absorb that keeps the hash
@@ -120,7 +131,7 @@ pub struct AnalysisConfig {
 impl AnalysisConfig {
     pub fn from_settings(settings: &MatchSettings) -> Self {
         Self {
-            analysis_sample_rate: ANALYSIS_SAMPLE_RATE,
+            analysis_sample_rate: settings.analysis_sample_rate,
             fft_size: settings.fft_size,
             hop_samples: settings.hop_samples,
             max_peaks_per_frame: settings.max_peaks_per_frame,
@@ -195,6 +206,7 @@ pub struct MatchSettings {
     pub threshold_percent: f64,
     pub min_match_seconds: f64,
     pub index_path: PathBuf,
+    pub analysis_sample_rate: u32,
     pub fft_size: usize,
     pub hop_samples: usize,
     pub max_peaks_per_frame: usize,
@@ -209,6 +221,7 @@ impl Default for MatchSettings {
             threshold_percent: DEFAULT_THRESHOLD_PERCENT,
             min_match_seconds: DEFAULT_MIN_MATCH_SECONDS,
             index_path: default_index_path(),
+            analysis_sample_rate: ANALYSIS_SAMPLE_RATE,
             fft_size: DEFAULT_FFT_SIZE as usize,
             hop_samples: DEFAULT_HOP_SAMPLES as usize,
             max_peaks_per_frame: DEFAULT_MAX_PEAKS_PER_FRAME as usize,
@@ -259,6 +272,15 @@ fn settings_from_request(fields: &Map<String, Value>) -> Result<MatchSettings, S
             return Err("The minimum match duration must be zero or more seconds".into());
         }
         settings.min_match_seconds = value;
+    }
+    if let Some(raw) = fields.get("analysis_sample_rate").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The analysis sample rate must be a positive whole number of Hz")?;
+        if value < 1 || value > u32::MAX as i64 {
+            return Err("The analysis sample rate must be a positive whole number of Hz".into());
+        }
+        settings.analysis_sample_rate = value as u32;
     }
     if let Some(raw) = fields.get("fft_size").filter(|v| !v.is_null()) {
         let value = raw
@@ -331,6 +353,7 @@ pub fn validate_default_field(field: &str, value: Value) -> Result<(), String> {
     match field {
         "threshold_percent"
         | "min_match_seconds"
+        | "analysis_sample_rate"
         | "fft_size"
         | "hop_samples"
         | "max_peaks_per_frame"
@@ -378,6 +401,7 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<String>, String> {
         "threshold_percent".to_owned(),
         "min_match_seconds".to_owned(),
         "index_path".to_owned(),
+        "analysis_sample_rate".to_owned(),
         "fft_size".to_owned(),
         "hop_samples".to_owned(),
         "max_peaks_per_frame".to_owned(),
@@ -528,6 +552,511 @@ pub struct Fingerprint {
     pub duration_seconds: f64,
     pub peak_count: usize,
     pub anchors: Vec<(u64, f64)>,
+    #[allow(dead_code)]
+    anchor_lease: Option<Arc<BudgetLease>>,
+}
+
+/// Active R16 system-memory policy for CPU-only audio fingerprinting.
+fn active_policy() -> BudgetPolicy {
+    crate::memory_budget::shared_system_policy()
+}
+
+/// Resolve the worker count for fingerprinting and alignment under R4/R16:
+/// - An explicit non-zero `workers` setting is honored directly without clamping.
+/// - `workers == 0` in YOLO mode uses all measured usable CPU cores.
+/// - `workers == 0` in Standard/Performance uses mode-proportional multicore
+///   scaling (at least 2 cores whenever the host exposes more than 1 core).
+fn effective_worker_count(requested: usize, policy: &BudgetPolicy) -> usize {
+    if requested > 0 {
+        requested
+    } else if policy.mode.is_yolo() {
+        crate::memory_budget::host_cpu_cores()
+    } else {
+        crate::memory_budget::auto_parallel_encodes(
+            policy.mode,
+            crate::memory_budget::host_cpu_cores(),
+        )
+    }
+}
+
+/// Remaining resident system-memory headroom under a bounded R16 policy, or
+/// `None` in YOLO / unbounded configurations.
+fn available_headroom_bytes(policy: &BudgetPolicy) -> Option<u64> {
+    if policy.mode.is_yolo() || !policy.bounded() {
+        return None;
+    }
+    let ceiling = policy.system_ceiling();
+    let resident = crate::memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .status()
+        .resident_system;
+    Some(ceiling.saturating_sub(resident))
+}
+
+/// Choose a streaming analysis chunk size (in FFT frames) and frame-worker
+/// count that stay within any bounded R16 headroom while preserving explicit
+/// user worker requests.
+fn choose_streaming_plan(
+    total_frames: usize,
+    fft_size: usize,
+    hop: usize,
+    src_rate: u32,
+    dst_rate: u32,
+    max_peaks_per_frame: usize,
+    requested_workers: usize,
+    explicit_workers: bool,
+    headroom: Option<u64>,
+) -> (usize, usize) {
+    if total_frames == 0 {
+        return (0, 1);
+    }
+    let desired_workers = requested_workers.max(1).min(total_frames);
+    let default_chunk = (desired_workers.saturating_mul(64))
+        .max(256)
+        .min(total_frames);
+    let Some(headroom_bytes) = headroom else {
+        return (default_chunk, desired_workers);
+    };
+
+    let window_bytes = (fft_size as u64).saturating_mul(std::mem::size_of::<f64>() as u64);
+    let per_worker_scratch = (fft_size as u64)
+        .saturating_mul(3)
+        .saturating_mul(std::mem::size_of::<f64>() as u64);
+    let target_budget = (headroom_bytes / 2).max(1);
+
+    let frame_workers = if explicit_workers {
+        desired_workers
+    } else {
+        let max_by_mem = target_budget
+            .saturating_sub(window_bytes)
+            .checked_div(per_worker_scratch.max(1))
+            .unwrap_or(1)
+            .max(1) as usize;
+        desired_workers.min(max_by_mem).max(1)
+    };
+
+    let fixed_scratch = window_bytes.saturating_add(per_worker_scratch.saturating_mul(frame_workers as u64));
+    let est_peaks_per_frame = if max_peaks_per_frame == 0 {
+        24u64
+    } else {
+        max_peaks_per_frame as u64
+    };
+    let rate_ratio_ceil = if src_rate > dst_rate && dst_rate > 0 {
+        u64::from(src_rate).div_ceil(u64::from(dst_rate))
+    } else {
+        1
+    };
+    let per_frame_samples_bytes = (hop as u64)
+        .saturating_mul(std::mem::size_of::<f32>() as u64)
+        .saturating_mul(if src_rate == dst_rate { 1 } else { 1 + rate_ratio_ceil });
+    let per_frame_peaks_bytes = (std::mem::size_of::<Vec<(usize, f64)>>() as u64)
+        .saturating_add(est_peaks_per_frame.saturating_mul(std::mem::size_of::<(usize, f64)>() as u64));
+    let per_frame_bytes = per_frame_samples_bytes
+        .saturating_add(per_frame_peaks_bytes)
+        .max(1);
+    let base_window_samples = (fft_size as u64)
+        .saturating_mul(std::mem::size_of::<f32>() as u64)
+        .saturating_mul(if src_rate == dst_rate { 1 } else { 1 + rate_ratio_ceil });
+    let chunk_budget = target_budget
+        .saturating_sub(fixed_scratch)
+        .saturating_sub(base_window_samples);
+    let max_chunk_by_mem = (chunk_budget / per_frame_bytes).max(1) as usize;
+    let chunk_frames = default_chunk.min(max_chunk_by_mem).max(1).min(total_frames);
+    (chunk_frames, frame_workers.min(chunk_frames).max(1))
+}
+
+/// Mono audio source that supports streaming arbitrary sample spans without
+/// forcing the full recording into memory.
+trait MonoSampleSource {
+    fn sample_rate(&self) -> u32;
+    fn total_frames(&self) -> usize;
+    fn borrowed_slice(&self) -> Option<&[f32]> {
+        None
+    }
+    fn read_range(
+        &mut self,
+        start_frame: usize,
+        end_frame: usize,
+        yolo: bool,
+    ) -> Result<AccountedVec<f32>, String>;
+}
+
+struct SliceMonoSource<'a> {
+    samples: &'a [f32],
+    sample_rate: u32,
+}
+
+impl MonoSampleSource for SliceMonoSource<'_> {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn total_frames(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn borrowed_slice(&self) -> Option<&[f32]> {
+        Some(self.samples)
+    }
+
+    fn read_range(
+        &mut self,
+        start_frame: usize,
+        end_frame: usize,
+        yolo: bool,
+    ) -> Result<AccountedVec<f32>, String> {
+        let slice = &self.samples[start_frame..end_frame];
+        let mut out = AccountedVec::try_with_exact_capacity(
+            slice.len(),
+            "audio_fingerprint.mono_chunk",
+            "mono audio slice",
+            yolo,
+        )?;
+        out.extend_from_slice(slice)?;
+        Ok(out)
+    }
+}
+
+/// Streaming uncompressed PCM / IEEE-float WAV reader that seeks and mixes
+/// bounded channel blocks directly to mono `f32` without materializing the
+/// full file in memory.
+struct WavMonoStream {
+    file: std::fs::File,
+    sample_rate: u32,
+    channels: usize,
+    bits: u16,
+    code: u16,
+    stride: usize,
+    data_offset: u64,
+    total_frames: usize,
+}
+
+impl WavMonoStream {
+    fn try_open(path: &Path) -> Result<Option<Self>, String> {
+        let mut file =
+            std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|error| format!("{}: {error}", path.display()))?
+            .len();
+        if file_len < 12 {
+            return Ok(None);
+        }
+        let mut header = [0u8; 12];
+        if file.read_exact(&mut header).is_err() {
+            return Ok(None);
+        }
+        let is_rf64 = &header[0..4] == b"RF64";
+        if (!is_rf64 && &header[0..4] != b"RIFF") || &header[8..12] != b"WAVE" {
+            return Ok(None);
+        }
+
+        let mut format: Option<(u16, usize, u32, u16, usize)> = None;
+        let mut data_span: Option<(u64, u64)> = None;
+        let mut ds64_data_size: Option<u64> = None;
+
+        loop {
+            let mut chunk = [0u8; 8];
+            if file.read_exact(&mut chunk).is_err() {
+                break;
+            }
+            let raw_size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let size = if is_rf64 && &chunk[0..4] == b"data" && raw_size == u32::MAX {
+                match ds64_data_size {
+                    Some(v) => v,
+                    None => return Ok(None),
+                }
+            } else {
+                u64::from(raw_size)
+            };
+            let pad = size & 1;
+            let body_pos = match file.stream_position() {
+                Ok(p) => p,
+                Err(_) => return Ok(None),
+            };
+            if body_pos.saturating_add(size) > file_len {
+                return Ok(None);
+            }
+            match &chunk[0..4] {
+                b"ds64" if size >= 28 && size <= 64 * 1024 => {
+                    let mut body = vec![0u8; size as usize];
+                    if file.read_exact(&mut body).is_err() {
+                        return Ok(None);
+                    }
+                    ds64_data_size = Some(u64::from_le_bytes([
+                        body[8], body[9], body[10], body[11], body[12], body[13], body[14],
+                        body[15],
+                    ]));
+                    if pad == 1 {
+                        let _ = file.seek(SeekFrom::Current(1));
+                    }
+                }
+                b"fmt " if (16..=64 * 1024).contains(&size) => {
+                    let mut body = vec![0u8; size as usize];
+                    if file.read_exact(&mut body).is_err() {
+                        return Ok(None);
+                    }
+                    let mut code = u16::from_le_bytes([body[0], body[1]]);
+                    let channels = u16::from_le_bytes([body[2], body[3]]) as usize;
+                    let sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                    let bits = u16::from_le_bytes([body[14], body[15]]);
+                    if code == 0xfffe && body.len() >= 26 {
+                        code = u16::from_le_bytes([body[24], body[25]]);
+                    }
+                    let stride = match (code, bits) {
+                        (1, 8) => 1,
+                        (1, 16) => 2,
+                        (1, 24) => 3,
+                        (1, 32) => 4,
+                        (3, 32) => 4,
+                        (3, 64) => 8,
+                        _ => return Ok(None),
+                    };
+                    if channels == 0 || sample_rate == 0 {
+                        return Ok(None);
+                    }
+                    format = Some((code, channels, sample_rate, bits, stride));
+                    if pad == 1 {
+                        let _ = file.seek(SeekFrom::Current(1));
+                    }
+                    if data_span.is_some() {
+                        break;
+                    }
+                }
+                b"data" => {
+                    data_span = Some((body_pos, size));
+                    if format.is_some() {
+                        break;
+                    }
+                    if file
+                        .seek(SeekFrom::Start(body_pos.saturating_add(size).saturating_add(pad)))
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                }
+                _ => {
+                    if file
+                        .seek(SeekFrom::Start(body_pos.saturating_add(size).saturating_add(pad)))
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        let Some((code, channels, sample_rate, bits, stride)) = format else {
+            return Ok(None);
+        };
+        let Some((data_offset, data_size)) = data_span else {
+            return Ok(None);
+        };
+        let Some(frame_bytes) = stride.checked_mul(channels) else {
+            return Ok(None);
+        };
+        if frame_bytes == 0 {
+            return Ok(None);
+        }
+        let total_frames_u64 = data_size / frame_bytes as u64;
+        let Ok(total_frames) = usize::try_from(total_frames_u64) else {
+            return Ok(None);
+        };
+        if total_frames == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            file,
+            sample_rate,
+            channels,
+            bits,
+            code,
+            stride,
+            data_offset,
+            total_frames,
+        }))
+    }
+
+    #[inline]
+    fn decode_sample(&self, raw: &[u8]) -> f32 {
+        match (self.code, self.bits) {
+            (1, 8) => (f32::from(raw[0]) - 128.0) / 128.0,
+            (1, 16) => f32::from(i16::from_le_bytes([raw[0], raw[1]])) / 32_768.0,
+            (1, 24) => {
+                let packed = u32::from_le_bytes([raw[0], raw[1], raw[2], 0]);
+                let signed = if packed & 0x0080_0000 != 0 {
+                    (packed | 0xFF00_0000) as i32
+                } else {
+                    packed as i32
+                };
+                signed as f32 / 8_388_608.0
+            }
+            (1, 32) => {
+                i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f32 / 2_147_483_648.0
+            }
+            (3, 32) => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            (3, 64) => {
+                f64::from_le_bytes([
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                ]) as f32
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+impl MonoSampleSource for WavMonoStream {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn total_frames(&self) -> usize {
+        self.total_frames
+    }
+
+    fn read_range(
+        &mut self,
+        start_frame: usize,
+        end_frame: usize,
+        yolo: bool,
+    ) -> Result<AccountedVec<f32>, String> {
+        let count = end_frame.saturating_sub(start_frame);
+        let mut out = AccountedVec::try_with_exact_capacity(
+            count,
+            "audio_fingerprint.mono_chunk",
+            "streamed WAV mono chunk",
+            yolo,
+        )?;
+        if count == 0 {
+            return Ok(out);
+        }
+        let frame_bytes = self.stride * self.channels;
+        let byte_offset = self
+            .data_offset
+            .checked_add((start_frame as u64).saturating_mul(frame_bytes as u64))
+            .ok_or("WAV stream offset overflows file range")?;
+        self.file
+            .seek(SeekFrom::Start(byte_offset))
+            .map_err(|e| format!("Failed to seek WAV stream: {e}"))?;
+
+        const IO_BLOCK_BYTES: usize = 64 * 1024;
+        let io_frames = (IO_BLOCK_BYTES / frame_bytes).max(1).min(count);
+        let io_bytes = io_frames * frame_bytes;
+        let _io_lease = BudgetLease::reserve("audio_fingerprint.wav_io", io_bytes as u64, yolo)?;
+        let mut io_buf = Vec::new();
+        io_buf
+            .try_reserve_exact(io_bytes)
+            .map_err(|e| format!("Could not allocate WAV stream I/O buffer: {e}"))?;
+        io_buf.resize(io_bytes, 0);
+
+        let inv_channels = 1.0f32 / self.channels as f32;
+        let mut remaining = count;
+        while remaining > 0 {
+            let take_frames = remaining.min(io_frames);
+            let need_bytes = take_frames * frame_bytes;
+            self.file
+                .read_exact(&mut io_buf[..need_bytes])
+                .map_err(|e| format!("Failed to read WAV stream: {e}"))?;
+            for frame_idx in 0..take_frames {
+                let frame_start = frame_idx * frame_bytes;
+                let mut mean = 0.0f32;
+                for ch in 0..self.channels {
+                    let at = frame_start + ch * self.stride;
+                    mean += self.decode_sample(&io_buf[at..at + self.stride]);
+                }
+                out.push(mean * inv_channels)?;
+            }
+            remaining -= take_frames;
+        }
+        Ok(out)
+    }
+}
+
+/// Resample output frames `[dst_start .. dst_end]` using the exact 25-tap
+/// windowed-sinc filter of `disc_library::audio_codecs::resample_f32`,
+/// reading only the required source window `[src_offset ..]` and optionally
+/// parallelizing across `workers` threads.
+fn resample_chunk_into(
+    src_slice: &[f32],
+    src_offset: usize,
+    src_total_frames: usize,
+    src_rate: u32,
+    dst_rate: u32,
+    dst_start: usize,
+    dst_end: usize,
+    workers: usize,
+    yolo: bool,
+) -> Result<AccountedVec<f32>, String> {
+    let dst_len = dst_end.saturating_sub(dst_start);
+    let mut out = AccountedVec::try_with_exact_capacity(
+        dst_len,
+        "audio_fingerprint.resampled_chunk",
+        "resampled analysis chunk",
+        yolo,
+    )?;
+    if dst_len == 0 {
+        return Ok(out);
+    }
+    out.resize_filled(dst_len, 0.0f32, "resampled analysis chunk")?;
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    let cutoff = (f64::from(dst_rate) / f64::from(src_rate)).min(1.0);
+    let half_taps: isize = 12;
+    let max_src = src_total_frames as isize - 1;
+
+    let resample_slice = |dst_sub: &mut [f32], base_frame: usize| {
+        for (local_idx, slot) in dst_sub.iter_mut().enumerate() {
+            let frame = base_frame + local_idx;
+            let center = frame as f64 * ratio;
+            let base = center.floor() as isize;
+            let mut weights = [0.0f64; 25];
+            let mut weight_sum = 0.0f64;
+            for (idx, tap) in (-half_taps..=half_taps).enumerate() {
+                let x = (base + tap) as f64 - center;
+                let sinc = if x.abs() < 1e-12 {
+                    cutoff
+                } else {
+                    (std::f64::consts::PI * cutoff * x).sin() / (std::f64::consts::PI * x)
+                };
+                let norm = (x / (half_taps as f64 + 1.0)).clamp(-1.0, 1.0);
+                let win = 0.54 + 0.46 * (std::f64::consts::PI * norm).cos();
+                let w = sinc * win;
+                weights[idx] = w;
+                weight_sum += w;
+            }
+            let inv = if weight_sum.abs() > 1e-12 {
+                1.0 / weight_sum
+            } else {
+                1.0
+            };
+            let mut acc = 0.0f64;
+            for (idx, tap) in (-half_taps..=half_taps).enumerate() {
+                let s_idx = (base + tap).clamp(0, max_src) as usize;
+                acc += f64::from(src_slice[s_idx - src_offset]) * weights[idx];
+            }
+            *slot = (acc * inv) as f32;
+        }
+    };
+
+    let active_workers = workers.max(1).min(dst_len / 512);
+    if active_workers <= 1 {
+        resample_slice(out.as_mut_slice(), dst_start);
+    } else {
+        let local_cfg = crate::memory_budget::local_config();
+        let chunk_sz = dst_len.div_ceil(active_workers);
+        std::thread::scope(|scope| {
+            let mut offset = dst_start;
+            for sub in out.as_mut_slice().chunks_mut(chunk_sz) {
+                let sub_start = offset;
+                offset += sub.len();
+                scope.spawn(move || {
+                    let _local_guard = local_cfg.map(crate::memory_budget::enter_local_config);
+                    resample_slice(sub, sub_start);
+                });
+            }
+        });
+    }
+    Ok(out)
 }
 
 /// Normalize one spectral bin onto a fixed 0..65535 grid against the Nyquist
@@ -562,10 +1091,18 @@ fn frame_peaks(
     let lo = ((MIN_FREQ_HZ / hz_per_bin).ceil() as usize).clamp(2, half.saturating_sub(4));
     let hi = ((sample_rate as f64 * MAX_FREQ_FRACTION / hz_per_bin).floor() as usize)
         .clamp(lo + 1, half - 2);
+    let frame_max = mag[lo..=hi]
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+    let dynamic_floor = frame_max * FRAME_DYNAMIC_FLOOR;
+    if dynamic_floor <= 0.0 {
+        return Vec::new();
+    }
     let mut peaks: Vec<(usize, f64)> = Vec::new();
     for bin in lo..=hi {
         let value = mag[bin];
-        if value <= 0.0 {
+        if value <= dynamic_floor {
             continue;
         }
         let from = bin.saturating_sub(PEAK_NEIGHBOURS);
@@ -588,7 +1125,10 @@ fn frame_peaks(
     peaks
 }
 
-/// Compute the fingerprint of one mono channel at its input sample rate.
+/// Compute the fingerprint of one mono channel at its input sample rate,
+/// parallelizing independent FFT frames across the active multicore worker
+/// pool and streaming peak windows against the active R16 memory budget.
+#[allow(dead_code)]
 pub fn fingerprint_sound(
     samples: &[f32],
     sample_rate: u32,
@@ -596,74 +1136,354 @@ pub fn fingerprint_sound(
     hop: usize,
     max_peaks_per_frame: usize,
 ) -> Fingerprint {
-    let duration = if sample_rate == 0 {
-        0.0
-    } else {
-        samples.len() as f64 / sample_rate as f64
-    };
-    let window = hann_window(fft_size);
-    let mut re = vec![0.0f64; fft_size];
-    let mut im = vec![0.0f64; fft_size];
-    let half_bins = fft_size / 2;
-    let frame_time = hop as f64 / sample_rate as f64;
-    // The peaks of every frame, kept so the pairing step can reach forward.
-    let mut frames: Vec<Vec<(usize, f64)>> = Vec::new();
-    let mut peak_count = 0usize;
-    let mut start = 0usize;
-    while start + fft_size <= samples.len() {
-        for (slot, sample) in samples[start..start + fft_size].iter().enumerate() {
-            re[slot] = f64::from(*sample) * window[slot];
-            im[slot] = 0.0;
-        }
-        fft(&mut re, &mut im);
-        let mag: Vec<f64> = re
-            .iter()
-            .zip(im.iter())
-            .map(|(r, i)| (r * r + i * i).sqrt())
-            .collect();
-        let peaks = frame_peaks(&mag, sample_rate, fft_size, max_peaks_per_frame);
-        peak_count += peaks.len();
-        frames.push(peaks);
-        start += hop;
-    }
-    // Pair every peak with the strongest peak the given frame distances
-    // ahead, and hash the normalized frequencies with the quantized time
-    // distance between them.
-    let mut anchors: Vec<(u64, f64)> = Vec::with_capacity(frames.len() * PAIR_FRAME_DISTANCES.len());
-    for (frame_index, peaks) in frames.iter().enumerate() {
-        let anchor_time = frame_index as f64 * frame_time;
-        for &(bin1, _) in peaks {
-            for distance in PAIR_FRAME_DISTANCES {
-                let Some(partner_frame) = frames.get(frame_index + distance) else {
-                    continue;
-                };
-                let Some(&(bin2, _)) = partner_frame.first() else {
-                    continue;
-                };
-                let dt_bucket =
-                    (distance as f64 * frame_time * HASH_DT_HZ).round() as u64;
-                anchors.push((
-                    pack_hash(
-                        normalized_bin(bin1, half_bins),
-                        normalized_bin(bin2, half_bins),
-                        dt_bucket,
-                    ),
-                    anchor_time,
-                ));
-            }
-        }
-    }
-    Fingerprint {
+    let policy = active_policy();
+    let workers = effective_worker_count(0, &policy);
+    fingerprint_sound_budgeted(
+        samples,
         sample_rate,
-        duration_seconds: duration,
-        peak_count,
-        anchors,
-    }
+        fft_size,
+        hop,
+        max_peaks_per_frame,
+        workers,
+        false,
+        &policy,
+    )
+    .expect("in-memory fingerprint fits within active memory budget")
 }
 
-/// The primary sound track of any supported audio or media file, mixed down
-/// to one mono channel.
-fn read_mono(path: &Path) -> Result<(Vec<f32>, u32), String> {
+/// Budgeted, streaming, multicore fingerprint extraction over an in-memory
+/// mono slice.
+#[allow(dead_code)]
+fn fingerprint_sound_budgeted(
+    samples: &[f32],
+    sample_rate: u32,
+    fft_size: usize,
+    hop: usize,
+    max_peaks_per_frame: usize,
+    workers: usize,
+    explicit_workers: bool,
+    policy: &BudgetPolicy,
+) -> Result<Fingerprint, String> {
+    let mut source = SliceMonoSource {
+        samples,
+        sample_rate,
+    };
+    fingerprint_stream_budgeted(
+        &mut source,
+        sample_rate,
+        fft_size,
+        hop,
+        max_peaks_per_frame,
+        workers,
+        explicit_workers,
+        policy,
+    )
+}
+
+/// Stream mono samples from `source`, resample bounded chunks to
+/// `target_sample_rate` when needed, process independent FFT frames across
+/// `workers` threads, pair peaks over a bounded 4-frame sliding window, and
+/// account every buffer against the active R16 memory budget.
+fn fingerprint_stream_budgeted<S: MonoSampleSource>(
+    source: &mut S,
+    target_sample_rate: u32,
+    fft_size: usize,
+    hop: usize,
+    max_peaks_per_frame: usize,
+    workers: usize,
+    explicit_workers: bool,
+    policy: &BudgetPolicy,
+) -> Result<Fingerprint, String> {
+    let src_rate = source.sample_rate();
+    let src_frames = source.total_frames();
+    let duration = if src_rate == 0 {
+        0.0
+    } else {
+        src_frames as f64 / src_rate as f64
+    };
+    if src_frames == 0 || src_rate == 0 || target_sample_rate == 0 {
+        return Ok(Fingerprint {
+            sample_rate: target_sample_rate,
+            duration_seconds: duration,
+            peak_count: 0,
+            anchors: Vec::new(),
+            anchor_lease: None,
+        });
+    }
+    let dst_frames = if src_rate == target_sample_rate {
+        src_frames
+    } else {
+        (((src_frames as u64) * u64::from(target_sample_rate) + u64::from(src_rate / 2))
+            / u64::from(src_rate))
+        .max(1) as usize
+    };
+    if dst_frames < fft_size {
+        return Ok(Fingerprint {
+            sample_rate: target_sample_rate,
+            duration_seconds: duration,
+            peak_count: 0,
+            anchors: Vec::new(),
+            anchor_lease: None,
+        });
+    }
+    let total_frames = (dst_frames - fft_size) / hop + 1;
+    let yolo = policy.mode.is_yolo();
+    let headroom = available_headroom_bytes(policy);
+    let (chunk_frames, frame_workers) = choose_streaming_plan(
+        total_frames,
+        fft_size,
+        hop,
+        src_rate,
+        target_sample_rate,
+        max_peaks_per_frame,
+        workers,
+        explicit_workers,
+        headroom,
+    );
+
+    let scratch_bytes = (fft_size as u64)
+        .saturating_mul(std::mem::size_of::<f64>() as u64)
+        .saturating_mul(1 + 3 * frame_workers as u64);
+    let _fft_scratch_lease =
+        BudgetLease::reserve("audio_fingerprint.fft_scratch", scratch_bytes, yolo)?;
+    let window = hann_window(fft_size);
+    let half_bins = fft_size / 2;
+    let frame_time = hop as f64 / target_sample_rate as f64;
+    let ratio = f64::from(src_rate) / f64::from(target_sample_rate);
+    let half_taps: isize = 12;
+
+    let mut anchors = AccountedVec::<(u64, f64)>::new("audio_fingerprint.anchors", yolo);
+    let mut sliding_peaks: Vec<Vec<(usize, f64)>> = Vec::new();
+    let mut peaks_lease = BudgetLease::empty();
+    let mut window_base_frame = 0usize;
+    let mut peak_count = 0usize;
+
+    let emit_pairs = |frames_window: &[Vec<(usize, f64)>],
+                      base_frame: usize,
+                      emit_count: usize,
+                      anchors: &mut AccountedVec<(u64, f64)>|
+     -> Result<(), String> {
+        for local_idx in 0..emit_count {
+            let anchor_time = (base_frame + local_idx) as f64 * frame_time;
+            for &(bin1, _) in &frames_window[local_idx] {
+                for distance in PAIR_FRAME_DISTANCES {
+                    let Some(partner_frame) = frames_window.get(local_idx + distance) else {
+                        continue;
+                    };
+                    let Some(&(bin2, _)) = partner_frame.first() else {
+                        continue;
+                    };
+                    let dt_bucket = (distance as f64 * frame_time * HASH_DT_HZ).round() as u64;
+                    anchors.push((
+                        pack_hash(
+                            normalized_bin(bin1, half_bins),
+                            normalized_bin(bin2, half_bins),
+                            dt_bucket,
+                        ),
+                        anchor_time,
+                    ))?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut chunk_start = 0usize;
+    while chunk_start < total_frames {
+        let chunk_end = (chunk_start + chunk_frames).min(total_frames);
+        let chunk_len = chunk_end - chunk_start;
+        let dst_start = chunk_start * hop;
+        let dst_end = (chunk_end - 1) * hop + fft_size;
+
+        let owned_chunk: Option<AccountedVec<f32>> = if src_rate == target_sample_rate {
+            if source.borrowed_slice().is_some() {
+                None
+            } else {
+                Some(source.read_range(dst_start, dst_end, yolo)?)
+            }
+        } else {
+            let src_min = (((dst_start as f64 * ratio).floor() as isize) - half_taps)
+                .clamp(0, src_frames as isize - 1) as usize;
+            let src_max = ((((dst_end - 1) as f64 * ratio).floor() as isize) + half_taps)
+                .clamp(0, src_frames as isize - 1) as usize;
+            let src_end = (src_max + 1).min(src_frames);
+            if let Some(full) = source.borrowed_slice() {
+                Some(resample_chunk_into(
+                    &full[src_min..src_end],
+                    src_min,
+                    src_frames,
+                    src_rate,
+                    target_sample_rate,
+                    dst_start,
+                    dst_end,
+                    frame_workers,
+                    yolo,
+                )?)
+            } else {
+                let src_chunk = source.read_range(src_min, src_end, yolo)?;
+                Some(resample_chunk_into(
+                    src_chunk.as_slice(),
+                    src_min,
+                    src_frames,
+                    src_rate,
+                    target_sample_rate,
+                    dst_start,
+                    dst_end,
+                    frame_workers,
+                    yolo,
+                )?)
+            }
+        };
+        let analysis_slice: &[f32] = match owned_chunk.as_ref() {
+            Some(buf) => buf.as_slice(),
+            None => &source.borrowed_slice().unwrap()[dst_start..dst_end],
+        };
+
+        let active_workers = frame_workers.min(chunk_len).max(1);
+        let chunk_peaks: Vec<Vec<(usize, f64)>> = if active_workers <= 1 {
+            let mut re = vec![0.0f64; fft_size];
+            let mut im = vec![0.0f64; fft_size];
+            let mut mag = vec![0.0f64; fft_size];
+            let mut out = Vec::with_capacity(chunk_len);
+            for local_frame in 0..chunk_len {
+                let start = local_frame * hop;
+                for (slot, sample) in analysis_slice[start..start + fft_size].iter().enumerate() {
+                    re[slot] = f64::from(*sample) * window[slot];
+                    im[slot] = 0.0;
+                }
+                fft(&mut re, &mut im);
+                for slot in 0..fft_size {
+                    mag[slot] = (re[slot] * re[slot] + im[slot] * im[slot]).sqrt();
+                }
+                out.push(frame_peaks(
+                    &mag,
+                    target_sample_rate,
+                    fft_size,
+                    max_peaks_per_frame,
+                ));
+            }
+            out
+        } else {
+            let local_cfg = crate::memory_budget::local_config();
+            let per_worker = chunk_len.div_ceil(active_workers);
+            let mut worker_ranges: Vec<(usize, usize)> = Vec::with_capacity(active_workers);
+            let mut cursor = 0usize;
+            while cursor < chunk_len {
+                let end = (cursor + per_worker).min(chunk_len);
+                worker_ranges.push((cursor, end));
+                cursor = end;
+            }
+            let window_ref = &window;
+            let partial_results: Vec<Vec<Vec<(usize, f64)>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_ranges.len());
+                for (range_start, range_end) in worker_ranges {
+                    handles.push(scope.spawn(move || {
+                        let _local_guard = local_cfg.map(crate::memory_budget::enter_local_config);
+                        let mut re = vec![0.0f64; fft_size];
+                        let mut im = vec![0.0f64; fft_size];
+                        let mut mag = vec![0.0f64; fft_size];
+                        let mut local_out = Vec::with_capacity(range_end - range_start);
+                        for local_frame in range_start..range_end {
+                            let start = local_frame * hop;
+                            for (slot, sample) in
+                                analysis_slice[start..start + fft_size].iter().enumerate()
+                            {
+                                re[slot] = f64::from(*sample) * window_ref[slot];
+                                im[slot] = 0.0;
+                            }
+                            fft(&mut re, &mut im);
+                            for slot in 0..fft_size {
+                                mag[slot] = (re[slot] * re[slot] + im[slot] * im[slot]).sqrt();
+                            }
+                            local_out.push(frame_peaks(
+                                &mag,
+                                target_sample_rate,
+                                fft_size,
+                                max_peaks_per_frame,
+                            ));
+                        }
+                        local_out
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("frame FFT worker completed"))
+                    .collect()
+            });
+            let mut combined = Vec::with_capacity(chunk_len);
+            for mut part in partial_results {
+                combined.append(&mut part);
+            }
+            combined
+        };
+
+        // Drop chunk audio buffer before accounting/expanding sliding peaks and anchors.
+        drop(owned_chunk);
+
+        for peaks in &chunk_peaks {
+            peak_count += peaks.len();
+        }
+        sliding_peaks.extend(chunk_peaks);
+
+        let peak_bytes: u64 = sliding_peaks
+            .iter()
+            .map(|p| {
+                std::mem::size_of::<Vec<(usize, f64)>>()
+                    + p.capacity() * std::mem::size_of::<(usize, f64)>()
+            })
+            .sum::<usize>() as u64;
+        peaks_lease.resize("audio_fingerprint.frame_peaks", peak_bytes, yolo)?;
+
+        let emit_count = sliding_peaks.len().saturating_sub(MAX_PAIR_FRAME_DISTANCE);
+        if emit_count > 0 {
+            emit_pairs(&sliding_peaks, window_base_frame, emit_count, &mut anchors)?;
+            sliding_peaks.drain(0..emit_count);
+            window_base_frame += emit_count;
+            let tail_bytes: u64 = sliding_peaks
+                .iter()
+                .map(|p| {
+                    std::mem::size_of::<Vec<(usize, f64)>>()
+                        + p.capacity() * std::mem::size_of::<(usize, f64)>()
+                })
+                .sum::<usize>() as u64;
+            peaks_lease.resize("audio_fingerprint.frame_peaks", tail_bytes, yolo)?;
+        }
+
+        chunk_start = chunk_end;
+    }
+
+    if !sliding_peaks.is_empty() {
+        emit_pairs(
+            &sliding_peaks,
+            window_base_frame,
+            sliding_peaks.len(),
+            &mut anchors,
+        )?;
+        sliding_peaks.clear();
+        peaks_lease.release();
+    }
+
+    let (anchors_vec, anchor_lease) = anchors.into_parts();
+    let anchor_lease = (anchor_lease.reserved_bytes() > 0).then(|| Arc::new(anchor_lease));
+    Ok(Fingerprint {
+        sample_rate: target_sample_rate,
+        duration_seconds: duration,
+        peak_count,
+        anchors: anchors_vec,
+        anchor_lease,
+    })
+}
+
+/// The primary sound track of any supported audio or media file, admitted
+/// against the active R16 memory budget and mixed down into an accounted mono
+/// vector.
+fn read_mono_budgeted(path: &Path, policy: &BudgetPolicy) -> Result<(AccountedVec<f32>, u32), String> {
+    let yolo = policy.mode.is_yolo();
+    let file_len = std::fs::metadata(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .len();
+    let mut decode_lease =
+        BudgetLease::reserve("audio_fingerprint.decode_input", file_len, yolo)?;
     let program = crate::audio_io::read_media(path)?;
     let track = program
         .audio
@@ -671,38 +1491,85 @@ fn read_mono(path: &Path) -> Result<(Vec<f32>, u32), String> {
         .next()
         .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
     let channels = track.channels.max(1);
-    let mut samples = Vec::with_capacity(track.samples.len() / channels);
+    let decoded_bytes = (track.samples.len() as u64)
+        .saturating_mul(std::mem::size_of::<f32>() as u64);
+    decode_lease.resize("audio_fingerprint.decode_input", decoded_bytes, yolo)?;
+    let mono_frames = track.samples.len() / channels;
+    let mut samples = AccountedVec::try_with_exact_capacity(
+        mono_frames,
+        "audio_fingerprint.mono_samples",
+        "decoded mono audio",
+        yolo,
+    )?;
     for block in track.samples.chunks(channels) {
         let mut mean = 0.0f32;
         for sample in block {
             mean += *sample;
         }
-        samples.push(mean / channels as f32);
+        samples.push(mean / channels as f32)?;
     }
-    Ok((samples, track.sample_rate))
+    let sample_rate = track.sample_rate;
+    drop(track);
+    decode_lease.release();
+    Ok((samples, sample_rate))
 }
 
-/// Compute the fingerprint of one file. The audio is resampled to the fixed
-/// analysis rate before the transform so copies of one performance placed at
-/// another sample rate still share their hashes; the report keeps the file's
-/// own sample rate.
+/// Compute the fingerprint of one file. Uncompressed PCM/float WAV files
+/// stream directly from disk in budget-sized chunks; all other containers
+/// admit their decode buffers against the active R16 memory policy. Audio is
+/// resampled in bounded chunks to `settings.analysis_sample_rate` while
+/// independent FFT frames run in parallel across the worker pool; the report
+/// keeps the file's own sample rate.
 fn fingerprint_file(
     path: &Path,
     settings: &MatchSettings,
 ) -> Result<(Fingerprint, PathBuf), String> {
-    let (samples, sample_rate) = read_mono(path)?;
-    if samples.is_empty() {
-        return Err(format!("{}: the audio track is empty", path.display()));
-    }
-    let analysis =
-        disc_library::audio_codecs::resample_f32(&samples, 1, sample_rate, ANALYSIS_SAMPLE_RATE);
-    let mut fingerprint = fingerprint_sound(
-        &analysis,
-        ANALYSIS_SAMPLE_RATE,
-        settings.fft_size,
-        settings.hop_samples,
-        settings.max_peaks_per_frame,
-    );
+    let policy = active_policy();
+    let workers = effective_worker_count(settings.workers, &policy);
+    fingerprint_file_with_workers(path, settings, workers, &policy)
+}
+
+fn fingerprint_file_with_workers(
+    path: &Path,
+    settings: &MatchSettings,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> Result<(Fingerprint, PathBuf), String> {
+    let explicit_workers = settings.workers > 0;
+    let (mut fingerprint, sample_rate) = if let Some(mut wav_stream) = WavMonoStream::try_open(path)? {
+        let sr = wav_stream.sample_rate();
+        let fp = fingerprint_stream_budgeted(
+            &mut wav_stream,
+            settings.analysis_sample_rate,
+            settings.fft_size,
+            settings.hop_samples,
+            settings.max_peaks_per_frame,
+            workers,
+            explicit_workers,
+            policy,
+        )?;
+        (fp, sr)
+    } else {
+        let (samples, sr) = read_mono_budgeted(path, policy)?;
+        if samples.is_empty() {
+            return Err(format!("{}: the audio track is empty", path.display()));
+        }
+        let mut slice_source = SliceMonoSource {
+            samples: samples.as_slice(),
+            sample_rate: sr,
+        };
+        let fp = fingerprint_stream_budgeted(
+            &mut slice_source,
+            settings.analysis_sample_rate,
+            settings.fft_size,
+            settings.hop_samples,
+            settings.max_peaks_per_frame,
+            workers,
+            explicit_workers,
+            policy,
+        )?;
+        (fp, sr)
+    };
     fingerprint.sample_rate = sample_rate;
     if fingerprint.anchors.is_empty() {
         return Err(format!(
@@ -750,7 +1617,19 @@ impl IndexRecord {
         entry
     }
 
-    fn from_json(value: &Value) -> Result<IndexRecord, String> {
+    fn parse_json_fields(
+        value: &Value,
+    ) -> Result<
+        (
+            PathBuf,
+            u32,
+            f64,
+            usize,
+            Option<AnalysisConfig>,
+            Vec<(u64, f64)>,
+        ),
+        String,
+    > {
         if value["format"].as_str() != Some(FORMAT_MARKER) {
             return Err("the record does not carry the fingerprint marker".into());
         }
@@ -764,27 +1643,31 @@ impl IndexRecord {
             None | Some(Value::Null) => None,
             Some(raw) => Some(AnalysisConfig::from_json(raw)?),
         };
-        let entries = value["fingerprints"].as_array().ok_or("the record carries no fingerprints")?;
+        let entries = value["fingerprints"]
+            .as_array()
+            .ok_or("the record carries no fingerprints")?;
         let mut anchors = Vec::with_capacity(entries.len());
         for entry in entries {
-            let pair = entry.as_array().filter(|p| p.len() == 2).ok_or("a fingerprint entry is not a pair")?;
-            let hash = pair[0].as_u64().ok_or("a fingerprint hash is not a whole number")?;
-            let time = pair[1].as_f64().ok_or("a fingerprint time is not a number")?;
+            let pair = entry
+                .as_array()
+                .filter(|p| p.len() == 2)
+                .ok_or("a fingerprint entry is not a pair")?;
+            let hash = pair[0]
+                .as_u64()
+                .ok_or("a fingerprint hash is not a whole number")?;
+            let time = pair[1]
+                .as_f64()
+                .ok_or("a fingerprint time is not a number")?;
             anchors.push((hash, time));
         }
-        Ok(IndexRecord {
-            path: PathBuf::from(path),
+        Ok((
+            PathBuf::from(path),
             sample_rate,
             duration_seconds,
             peak_count,
             analysis_config,
-            fingerprint: Fingerprint {
-                sample_rate,
-                duration_seconds,
-                peak_count,
-                anchors,
-            },
-        })
+            anchors,
+        ))
     }
 }
 
@@ -841,49 +1724,107 @@ fn index_incompatibility_error(
     }
 }
 
-/// The records of one index file. A corrupt line is skipped and counted so
-/// one damaged entry never costs the whole index.
+/// The records of one index file, streamed line by line and admitted against
+/// the active R16 memory budget. A corrupt line is skipped and counted so one
+/// damaged entry never costs the whole index, while I/O or memory-budget
+/// failures propagate truthfully.
 fn read_index(path: &Path) -> Result<(Vec<IndexRecord>, usize), String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(fault) if fault.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(fault) => return Err(format!("{}: {fault}", path.display())),
     };
+    let policy = active_policy();
+    let yolo = policy.mode.is_yolo();
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
     let mut records = Vec::new();
     let mut skipped = 0usize;
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        match serde_json::from_str::<Value>(line)
-            .map_err(|fault| fault.to_string())
-            .and_then(|value| IndexRecord::from_json(&value))
-        {
-            Ok(record) => records.push(record),
-            Err(_) => skipped += 1,
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|fault| format!("{}: {fault}", path.display()))?;
+        if read == 0 {
+            break;
         }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = match serde_json::from_str::<Value>(trimmed)
+            .map_err(|fault| fault.to_string())
+            .and_then(|value| IndexRecord::parse_json_fields(&value))
+        {
+            Ok(fields) => fields,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let (rec_path, sample_rate, duration_seconds, peak_count, analysis_config, entries) =
+            parsed;
+        let mut anchors = AccountedVec::try_with_exact_capacity(
+            entries.len(),
+            "audio_fingerprint.index_anchors",
+            "index fingerprint anchors",
+            yolo,
+        )?;
+        for entry in entries {
+            anchors.push(entry)?;
+        }
+        let (anchors_vec, anchor_lease) = anchors.into_parts();
+        let anchor_lease = (anchor_lease.reserved_bytes() > 0).then(|| Arc::new(anchor_lease));
+        records.push(IndexRecord {
+            path: rec_path,
+            sample_rate,
+            duration_seconds,
+            peak_count,
+            analysis_config,
+            fingerprint: Fingerprint {
+                sample_rate,
+                duration_seconds,
+                peak_count,
+                anchors: anchors_vec,
+                anchor_lease,
+            },
+        });
     }
     Ok((records, skipped))
 }
 
-/// Replace the index file in one step: the whole document is written beside
-/// it and renamed over the old one, so an interrupted write never leaves a
-/// half index behind.
+/// Replace the index file in one step: each record is streamed directly into a
+/// sibling temp file and renamed over the old one, so an interrupted write
+/// never leaves a half index behind and the whole serialized document is never
+/// materialized in memory.
 fn write_index(path: &Path, records: &[IndexRecord]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|fault| format!("{}: {fault}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|fault| format!("{}: {fault}", parent.display()))?;
         }
     }
-    let mut document = String::new();
-    for record in records {
-        let line = serde_json::to_string(&record.to_json()).map_err(|fault| fault.to_string())?;
-        document.push_str(&line);
-        document.push('\n');
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let write_result = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&temporary)
+            .map_err(|fault| format!("{}: {fault}", temporary.display()))?;
+        let mut writer = BufWriter::new(file);
+        for record in records {
+            serde_json::to_writer(&mut writer, &record.to_json())
+                .map_err(|fault| fault.to_string())?;
+            writer
+                .write_all(b"\n")
+                .map_err(|fault| format!("{}: {fault}", temporary.display()))?;
+        }
+        writer
+            .flush()
+            .map_err(|fault| format!("{}: {fault}", temporary.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
     }
-    let temporary = path.with_extension(format!(
-        "{}.tmp",
-        std::process::id()
-    ));
-    std::fs::write(&temporary, document.as_bytes())
-        .map_err(|fault| format!("{}: {fault}", temporary.display()))?;
     if let Err(fault) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(format!("{}: {fault}", path.display()));
@@ -906,21 +1847,52 @@ pub struct Alignment {
     pub matched: bool,
 }
 
-fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize) -> Alignment {
-    let mut reference_by_hash: HashMap<u64, Vec<f64>> = HashMap::new();
-    for (hash, time) in &reference.anchors {
-        let entry = reference_by_hash.entry(*hash).or_default();
+fn build_hash_index(
+    fingerprint: &Fingerprint,
+    max_times_per_hash: usize,
+    scope: &str,
+    yolo: bool,
+) -> Result<(HashMap<u64, Vec<f64>>, BudgetLease), String> {
+    let est_bytes = (fingerprint.anchors.len() as u64).saturating_mul(
+        (std::mem::size_of::<u64>()
+            + std::mem::size_of::<f64>()
+            + std::mem::size_of::<Vec<f64>>()) as u64,
+    );
+    let mut lease = BudgetLease::reserve(scope, est_bytes, yolo)?;
+    let mut by_hash: HashMap<u64, Vec<f64>> = HashMap::new();
+    for (hash, time) in &fingerprint.anchors {
+        let entry = by_hash.entry(*hash).or_default();
         if max_times_per_hash == 0 || entry.len() < max_times_per_hash {
             entry.push(*time);
         }
     }
-    let mut query_by_hash: HashMap<u64, Vec<f64>> = HashMap::new();
-    for (hash, time) in &query.anchors {
-        let entry = query_by_hash.entry(*hash).or_default();
-        if max_times_per_hash == 0 || entry.len() < max_times_per_hash {
-            entry.push(*time);
-        }
-    }
+    let live_bytes = (by_hash.capacity() as u64)
+        .saturating_mul(
+            (std::mem::size_of::<u64>() + std::mem::size_of::<Vec<f64>>() + 1) as u64,
+        )
+        .saturating_add(
+            by_hash
+                .values()
+                .map(|times| (times.capacity() * std::mem::size_of::<f64>()) as u64)
+                .sum::<u64>(),
+        );
+    lease.resize(scope, live_bytes, yolo)?;
+    Ok((by_hash, lease))
+}
+
+fn align_with_query_index(
+    query_by_hash: &HashMap<u64, Vec<f64>>,
+    query_duration_seconds: f64,
+    reference: &Fingerprint,
+    max_times_per_hash: usize,
+    yolo: bool,
+) -> Result<Alignment, String> {
+    let (reference_by_hash, _ref_lease) = build_hash_index(
+        reference,
+        max_times_per_hash,
+        "audio_fingerprint.align_reference",
+        yolo,
+    )?;
     // The confidence counts distinct query hashes, so its denominator is the
     // distinct-hash count too. Dividing by the raw anchor total would punish
     // a tonal recording, where one hash repeats in every frame of a segment,
@@ -929,8 +1901,11 @@ fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize
     // The offset is measured query_time - reference_time, so a positive
     // offset reports the mark in the query where the matched recording
     // lines up: a candidate holding the query's [2s..10s] votes at +2s.
-    let mut votes: HashMap<i64, usize> = HashMap::new();
-    for (hash, times) in &query_by_hash {
+    // BTreeMap keeps vote accumulation and iteration completely deterministic.
+    let mut votes: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut votes_lease = BudgetLease::empty();
+    let mut last_vote_accounting = 0usize;
+    for (hash, times) in query_by_hash {
         if let Some(reference_times) = reference_by_hash.get(hash) {
             for &query_time in times {
                 for &reference_time in reference_times {
@@ -938,16 +1913,30 @@ fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize
                     *votes.entry(bin).or_default() += 1;
                 }
             }
+            if votes.len().saturating_sub(last_vote_accounting) >= 1024 {
+                let bytes = (votes.len() as u64)
+                    .saturating_mul((std::mem::size_of::<i64>() + std::mem::size_of::<usize>() + 16) as u64);
+                votes_lease.resize("audio_fingerprint.align_votes", bytes, yolo)?;
+                last_vote_accounting = votes.len();
+            }
         }
     }
-    // The strongest bin wins; a tie prefers the smaller absolute offset so
-    // the answer is deterministic.
+    if votes.len() > last_vote_accounting {
+        let bytes = (votes.len() as u64)
+            .saturating_mul((std::mem::size_of::<i64>() + std::mem::size_of::<usize>() + 16) as u64);
+        votes_lease.resize("audio_fingerprint.align_votes", bytes, yolo)?;
+    }
+    // Strict total order for deterministic tie-breaking:
+    // 1. Higher vote count wins.
+    // 2. Smaller absolute offset wins (using `unsigned_abs` to avoid i64::MIN overflow).
+    // 3. Larger signed offset wins so `+N` deterministically beats `-N` on exact ties.
     let best = votes
         .iter()
         .max_by(|left, right| {
             left.1
                 .cmp(right.1)
-                .then(right.0.abs().cmp(&left.0.abs()))
+                .then_with(|| right.0.unsigned_abs().cmp(&left.0.unsigned_abs()))
+                .then_with(|| left.0.cmp(right.0))
         })
         .map(|(bin, count)| (*bin, *count));
     let (best_bin, agreements) = match best {
@@ -957,12 +1946,12 @@ fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize
     // The confidence counts the distinct query hashes that agree on the
     // winning offset, so a chord repeated through a song cannot inflate it.
     let mut agreeing_hashes = 0usize;
-    for (hash, times) in &query_by_hash {
+    for (hash, times) in query_by_hash {
         if let Some(reference_times) = reference_by_hash.get(hash) {
             if times.iter().any(|&query_time| {
-                reference_times
-                    .iter()
-                    .any(|&reference_time| ((query_time - reference_time) * OFFSET_HZ).round() as i64 == best_bin)
+                reference_times.iter().any(|&reference_time| {
+                    ((query_time - reference_time) * OFFSET_HZ).round() as i64 == best_bin
+                })
             }) {
                 agreeing_hashes += 1;
             }
@@ -975,9 +1964,9 @@ fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize
     };
     let offset_seconds = best_bin as f64 / OFFSET_HZ as f64;
     let overlap_seconds =
-        (query.duration_seconds.min(reference.duration_seconds) - offset_seconds.abs()).max(0.0);
+        (query_duration_seconds.min(reference.duration_seconds) - offset_seconds.abs()).max(0.0);
     let _ = agreements;
-    Alignment {
+    Ok(Alignment {
         path: String::new(),
         offset_seconds,
         overlap_seconds,
@@ -985,7 +1974,128 @@ fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize
         agreements: agreeing_hashes,
         query_hashes,
         matched: false,
+    })
+}
+
+#[allow(dead_code)]
+fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize) -> Alignment {
+    let yolo = active_policy().mode.is_yolo();
+    let (query_by_hash, _query_lease) = build_hash_index(
+        query,
+        max_times_per_hash,
+        "audio_fingerprint.align_query",
+        yolo,
+    )
+    .expect("in-memory alignment query index fits within active memory budget");
+    align_with_query_index(
+        &query_by_hash,
+        query.duration_seconds,
+        reference,
+        max_times_per_hash,
+        yolo,
+    )
+    .expect("in-memory alignment fits within active memory budget")
+}
+
+/// Align every candidate against `query` across the configured worker pool,
+/// reusing one shared query hash index and preserving deterministic ordering.
+fn align_candidates_parallel(
+    query: &Fingerprint,
+    candidates: &[(String, Fingerprint)],
+    settings: &MatchSettings,
+    policy: &BudgetPolicy,
+) -> Result<Vec<Alignment>, String> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
     }
+    let yolo = policy.mode.is_yolo();
+    let (query_by_hash, _query_lease) = build_hash_index(
+        query,
+        settings.max_times_per_hash,
+        "audio_fingerprint.align_query",
+        yolo,
+    )?;
+    let worker_count = effective_worker_count(settings.workers, policy)
+        .min(candidates.len())
+        .max(1);
+    let mut alignments: Vec<Alignment> = if worker_count <= 1 {
+        let mut out = Vec::with_capacity(candidates.len());
+        for (path, reference) in candidates {
+            let mut alignment = align_with_query_index(
+                &query_by_hash,
+                query.duration_seconds,
+                reference,
+                settings.max_times_per_hash,
+                yolo,
+            )?;
+            alignment.path = path.clone();
+            alignment.matched = alignment.confidence_percent >= settings.threshold_percent
+                && alignment.overlap_seconds >= settings.min_match_seconds;
+            out.push(alignment);
+        }
+        out
+    } else {
+        let local_cfg = crate::memory_budget::local_config();
+        let next_index = AtomicUsize::new(0);
+        let query_ref = &query_by_hash;
+        let query_dur = query.duration_seconds;
+        let max_times = settings.max_times_per_hash;
+        let threshold = settings.threshold_percent;
+        let min_match = settings.min_match_seconds;
+        let worker_batches: Vec<Vec<(usize, Result<Alignment, String>)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    handles.push(scope.spawn(|| {
+                        let _local_guard =
+                            local_cfg.map(crate::memory_budget::enter_local_config);
+                        let mut local_out = Vec::new();
+                        loop {
+                            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                            if idx >= candidates.len() {
+                                break;
+                            }
+                            let (ref path, ref reference) = candidates[idx];
+                            let res = align_with_query_index(
+                                query_ref,
+                                query_dur,
+                                reference,
+                                max_times,
+                                yolo,
+                            )
+                            .map(|mut alignment| {
+                                alignment.path = path.clone();
+                                alignment.matched = alignment.confidence_percent >= threshold
+                                    && alignment.overlap_seconds >= min_match;
+                                alignment
+                            });
+                            local_out.push((idx, res));
+                        }
+                        local_out
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("candidate alignment worker completed"))
+                    .collect()
+            });
+        let mut slots: Vec<Option<Alignment>> = (0..candidates.len()).map(|_| None).collect();
+        for batch in worker_batches {
+            for (idx, result) in batch {
+                slots[idx] = Some(result?);
+            }
+        }
+        slots.into_iter().map(|slot| slot.unwrap()).collect()
+    };
+    alignments.sort_by(|left, right| {
+        right
+            .confidence_percent
+            .total_cmp(&left.confidence_percent)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.offset_seconds.total_cmp(&right.offset_seconds))
+            .then_with(|| right.overlap_seconds.total_cmp(&left.overlap_seconds))
+    });
+    Ok(alignments)
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,6 +2240,7 @@ fn status_report(settings: &MatchSettings) -> Result<Value, String> {
         "index_analysis": index_analysis,
         "threshold_percent": settings.threshold_percent,
         "min_match_seconds": settings.min_match_seconds,
+        "analysis_sample_rate": settings.analysis_sample_rate,
         "fft_size": settings.fft_size,
         "hop_samples": settings.hop_samples,
         "max_peaks_per_frame": settings.max_peaks_per_frame,
@@ -1290,48 +2401,108 @@ fn input_list(fields: &Map<String, Value>) -> Vec<String> {
     inputs
 }
 
-/// Fingerprint every file across the bounded worker pool, keeping the input
-/// order in the answers.
+/// Fingerprint every file across the worker pool while respecting R16
+/// memory-budget admission and preserving deterministic input order.
+/// When only one file is scanned (or tight memory headroom admits fewer
+/// concurrent file decoders), the remaining workers accelerate per-file FFT
+/// frame work instead of staying idle.
 fn scan_files(
     files: &[PathBuf],
     settings: &MatchSettings,
 ) -> Vec<Result<(Fingerprint, PathBuf), String>> {
-    let worker_count = if settings.workers == 0 {
-        std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(1)
-    } else {
-        settings.workers
-    };
-    let worker_count = worker_count.clamp(1, files.len().max(1));
-    if worker_count == 1 || files.len() <= 1 {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let policy = active_policy();
+    let total_workers = effective_worker_count(settings.workers, &policy);
+    if files.len() == 1 || total_workers <= 1 {
         return files
             .iter()
-            .map(|file| fingerprint_file(file, settings))
+            .map(|file| fingerprint_file_with_workers(file, settings, total_workers, &policy))
             .collect();
     }
-    let chunks: Vec<&[PathBuf]> = files
-        .chunks(files.len().div_ceil(worker_count))
-        .collect();
-    let mut handles = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        let owned: Vec<PathBuf> = chunk.to_vec();
-        let settings = settings.clone();
-        handles.push(std::thread::spawn(move || {
-            owned
-                .iter()
-                .map(|file| fingerprint_file(file, &settings))
-                .collect::<Vec<Result<(Fingerprint, PathBuf), String>>>()
-        }));
+    let max_concurrent_files = total_workers.min(files.len()).max(1);
+    let concurrent_files = if let Some(headroom) = available_headroom_bytes(&policy) {
+        let min_file_working_set = (settings.fft_size as u64)
+            .saturating_mul(std::mem::size_of::<f64>() as u64)
+            .saturating_mul(4)
+            .saturating_add(
+                (settings.fft_size as u64)
+                    .saturating_mul(std::mem::size_of::<f32>() as u64)
+                    .saturating_mul(2),
+            );
+        let max_non_wav_bytes = files
+            .iter()
+            .filter_map(|p| {
+                let is_wav = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"));
+                if is_wav {
+                    Some(min_file_working_set)
+                } else {
+                    std::fs::metadata(p).ok().map(|m| m.len().max(min_file_working_set))
+                }
+            })
+            .max()
+            .unwrap_or(min_file_working_set)
+            .max(1);
+        let admitted = (headroom / 2)
+            .checked_div(max_non_wav_bytes)
+            .unwrap_or(1)
+            .max(1) as usize;
+        max_concurrent_files.min(admitted).max(1)
+    } else {
+        max_concurrent_files
+    };
+    let per_file_workers = (total_workers / concurrent_files).max(1);
+    if concurrent_files <= 1 {
+        return files
+            .iter()
+            .map(|file| fingerprint_file_with_workers(file, settings, per_file_workers, &policy))
+            .collect();
     }
-    let mut outcomes = Vec::with_capacity(files.len());
-    for handle in handles {
-        match handle.join() {
-            Ok(mut chunk) => outcomes.append(&mut chunk),
-            Err(_) => outcomes.push(Err("A fingerprint worker stopped".into())),
+    let local_cfg = crate::memory_budget::local_config();
+    let next_index = AtomicUsize::new(0);
+    let worker_batches: Vec<Vec<(usize, Result<(Fingerprint, PathBuf), String>)>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(concurrent_files);
+            for _ in 0..concurrent_files {
+                handles.push(scope.spawn(|| {
+                    let _local_guard = local_cfg.map(crate::memory_budget::enter_local_config);
+                    let mut local_out = Vec::new();
+                    loop {
+                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                        if idx >= files.len() {
+                            break;
+                        }
+                        let outcome = fingerprint_file_with_workers(
+                            &files[idx],
+                            settings,
+                            per_file_workers,
+                            &policy,
+                        );
+                        local_out.push((idx, outcome));
+                    }
+                    local_out
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("file scan worker completed"))
+                .collect()
+        });
+    let mut slots: Vec<Option<Result<(Fingerprint, PathBuf), String>>> =
+        (0..files.len()).map(|_| None).collect();
+    for batch in worker_batches {
+        for (idx, outcome) in batch {
+            slots[idx] = Some(outcome);
         }
     }
-    outcomes
+    slots
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err("A fingerprint worker stopped".into())))
+        .collect()
 }
 
 fn match_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<Value, String> {
@@ -1416,20 +2587,8 @@ where
             )
         });
     }
-    let mut alignments: Vec<Alignment> = Vec::new();
-    for (path, reference) in &candidates {
-        let mut alignment = align(&query, reference, settings.max_times_per_hash);
-        alignment.path = path.clone();
-        alignment.matched = alignment.confidence_percent >= settings.threshold_percent
-            && alignment.overlap_seconds >= settings.min_match_seconds;
-        alignments.push(alignment);
-    }
-    alignments.sort_by(|left, right| {
-        right
-            .confidence_percent
-            .total_cmp(&left.confidence_percent)
-            .then(left.path.cmp(&right.path))
-    });
+    let policy = active_policy();
+    let alignments = align_candidates_parallel(&query, &candidates, settings, &policy)?;
     let matches: Vec<Value> = alignments
         .iter()
         .map(|alignment| {
@@ -1772,6 +2931,7 @@ mod tests {
             duration_seconds: 5.0,
             peak_count: 12,
             anchors: vec![(100, 0.25), (200, 0.5)],
+            anchor_lease: None,
         };
         let default_cfg = AnalysisConfig::from_settings(&MatchSettings::default());
         let record = IndexRecord {
@@ -1897,6 +3057,12 @@ mod tests {
         assert!(validate_default_field("threshold_percent", json!(101.0)).is_err());
         assert!(validate_default_field("threshold_percent", json!("high")).is_err());
         assert!(validate_default_field("min_match_seconds", json!(-0.1)).is_err());
+        assert!(validate_default_field("analysis_sample_rate", json!(8_000)).is_ok());
+        assert!(validate_default_field("analysis_sample_rate", json!(48_000)).is_ok());
+        assert!(validate_default_field("analysis_sample_rate", json!(0)).is_err());
+        assert!(validate_default_field("analysis_sample_rate", json!(-16_000)).is_err());
+        assert!(validate_default_field("analysis_sample_rate", json!("16000")).is_err());
+        assert!(validate_default_field("analysis_sample_rate", json!(u32::MAX as i64 + 1)).is_err());
         assert!(validate_default_field("fft_size", json!(3000)).is_err());
         assert!(validate_default_field("fft_size", json!("4096")).is_err());
         assert!(validate_default_field("hop_samples", json!(0)).is_err());
@@ -2139,6 +3305,43 @@ mod tests {
             );
         }
 
+        #[cfg(windows)]
+        {
+            let doomed_target = dir.join("doomed-junction-target");
+            std::fs::create_dir_all(&doomed_target).expect("create junction target");
+            let broken_junction = library_dir.join("dangling-junction");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&broken_junction)
+                .arg(&doomed_target)
+                .status()
+                .expect("mklink /J launches");
+            assert!(status.success(), "mklink /J failed: {status}");
+            std::fs::remove_dir(&doomed_target).expect("remove junction target");
+
+            let real_scan_err = operation(&json!({
+                "action": "scan",
+                "sources": [library_dir.to_string_lossy()],
+                "index_path": index_path.to_string_lossy(),
+            }))
+            .expect_err("real Windows scan must surface dangling junction metadata error");
+            assert!(
+                real_scan_err.contains("dangling-junction"),
+                "real Windows scan error names dangling junction: {real_scan_err}"
+            );
+            let real_match_err = operation(&json!({
+                "action": "match",
+                "source": query_wav.to_string_lossy(),
+                "sources": [library_dir.to_string_lossy()],
+            }))
+            .expect_err("real Windows match must surface dangling junction metadata error");
+            assert!(
+                real_match_err.contains("dangling-junction"),
+                "real Windows match error names dangling junction: {real_match_err}"
+            );
+            let _ = std::fs::remove_dir(&broken_junction);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2376,12 +3579,14 @@ mod tests {
             duration_seconds: 20.0,
             peak_count: ref_anchors.len(),
             anchors: ref_anchors,
+            anchor_lease: None,
         };
         let query = Fingerprint {
             sample_rate: sr,
             duration_seconds: 4.0,
             peak_count: query_anchors.len(),
             anchors: query_anchors,
+            anchor_lease: None,
         };
 
         let capped = align(&query, &reference, 8);
@@ -2404,5 +3609,337 @@ mod tests {
                 "limit={limit} should agree on all 7 hashes"
             );
         }
+    }
+
+    #[test]
+    fn align_tie_breaking_is_deterministic_on_equal_opposite_offsets() {
+        // Construct a query and reference with exact equal votes at +2.0s and -2.0s.
+        let reference = Fingerprint {
+            sample_rate: ANALYSIS_SAMPLE_RATE,
+            duration_seconds: 12.0,
+            peak_count: 8,
+            anchors: vec![
+                (10, 1.0),
+                (11, 2.0),
+                (12, 3.0),
+                (20, 5.0),
+                (21, 6.0),
+                (22, 7.0),
+            ],
+            anchor_lease: None,
+        };
+        let query = Fingerprint {
+            sample_rate: ANALYSIS_SAMPLE_RATE,
+            duration_seconds: 12.0,
+            peak_count: 8,
+            anchors: vec![
+                // Matches hashes 10..12 at query - ref = +2.0s (3 votes).
+                (10, 3.0),
+                (11, 4.0),
+                (12, 5.0),
+                // Matches hashes 20..22 at query - ref = -2.0s (3 votes).
+                (20, 3.0),
+                (21, 4.0),
+                (22, 5.0),
+            ],
+            anchor_lease: None,
+        };
+        let mut reversed_query = query.clone();
+        reversed_query.anchors.reverse();
+        let mut reversed_reference = reference.clone();
+        reversed_reference.anchors.reverse();
+
+        // Across many iterations and anchor permutations, tie-breaking must
+        // always pick +2.0s deterministically (never hash-order dependent).
+        for _ in 0..64 {
+            let a = align(&query, &reference, 0);
+            let b = align(&reversed_query, &reference, 0);
+            let c = align(&query, &reversed_reference, 0);
+            assert_eq!(a.offset_seconds, 2.0, "exact +N/-N tie must pick +N");
+            assert_eq!(b.offset_seconds, 2.0, "reversed query must pick +N");
+            assert_eq!(c.offset_seconds, 2.0, "reversed reference must pick +N");
+            assert_eq!(a.agreements, 3);
+        }
+
+        // Smaller absolute offset still beats larger absolute offset on equal votes
+        // even when the smaller magnitude is negative (-1.0s beats +3.0s).
+        let mag_ref = Fingerprint {
+            sample_rate: ANALYSIS_SAMPLE_RATE,
+            duration_seconds: 12.0,
+            peak_count: 4,
+            anchors: vec![(100, 4.0), (101, 5.0), (200, 1.0), (201, 2.0)],
+            anchor_lease: None,
+        };
+        let mag_query = Fingerprint {
+            sample_rate: ANALYSIS_SAMPLE_RATE,
+            duration_seconds: 12.0,
+            peak_count: 4,
+            anchors: vec![
+                // -1.0s (2 votes)
+                (100, 3.0),
+                (101, 4.0),
+                // +3.0s (2 votes)
+                (200, 4.0),
+                (201, 5.0),
+            ],
+            anchor_lease: None,
+        };
+        for _ in 0..32 {
+            let res = align(&mag_query, &mag_ref, 0);
+            assert_eq!(res.offset_seconds, -1.0, "smaller |offset| beats larger |offset|");
+        }
+    }
+
+    #[test]
+    fn parallel_single_file_and_candidate_alignment_match_serial_across_worker_counts() {
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
+        let dir = test_dir("parallel-single-and-align");
+        let samples_44k = tone_signal(44_100, 8);
+        let wav_path = dir.join("single-44k.wav");
+        write_pcm16_wav(&wav_path, 44_100, &samples_44k);
+
+        // 1. Streaming WAV + chunked sinc resampling matches full-buffer resample_f32 bit-for-bit.
+        let policy = active_policy();
+        let mut settings_1 = MatchSettings::default();
+        settings_1.workers = 1;
+        settings_1.analysis_sample_rate = 16_000;
+        let (fp_serial, _) =
+            fingerprint_file_with_workers(&wav_path, &settings_1, 1, &policy)
+                .expect("serial single-file fingerprint succeeds");
+
+        // Compare against explicit full-buffer resample_f32 + serial fingerprint_sound_budgeted.
+        let (mono_full, sr_full) = read_mono_budgeted(&wav_path, &policy).expect("read mono");
+        let resampled_full = disc_library::audio_codecs::resample_f32(
+            mono_full.as_slice(),
+            1,
+            sr_full,
+            16_000,
+        );
+        let fp_ref = fingerprint_sound_budgeted(
+            &resampled_full,
+            16_000,
+            settings_1.fft_size,
+            settings_1.hop_samples,
+            settings_1.max_peaks_per_frame,
+            1,
+            true,
+            &policy,
+        )
+        .expect("reference fingerprint succeeds");
+        assert_eq!(fp_serial.peak_count, fp_ref.peak_count);
+        assert_eq!(fp_serial.anchors, fp_ref.anchors);
+
+        // 2. Single-file parallel workers (2, 4, 12, and auto=0) match serial bit-for-bit.
+        for workers in [2usize, 4, 12, 0] {
+            let mut s = MatchSettings::default();
+            s.workers = workers;
+            s.analysis_sample_rate = 16_000;
+            let resolved = effective_worker_count(workers, &policy);
+            if workers > 0 {
+                assert_eq!(resolved, workers, "explicit worker count must not be clamped");
+            }
+            let (fp_par, _) = fingerprint_file(&wav_path, &s)
+                .expect("parallel single-file fingerprint succeeds");
+            assert_eq!(fp_par.peak_count, fp_serial.peak_count, "workers={workers}");
+            assert_eq!(fp_par.anchors, fp_serial.anchors, "workers={workers}");
+        }
+
+        // 3. Multi-candidate alignment across worker counts (1, 2, 4, 12, 0) is identical.
+        let base_16k = tone_signal(16_000, 8);
+        let query_fp = fingerprint_sound(&base_16k, 16_000, 4096, 1024, 8);
+        let mut candidates = Vec::new();
+        for idx in 0..8usize {
+            let sig = if idx % 2 == 0 {
+                let offset = (idx / 2) * 8_000;
+                base_16k[offset..].iter().map(|s| s * (0.3 + 0.1 * idx as f32)).collect::<Vec<f32>>()
+            } else {
+                noise_signal(16_000 * 6 + idx * 100)
+            };
+            let fp = fingerprint_sound(&sig, 16_000, 4096, 1024, 8);
+            candidates.push((format!("candidate-{idx:02}.wav"), fp));
+        }
+
+        let mut serial_settings = MatchSettings::default();
+        serial_settings.workers = 1;
+        let serial_aligns =
+            align_candidates_parallel(&query_fp, &candidates, &serial_settings, &policy)
+                .expect("serial candidate alignment succeeds");
+        for workers in [2usize, 4, 12, 0] {
+            let mut par_settings = MatchSettings::default();
+            par_settings.workers = workers;
+            let par_aligns =
+                align_candidates_parallel(&query_fp, &candidates, &par_settings, &policy)
+                    .expect("parallel candidate alignment succeeds");
+            assert_eq!(par_aligns.len(), serial_aligns.len());
+            for (lhs, rhs) in serial_aligns.iter().zip(par_aligns.iter()) {
+                assert_eq!(lhs.path, rhs.path, "workers={workers}");
+                assert_eq!(lhs.offset_seconds, rhs.offset_seconds, "workers={workers}");
+                assert_eq!(lhs.overlap_seconds, rhs.overlap_seconds, "workers={workers}");
+                assert_eq!(lhs.confidence_percent, rhs.confidence_percent, "workers={workers}");
+                assert_eq!(lhs.agreements, rhs.agreements, "workers={workers}");
+                assert_eq!(lhs.matched, rhs.matched, "workers={workers}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analysis_sample_rate_is_configurable_and_enforces_index_compatibility() {
+        let dir = test_dir("analysis-rate");
+        let samples = tone_signal(44_100, 8);
+        let gained: Vec<f32> = samples.iter().map(|s| s * 0.4).collect();
+        let orig = dir.join("orig.wav");
+        let copy = dir.join("copy.wav");
+        let index = dir.join("index.jsonl");
+        write_pcm16_wav(&orig, 44_100, &samples);
+        write_pcm16_wav(&copy, 44_100, &gained);
+
+        let scanned = operation(&json!({
+            "action": "scan",
+            "sources": [orig.to_string_lossy()],
+            "index_path": index.to_string_lossy(),
+            "analysis_sample_rate": 22_050,
+        }))
+        .expect("scan at 22050 Hz succeeds");
+        assert_eq!(scanned["indexed"], json!(1));
+        assert_eq!(scanned["analysis"]["analysis_sample_rate"], json!(22_050));
+
+        let status_same = operation(&json!({
+            "action": "status",
+            "index_path": index.to_string_lossy(),
+            "analysis_sample_rate": 22_050,
+        }))
+        .expect("status at 22050 Hz succeeds");
+        assert_eq!(status_same["analysis_sample_rate"], json!(22_050));
+        assert_eq!(status_same["compatible"], json!(true));
+
+        let matched = operation(&json!({
+            "action": "match",
+            "source": copy.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+            "analysis_sample_rate": 22_050,
+        }))
+        .expect("match at 22050 Hz succeeds");
+        assert_eq!(matched["matched"], json!(1));
+        assert_eq!(matched["analysis"]["analysis_sample_rate"], json!(22_050));
+
+        // Mismatched analysis_sample_rate refuses match cleanly.
+        let mismatch = operation(&json!({
+            "action": "match",
+            "source": copy.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+            "analysis_sample_rate": 8_000,
+        }))
+        .expect_err("match at mismatched analysis_sample_rate must fail");
+        assert!(
+            mismatch.contains("incompatible") && mismatch.contains("analysis_sample_rate=22050"),
+            "error explains analysis_sample_rate mismatch: {mismatch}"
+        );
+
+        // Reindex under 8000 Hz updates index and restores matching.
+        let reindexed = operation(&json!({
+            "action": "index",
+            "index_path": index.to_string_lossy(),
+            "analysis_sample_rate": 8_000,
+            "reindex": true,
+        }))
+        .expect("reindex at 8000 Hz succeeds");
+        assert_eq!(reindexed["reindexed"], json!(1));
+        assert_eq!(reindexed["compatible"], json!(true));
+
+        let matched_8k = operation(&json!({
+            "action": "match",
+            "source": copy.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+            "analysis_sample_rate": 8_000,
+        }))
+        .expect("match at 8000 Hz succeeds after reindex");
+        assert_eq!(matched_8k["matched"], json!(1));
+        assert_eq!(matched_8k["analysis"]["analysis_sample_rate"], json!(8_000));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_budget_admits_streams_and_enforces_standard_vs_yolo() {
+        use crate::memory_budget::{
+            enter_local_config, shared_ledger, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
+        };
+
+        // Follow memory_budget.rs lock hierarchy: test_env_lock BEFORE SharedBudgetTestGuard.
+        let _env_lock = crate::overrides::test_env_lock();
+        let _budget_guard = SharedBudgetTestGuard::lock();
+        let dir = test_dir("memory-budget");
+        // Write a 24-second 48 kHz mono 16-bit WAV (~2.30 MB on disk; decoded
+        // f32 PCM would be ~4.61 MB plus ~1.54 MB resampled = ~6.15 MB if
+        // materialized all at once).
+        let samples = tone_signal(48_000, 24);
+        let wav = dir.join("long-48k.wav");
+        write_pcm16_wav(&wav, 48_000, &samples);
+
+        // 1. Standard mode with ceiling smaller than the minimum FFT scratch refuses cleanly.
+        {
+            let _guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(16 * 1024),
+                reserve: Some(0),
+            });
+            let err = operation(&json!({
+                "action": "fingerprint",
+                "source": wav.to_string_lossy(),
+            }))
+            .expect_err("tiny Standard ceiling must refuse fingerprint");
+            assert!(
+                err.contains("resident memory") || err.contains("memory budget"),
+                "budget error explains memory limit: {err}"
+            );
+        }
+
+        // 2. Standard mode with a 2.0 MB streaming headroom (< 6.15 MB full
+        //    materialized decoded + resampled buffers) succeeds via WAV streaming
+        //    and bounded chunk processing.
+        {
+            let baseline_resident = shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status()
+                .resident_system;
+            let _guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline_resident.saturating_add(2_000_000)),
+                reserve: Some(0),
+            });
+            let streamed = operation(&json!({
+                "action": "fingerprint",
+                "source": wav.to_string_lossy(),
+                "workers": 2,
+            }))
+            .expect("streaming WAV fingerprint fits inside 2.0 MB Standard headroom");
+            assert!(streamed["hash_count"].as_u64().unwrap_or(0) > 100);
+        }
+
+        // 3. YOLO mode lifts software memory ceilings even when ceiling_bytes is tiny.
+        {
+            let _guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Yolo,
+                ceiling: Ceiling::Bytes(16 * 1024),
+                reserve: Some(0),
+            });
+            let yolo_fp = operation(&json!({
+                "action": "fingerprint",
+                "source": wav.to_string_lossy(),
+            }))
+            .expect("YOLO mode lifts software memory ceiling");
+            assert!(yolo_fp["hash_count"].as_u64().unwrap_or(0) > 100);
+            assert_eq!(
+                effective_worker_count(0, &active_policy()),
+                crate::memory_budget::host_cpu_cores(),
+                "YOLO with workers=0 uses all available cores"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10308,6 +10308,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "index_path": {"type": "string", "minLength": 1},
                     "threshold_percent": {"type": "number", "minimum": 0, "maximum": 100},
                     "min_match_seconds": {"type": "number", "minimum": 0},
+                    "analysis_sample_rate": {"type": "integer", "minimum": 1},
                     "fft_size": {"type": "integer", "minimum": 256},
                     "hop_samples": {"type": "integer", "minimum": 1},
                     "max_peaks_per_frame": {"type": "integer", "minimum": 0},
@@ -15256,6 +15257,7 @@ mod tests {
     #[test]
     fn replay_save_accounts_snapshot_copy_bytes_and_honors_yolo_uncapped() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let _data = crate::overrides::TestDataDir::new("replay-save-copy-accounting");
         let out = replay_test_dir("copy-accounting");
         let studio = filled_replay_studio();

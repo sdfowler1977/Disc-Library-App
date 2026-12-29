@@ -981,6 +981,7 @@ fn served_mcp_carries_the_operation() {
     assert_eq!(schema["properties"]["threshold_percent"]["minimum"], json!(0));
     assert_eq!(schema["properties"]["threshold_percent"]["maximum"], json!(100));
     assert_eq!(schema["properties"]["min_match_seconds"]["minimum"], json!(0));
+    assert_eq!(schema["properties"]["analysis_sample_rate"]["minimum"], json!(1));
     assert_eq!(schema["properties"]["fft_size"]["minimum"], json!(256));
     assert_eq!(schema["properties"]["hop_samples"]["minimum"], json!(1));
     assert_eq!(schema["properties"]["max_peaks_per_frame"]["minimum"], json!(0));
@@ -1387,6 +1388,178 @@ fn folder_enumeration_errors_surface_through_cli_and_served_rpc() {
         );
         assert_eq!(healthy_cli["matched"], json!(1));
     }
+
+    #[cfg(windows)]
+    {
+        // On Windows, exercise a real dangling NTFS junction reparse point
+        // inside a readable folder alongside valid-copy.wav (requires no
+        // admin elevation or Developer Mode) so folder-enumeration failure
+        // assertions always execute on Windows across CLI, MCP, and direct RPC.
+        struct CleanupJunction(PathBuf);
+        impl Drop for CleanupJunction {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        let doomed_target = fixtures.root.join("doomed-junction-target");
+        fs::create_dir_all(&doomed_target).expect("create junction target");
+        let broken_junction = broken_folder.join("broken-junction");
+        let mklink_status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&broken_junction)
+            .arg(&doomed_target)
+            .status()
+            .expect("mklink /J launches");
+        assert!(mklink_status.success(), "mklink /J failed: {mklink_status}");
+        fs::remove_dir(&doomed_target).expect("remove junction target");
+        let _cleanup = CleanupJunction(broken_junction);
+
+        let locked_index = fixtures.root.join("win-enum-scan.jsonl");
+        let cli_scan_err = fingerprint_fails(
+            data,
+            &json!({
+                "action": "scan",
+                "sources": [broken_folder.display().to_string()],
+                "index_path": locked_index.display().to_string(),
+                "recursive": true,
+            }),
+        );
+        assert!(
+            cli_scan_err.contains("broken-junction"),
+            "Windows CLI scan error names dangling junction: {cli_scan_err}"
+        );
+        assert!(
+            !locked_index.exists(),
+            "failed Windows CLI folder scan must not write a partial index"
+        );
+
+        let cli_match_err = fingerprint_fails(
+            data,
+            &json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [broken_folder.display().to_string()],
+                "recursive": true,
+            }),
+        );
+        assert!(
+            cli_match_err.contains("broken-junction"),
+            "Windows CLI match error names dangling junction: {cli_match_err}"
+        );
+
+        let server = Server::start(data);
+
+        let mcp_scan = server.call(
+            "audio_fingerprint",
+            json!({
+                "action": "scan",
+                "sources": [broken_folder.display().to_string()],
+                "index_path": locked_index.display().to_string(),
+                "recursive": true,
+            }),
+        );
+        assert_eq!(mcp_scan["isError"], json!(true), "{mcp_scan}");
+        assert!(mcp_scan.get("structuredContent").is_none());
+        let mcp_scan_msg = mcp_scan["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            mcp_scan_msg.contains("broken-junction"),
+            "Windows MCP scan error names dangling junction: {mcp_scan_msg}"
+        );
+
+        let mcp_match = server.call(
+            "audio_fingerprint",
+            json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [broken_folder.display().to_string()],
+                "recursive": true,
+            }),
+        );
+        assert_eq!(mcp_match["isError"], json!(true), "{mcp_match}");
+        assert!(mcp_match.get("structuredContent").is_none());
+        let mcp_match_msg = mcp_match["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            mcp_match_msg.contains("broken-junction"),
+            "Windows MCP match error names dangling junction: {mcp_match_msg}"
+        );
+
+        let (rpc_status, rpc_match) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "audio_fingerprint",
+            "params": {
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [broken_folder.display().to_string()],
+                "recursive": true,
+            },
+        }));
+        assert_eq!(rpc_status, 200);
+        let rpc_err_msg = rpc_match["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            rpc_err_msg.contains("broken-junction"),
+            "Windows direct RPC match error names dangling junction: {rpc_match}"
+        );
+
+        // Also exercise ACL-denied subfolder enumeration on Windows when the
+        // account enforces explicit DENY ACLs (restored unconditionally on drop).
+        struct ResetAcl(PathBuf);
+        impl Drop for ResetAcl {
+            fn drop(&mut self) {
+                let _ = Command::new("icacls").arg(&self.0).arg("/reset").status();
+            }
+        }
+        let acl_folder = fixtures.root.join("win-acl-folder");
+        let locked_sub = acl_folder.join("locked-subfolder");
+        fs::create_dir_all(&locked_sub).expect("create acl folder");
+        fs::copy(&fixtures.gained, acl_folder.join("good.wav")).expect("copy good wav");
+        fs::copy(&fixtures.gained, locked_sub.join("hidden.wav")).expect("copy hidden wav");
+        let _reset_acl = ResetAcl(locked_sub.clone());
+        let deny_ok = Command::new("icacls")
+            .arg(&locked_sub)
+            .args(["/deny", "*S-1-1-0:(OI)(CI)(RX)"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if deny_ok && fs::read_dir(&locked_sub).is_err() {
+            let acl_scan_err = fingerprint_fails(
+                data,
+                &json!({
+                    "action": "scan",
+                    "sources": [acl_folder.display().to_string()],
+                    "index_path": fixtures.root.join("acl-scan.jsonl").display().to_string(),
+                    "recursive": true,
+                }),
+            );
+            assert!(
+                acl_scan_err.contains("locked-subfolder"),
+                "Windows ACL scan error names locked subfolder: {acl_scan_err}"
+            );
+        }
+
+        // Scoped failure isolation: healthy match on valid fixtures still
+        // succeeds on the same running MCP server and via CLI.
+        let healthy_mcp = server.call(
+            "audio_fingerprint",
+            json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [fixtures.nested.display().to_string()],
+            }),
+        );
+        assert_eq!(healthy_mcp["isError"], json!(false), "{healthy_mcp}");
+        assert_eq!(healthy_mcp["structuredContent"]["matched"], json!(1));
+
+        let healthy_cli = fingerprint_ok(
+            data,
+            &json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [fixtures.gained.display().to_string()],
+            }),
+        );
+        assert_eq!(healthy_cli["matched"], json!(1));
+    }
 }
 
 #[test]
@@ -1657,4 +1830,224 @@ fn peak_and_hash_limits_configurable_via_settings_cli_and_mcp() {
                 > capped_entry["agreements"].as_u64().unwrap(),
         "unlimited max_times_per_hash retains more agreeing evidence than cap=2: capped={capped_entry}, unlimited={unlimited_entry}"
     );
+}
+
+#[test]
+fn analysis_sample_rate_configurable_across_settings_cli_and_mcp() {
+    let fixtures = Fixtures::build("analysis-rate-e2e");
+    let data = &fixtures.data;
+
+    // 1. Settings round-trip and invalid refusals.
+    settings_set(data, "audio_fingerprint.analysis_sample_rate=22050");
+    assert_eq!(
+        settings_get(data, "audio_fingerprint.analysis_sample_rate")["value"],
+        json!(22_050)
+    );
+    let status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(status["analysis_sample_rate"], json!(22_050));
+
+    let zero_err = cli_fails(
+        data,
+        &["--settings-set", "audio_fingerprint.analysis_sample_rate=0"],
+    );
+    assert!(!zero_err.trim().is_empty());
+    let neg_err = fingerprint_fails(
+        data,
+        &json!({"action": "status", "analysis_sample_rate": -100}),
+    );
+    assert!(neg_err.contains("sample rate"));
+
+    // 2. Scan and match at saved 22050 Hz via CLI, then verify mismatch at 8000 Hz.
+    let scanned = fingerprint_ok(
+        data,
+        &json!({
+            "action": "scan",
+            "sources": [fixtures.original.display().to_string()],
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(scanned["indexed"], json!(1));
+    assert_eq!(scanned["analysis"]["analysis_sample_rate"], json!(22_050));
+
+    let matched = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.resampled.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(matched["matched"], json!(1));
+    assert_eq!(matched["analysis"]["analysis_sample_rate"], json!(22_050));
+
+    let incompat = fingerprint_fails(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.gained.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "analysis_sample_rate": 8_000,
+        }),
+    );
+    assert!(
+        incompat.contains("incompatible") && incompat.contains("analysis_sample_rate=22050"),
+        "CLI mismatch reports stored analysis_sample_rate: {incompat}"
+    );
+
+    // 3. Reindex and match at 8000 Hz over served MCP.
+    let server = Server::start(data);
+    let mcp_reindex = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "index",
+            "index_path": fixtures.index.display().to_string(),
+            "analysis_sample_rate": 8_000,
+            "reindex": true,
+        }),
+    );
+    assert_eq!(mcp_reindex["isError"], json!(false), "{mcp_reindex}");
+    assert_eq!(mcp_reindex["structuredContent"]["reindexed"], json!(1));
+    assert_eq!(mcp_reindex["structuredContent"]["compatible"], json!(true));
+
+    let mcp_match = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.gained.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "analysis_sample_rate": 8_000,
+        }),
+    );
+    assert_eq!(mcp_match["isError"], json!(false), "{mcp_match}");
+    assert_eq!(mcp_match["structuredContent"]["matched"], json!(1));
+    assert_eq!(
+        mcp_match["structuredContent"]["analysis"]["analysis_sample_rate"],
+        json!(8_000)
+    );
+}
+
+#[test]
+fn parallel_workers_and_memory_budget_modes_end_to_end() {
+    let fixtures = Fixtures::build("workers-budget-e2e");
+    let data = &fixtures.data;
+
+    // 1. Single-file fingerprint and multi-candidate match produce identical
+    //    deterministic outputs across workers=1, workers=4, workers=10, and workers=0.
+    let fp_1 = fingerprint_ok(
+        data,
+        &json!({
+            "action": "fingerprint",
+            "source": fixtures.original.display().to_string(),
+            "workers": 1,
+        }),
+    );
+    for workers in [4usize, 10, 0] {
+        let fp_w = fingerprint_ok(
+            data,
+            &json!({
+                "action": "fingerprint",
+                "source": fixtures.original.display().to_string(),
+                "workers": workers,
+            }),
+        );
+        assert_eq!(fp_w["peak_count"], fp_1["peak_count"], "workers={workers}");
+        assert_eq!(fp_w["hash_count"], fp_1["hash_count"], "workers={workers}");
+    }
+
+    let _ = scan(
+        data,
+        &fixtures.index,
+        &[
+            &fixtures.gained,
+            &fixtures.trimmed,
+            &fixtures.resampled,
+            &fixtures.unrelated,
+        ],
+        false,
+    );
+    let match_1 = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "workers": 1,
+        }),
+    );
+    for workers in [4usize, 10, 0] {
+        let match_w = fingerprint_ok(
+            data,
+            &json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "index_path": fixtures.index.display().to_string(),
+                "workers": workers,
+            }),
+        );
+        assert_eq!(match_w["matches"], match_1["matches"], "workers={workers}");
+    }
+
+    // 2. Standard mode with a streaming ceiling (1.2 MB < raw 48 kHz decoded f32 + resampled
+    //    size of ~2.9 MB) succeeds via streaming WAV + bounded chunks.
+    settings_set(data, "memory_budget.mode=standard");
+    settings_set(data, "memory_budget.ceiling_bytes=1200000");
+    let streamed_fp = fingerprint_ok(
+        data,
+        &json!({
+            "action": "fingerprint",
+            "source": fixtures.resampled.display().to_string(),
+            "workers": 2,
+        }),
+    );
+    assert_eq!(streamed_fp["sample_rate"], json!(48_000));
+    assert!(streamed_fp["hash_count"].as_u64().unwrap_or(0) > 100);
+
+    // 3. Standard mode with a tiny ceiling (16 KiB) refuses the over-budget
+    //    operation cleanly on both CLI and served MCP without breaking unrelated
+    //    operations on the same server.
+    settings_set(data, "memory_budget.ceiling_bytes=16384");
+    let budget_err = fingerprint_fails(
+        data,
+        &json!({
+            "action": "fingerprint",
+            "source": fixtures.original.display().to_string(),
+        }),
+    );
+    assert!(
+        budget_err.contains("resident memory") || budget_err.contains("memory budget"),
+        "CLI Standard over-budget error explains budget refusal: {budget_err}"
+    );
+
+    let server = Server::start(data);
+    let mcp_over = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "fingerprint",
+            "source": fixtures.original.display().to_string(),
+        }),
+    );
+    assert_eq!(mcp_over["isError"], json!(true), "{mcp_over}");
+    let mcp_msg = mcp_over["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        mcp_msg.contains("resident memory") || mcp_msg.contains("memory budget"),
+        "MCP over-budget error explains budget refusal: {mcp_msg}"
+    );
+    // Scoped failure isolation: unrelated settings_get stays healthy on the same server.
+    let settings_ok = server.call(
+        "settings_get",
+        json!({"key": "audio_fingerprint.analysis_sample_rate"}),
+    );
+    assert_eq!(settings_ok["isError"], json!(false), "{settings_ok}");
+
+    // 4. Switching to YOLO mode lifts software memory budget caps even with
+    //    ceiling_bytes=16384 still configured.
+    settings_set(data, "memory_budget.mode=yolo");
+    let yolo_fp = fingerprint_ok(
+        data,
+        &json!({
+            "action": "fingerprint",
+            "source": fixtures.original.display().to_string(),
+        }),
+    );
+    assert_eq!(yolo_fp["hash_count"], fp_1["hash_count"]);
 }

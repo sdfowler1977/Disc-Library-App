@@ -2298,6 +2298,7 @@ mod tests {
                 let _ = crate::memory_budget::apply_shared_config(self.0);
             }
         }
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let prev = crate::memory_budget::shared_config();
         let _restore = BudgetRestore(prev);
         let _ = crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f2f7bc8e903aa6828d25d648793249087a25ab7928d1e22bdb36f9a25605fdf3",
+  "content_digest": "sha256:54dd91f7f851507e9bcae4ef7e95df2c79551b3d807ca6ca2c8c36989165d781",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -610,6 +610,37 @@
         "start_number:uint",
         "digits:uint",
         "overwrite:bool",
+        "workers:uint",
+        "yolo:bool"
+      ]
+    },
+    "dds_sequence": {
+      "label": "DDS texture sequence",
+      "actions": [
+        "export",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "folder:path",
+        "output:path",
+        "compression:choice:uncompressed_rgba|uncompressed_rgba16|uncompressed_rgba16f|bc1|bc2|bc3|bc4|bc5|bc6|bc7",
+        "header:choice:classic|dx10",
+        "mipmaps:bool",
+        "alpha:choice:source|opaque|premultiplied",
+        "import_codec:choice:auto|uncompressed_rgba|prores_4444|prores_4444_xq|h264",
+        "bitrate_kbps:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "read_cache_frames:uint",
+        "memory_budget_mb:uint",
         "workers:uint",
         "yolo:bool"
       ]
@@ -1798,6 +1829,33 @@
         "container:choice:auto|mp4|mov",
         "fade_in_ms:uint",
         "fade_out_ms:uint"
+      ]
+    },
+    "audio_visualization": {
+      "label": "Audio visualization",
+      "fields": [
+        "source:path",
+        "output:path",
+        "background:path",
+        "title:text",
+        "show_title:bool",
+        "width:uint",
+        "height:uint",
+        "fps:uint",
+        "denominator:uint",
+        "fft_size:uint",
+        "smoothing:float",
+        "frequency_scale:choice:linear|log",
+        "colors:choice:default|ember|ocean|mono",
+        "codec:choice:auto|h264|rdd36",
+        "container:choice:auto|mp4|mov",
+        "rdd36_profile:choice:proxy|lt|standard|hq|4444|4444_xq",
+        "h264_rate_control:choice:crf|cqp|vbr|cbr|lossless",
+        "h264_crf:uint",
+        "h264_bitrate_kbps:uint",
+        "audio_track_mode:choice:select|mix",
+        "audio_track:uint",
+        "workers:uint"
       ]
     },
     "render_queue": {
@@ -3265,7 +3323,7 @@
       "label": "Acoustic fingerprint",
       "description": "Find matching recordings across files and folders after re-encoding, gain change or trimming.",
       "actions": ["status", "fingerprint", "scan", "match", "index"],
-      "fields": ["source:path", "sources:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
+      "fields": ["source:path", "sources:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
     },
     "autopilot": {
       "label": "Autopilot",
