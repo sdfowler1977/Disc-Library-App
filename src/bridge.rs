@@ -12108,12 +12108,20 @@ impl App for Desktop {
                 if key == "memory_budget.mode" {
                     crate::overrides::remove_cli_override("memory_budget_mode");
                 }
+                if key == "compute.parallel_encodes" {
+                    crate::overrides::remove_cli_override("parallel_encodes");
+                }
+                if key == "compute.io_chunk_bytes" {
+                    crate::overrides::remove_cli_override("io_chunk_bytes");
+                }
                 if key == "stream.max_fanout_frames" {
                     crate::overrides::remove_cli_override("stream_max_fanout_frames");
                 } else if key == "stream.max_buffer_frames" {
                     crate::overrides::remove_cli_override("stream_max_buffer_frames");
                 }
-                if key.starts_with("memory_budget.") {
+                if key.starts_with("memory_budget.")
+                    || matches!(key, "compute.parallel_encodes" | "compute.io_chunk_bytes")
+                {
                     crate::engine_cli::sync_memory_budget_settings()?;
                     if key == "memory_budget.mode" {
                         self.studio.clear_replay_mode_override();
