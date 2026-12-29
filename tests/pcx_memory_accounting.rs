@@ -957,3 +957,349 @@ fn decode_file_with_resident_accounts_for_caller_bytes_alongside_file() {
     drop(decoded);
     assert_eq!(shared_reserved_host_bytes(), base);
 }
+
+/// Allocate and touch `capacity` bytes, then truncate to `len` filled with
+/// `fill` so the returned `Vec<u8>` retains its full backing heap allocation.
+fn over_capacity_vec(len: usize, capacity: usize, fill: u8) -> Vec<u8> {
+    assert!(capacity >= len);
+    let mut buf = vec![fill; capacity];
+    buf.truncate(len);
+    assert_eq!(buf.len(), len);
+    assert!(
+        buf.capacity() >= capacity,
+        "truncated Vec must retain at least {capacity} bytes of capacity"
+    );
+    buf
+}
+
+/// Spare `Vec` capacity in `Decoded::new`, `Decoded::new_with_resident`,
+/// `replace_image`, `set_rgb`, and `set_alpha` is accounted for in the active
+/// R16 memory ledger so an oversized backing allocation truncated to a small
+/// pixel count cannot bypass the memory ceiling.
+#[test]
+fn vec_capacity_is_accounted_in_constructor_and_replacement_apis() {
+    const CEILING_4_MIB: u64 = 4 * 1024 * 1024;
+    const HUGE_CAP: usize = 64 * 1024 * 1024;
+    const SMALL_CAP: usize = 2 * 1024 * 1024;
+
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(CEILING_4_MIB));
+    let base = shared_reserved_host_bytes();
+
+    // 1. Direct audit reproduction: 64 MiB allocated and touched RGB Vec
+    //    truncated to 3 bytes (1x1 image) must be refused under a 4 MiB
+    //    Standard ceiling by Decoded::new and Decoded::new_with_resident.
+    let huge_rgb = over_capacity_vec(3, HUGE_CAP, 0xAA);
+    let huge_rgb_cap = huge_rgb.capacity() as u64;
+    let huge_rgb_image = Image::new(1, 1, huge_rgb, None).expect("1x1 RGB image builds");
+    assert_eq!(huge_rgb_image.retained_bytes() as u64, huge_rgb_cap);
+    let err = Decoded::new(huge_rgb_image, PixelFormat::Rgb24, Compression::None)
+        .expect_err("Decoded::new must refuse excess RGB Vec capacity above ceiling");
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal must name memory budget: {err}"
+    );
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base,
+        "refused Decoded::new must leave no reservation behind"
+    );
+
+    // Excess capacity in the alpha plane must also be refused by constructor.
+    let huge_alpha = over_capacity_vec(1, HUGE_CAP, 0xCC);
+    let huge_alpha_cap = huge_alpha.capacity() as u64;
+    let huge_alpha_image =
+        Image::new(1, 1, vec![1, 2, 3], Some(huge_alpha)).expect("1x1 RGBA image builds");
+    assert_eq!(
+        huge_alpha_image.retained_bytes() as u64,
+        3 + huge_alpha_cap
+    );
+    let err = Decoded::new_with_resident(
+        huge_alpha_image,
+        PixelFormat::Rgba32,
+        Compression::None,
+        0,
+    )
+    .expect_err("Decoded::new_with_resident must refuse excess alpha Vec capacity above ceiling");
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal must name memory budget: {err}"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // Scoped-failure check: a normal 1x1 picture still constructs cleanly
+    // under the same 4 MiB Standard ceiling right after the refusals.
+    let mut decoded = Decoded::new(
+        Image::new(1, 1, vec![0x11, 0x22, 0x33], Some(vec![0xFF])).expect("1x1 image builds"),
+        PixelFormat::Rgba32,
+        Compression::None,
+    )
+    .expect("normal 1x1 image succeeds under 4 MiB ceiling");
+    assert_eq!(decoded.retained_bytes(), 4);
+    assert_eq!(decoded.leased_bytes(), 4);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + 4);
+
+    // 2. replace_image must refuse excess capacity in either RGB or alpha.
+    let overcap_replace_rgb =
+        Image::new(1, 1, over_capacity_vec(3, HUGE_CAP, 0x55), None).expect("builds");
+    let err = decoded
+        .replace_image(overcap_replace_rgb)
+        .expect_err("replace_image must refuse excess RGB capacity above ceiling");
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal must name memory budget: {err}"
+    );
+    assert_eq!(decoded.colour(0), [0x11, 0x22, 0x33]);
+    assert_eq!(decoded.alpha().expect("alpha preserved"), &[0xFF]);
+    assert_eq!(decoded.leased_bytes(), 4);
+    assert_eq!(shared_reserved_host_bytes(), base + 4);
+
+    let overcap_replace_alpha = Image::new(
+        1,
+        1,
+        vec![0x10, 0x20, 0x30],
+        Some(over_capacity_vec(1, HUGE_CAP, 0x80)),
+    )
+    .expect("builds");
+    assert!(
+        decoded.replace_image(overcap_replace_alpha).is_err(),
+        "replace_image must refuse excess alpha capacity above ceiling"
+    );
+    assert_eq!(decoded.colour(0), [0x11, 0x22, 0x33]);
+    assert_eq!(shared_reserved_host_bytes(), base + 4);
+
+    // 3. set_rgb must refuse excess capacity above ceiling.
+    let err = decoded
+        .set_rgb(over_capacity_vec(3, HUGE_CAP, 0x44))
+        .expect_err("set_rgb must refuse excess Vec capacity above ceiling");
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal must name memory budget: {err}"
+    );
+    assert_eq!(decoded.colour(0), [0x11, 0x22, 0x33]);
+    assert_eq!(decoded.leased_bytes(), 4);
+    assert_eq!(shared_reserved_host_bytes(), base + 4);
+
+    // 4. set_alpha must refuse excess capacity above ceiling.
+    let err = decoded
+        .set_alpha(Some(over_capacity_vec(1, HUGE_CAP, 0x77)))
+        .expect_err("set_alpha must refuse excess Vec capacity above ceiling");
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal must name memory budget: {err}"
+    );
+    assert_eq!(decoded.alpha().expect("alpha preserved"), &[0xFF]);
+    assert_eq!(decoded.leased_bytes(), 4);
+    assert_eq!(shared_reserved_host_bytes(), base + 4);
+
+    // 5. When excess capacity fits within the ceiling, constructor and
+    //    replacement APIs succeed and keep the full capacity leased truthfully.
+    let cap_rgb = over_capacity_vec(3, SMALL_CAP, 0x90);
+    let cap_rgb_bytes = cap_rgb.capacity() as u64;
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(4 + cap_rgb_bytes - 1));
+    assert!(
+        decoded
+            .set_rgb(over_capacity_vec(3, SMALL_CAP, 0x90))
+            .is_err(),
+        "set_rgb must refuse 1 byte below exact simultaneous capacity peak"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base + 4);
+
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(4 + cap_rgb_bytes));
+    decoded
+        .set_rgb(cap_rgb)
+        .expect("set_rgb succeeds at exact simultaneous capacity peak");
+    assert_eq!(decoded.colour(0), [0x90, 0x90, 0x90]);
+    assert_eq!(decoded.retained_bytes() as u64, cap_rgb_bytes + 1);
+    assert_eq!(decoded.leased_bytes() as u64, cap_rgb_bytes + 1);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + cap_rgb_bytes + 1);
+
+    // Removing alpha while RGB holds excess capacity must preserve RGB's full
+    // capacity reservation rather than shrinking to rgb.len().
+    decoded
+        .set_alpha(None)
+        .expect("set_alpha(None) shrinks only the removed alpha plane");
+    assert_eq!(decoded.retained_bytes() as u64, cap_rgb_bytes);
+    assert_eq!(decoded.leased_bytes() as u64, cap_rgb_bytes);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + cap_rgb_bytes);
+
+    // Adding an over-capacity alpha plane must require peak headroom for both
+    // the current over-capacity RGB and the incoming over-capacity alpha.
+    let cap_alpha = over_capacity_vec(1, SMALL_CAP, 0xA0);
+    let cap_alpha_bytes = cap_alpha.capacity() as u64;
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(cap_rgb_bytes + cap_alpha_bytes - 1),
+    );
+    assert!(
+        decoded
+            .set_alpha(Some(over_capacity_vec(1, SMALL_CAP, 0xA0)))
+            .is_err(),
+        "set_alpha must refuse 1 byte below combined capacity ceiling"
+    );
+    assert!(decoded.alpha().is_none());
+    assert_eq!(shared_reserved_host_bytes(), base + cap_rgb_bytes);
+
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(cap_rgb_bytes + cap_alpha_bytes),
+    );
+    decoded
+        .set_alpha(Some(cap_alpha))
+        .expect("set_alpha succeeds at exact combined capacity ceiling");
+    assert_eq!(
+        decoded.retained_bytes() as u64,
+        cap_rgb_bytes + cap_alpha_bytes
+    );
+    assert_eq!(
+        decoded.leased_bytes() as u64,
+        cap_rgb_bytes + cap_alpha_bytes
+    );
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + cap_rgb_bytes + cap_alpha_bytes
+    );
+
+    // Replacing RGB with a compact Vec while alpha holds excess capacity must
+    // preserve alpha's full capacity reservation.
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(cap_rgb_bytes + cap_alpha_bytes + 3),
+    );
+    decoded
+        .set_rgb(vec![0x01, 0x02, 0x03])
+        .expect("set_rgb with compact Vec fits peak");
+    assert_eq!(decoded.retained_bytes() as u64, 3 + cap_alpha_bytes);
+    assert_eq!(decoded.leased_bytes() as u64, 3 + cap_alpha_bytes);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + 3 + cap_alpha_bytes);
+
+    // try_clone allocates exact-sized buffers (not the source's spare capacity)
+    // and holds a matching compact reservation.
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(3 + cap_alpha_bytes + 4),
+    );
+    let cloned = decoded
+        .try_clone()
+        .expect("try_clone needs only compact pixel buffer size");
+    assert_eq!(cloned.retained_bytes(), 4);
+    assert_eq!(cloned.leased_bytes(), 4);
+    assert_eq!(cloned.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + 3 + cap_alpha_bytes + 4);
+    drop(cloned);
+    assert_eq!(shared_reserved_host_bytes(), base + 3 + cap_alpha_bytes);
+
+    // clear_alpha releases the full over-capacity alpha allocation immediately.
+    decoded.clear_alpha();
+    assert_eq!(decoded.retained_bytes(), 3);
+    assert_eq!(decoded.leased_bytes(), 3);
+    assert_eq!(shared_reserved_host_bytes(), base + 3);
+
+    // replace_image with an over-capacity image checks exact peak and updates
+    // the live lease to the new image's capacity.
+    let replace_cap_img = Image::new(
+        1,
+        1,
+        over_capacity_vec(3, SMALL_CAP, 0xB1),
+        Some(over_capacity_vec(1, SMALL_CAP, 0xB2)),
+    )
+    .expect("over-capacity replacement builds");
+    let replace_cap_bytes = replace_cap_img.retained_bytes() as u64;
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(3 + replace_cap_bytes - 1),
+    );
+    assert!(
+        decoded
+            .replace_image(
+                Image::new(
+                    1,
+                    1,
+                    over_capacity_vec(3, SMALL_CAP, 0xB1),
+                    Some(over_capacity_vec(1, SMALL_CAP, 0xB2)),
+                )
+                .expect("builds"),
+            )
+            .is_err(),
+        "replace_image must refuse 1 byte below exact capacity peak"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base + 3);
+
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(3 + replace_cap_bytes),
+    );
+    decoded
+        .replace_image(replace_cap_img)
+        .expect("replace_image succeeds at exact capacity peak");
+    assert_eq!(decoded.retained_bytes() as u64, replace_cap_bytes);
+    assert_eq!(decoded.leased_bytes() as u64, replace_cap_bytes);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + replace_cap_bytes);
+
+    // Decoded::new_with_resident exact capacity + caller resident boundary.
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(cap_rgb_bytes));
+    assert!(
+        Decoded::new_with_resident(
+            Image::new(1, 1, over_capacity_vec(3, SMALL_CAP, 0xC1), None).expect("builds"),
+            PixelFormat::Rgb24,
+            Compression::None,
+            1,
+        )
+        .is_err(),
+        "caller resident byte must tip exact capacity ceiling over budget"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    let constructed = Decoded::new_with_resident(
+        Image::new(1, 1, over_capacity_vec(3, SMALL_CAP, 0xC1), None).expect("builds"),
+        PixelFormat::Rgb24,
+        Compression::None,
+        0,
+    )
+    .expect("Decoded::new_with_resident succeeds at exact capacity ceiling");
+    assert_eq!(constructed.retained_bytes() as u64, cap_rgb_bytes);
+    assert_eq!(constructed.leased_bytes() as u64, cap_rgb_bytes);
+    assert_eq!(constructed.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + cap_rgb_bytes);
+    drop(constructed);
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // 6. YOLO mode permits over-capacity construction and replacement uncapped
+    //    while truthfully recording full allocated Vec capacities in the ledger.
+    let _ = budget(ResourceMode::Yolo, Ceiling::Bytes(TIGHT));
+    let mut yolo = Decoded::new(
+        Image::new(1, 1, over_capacity_vec(3, SMALL_CAP, 0xD1), None).expect("builds"),
+        PixelFormat::Rgb24,
+        Compression::None,
+    )
+    .expect("YOLO allows over-capacity Decoded::new uncapped");
+    assert_eq!(yolo.retained_bytes() as u64, cap_rgb_bytes);
+    assert_eq!(yolo.leased_bytes() as u64, cap_rgb_bytes);
+    assert_eq!(yolo.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + cap_rgb_bytes);
+
+    yolo.set_alpha(Some(over_capacity_vec(1, SMALL_CAP, 0xD2)))
+        .expect("YOLO allows over-capacity set_alpha uncapped");
+    assert_eq!(
+        yolo.retained_bytes() as u64,
+        cap_rgb_bytes + cap_alpha_bytes
+    );
+    assert_eq!(
+        yolo.leased_bytes() as u64,
+        cap_rgb_bytes + cap_alpha_bytes
+    );
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + cap_rgb_bytes + cap_alpha_bytes
+    );
+
+    drop(yolo);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}

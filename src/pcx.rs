@@ -177,11 +177,12 @@ impl Image {
         Ok(())
     }
 
-    /// Total pixel buffer bytes this picture holds.
+    /// Total allocated pixel buffer bytes this picture holds, including any
+    /// spare `Vec` capacity retained on the heap.
     pub fn retained_bytes(&self) -> usize {
         self.rgb
-            .len()
-            .saturating_add(self.alpha.as_ref().map_or(0, Vec::len))
+            .capacity()
+            .saturating_add(self.alpha.as_ref().map_or(0, Vec::capacity))
     }
 
     /// The number of pixels in the picture.
@@ -276,7 +277,8 @@ pub struct Decoded {
 
 impl Decoded {
     /// Construct a retained decoded picture after validating its buffers and
-    /// reserving them against the active R16 memory ledger.
+    /// reserving their allocated `Vec` capacities against the active R16
+    /// memory ledger.
     pub fn new(
         image: Image,
         format: PixelFormat,
@@ -285,8 +287,9 @@ impl Decoded {
         Self::new_with_resident(image, format, compression, 0)
     }
 
-    /// Construct a retained decoded picture while accounting for `resident`
-    /// unreserved bytes already held by the caller.
+    /// Construct a retained decoded picture while reserving its buffers'
+    /// allocated `Vec` capacities and accounting for `resident` unreserved
+    /// bytes already held by the caller.
     pub fn new_with_resident(
         image: Image,
         format: PixelFormat,
@@ -362,9 +365,10 @@ impl Decoded {
     }
 
     /// Replace the retained picture after validating its buffers and reserving
-    /// peak simultaneous memory (both the currently retained buffers and the
-    /// incoming replacement buffers) before dropping the old buffers and
-    /// shrinking the reservation to the new size.
+    /// peak simultaneous allocated memory (both the currently retained buffers
+    /// and the incoming replacement buffers' full `Vec` capacities) before
+    /// dropping the old buffers and shrinking the reservation to the new
+    /// retained capacity.
     pub fn replace_image(&mut self, image: Image) -> Result<(), String> {
         image.validate_buffers()?;
         let next_bytes = image.retained_bytes() as u64;
@@ -378,10 +382,10 @@ impl Decoded {
         Ok(())
     }
 
-    /// Replace the colour samples while reserving peak simultaneous memory
-    /// (both the currently retained picture buffers and the incoming colour
-    /// buffer) before dropping the old colour buffer and shrinking the
-    /// reservation back to the retained size.
+    /// Replace the colour samples while reserving peak simultaneous allocated
+    /// memory (both the currently retained picture buffers and the incoming
+    /// colour buffer's full `Vec` capacity) before dropping the old colour
+    /// buffer and shrinking the reservation to the new retained capacity.
     pub fn set_rgb(&mut self, rgb: Vec<u8>) -> Result<(), String> {
         let expected = self
             .image
@@ -391,44 +395,36 @@ impl Decoded {
         if rgb.len() != expected {
             return Err("the picture holds a wrong number of colour samples".into());
         }
-        let incoming_bytes = rgb.len() as u64;
-        let next_bytes = rgb
-            .len()
-            .saturating_add(self.image.alpha.as_ref().map_or(0, Vec::len))
-            as u64;
+        let incoming_bytes = rgb.capacity() as u64;
         if incoming_bytes > 0 {
             self.memory_lease
                 .expand(incoming_bytes, self.unreserved_resident_bytes() as u64)?;
         }
         let old_rgb = std::mem::replace(&mut self.image.rgb, rgb);
         drop(old_rgb);
-        self.memory_lease.shrink(next_bytes);
+        self.memory_lease.shrink(self.retained_bytes() as u64);
         Ok(())
     }
 
     /// Replace, add, or remove the alpha plane while reserving peak
-    /// simultaneous memory (including both the old and incoming alpha planes
-    /// when replacing an existing plane) before dropping the old buffer and
-    /// shrinking the reservation to the retained size.
+    /// simultaneous allocated memory (including both the old and incoming
+    /// alpha planes' full `Vec` capacities when replacing an existing plane)
+    /// before dropping the old buffer and shrinking the reservation to the
+    /// retained capacity.
     pub fn set_alpha(&mut self, alpha: Option<Vec<u8>>) -> Result<(), String> {
         if let Some(plane) = &alpha {
             if plane.len() != self.image.pixels() {
                 return Err("the picture holds a wrong number of alpha samples".into());
             }
         }
-        let incoming_bytes = alpha.as_ref().map_or(0, Vec::len) as u64;
-        let next_bytes = self
-            .image
-            .rgb
-            .len()
-            .saturating_add(alpha.as_ref().map_or(0, Vec::len)) as u64;
+        let incoming_bytes = alpha.as_ref().map_or(0, Vec::capacity) as u64;
         if incoming_bytes > 0 {
             self.memory_lease
                 .expand(incoming_bytes, self.unreserved_resident_bytes() as u64)?;
         }
         let old_alpha = std::mem::replace(&mut self.image.alpha, alpha);
         drop(old_alpha);
-        self.memory_lease.shrink(next_bytes);
+        self.memory_lease.shrink(self.retained_bytes() as u64);
         Ok(())
     }
 
@@ -447,6 +443,14 @@ impl Decoded {
                 return Err(format!("cannot allocate PCX alpha buffer: {err}"));
             }
             plane.resize(pixels, fill);
+            let extra = plane.capacity().saturating_sub(pixels) as u64;
+            if extra > 0 {
+                if let Err(err) = self.memory_lease.expand(extra, 0) {
+                    drop(plane);
+                    self.memory_lease.shrink(prev_bytes);
+                    return Err(err);
+                }
+            }
             self.image.alpha = Some(plane);
         }
         Ok(self
@@ -464,7 +468,8 @@ impl Decoded {
         self.memory_lease.shrink(self.retained_bytes() as u64);
     }
 
-    /// Total pixel buffer bytes this picture currently retains.
+    /// Total allocated pixel buffer bytes this picture currently retains,
+    /// including any spare `Vec` capacity.
     pub fn retained_bytes(&self) -> usize {
         self.image.retained_bytes()
     }
@@ -484,9 +489,13 @@ impl Decoded {
     /// ledger before allocating, so an over-budget copy is refused instead of
     /// quietly exceeding the ceiling.
     pub fn try_clone(&self) -> Result<Decoded, String> {
-        let bytes = self.retained_bytes();
-        let lease = crate::memory_budget::reserve_host_memory(
-            bytes as u64,
+        let copy_bytes = self
+            .image
+            .rgb
+            .len()
+            .saturating_add(self.image.alpha.as_ref().map_or(0, Vec::len));
+        let mut lease = crate::memory_budget::reserve_host_memory(
+            copy_bytes as u64,
             self.unreserved_resident_bytes() as u64,
         )?;
         let mut rgb = Vec::new();
@@ -503,15 +512,20 @@ impl Decoded {
             }
             None => None,
         };
+        let image = Image {
+            width: self.image.width,
+            height: self.image.height,
+            rgb,
+            alpha,
+        };
+        let retained = image.retained_bytes() as u64;
+        if retained > lease.bytes() {
+            lease.expand(retained - lease.bytes(), 0)?;
+        }
         Ok(Decoded {
             format: self.format,
             compression: self.compression,
-            image: Image {
-                width: self.image.width,
-                height: self.image.height,
-                rgb,
-                alpha,
-            },
+            image,
             memory_lease: lease,
         })
     }
@@ -949,10 +963,15 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
 
     let image = Image::new(info.width, info.height, rgb, alpha)?;
     // The scanline buffer dies with this frame, so the reservation now covers
-    // only the colour and alpha buffers the picture keeps alive.
+    // only the colour and alpha buffers (including capacity) the picture keeps
+    // alive.
     drop(scanline);
-    let retained = image.retained_bytes();
-    lease.shrink(retained as u64);
+    let retained = image.retained_bytes() as u64;
+    if retained > lease.bytes() {
+        lease.expand(retained - lease.bytes(), 0)?;
+    } else {
+        lease.shrink(retained);
+    }
     Ok(Decoded {
         format: info.format,
         compression: info.compression,
