@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:19f0ffd80e16046ea70d6736f8c789758e46c001a920462b7de4c2728a7ef039",
+  "content_digest": "sha256:d98c439c2f112644623c446d08e3256221d1884dcb618b0bf390f0824b5b4371",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -200,6 +200,22 @@
         "cut_change_percent:uint",
         "cut_block_level:uint",
         "keyframes:list:time_ms.uint|center_x.float|center_y.float|width.float|height.float"
+      ]
+    },
+    "bonus_extras": {
+      "label": "Bonus extras",
+      "fields": [
+        "action:choice:scan|export",
+        "source:path",
+        "output:path",
+        "label:text",
+        "movie:text",
+        "folder:text",
+        "name_template:text",
+        "container:choice:auto|mp4|mkv",
+        "height:uint",
+        "replace:bool",
+        "titles:list:uint"
       ]
     },
     "chroma_key": {

@@ -6364,6 +6364,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "bonus_extras",
+        "Find trailers, featurettes, behind-the-scenes, deleted scenes, interviews and bonus-disc titles, then save them beside the movie (action, source, output, movie, titles, folder, name_template, container, height, replace)",
+        "{}",
+    ),
+    (
         "chroma_key",
         "Chroma, luma and spill keying (source, output, key_color, space, similarity, smoothness, choke, feather, preview, workers, bitrate_kbps)",
         "{}",
@@ -12625,6 +12630,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["auto", "standard", "performance", "yolo"],
         ),
         (
+            "disc.bonus_extras_policy",
+            "Bonus extras handling (Auto-save, Review before saving, Skip extras)",
+            "review",
+            &["auto", "review", "skip"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -13092,6 +13103,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
         ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
         ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
+        (
+            "disc.bonus_extras_folder",
+            "Folder for saved bonus extras (empty keeps them beside the movie)",
+            "",
+        ),
+        (
+            "disc.bonus_extras_name_template",
+            "Bonus extras file name template ({movie}, {kind})",
+            "{movie} - {kind}",
+        ),
         (
             "disc.aacs_keydb_path",
             "Blu-ray AACS KEYDB.cfg path (empty for auto-detect)",
