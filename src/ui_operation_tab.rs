@@ -17682,6 +17682,19 @@ impl App {
                             "mov" => "MOV",
                             "linear" => "Linear",
                             "log" => "Log",
+                            "proxy" => "Proxy",
+                            "lt" => "LT",
+                            "standard" => "Standard",
+                            "hq" => "HQ",
+                            "4444" => "4444",
+                            "4444_xq" => "4444 XQ",
+                            "crf" => "CRF",
+                            "cqp" => "CQP",
+                            "vbr" => "VBR",
+                            "cbr" => "CBR",
+                            "lossless" => "Lossless",
+                            "select" => "Select",
+                            "mix" => "Mix",
                             other => other,
                         }
                     } else if self.operation.kind == "photo_slideshow" {
@@ -20270,8 +20283,8 @@ mod operation_tests {
         app.draw(&mut canvas);
         snapshot(&mut canvas, "panel.png");
 
-        // The panel paginates the fifteen controls and shows the first nine.
-        assert_eq!(app.operation.visible_fields().len(), 15);
+        // The panel paginates the twenty-two controls across three pages and shows the first nine.
+        assert_eq!(app.operation.visible_fields().len(), 22);
         assert!(app.hits.iter().any(|h| h.action == "op:field:source"));
         assert!(app.hits.iter().any(|h| h.action == "op:field:output"));
         assert!(app.hits.iter().any(|h| h.action == "op:field:title"));
@@ -20322,6 +20335,10 @@ mod operation_tests {
             .collect();
         assert_eq!(codec_choices, vec!["auto", "h264", "rdd36"]);
         assert!(app.hits.iter().any(|h| h.action == "op:choice:container:mp4"));
+        assert!(app.hits.iter().any(|h| h.action.starts_with("op:choice:rdd36_profile:")));
+        assert!(app.hits.iter().any(|h| h.action.starts_with("op:choice:h264_rate_control:")));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:h264_crf"));
+        assert!(app.hits.iter().any(|h| h.action == "op:fields:2"));
         app.action("op:field:fft_size").unwrap();
         app.input("1024");
         app.action("op:field:smoothing").unwrap();
@@ -20332,6 +20349,25 @@ mod operation_tests {
         app.action("op:choice:colors:ember").unwrap();
         app.action("op:choice:codec:h264").unwrap();
         app.action("op:choice:container:mp4").unwrap();
+        app.action("op:choice:rdd36_profile:standard").unwrap();
+        app.action("op:choice:h264_rate_control:cqp").unwrap();
+        app.action("op:field:h264_crf").unwrap();
+        app.input("20");
+
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:h264_bitrate_kbps"));
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:audio_track_mode:select"));
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:audio_track_mode:mix"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:audio_track"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:workers"));
+        app.action("op:field:h264_bitrate_kbps").unwrap();
+        app.input("2400");
+        app.action("op:choice:audio_track_mode:select").unwrap();
+        app.action("op:field:audio_track").unwrap();
+        app.input("1");
+        app.action("op:field:workers").unwrap();
+        app.input("2");
 
         let payload = app.operation.payload().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
@@ -20349,6 +20385,13 @@ mod operation_tests {
         assert_eq!(parsed["colors"], serde_json::json!("ember"));
         assert_eq!(parsed["codec"], serde_json::json!("h264"));
         assert_eq!(parsed["container"], serde_json::json!("mp4"));
+        assert_eq!(parsed["rdd36_profile"], serde_json::json!("standard"));
+        assert_eq!(parsed["h264_rate_control"], serde_json::json!("cqp"));
+        assert_eq!(parsed["h264_crf"], serde_json::json!(20));
+        assert_eq!(parsed["h264_bitrate_kbps"], serde_json::json!(2400));
+        assert_eq!(parsed["audio_track_mode"], serde_json::json!("select"));
+        assert_eq!(parsed["audio_track"], serde_json::json!(1));
+        assert_eq!(parsed["workers"], serde_json::json!(2));
         assert!(parsed.get("background").is_none());
 
         execute(&mut app, &mut canvas);
@@ -20363,6 +20406,13 @@ mod operation_tests {
         assert_eq!(response["colors"], serde_json::json!("ember"));
         assert_eq!(response["frequency_scale"], serde_json::json!("linear"));
         assert_eq!(response["fft_size"], serde_json::json!(1024));
+        assert_eq!(response["h264_rate_control"], serde_json::json!("cqp"));
+        assert_eq!(response["h264_crf"], serde_json::json!(20));
+        assert_eq!(response["h264_bitrate_kbps"], serde_json::json!(2400));
+        assert_eq!(response["audio_track_mode"], serde_json::json!("select"));
+        assert_eq!(response["selected_audio_track"], serde_json::json!(1));
+        assert_eq!(response["source_audio_tracks"], serde_json::json!(1));
+        assert_eq!(response["workers"], serde_json::json!(2));
         assert_eq!(response["sample_rate"], serde_json::json!(44100));
         assert_eq!(response["channels"], serde_json::json!(2));
         assert_eq!(response["audio_samples"], serde_json::json!(44100));

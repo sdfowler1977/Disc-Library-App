@@ -758,6 +758,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 // The title is optional: an empty title falls back to the
                 // source file name, so the saved default may carry none.
                 props["title"]["minLength"] = json!(0);
+                props["fft_size"]["minimum"] = json!(64);
+                props["h264_crf"]["maximum"] = json!(51);
+                props["audio_track"]["minimum"] = json!(1);
             }
             "capture_studio_widgets" => {
                 props["state"] = json!({"type":"object"});

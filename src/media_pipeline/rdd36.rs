@@ -11,9 +11,9 @@ use std::f64::consts::PI;
 
 pub type R<T> = Result<T, String>;
 
-/// SMPTE RDD 36 4:2:2 intraframe mezzanine profile.
+/// SMPTE RDD 36 intraframe mezzanine profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ProResProfile {
+pub enum Rdd36Profile {
     /// SMPTE RDD 36 422 Proxy (`apco`) — lightweight offline proxy editing.
     Proxy,
     /// SMPTE RDD 36 422 LT (`apcs`) — broadcast / compact mezzanine.
@@ -23,13 +23,21 @@ pub enum ProResProfile {
     /// SMPTE RDD 36 422 HQ (`apch`) — high-bitrate mastering mezzanine.
     Hq,
     /// SMPTE RDD 36 4444 (`ap4h`) — 12-bit 4:4:4 mastering with optional 8/16-bit alpha.
-    ProRes4444,
+    Yuv4444,
     /// SMPTE RDD 36 4444 XQ (`ap4x`) — highest-precision 12-bit 4:4:4 with optional 8/16-bit alpha.
-    ProRes4444Xq,
+    Yuv4444Xq,
 }
 
-/// Neutral SMPTE RDD 36 profile alias.
-pub type Rdd36Profile = ProResProfile;
+/// Compatibility alias for legacy internal callers of [`Rdd36Profile`].
+pub type ProResProfile = Rdd36Profile;
+
+#[allow(non_upper_case_globals)]
+impl Rdd36Profile {
+    /// Compatibility alias for [`Rdd36Profile::Yuv4444`].
+    pub const ProRes4444: Self = Self::Yuv4444;
+    /// Compatibility alias for [`Rdd36Profile::Yuv4444Xq`].
+    pub const ProRes4444Xq: Self = Self::Yuv4444Xq;
+}
 
 const QMAT_PROXY: [u8; 64] = [
     4,  7,  9, 11, 13, 14, 15, 63,
@@ -75,7 +83,7 @@ const QMAT_HQ: [u8; 64] = [
     4,  4,  4,  4,  5,  6,  7,  7,
 ];
 
-impl ProResProfile {
+impl Rdd36Profile {
     /// QuickTime sample entry FourCC.
     pub const fn fourcc(self) -> [u8; 4] {
         match self {
@@ -83,25 +91,37 @@ impl ProResProfile {
             Self::Lt => *b"apcs",
             Self::Standard => *b"apcn",
             Self::Hq => *b"apch",
-            Self::ProRes4444 => *b"ap4h",
-            Self::ProRes4444Xq => *b"ap4x",
+            Self::Yuv4444 => *b"ap4h",
+            Self::Yuv4444Xq => *b"ap4x",
         }
     }
 
     /// True for 12-bit 4:4:4 profiles (`ap4h` / `ap4x`).
     pub const fn is_444(self) -> bool {
-        matches!(self, Self::ProRes4444 | Self::ProRes4444Xq)
+        matches!(self, Self::Yuv4444 | Self::Yuv4444Xq)
     }
 
-    /// Canonical settings identifier.
+    /// Neutral SMPTE RDD 36 profile identifier.
+    pub const fn rdd36_key(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Lt => "lt",
+            Self::Standard => "standard",
+            Self::Hq => "hq",
+            Self::Yuv4444 => "4444",
+            Self::Yuv4444Xq => "4444_xq",
+        }
+    }
+
+    /// Legacy settings identifier retained for existing callers.
     pub const fn key(self) -> &'static str {
         match self {
             Self::Proxy => "prores_proxy",
             Self::Lt => "prores_lt",
             Self::Standard => "prores_422",
             Self::Hq => "prores_422_hq",
-            Self::ProRes4444 => "prores_4444",
-            Self::ProRes4444Xq => "prores_4444_xq",
+            Self::Yuv4444 => "prores_4444",
+            Self::Yuv4444Xq => "prores_4444_xq",
         }
     }
 
@@ -112,8 +132,8 @@ impl ProResProfile {
             Self::Lt => "SMPTE RDD 36 422 LT",
             Self::Standard => "SMPTE RDD 36 422",
             Self::Hq => "SMPTE RDD 36 422 HQ",
-            Self::ProRes4444 => "SMPTE RDD 36 4444",
-            Self::ProRes4444Xq => "SMPTE RDD 36 4444 XQ",
+            Self::Yuv4444 => "SMPTE RDD 36 4444",
+            Self::Yuv4444Xq => "SMPTE RDD 36 4444 XQ",
         };
         let mut out = [0u8; 32];
         let len = text.len().min(31);
@@ -129,8 +149,8 @@ impl ProResProfile {
             Self::Lt => 10,
             Self::Standard => 6,
             Self::Hq => 3,
-            Self::ProRes4444 => 2,
-            Self::ProRes4444Xq => 1,
+            Self::Yuv4444 => 2,
+            Self::Yuv4444Xq => 1,
         }
     }
 
@@ -145,21 +165,27 @@ impl ProResProfile {
             Self::Proxy => &QMAT_PROXY,
             Self::Lt => &QMAT_LT,
             Self::Standard => &QMAT_STANDARD,
-            Self::Hq | Self::ProRes4444 | Self::ProRes4444Xq => &QMAT_HQ,
+            Self::Hq | Self::Yuv4444 | Self::Yuv4444Xq => &QMAT_HQ,
         }
     }
 
-    /// Parse a profile name or QuickTime FourCC.
+    /// Parse a neutral SMPTE RDD 36 profile name, legacy compatibility alias, or FourCC.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "prores_proxy" | "prores-proxy" | "apco" => Some(Self::Proxy),
-            "prores_lt" | "prores-lt" | "apcs" => Some(Self::Lt),
-            "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => Some(Self::Standard),
-            "prores_hq" | "prores-hq" | "prores_422_hq" | "prores422hq" | "apch" => Some(Self::Hq),
-            "prores_4444" | "prores-4444" | "prores4444" | "ap4h" => Some(Self::ProRes4444),
-            "prores_4444_xq" | "prores-4444-xq" | "prores4444xq" | "ap4x" => {
-                Some(Self::ProRes4444Xq)
+            "proxy" | "rdd36_proxy" | "rdd36-proxy" | "prores_proxy" | "prores-proxy" | "apco" => {
+                Some(Self::Proxy)
             }
+            "lt" | "rdd36_lt" | "rdd36-lt" | "prores_lt" | "prores-lt" | "apcs" => Some(Self::Lt),
+            "standard" | "422" | "rdd36" | "rdd36_422" | "rdd36-422" | "rdd36_standard"
+            | "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => {
+                Some(Self::Standard)
+            }
+            "hq" | "422_hq" | "rdd36_hq" | "rdd36-hq" | "rdd36_422_hq" | "prores_hq"
+            | "prores-hq" | "prores_422_hq" | "prores422hq" | "apch" => Some(Self::Hq),
+            "4444" | "rdd36_4444" | "rdd36-4444" | "prores_4444" | "prores-4444"
+            | "prores4444" | "ap4h" => Some(Self::Yuv4444),
+            "4444_xq" | "4444-xq" | "rdd36_4444_xq" | "rdd36-4444-xq" | "prores_4444_xq"
+            | "prores-4444-xq" | "prores4444xq" | "ap4x" => Some(Self::Yuv4444Xq),
             _ => None,
         }
     }
@@ -197,7 +223,7 @@ impl ProResProfile {
                 6, 7, 7, 9, 10, 11, 14, 17,
                 7, 7, 9, 10, 11, 14, 17, 21,
             ],
-            Self::Hq | Self::ProRes4444 => [
+            Self::Hq | Self::Yuv4444 => [
                 4, 4, 4, 4, 4, 4, 4, 4,
                 4, 4, 4, 4, 4, 4, 4, 4,
                 4, 4, 4, 4, 4, 4, 4, 4,
@@ -207,7 +233,7 @@ impl ProResProfile {
                 4, 4, 4, 4, 5, 5, 6, 7,
                 4, 4, 4, 4, 5, 6, 7, 7,
             ],
-            Self::ProRes4444Xq => [4; 64],
+            Self::Yuv4444Xq => [4; 64],
         }
     }
 
@@ -244,7 +270,7 @@ impl ProResProfile {
                 6, 7, 7, 9, 10, 11, 14, 17,
                 7, 7, 9, 10, 11, 14, 17, 21,
             ],
-            Self::Hq | Self::ProRes4444 => [
+            Self::Hq | Self::Yuv4444 => [
                 4, 4, 4, 4, 4, 4, 4, 4,
                 4, 4, 4, 4, 4, 4, 4, 4,
                 4, 4, 4, 4, 4, 4, 4, 4,
@@ -254,7 +280,7 @@ impl ProResProfile {
                 4, 4, 4, 4, 5, 5, 6, 7,
                 4, 4, 4, 4, 5, 6, 7, 7,
             ],
-            Self::ProRes4444Xq => [4; 64],
+            Self::Yuv4444Xq => [4; 64],
         }
     }
 
@@ -264,15 +290,20 @@ impl ProResProfile {
             b"apcs" => Some(Self::Lt),
             b"apcn" => Some(Self::Standard),
             b"apch" => Some(Self::Hq),
-            b"ap4h" => Some(Self::ProRes4444),
-            b"ap4x" => Some(Self::ProRes4444Xq),
+            b"ap4h" => Some(Self::Yuv4444),
+            b"ap4x" => Some(Self::Yuv4444Xq),
             _ => None,
         }
     }
 
-    /// True for any decodable ProRes FourCC (422 family + 4444 / 4444 XQ).
-    pub fn is_prores_fourcc(tag: &[u8; 4]) -> bool {
+    /// True for any decodable SMPTE RDD 36 FourCC (422 family + 4444 / 4444 XQ).
+    pub fn is_rdd36_fourcc(tag: &[u8; 4]) -> bool {
         matches!(tag, b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x")
+    }
+
+    /// Compatibility alias for [`Self::is_rdd36_fourcc`].
+    pub fn is_prores_fourcc(tag: &[u8; 4]) -> bool {
+        Self::is_rdd36_fourcc(tag)
     }
 }
 
@@ -303,16 +334,18 @@ const LEVEL_CODEBOOK: [u8; 10] = [0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28
 
 /// Color signaling metadata written into the SMPTE RDD 36 frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProResColorInfo {
+pub struct Rdd36ColorInfo {
     pub primaries: u8,
     pub transfer: u8,
     pub matrix: u8,
     pub interlace_mode: u8,
 }
 
-pub type ProResColor = ProResColorInfo;
+/// Compatibility aliases for [`Rdd36ColorInfo`].
+pub type ProResColorInfo = Rdd36ColorInfo;
+pub type ProResColor = Rdd36ColorInfo;
 
-impl Default for ProResColorInfo {
+impl Default for Rdd36ColorInfo {
     fn default() -> Self {
         Self {
             primaries: 1, // BT.709
@@ -325,55 +358,58 @@ impl Default for ProResColorInfo {
 
 /// Parsed SMPTE RDD 36 frame header summary for pre-allocation budget admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProResFrameHeader {
+pub struct Rdd36FrameHeader {
     pub width: usize,
     pub height: usize,
     pub chroma_format: u8,
     pub bitstream_version: u8,
     pub alpha_channel_type: u8,
-    pub color: ProResColorInfo,
+    pub color: Rdd36ColorInfo,
     pub declared_size: usize,
 }
 
+/// Compatibility alias for [`Rdd36FrameHeader`].
+pub type ProResFrameHeader = Rdd36FrameHeader;
+
 /// Inspect a SMPTE RDD 36 frame header without allocating picture planes.
-pub fn inspect_prores_header(frame: &[u8]) -> R<ProResFrameHeader> {
+pub fn inspect_rdd36_header(frame: &[u8]) -> R<Rdd36FrameHeader> {
     if frame.len() < 28 {
-        return Err("ProRes frame is too short".into());
+        return Err("SMPTE RDD 36 frame is too short".into());
     }
     let declared_size = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
     if &frame[4..8] != b"icpf" {
-        return Err("ProRes frame missing 'icpf' atom signature".into());
+        return Err("SMPTE RDD 36 frame missing 'icpf' atom signature".into());
     }
     if declared_size > frame.len() || declared_size < 28 {
         return Err(format!(
-            "ProRes frame declared size {declared_size} exceeds buffer {}",
+            "SMPTE RDD 36 frame declared size {declared_size} exceeds buffer {}",
             frame.len()
         ));
     }
     let hdr_size = u16::from_be_bytes(frame[8..10].try_into().unwrap()) as usize;
     if hdr_size < 20 || 8 + hdr_size > declared_size {
-        return Err("ProRes frame header size out of bounds".into());
+        return Err("SMPTE RDD 36 frame header size out of bounds".into());
     }
     let bitstream_version = frame[11];
     let w = u16::from_be_bytes(frame[16..18].try_into().unwrap()) as usize;
     let h = u16::from_be_bytes(frame[18..20].try_into().unwrap()) as usize;
     if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
-        return Err("ProRes frame has invalid dimensions".into());
+        return Err("SMPTE RDD 36 frame has invalid dimensions".into());
     }
     let flags = frame[20];
     let chroma_format = (flags >> 6) & 3;
     if !matches!(chroma_format, 2 | 3) {
-        return Err(format!("Unsupported ProRes chroma_format {chroma_format}"));
+        return Err(format!("Unsupported SMPTE RDD 36 chroma_format {chroma_format}"));
     }
     let interlace_mode = (flags >> 2) & 3;
-    let color = ProResColorInfo {
+    let color = Rdd36ColorInfo {
         primaries: frame[22],
         transfer: frame[23],
         matrix: frame[24],
         interlace_mode,
     };
     let alpha_channel_type = frame[25] & 0x0f;
-    Ok(ProResFrameHeader {
+    Ok(Rdd36FrameHeader {
         width: w,
         height: h,
         chroma_format,
@@ -384,12 +420,17 @@ pub fn inspect_prores_header(frame: &[u8]) -> R<ProResFrameHeader> {
     })
 }
 
-/// Estimate peak resident memory (bytes) required to decode one ProRes frame
+/// Compatibility wrapper for [`inspect_rdd36_header`].
+pub fn inspect_prores_header(frame: &[u8]) -> R<Rdd36FrameHeader> {
+    inspect_rdd36_header(frame)
+}
+
+/// Estimate peak resident memory (bytes) required to decode one SMPTE RDD 36 frame
 /// into planar 10/12-bit YCbCr (+ optional alpha), RGB24, and RGBA16 buffers.
-pub fn prores_decode_working_bytes(hdr: &ProResFrameHeader) -> R<u64> {
+pub fn rdd36_decode_working_bytes(hdr: &Rdd36FrameHeader) -> R<u64> {
     let pixels = (hdr.width as u64)
         .checked_mul(hdr.height as u64)
-        .ok_or("ProRes dimensions overflow")?;
+        .ok_or("SMPTE RDD 36 dimensions overflow")?;
     let chroma_pixels = if hdr.chroma_format == 3 {
         pixels
     } else {
@@ -404,19 +445,24 @@ pub fn prores_decode_working_bytes(hdr: &ProResFrameHeader) -> R<u64> {
     let plane_bytes = pixels
         .checked_add(chroma_pixels.saturating_mul(2))
         .and_then(|n| n.checked_mul(2))
-        .ok_or("ProRes plane bytes overflow")?;
+        .ok_or("SMPTE RDD 36 plane bytes overflow")?;
     let rgb_bytes = pixels
         .checked_mul(11)
-        .ok_or("ProRes RGB bytes overflow")?;
+        .ok_or("SMPTE RDD 36 RGB bytes overflow")?;
     plane_bytes
         .checked_add(alpha_bytes)
         .and_then(|n| n.checked_add(rgb_bytes))
         .and_then(|n| n.checked_add(64 * 1024))
-        .ok_or_else(|| "ProRes working memory overflow".into())
+        .ok_or_else(|| "SMPTE RDD 36 working memory overflow".into())
 }
 
-/// Resolve the effective ITU-T H.273 matrix coefficients for a ProRes frame.
-pub fn resolve_prores_matrix(
+/// Compatibility wrapper for [`rdd36_decode_working_bytes`].
+pub fn prores_decode_working_bytes(hdr: &Rdd36FrameHeader) -> R<u64> {
+    rdd36_decode_working_bytes(hdr)
+}
+
+/// Resolve the effective ITU-T H.273 matrix coefficients for a SMPTE RDD 36 frame.
+pub fn resolve_rdd36_matrix(
     header_matrix: u8,
     fallback_matrix: Option<u8>,
     width: usize,
@@ -433,6 +479,16 @@ pub fn resolve_prores_matrix(
     } else {
         6 // BT.601
     }
+}
+
+/// Compatibility wrapper for [`resolve_rdd36_matrix`].
+pub fn resolve_prores_matrix(
+    header_matrix: u8,
+    fallback_matrix: Option<u8>,
+    width: usize,
+    height: usize,
+) -> u8 {
+    resolve_rdd36_matrix(header_matrix, fallback_matrix, width, height)
 }
 
 /// Return `(Kr, Kb)` luma weights for an ITU-T H.273 matrix code.
@@ -462,14 +518,14 @@ pub fn qidx_to_qscale(qidx: u8) -> i32 {
 /// `alpha16` preserves lossless decoded 8-bit (expanded to 16-bit) or 16-bit
 /// per-pixel alpha whenever `alpha_channel_type != 0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodedProResFrame {
+pub struct DecodedRdd36Frame {
     pub width: usize,
     pub height: usize,
     pub frame_rate_code: u8,
     pub chroma_format: u8,
     pub bit_depth: u8,
     pub alpha_channel_type: u8,
-    pub color: ProResColorInfo,
+    pub color: Rdd36ColorInfo,
     pub y10: Vec<u16>,
     pub cb10: Vec<u16>,
     pub cr10: Vec<u16>,
@@ -479,7 +535,10 @@ pub struct DecodedProResFrame {
     pub alpha16: Option<Vec<u16>>,
 }
 
-impl DecodedProResFrame {
+/// Compatibility alias for [`DecodedRdd36Frame`].
+pub type DecodedProResFrame = DecodedRdd36Frame;
+
+impl DecodedRdd36Frame {
     /// Downsample decoded 10-bit/12-bit 4:2:2 or 4:4:4 planes back to 8-bit planar YUV420p.
     pub fn to_yuv420p_8bit(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let y: Vec<u8> = self
@@ -579,26 +638,26 @@ pub(super) fn idct8x8(coeffs: &[i32; 64], cos: &[[f64; 8]; 8]) -> [i16; 64] {
     out
 }
 
-/// SMPTE RDD 36 4:2:2 intraframe mezzanine encoder.
+/// SMPTE RDD 36 4:2:2 / 4:4:4 intraframe mezzanine encoder.
 #[derive(Clone, Debug)]
-pub struct ProResEncoder {
+pub struct Rdd36Encoder {
     pub width: usize,
     pub height: usize,
     pub fps: (u32, u32),
-    pub profile: ProResProfile,
+    pub profile: Rdd36Profile,
     pub qscale: u8,
     /// Quantization index used by callers of the original encoder.
     pub qidx: u8,
-    pub color: ProResColorInfo,
+    pub color: Rdd36ColorInfo,
     dct_cos: [[f64; 8]; 8],
     last_frame_bytes: Option<Vec<u8>>,
 }
 
-/// Neutral SMPTE RDD 36 10-bit 4:2:2 intraframe mezzanine encoder alias.
-pub type Rdd36Encoder = ProResEncoder;
+/// Compatibility alias for legacy internal callers of [`Rdd36Encoder`].
+pub type ProResEncoder = Rdd36Encoder;
 
-impl ProResEncoder {
-    pub fn new(width: usize, height: usize, profile: ProResProfile) -> Self {
+impl Rdd36Encoder {
+    pub fn new(width: usize, height: usize, profile: Rdd36Profile) -> Self {
         Self {
             width,
             height,
@@ -606,7 +665,7 @@ impl ProResEncoder {
             profile,
             qscale: profile.default_qscale(),
             qidx: profile.default_qidx(),
-            color: ProResColorInfo::default(),
+            color: Rdd36ColorInfo::default(),
             dct_cos: build_dct_cos_table(),
             last_frame_bytes: None,
         }
@@ -616,7 +675,7 @@ impl ProResEncoder {
         self.encode_yuv422p10(y, cb, cr).unwrap_or_default()
     }
 
-    pub fn with_color(mut self, color: ProResColorInfo) -> Self {
+    pub fn with_color(mut self, color: Rdd36ColorInfo) -> Self {
         self.color = color;
         self
     }
@@ -646,12 +705,12 @@ impl ProResEncoder {
         let expected = w.saturating_mul(h);
         if rgba16.len() < expected {
             return Err(format!(
-                "ProRes RGBA16 buffer too short ({} < {expected})",
+                "SMPTE RDD 36 RGBA16 buffer too short ({} < {expected})",
                 rgba16.len()
             ));
         }
         let cw = w / 2;
-        let resolved_matrix = resolve_prores_matrix(self.color.matrix, None, w, h);
+        let resolved_matrix = resolve_rdd36_matrix(self.color.matrix, None, w, h);
         let (kr, kb) = matrix_kr_kb(resolved_matrix);
         let kg = 1.0 - kr - kb;
         let cb_div = 2.0 * (1.0 - kb);
@@ -709,11 +768,11 @@ impl ProResEncoder {
         let expected = w.saturating_mul(h);
         if rgba16.len() < expected {
             return Err(format!(
-                "ProRes RGBA16 buffer too short ({} < {expected})",
+                "SMPTE RDD 36 RGBA16 buffer too short ({} < {expected})",
                 rgba16.len()
             ));
         }
-        let resolved_matrix = resolve_prores_matrix(self.color.matrix, None, w, h);
+        let resolved_matrix = resolve_rdd36_matrix(self.color.matrix, None, w, h);
         let (kr, kb) = matrix_kr_kb(resolved_matrix);
         let kg = 1.0 - kr - kb;
         let cb_div = 2.0 * (1.0 - kb);
@@ -765,7 +824,7 @@ impl ProResEncoder {
         let w = self.width;
         let h = self.height;
         if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
-            return Err("ProRes requires even dimensions of at least 16x16".into());
+            return Err("SMPTE RDD 36 requires even dimensions of at least 16x16".into());
         }
         if !matches!(alpha_channel_type, 0 | 1 | 2) {
             return Err(format!(
@@ -774,12 +833,12 @@ impl ProResEncoder {
         }
         let pixels = w * h;
         if y12.len() < pixels || cb12.len() < pixels || cr12.len() < pixels {
-            return Err("ProRes input YUV444p12 planes truncated".into());
+            return Err("SMPTE RDD 36 input YUV444p12 planes truncated".into());
         }
         if alpha_channel_type != 0 {
-            let a = alpha16.ok_or("ProRes 4444 alpha_channel_type set without alpha plane")?;
+            let a = alpha16.ok_or("SMPTE RDD 36 4444 alpha_channel_type set without alpha plane")?;
             if a.len() < pixels {
-                return Err("ProRes input alpha plane truncated".into());
+                return Err("SMPTE RDD 36 input alpha plane truncated".into());
             }
         }
         let mb_w = w.div_ceil(16);
@@ -789,7 +848,7 @@ impl ProResEncoder {
         let row_slices = partition_row_slices(mb_w, max_slice_mbs);
         let slice_count = row_slices.len() * mb_h;
         if slice_count > usize::from(u16::MAX) {
-            return Err("ProRes slice count exceeds 16-bit header field".into());
+            return Err("SMPTE RDD 36 slice count exceeds 16-bit header field".into());
         }
 
         let luma_qmat = self.profile.luma_qmat();
@@ -831,7 +890,7 @@ impl ProResEncoder {
         let mut total_slice_bytes = 0usize;
         for sl in &encoded_slices {
             let sl_len = u16::try_from(sl.len())
-                .map_err(|_| "ProRes slice exceeds 65535-byte limit".to_string())?;
+                .map_err(|_| "SMPTE RDD 36 slice exceeds 65535-byte limit".to_string())?;
             slice_table.extend_from_slice(&sl_len.to_be_bytes());
             total_slice_bytes += sl.len();
         }
@@ -850,7 +909,7 @@ impl ProResEncoder {
         out.extend_from_slice(&(w as u16).to_be_bytes());
         out.extend_from_slice(&(h as u16).to_be_bytes());
         out.push(0xC0 | ((self.color.interlace_mode & 0x03) << 2)); // chroma_format=3 (4:4:4)
-        out.push(0x10 | (fps_to_prores_code(self.fps) & 0x0F));
+        out.push(0x10 | (fps_to_rdd36_code(self.fps) & 0x0F));
         out.push(self.color.primaries);
         out.push(self.color.transfer);
         out.push(self.color.matrix);
@@ -873,14 +932,14 @@ impl ProResEncoder {
         Ok(out)
     }
 
-    /// Encode one 8-bit BGRA frame directly to 10-bit 4:2:2 ProRes.
+    /// Encode one 8-bit BGRA frame directly to 10-bit 4:2:2 SMPTE RDD 36.
     pub fn encode_bgra(&mut self, bgra: &[u8]) -> R<Vec<u8>> {
         let w = self.width;
         let h = self.height;
         let expected = w.saturating_mul(h).saturating_mul(4);
         if bgra.len() < expected {
             return Err(format!(
-                "ProRes BGRA buffer too short ({} < {expected})",
+                "SMPTE RDD 36 BGRA buffer too short ({} < {expected})",
                 bgra.len()
             ));
         }
@@ -917,13 +976,13 @@ impl ProResEncoder {
         let w = self.width;
         let h = self.height;
         if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
-            return Err("ProRes requires even dimensions of at least 16x16".into());
+            return Err("SMPTE RDD 36 requires even dimensions of at least 16x16".into());
         }
         let y_len = w * h;
         let cw = w / 2;
         let ch420 = h / 2;
         if y.len() < y_len || u.len() < cw * ch420 || v.len() < cw * ch420 {
-            return Err("ProRes input YUV420p planes truncated".into());
+            return Err("SMPTE RDD 36 input YUV420p planes truncated".into());
         }
         let mut y10 = Vec::with_capacity(y_len);
         for &px in &y[..y_len] {
@@ -954,7 +1013,7 @@ impl ProResEncoder {
         let h = self.height;
         let cw = w / 2;
         if y10.len() < w * h || cb10.len() < cw * h || cr10.len() < cw * h {
-            return Err("ProRes input YUV422p10 planes truncated".into());
+            return Err("SMPTE RDD 36 input YUV422p10 planes truncated".into());
         }
         let mb_w = w.div_ceil(16);
         let mb_h = h.div_ceil(16);
@@ -965,7 +1024,7 @@ impl ProResEncoder {
         let row_slices = partition_row_slices(mb_w, max_slice_mbs);
         let slice_count = row_slices.len() * mb_h;
         if slice_count > usize::from(u16::MAX) {
-            return Err("ProRes slice count exceeds 16-bit header field".into());
+            return Err("SMPTE RDD 36 slice count exceeds 16-bit header field".into());
         }
 
         let luma_qmat = self.profile.luma_qmat();
@@ -1005,7 +1064,7 @@ impl ProResEncoder {
         let mut total_slice_bytes = 0usize;
         for sl in &encoded_slices {
             let sl_len = u16::try_from(sl.len())
-                .map_err(|_| "ProRes slice exceeds 65535-byte limit".to_string())?;
+                .map_err(|_| "SMPTE RDD 36 slice exceeds 65535-byte limit".to_string())?;
             slice_table.extend_from_slice(&sl_len.to_be_bytes());
             total_slice_bytes += sl.len();
         }
@@ -1026,7 +1085,7 @@ impl ProResEncoder {
         out.extend_from_slice(&(w as u16).to_be_bytes());
         out.extend_from_slice(&(h as u16).to_be_bytes());
         out.push(0x80); // chroma_format=2 (4:2:2), progressive=0
-        out.push(0x10 | (fps_to_prores_code(self.fps) & 0x0F));
+        out.push(0x10 | (fps_to_rdd36_code(self.fps) & 0x0F));
         out.push(self.color.primaries);
         out.push(self.color.transfer);
         out.push(self.color.matrix);
@@ -1052,17 +1111,17 @@ impl ProResEncoder {
     }
 }
 
-/// Decoded SMPTE RDD 36 ProRes 422 / 4444 frame preserving full 10-bit/12-bit planes and
+/// Decoded SMPTE RDD 36 422 / 4444 frame preserving full 10-bit/12-bit planes and
 /// 16-bit RGBA pixels (alongside an 8-bit RGB preview view).
 #[derive(Clone, Debug)]
-pub struct DecodedProResFrame16 {
+pub struct DecodedRdd36Frame16 {
     pub width: usize,
     pub height: usize,
     pub chroma_format: u8,
     pub bit_depth: u8,
     pub alpha_channel_type: u8,
     pub resolved_matrix: u8,
-    pub color: ProResColorInfo,
+    pub color: Rdd36ColorInfo,
     pub y10: Vec<u16>,
     pub cb10: Vec<u16>,
     pub cr10: Vec<u16>,
@@ -1071,25 +1130,28 @@ pub struct DecodedProResFrame16 {
     pub rgba16: Vec<[u16; 4]>,
 }
 
-/// Decode one SMPTE RDD 36 ProRes 422 / 4444 frame directly into planar samples and
+/// Compatibility alias for [`DecodedRdd36Frame16`].
+pub type DecodedProResFrame16 = DecodedRdd36Frame16;
+
+/// Decode one SMPTE RDD 36 422 / 4444 frame directly into planar samples and
 /// 16-bit RGBA without quantizing through an 8-bit intermediate.
-pub fn decode_frame_rgba16(data: &[u8]) -> R<DecodedProResFrame16> {
+pub fn decode_frame_rgba16(data: &[u8]) -> R<DecodedRdd36Frame16> {
     decode_frame_rgba16_with_color(data, None)
 }
 
-/// Decode one SMPTE RDD 36 ProRes frame honoring its frame-header colour matrix
+/// Decode one SMPTE RDD 36 frame honoring its frame-header colour matrix
 /// (or `fallback_matrix` from container `colr`/`Colour` metadata when header matrix is unspecified).
-/// Preserves full 12-bit 4:4:4 image channels and lossless 8-bit/16-bit alpha for ProRes 4444/XQ.
+/// Preserves full 12-bit 4:4:4 image channels and lossless 8-bit/16-bit alpha for 4444/4444 XQ.
 pub fn decode_frame_rgba16_with_color(
     data: &[u8],
     fallback_matrix: Option<u8>,
-) -> R<DecodedProResFrame16> {
-    let dec = decode_prores_frame(data)?;
+) -> R<DecodedRdd36Frame16> {
+    let dec = decode_rdd36_frame(data)?;
     let w = dec.width;
     let h = dec.height;
     let is_444 = dec.chroma_format == 3;
     let cw = if is_444 { w } else { w / 2 };
-    let resolved_matrix = resolve_prores_matrix(dec.color.matrix, fallback_matrix, w, h);
+    let resolved_matrix = resolve_rdd36_matrix(dec.color.matrix, fallback_matrix, w, h);
     let (kr, kb) = matrix_kr_kb(resolved_matrix);
     let kg = 1.0 - kr - kb;
     let r_cr = 2.0 * (1.0 - kr);
@@ -1211,7 +1273,7 @@ pub fn decode_frame_rgba16_with_color(
             rgb24[idx * 3 + 2] = ((u32::from(b16) * 255 + 32768) / 65535) as u8;
         }
     }
-    Ok(DecodedProResFrame16 {
+    Ok(DecodedRdd36Frame16 {
         width: w,
         height: h,
         chroma_format: dec.chroma_format,
@@ -1228,22 +1290,14 @@ pub fn decode_frame_rgba16_with_color(
     })
 }
 
-/// Decode one SMPTE RDD 36 ProRes 422 / 4444 frame into an RGB view (and 16-bit RGBA).
-pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame16> {
+/// Decode one SMPTE RDD 36 422 / 4444 frame into an RGB view (and 16-bit RGBA).
+pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedRdd36Frame16> {
     decode_frame_rgba16(data)
-}
-
-/// Neutral alias for a decoded SMPTE RDD 36 frame.
-pub type DecodedRdd36Frame = DecodedProResFrame;
-
-/// Neutral alias for decoding a complete SMPTE RDD 36 `icpf` intraframe.
-pub fn decode_rdd36_frame(frame: &[u8]) -> R<DecodedRdd36Frame> {
-    decode_prores_frame(frame)
 }
 
 /// Decode a complete SMPTE RDD 36 `icpf` 4:2:2 (10-bit) or 4:4:4 / 4:4:4:4
 /// (12-bit + optional 8/16-bit lossless alpha) intraframe.
-pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
+pub fn decode_rdd36_frame(frame: &[u8]) -> R<DecodedRdd36Frame> {
     // Some older 4:4:4 recordings have a blank creator field but use the
     // unsigned DC codeword to select the next codebook. A selector mismatch
     // misaligns the following AC runs. Keep the current writer's convention
@@ -1265,37 +1319,42 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     result
 }
 
-fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<DecodedProResFrame> {
+/// Compatibility wrapper for [`decode_rdd36_frame`].
+pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedRdd36Frame> {
+    decode_rdd36_frame(frame)
+}
+
+fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<DecodedRdd36Frame> {
     if frame.len() < 16 || &frame[4..8] != b"icpf" {
-        return Err("ProRes frame missing icpf atom header".into());
+        return Err("SMPTE RDD 36 frame missing icpf atom header".into());
     }
     let declared_size = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
     if declared_size > frame.len() || declared_size < 28 {
         return Err(format!(
-            "ProRes declared frame size {declared_size} exceeds buffer ({} bytes)",
+            "SMPTE RDD 36 declared frame size {declared_size} exceeds buffer ({} bytes)",
             frame.len()
         ));
     }
     let hdr = &frame[8..declared_size];
     let hdr_size = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
     if hdr_size < 20 || hdr_size > hdr.len() {
-        return Err("ProRes frame header truncated".into());
+        return Err("SMPTE RDD 36 frame header truncated".into());
     }
     let width = u16::from_be_bytes([hdr[8], hdr[9]]) as usize;
     let height = u16::from_be_bytes([hdr[10], hdr[11]]) as usize;
     if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
-        return Err(format!("ProRes invalid dimensions {width}x{height}"));
+        return Err(format!("SMPTE RDD 36 invalid dimensions {width}x{height}"));
     }
     let chroma_format = (hdr[12] >> 6) & 0x03;
     if !matches!(chroma_format, 2 | 3) {
         return Err(format!(
-            "ProRes unsupported chroma format {chroma_format} (expected 4:2:2 or 4:4:4)"
+            "SMPTE RDD 36 unsupported chroma format {chroma_format} (expected 4:2:2 or 4:4:4)"
         ));
     }
     let is_444 = chroma_format == 3;
     let bit_depth: u8 = if is_444 { 12 } else { 10 };
     let frame_rate_code = hdr[13] & 0x0F;
-    let color = ProResColorInfo {
+    let color = Rdd36ColorInfo {
         primaries: hdr[14],
         transfer: hdr[15],
         matrix: hdr[16],
@@ -1313,14 +1372,14 @@ fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<Decode
     let mut chroma_qmat = [4u8; 64];
     if (qmat_flags & 0x02) != 0 {
         if cursor + 64 > hdr_size {
-            return Err("ProRes luma qmat truncated".into());
+            return Err("SMPTE RDD 36 luma qmat truncated".into());
         }
         luma_qmat.copy_from_slice(&hdr[cursor..cursor + 64]);
         cursor += 64;
     }
     if (qmat_flags & 0x01) != 0 {
         if cursor + 64 > hdr_size {
-            return Err("ProRes chroma qmat truncated".into());
+            return Err("SMPTE RDD 36 chroma qmat truncated".into());
         }
         chroma_qmat.copy_from_slice(&hdr[cursor..cursor + 64]);
     } else {
@@ -1329,19 +1388,19 @@ fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<Decode
 
     let pic = &hdr[hdr_size..];
     if pic.len() < 8 {
-        return Err("ProRes picture header truncated".into());
+        return Err("SMPTE RDD 36 picture header truncated".into());
     }
     let pic_hdr_size = usize::from(pic[0] >> 3);
     let pic_size = u32::from_be_bytes(pic[1..5].try_into().unwrap()) as usize;
     let slice_count = u16::from_be_bytes([pic[5], pic[6]]) as usize;
     let log2_slice_mb_w = (pic[7] >> 4) & 0x0F;
     if pic_hdr_size < 8 || pic_size > pic.len() {
-        return Err("ProRes picture payload truncated".into());
+        return Err("SMPTE RDD 36 picture payload truncated".into());
     }
     let table_start = pic_hdr_size;
     let table_end = table_start + slice_count * 2;
     if table_end > pic_size {
-        return Err("ProRes slice table truncated".into());
+        return Err("SMPTE RDD 36 slice table truncated".into());
     }
     let mut slice_sizes = Vec::with_capacity(slice_count);
     for i in 0..slice_count {
@@ -1355,7 +1414,7 @@ fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<Decode
     let row_slices = partition_row_slices(mb_w, max_slice_mbs);
     if row_slices.len() * mb_h != slice_count {
         return Err(format!(
-            "ProRes slice count mismatch: header has {slice_count}, geometry expects {}",
+            "SMPTE RDD 36 slice count mismatch: header has {slice_count}, geometry expects {}",
             row_slices.len() * mb_h
         ));
     }
@@ -1395,7 +1454,7 @@ fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<Decode
             sl_idx += 1;
             let sl = pic
                 .get(data_pos..data_pos + sl_len)
-                .ok_or("ProRes slice data truncated")?;
+                .ok_or("SMPTE RDD 36 slice data truncated")?;
             data_pos += sl_len;
             if sl.len() < 6 {
                 return Err("SMPTE RDD 36 slice header truncated".into());
@@ -1543,7 +1602,7 @@ fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<Decode
         ));
     }
 
-    Ok(DecodedProResFrame {
+    Ok(DecodedRdd36Frame {
         width,
         height,
         frame_rate_code,
@@ -1561,7 +1620,7 @@ fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<Decode
     })
 }
 
-fn fps_to_prores_code(fps: (u32, u32)) -> u8 {
+fn fps_to_rdd36_code(fps: (u32, u32)) -> u8 {
     let rate = f64::from(fps.0) / f64::from(fps.1.max(1));
     if (rate - (24_000.0 / 1001.0)).abs() < 0.01 {
         1
@@ -1857,7 +1916,7 @@ fn encode_slices_parallel(
         let bytes = slot
             .into_inner()
             .unwrap_or_else(|e| e.into_inner())
-            .ok_or_else(|| "ProRes slice worker did not finish".to_string())?;
+            .ok_or_else(|| "SMPTE RDD 36 slice worker did not finish".to_string())?;
         out.push(bytes);
     }
     Ok(out)
@@ -1956,7 +2015,7 @@ fn encode_one_slice_4444(
     let cb_bytes = encode_component(&cb_q);
     let cr_bytes = encode_component(&cr_q);
     let alpha_bytes = if alpha_channel_type != 0 {
-        let a_plane = alpha16.ok_or("Missing alpha plane for ProRes 4444 slice")?;
+        let a_plane = alpha16.ok_or("Missing alpha plane for SMPTE RDD 36 4444 slice")?;
         let slice_w = mb_count * 16;
         let gx = mb_x * 16;
         let gy = mb_y * 16;
@@ -1974,11 +2033,11 @@ fn encode_one_slice_4444(
     };
 
     let y_len = u16::try_from(y_bytes.len())
-        .map_err(|_| "ProRes 4444 slice luma exceeds 65535 bytes".to_string())?;
+        .map_err(|_| "SMPTE RDD 36 4444 slice luma exceeds 65535 bytes".to_string())?;
     let cb_len = u16::try_from(cb_bytes.len())
-        .map_err(|_| "ProRes 4444 slice Cb exceeds 65535 bytes".to_string())?;
+        .map_err(|_| "SMPTE RDD 36 4444 slice Cb exceeds 65535 bytes".to_string())?;
     let cr_len = u16::try_from(cr_bytes.len())
-        .map_err(|_| "ProRes 4444 slice Cr exceeds 65535 bytes".to_string())?;
+        .map_err(|_| "SMPTE RDD 36 4444 slice Cr exceeds 65535 bytes".to_string())?;
 
     let mut out =
         Vec::with_capacity(8 + y_bytes.len() + cb_bytes.len() + cr_bytes.len() + alpha_bytes.len());
@@ -2410,16 +2469,16 @@ fn decode_component_depth(
     }
     let mut br = BitReader::new(bytes);
     let first_raw = decode_codeword(&mut br, FIRST_DC_CODEBOOK)
-        .ok_or("ProRes truncated first DC codeword")?;
+        .ok_or("SMPTE RDD 36 truncated first DC codeword")?;
     let mut prev_dc = from_unsigned(first_raw);
     coeffs[0][0] = prev_dc;
     let mut selector = if coding == CoefficientCoding::RawDelta { 5 } else { 3 };
     let mut sign = 1i32;
     for blk in coeffs.iter_mut().skip(1) {
         let raw = decode_codeword(&mut br, DC_CODEBOOK[selector])
-            .ok_or("ProRes truncated DC delta codeword")?;
-        let diff = sign.checked_mul(from_unsigned(raw)).ok_or("ProRes DC delta overflow")?;
-        prev_dc = prev_dc.checked_add(diff).ok_or("ProRes DC coefficient overflow")?;
+            .ok_or("SMPTE RDD 36 truncated DC delta codeword")?;
+        let diff = sign.checked_mul(from_unsigned(raw)).ok_or("SMPTE RDD 36 DC delta overflow")?;
+        prev_dc = prev_dc.checked_add(diff).ok_or("SMPTE RDD 36 DC coefficient overflow")?;
         blk[0] = prev_dc;
         if coding != CoefficientCoding::Original || diff != 0 {
             sign = if diff < 0 { -1 } else { 1 };
@@ -2809,7 +2868,7 @@ mod tests {
             ((60_000, 1001), 7),
             ((60, 1), 8),
         ] {
-            assert_eq!(fps_to_prores_code(fps), expected_code, "fps={fps:?}");
+            assert_eq!(fps_to_rdd36_code(fps), expected_code, "fps={fps:?}");
         }
     }
 
@@ -3084,18 +3143,18 @@ mod tests {
 
 /// Convert a decoded SMPTE RDD 36 frame into interleaved 16-bit RGBA samples
 /// (`w * h * 4`), copying a coded lossless alpha plane when the frame carries one.
-pub fn decoded_to_rgba16(decoded: &DecodedProResFrame) -> R<Vec<u16>> {
+pub fn decoded_to_rgba16(decoded: &DecodedRdd36Frame) -> R<Vec<u16>> {
     let w = decoded.width;
     let h = decoded.height;
     if w == 0 || h == 0 {
-        return Err("Decoded ProRes frame has zero dimensions".into());
+        return Err("Decoded SMPTE RDD 36 frame has zero dimensions".into());
     }
     let cw = if decoded.chroma_format == 3 { w } else { w / 2 };
     if decoded.y10.len() < w * h
         || decoded.cb10.len() < cw * h
         || decoded.cr10.len() < cw * h
     {
-        return Err("Decoded ProRes frame planes are truncated".into());
+        return Err("Decoded SMPTE RDD 36 frame planes are truncated".into());
     }
     let (kr, kb) = match decoded.color.matrix {
         9 => (0.2627f64, 0.0593f64),

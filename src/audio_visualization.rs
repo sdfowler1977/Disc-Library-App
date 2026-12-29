@@ -5,11 +5,14 @@
 //! picture clock keeps sound and picture aligned.
 
 use crate::{
+    audio_mastering::Soundtrack,
     media_pipeline::{
         self,
+        compute::ComputeTopology,
         h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
         mp4::{self, AudioTrackSpec, Mp4Writer, PcmDepth},
         rdd36::{Rdd36Encoder, Rdd36Profile},
+        types::MemoryPolicy,
         MediaTags,
     },
     scene_transitions::Picture,
@@ -18,6 +21,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     fs,
     path::{Path, PathBuf},
@@ -36,6 +40,26 @@ const COLS_PER_SEC: u64 = 25;
 /// The lowest frequency the logarithmic frequency scale starts from, in hertz.
 const LOG_F0: f64 = 30.0;
 
+fn default_rdd36_profile() -> String {
+    "hq".into()
+}
+
+fn default_h264_rate_control() -> String {
+    "crf".into()
+}
+
+fn default_h264_crf() -> u32 {
+    18
+}
+
+fn default_audio_track_mode() -> String {
+    "select".into()
+}
+
+fn default_audio_track() -> u32 {
+    1
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Options {
@@ -43,7 +67,7 @@ struct Options {
     height: u32,
     fps: u32,
     denominator: u32,
-    fft_size: u32,
+    fft_size: u64,
     smoothing: f64,
     frequency_scale: String,
     colors: String,
@@ -51,6 +75,35 @@ struct Options {
     title: String,
     codec: String,
     container: String,
+    #[serde(default = "default_rdd36_profile")]
+    rdd36_profile: String,
+    #[serde(default = "default_h264_rate_control")]
+    h264_rate_control: String,
+    #[serde(default = "default_h264_crf")]
+    h264_crf: u32,
+    #[serde(default)]
+    h264_bitrate_kbps: u32,
+    #[serde(default = "default_audio_track_mode")]
+    audio_track_mode: String,
+    #[serde(default = "default_audio_track")]
+    audio_track: u32,
+    #[serde(default)]
+    workers: u32,
+}
+
+/// Resident working bytes needed for an FFT of length `n` (`hann`, `smoothed`,
+/// `scratch_re`, and `scratch_im` in `f64`).
+pub(crate) fn fft_working_bytes(n: u64) -> R<u64> {
+    n.checked_mul(28)
+        .ok_or_else(|| "FFT size working memory overflows addressable memory".into())
+}
+
+fn try_vec<T: Clone>(len: usize, value: T, label: &str) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| format!("Insufficient memory to allocate {label}"))?;
+    out.resize(len, value);
+    Ok(out)
 }
 
 /// A saved operation can tune the render but never select files or redirect a
@@ -228,12 +281,14 @@ fn fft(re: &mut [f64], im: &mut [f64]) {
 }
 
 /// The periodic Hann window of `n` samples.
-fn hann_window(n: usize) -> Vec<f64> {
-    (0..n)
-        .map(|i| {
-            0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos())
-        })
-        .collect()
+fn hann_window(n: usize) -> R<Vec<f64>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| "Insufficient memory to allocate FFT window".to_string())?;
+    for i in 0..n {
+        out.push(0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos()));
+    }
+    Ok(out)
 }
 
 /// The frequency each of `count` bars listens to, as a window of FFT bins.
@@ -304,23 +359,31 @@ impl<'a> AudioSamples<'a> {
 }
 
 impl Spectrum {
-    fn new(opt: &Options, rate: u32) -> R<Spectrum> {
-        let n = opt.fft_size as usize;
-        if n < 64 || n > 65536 || !n.is_power_of_two() {
-            return Err("Choose an FFT size that is a power of two from 64 to 65536".into());
+    fn new(opt: &Options, rate: u32, topo: &ComputeTopology) -> R<Spectrum> {
+        if opt.fft_size < 64 || !opt.fft_size.is_power_of_two() {
+            return Err("Choose an FFT size that is a power of two of at least 64".into());
         }
+        let fft_bytes = fft_working_bytes(opt.fft_size)?;
+        if !topo.memory.allows(fft_bytes) {
+            return Err(format!(
+                "FFT size {} requires {} bytes, exceeding active memory budget ceiling of {} bytes",
+                opt.fft_size, fft_bytes, topo.memory.resident_ceiling_bytes
+            ));
+        }
+        let n = usize::try_from(opt.fft_size)
+            .map_err(|_| "FFT size exceeds addressable memory".to_string())?;
         let log_scale = opt.frequency_scale == "log";
         Ok(Spectrum {
             n,
             bins: n / 2,
-            hann: hann_window(n),
-            smoothed: vec![0.0; n / 2],
+            hann: hann_window(n)?,
+            smoothed: try_vec(n / 2, 0.0, "FFT spectrum history")?,
             alpha: opt.smoothing,
             primed: false,
             bar_windows: bar_windows(BARS, n / 2, n, rate, log_scale),
             spec_bins: spectrogram_bins(SPEC_BINS, n / 2, n, rate, log_scale),
-            scratch_re: vec![0.0; n],
-            scratch_im: vec![0.0; n],
+            scratch_re: try_vec(n, 0.0, "FFT real buffer")?,
+            scratch_im: try_vec(n, 0.0, "FFT imaginary buffer")?,
         })
     }
 
@@ -680,7 +743,7 @@ fn planes<T: Copy + Send + Default>(
     let mut y = vec![T::default(); w * h];
     let mut u = vec![T::default(); w * h / 2 / rows];
     let mut v = vec![T::default(); u.len()];
-    let band = (h / rows).div_ceil(workers);
+    let band = (h / rows).div_ceil(workers.max(1)).max(1);
     let samples = p.samples();
     std::thread::scope(|scope| {
         for (((src, ys), us), vs) in samples
@@ -730,9 +793,52 @@ impl Options {
             return Err("Choose a .mp4 or .mov filename matching the movie container".into());
         }
         if self.codec == "rdd36" && ext != "mov" {
-            return Err("Choose a .mov file for 10-bit RDD 36 encoding".into());
+            return Err("Choose a .mov file for RDD 36 encoding".into());
         }
         Ok(ext == "mov" && self.codec != "h264")
+    }
+
+    fn rdd36_profile(&self) -> R<Rdd36Profile> {
+        match self.rdd36_profile.as_str() {
+            "proxy" => Ok(Rdd36Profile::Proxy),
+            "lt" => Ok(Rdd36Profile::Lt),
+            "standard" => Ok(Rdd36Profile::Standard),
+            "hq" => Ok(Rdd36Profile::Hq),
+            "4444" => Ok(Rdd36Profile::Yuv4444),
+            "4444_xq" => Ok(Rdd36Profile::Yuv4444Xq),
+            other => Err(format!(
+                "Unknown RDD 36 profile \"{other}\". Use proxy, lt, standard, hq, 4444 or 4444_xq"
+            )),
+        }
+    }
+
+    fn h264_rate_control(&self) -> R<RateControlMode> {
+        let crf = u8::try_from(self.h264_crf)
+            .ok()
+            .filter(|&v| v <= 51)
+            .ok_or("Set H.264 CRF / QP from 0 to 51")?;
+        match self.h264_rate_control.as_str() {
+            "crf" => Ok(RateControlMode::Crf { crf }),
+            "cqp" => Ok(RateControlMode::Cqp { qp: crf }),
+            "vbr" => Ok(RateControlMode::Vbr),
+            "cbr" => Ok(RateControlMode::Cbr),
+            "lossless" => Ok(RateControlMode::Lossless),
+            other => Err(format!(
+                "Unknown H.264 rate control \"{other}\". Use crf, cqp, vbr, cbr or lossless"
+            )),
+        }
+    }
+
+    fn resolve_workers(&self, topo: &ComputeTopology, rows: usize) -> usize {
+        if self.workers > 0 {
+            // Honor explicit user-requested worker counts without clamping (R16).
+            self.workers as usize
+        } else {
+            match topo.memory.policy {
+                MemoryPolicy::Standard => topo.resolve_workers(0, rows).max(1),
+                MemoryPolicy::Performance | MemoryPolicy::Yolo => topo.cpu_cores.max(1),
+            }
+        }
     }
 
     fn dimensions(&self) -> R<(u32, u32)> {
@@ -830,6 +936,198 @@ fn pcm_codec_name(depth: PcmDepth) -> &'static str {
     }
 }
 
+fn validate_soundtrack(audio: &Soundtrack) -> R<()> {
+    let ch = audio.channels;
+    if ch == 0
+        || audio.samples.is_empty()
+        || audio.samples.len() % ch != 0
+        || audio.sample_rate == 0
+        || audio.samples.iter().any(|s| !s.is_finite())
+        || audio.source_f64_samples.as_ref().is_some_and(|s| {
+            s.len() != audio.samples.len() || s.iter().any(|v| !v.is_finite())
+        })
+    {
+        return Err("The sound file contains no usable audio".into());
+    }
+    Ok(())
+}
+
+/// Read one sample from `audio` at `(frame, channel)` in full `f64` precision.
+#[inline]
+fn track_sample_f64(audio: &Soundtrack, frame: usize, channel: usize) -> f64 {
+    let idx = frame * audio.channels + channel;
+    match audio.source_f64_samples.as_deref() {
+        Some(s) => s[idx],
+        None => f64::from(audio.samples[idx]),
+    }
+}
+
+/// Resample one channel at fractional source frame position `pos` using
+/// Catmull-Rom cubic interpolation in `f64` precision.
+#[inline]
+fn sample_track_interpolated(
+    audio: &Soundtrack,
+    frames: usize,
+    channel: usize,
+    pos: f64,
+) -> f64 {
+    if frames == 0 || pos < 0.0 || pos >= frames as f64 {
+        return 0.0;
+    }
+    let i1 = pos.floor() as usize;
+    let frac = pos - i1 as f64;
+    if frac == 0.0 {
+        return track_sample_f64(audio, i1, channel);
+    }
+    let i0 = i1.saturating_sub(1);
+    let i2 = (i1 + 1).min(frames - 1);
+    let i3 = (i1 + 2).min(frames - 1);
+    let p0 = track_sample_f64(audio, i0, channel);
+    let p1 = track_sample_f64(audio, i1, channel);
+    let p2 = track_sample_f64(audio, i2, channel);
+    let p3 = track_sample_f64(audio, i3, channel);
+    let t = frac;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Select one track or mix all decoded tracks in `f64` precision.
+fn prepare_audio<'a>(
+    tracks: &'a [Soundtrack],
+    opt: &Options,
+    topo: &ComputeTopology,
+) -> R<(Cow<'a, Soundtrack>, u32)> {
+    if tracks.is_empty() {
+        return Err("The sound file contains no usable audio".into());
+    }
+    match opt.audio_track_mode.as_str() {
+        "select" => {
+            let idx = usize::try_from(opt.audio_track)
+                .ok()
+                .and_then(|v| v.checked_sub(1))
+                .ok_or("Choose a 1-based audio track index of at least 1")?;
+            let chosen = tracks.get(idx).ok_or_else(|| {
+                format!(
+                    "Audio track {} is out of range (source has {} audio track{})",
+                    opt.audio_track,
+                    tracks.len(),
+                    if tracks.len() == 1 { "" } else { "s" }
+                )
+            })?;
+            validate_soundtrack(chosen)?;
+            Ok((Cow::Borrowed(chosen), opt.audio_track))
+        }
+        "mix" => {
+            if tracks.len() == 1 {
+                validate_soundtrack(&tracks[0])?;
+                return Ok((Cow::Borrowed(&tracks[0]), 1));
+            }
+            for tr in tracks {
+                validate_soundtrack(tr)?;
+            }
+            let target_rate = tracks.iter().map(|t| t.sample_rate).max().unwrap_or(48_000);
+            let target_channels = tracks.iter().map(|t| t.channels).max().unwrap_or(2);
+            let mut target_frames = 0usize;
+            for tr in tracks {
+                let src_frames = tr.samples.len() / tr.channels;
+                let scaled = ((src_frames as u128) * u128::from(target_rate))
+                    .div_ceil(u128::from(tr.sample_rate));
+                let scaled = usize::try_from(scaled)
+                    .map_err(|_| "Combined multi-track sound exceeds addressable memory")?;
+                target_frames = target_frames.max(scaled);
+            }
+            let total_samples = target_frames
+                .checked_mul(target_channels)
+                .ok_or("Combined multi-track sound exceeds addressable memory")?;
+            let any_f64 = tracks.iter().any(|t| {
+                t.source_f64_samples.is_some()
+                    || (t.source_pcm_float && t.source_pcm_bits == Some(64))
+            });
+            let any_float = any_f64 || tracks.iter().any(|t| t.source_pcm_float);
+            let mix_bytes = (total_samples as u64)
+                .checked_mul(12)
+                .ok_or("Combined multi-track sound memory overflows addressable memory")?;
+            if !topo.memory.allows(mix_bytes) {
+                return Err(format!(
+                    "Multi-track audio mix requires {mix_bytes} bytes, exceeding active memory budget ceiling of {} bytes",
+                    topo.memory.resident_ceiling_bytes
+                ));
+            }
+
+            let mut mixed_f64 = try_vec(total_samples, 0.0f64, "multi-track mix buffer")?;
+            let gain = 1.0 / tracks.len() as f64;
+            for tr in tracks {
+                let src_frames = tr.samples.len() / tr.channels;
+                let src_ch = tr.channels;
+                let same_rate = tr.sample_rate == target_rate;
+                let rate_ratio = f64::from(tr.sample_rate) / f64::from(target_rate);
+                for f in 0..target_frames {
+                    let dst_base = f * target_channels;
+                    if same_rate {
+                        if f >= src_frames {
+                            break;
+                        }
+                        if src_ch == 1 {
+                            let s = track_sample_f64(tr, f, 0) * gain;
+                            for c in 0..target_channels {
+                                mixed_f64[dst_base + c] += s;
+                            }
+                        } else {
+                            let copy_ch = src_ch.min(target_channels);
+                            for c in 0..copy_ch {
+                                mixed_f64[dst_base + c] += track_sample_f64(tr, f, c) * gain;
+                            }
+                        }
+                    } else {
+                        let pos = f as f64 * rate_ratio;
+                        if pos >= src_frames as f64 {
+                            break;
+                        }
+                        if src_ch == 1 {
+                            let s = sample_track_interpolated(tr, src_frames, 0, pos) * gain;
+                            for c in 0..target_channels {
+                                mixed_f64[dst_base + c] += s;
+                            }
+                        } else {
+                            let copy_ch = src_ch.min(target_channels);
+                            for c in 0..copy_ch {
+                                mixed_f64[dst_base + c] +=
+                                    sample_track_interpolated(tr, src_frames, c, pos) * gain;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut mixed_f32 = Vec::new();
+            mixed_f32
+                .try_reserve_exact(total_samples)
+                .map_err(|_| "Insufficient memory to allocate mixed audio buffer".to_string())?;
+            for &s in &mixed_f64 {
+                mixed_f32.push(s as f32);
+            }
+            let mut out = Soundtrack::new(target_rate, target_channels, mixed_f32);
+            out.source_pcm_float = any_float;
+            if any_f64 {
+                out.source_pcm_bits = Some(64);
+                out.source_f64_samples = Some(mixed_f64);
+            } else if any_float {
+                out.source_pcm_bits = Some(32);
+            }
+            out.language = *b"und";
+            out.name = "Mix".into();
+            Ok((Cow::Owned(out), 0))
+        }
+        other => Err(format!(
+            "Unknown audio track mode \"{other}\". Use select or mix"
+        )),
+    }
+}
+
 pub(crate) fn operation(input: &Value) -> R<Value> {
     let mut fields = input
         .as_object()
@@ -854,40 +1152,40 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     validate_options(&fields)?;
     let opt: Options = serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())?;
     let high = opt.format(&output)?;
+    let rdd36_profile = opt.rdd36_profile()?;
+    let h264_rate_control = opt.h264_rate_control()?;
     if fs::symlink_metadata(&output).is_ok() {
         return Err(format!("{} already exists", output.display()));
     }
 
     let media = crate::audio_io::read_media(&source)
         .map_err(|e| format!("{}: {e}", source.display()))?;
-    if media.audio.len() != 1 {
-        return Err("Choose a sound file with one audio track".into());
-    }
-    let audio = &media.audio[0];
+    let source_audio_tracks = media.audio.len();
+    let topo = media_pipeline::active_topology(false);
+    let (prepared_audio, selected_audio_track) = prepare_audio(&media.audio, &opt, &topo)?;
+    let audio: &Soundtrack = &prepared_audio;
     let ch = audio.channels;
     let rate = audio.sample_rate;
-    if ch == 0
-        || audio.samples.is_empty()
-        || audio.samples.len() % ch != 0
-        || rate == 0
-        || audio.samples.iter().any(|s| !s.is_finite())
-        || audio.source_f64_samples.as_ref().is_some_and(|s| {
-            s.len() != audio.samples.len() || s.iter().any(|v| !v.is_finite())
-        })
-    {
-        return Err("The sound file contains no usable audio".into());
-    }
     let total = audio.samples.len() / ch;
     let frames = opt.timeline(total, rate)?;
     let (w, h) = opt.dimensions()?;
     let pal = palette(&opt.colors)?;
 
-    let topo = media_pipeline::active_topology(false);
     let pixels = u64::from(w) * u64::from(h);
-    if !topo.memory.allows(pixels * 48) {
-        return Err("Insufficient memory for the selected movie dimensions".into());
+    let frame_bytes = pixels
+        .checked_mul(48)
+        .ok_or("Movie dimensions overflow addressable memory")?;
+    let fft_bytes = fft_working_bytes(opt.fft_size)?;
+    let required_bytes = frame_bytes
+        .checked_add(fft_bytes)
+        .ok_or("Visualization working memory overflows addressable memory")?;
+    if !topo.memory.allows(required_bytes) {
+        return Err(format!(
+            "Insufficient memory for the selected movie dimensions and FFT size (needs {required_bytes} bytes, ceiling {} bytes)",
+            topo.memory.resident_ceiling_bytes
+        ));
     }
-    let workers = topo.active_workers(h as usize);
+    let workers = opt.resolve_workers(&topo, h as usize);
 
     let background_picture = if let Some(path) = &background {
         let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -900,7 +1198,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     };
     let base = match &background_picture {
         Some(picture) => cover_buffer(picture, w, h, workers),
-        None => vec![pack(pal.background); pixels as usize],
+        None => try_vec(pixels as usize, pack(pal.background), "frame background buffer")?,
     };
 
     let lay = layout(&opt, w, h, &source);
@@ -912,7 +1210,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         .map(|local| (((spec_h - 1 - local) as u64 * SPEC_BINS as u64) / spec_h as u64) as u32)
         .collect();
     let lut = colormap_lut(&pal.spectrogram);
-    let mut spectrum = Spectrum::new(&opt, rate)?;
+    let mut spectrum = Spectrum::new(&opt, rate, &topo)?;
 
     // The spectrogram scrolls at a fixed column rate, independent of the frame
     // rate, so its time axis matches the sound it shows.
@@ -942,9 +1240,19 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         &audio.samples,
     );
     let audio_codec = pcm_codec_name(depth);
+    let track_name = if audio.name.trim().is_empty() {
+        "Sound"
+    } else {
+        audio.name.as_str()
+    };
+    let track_lang = if audio.language == [0, 0, 0] {
+        *b"und"
+    } else {
+        audio.language
+    };
     let audio_index = writer.add_audio(AudioTrackSpec::pcm(
-        "Sound",
-        *b"und",
+        track_name,
+        track_lang,
         rate,
         ch as u16,
         depth,
@@ -966,16 +1274,42 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
 
     let width = w as usize;
     let height = h as usize;
+    let rdd36_fourcc = rdd36_profile.fourcc();
+    let expected_video_fourcc = if high {
+        std::str::from_utf8(&rdd36_fourcc).unwrap_or("apch")
+    } else {
+        "avc1"
+    };
+    let effective_h264_bitrate = if opt.h264_bitrate_kbps > 0 {
+        opt.h264_bitrate_kbps
+    } else {
+        (u128::from(pixels) * u128::from(rounded) / 4000)
+            .clamp(800, u128::from(u32::MAX)) as u32
+    };
     let mut encoder = if high {
-        let enc = Rdd36Encoder::new(width, height, Rdd36Profile::Hq);
+        let enc = Rdd36Encoder::new(width, height, rdd36_profile)
+            .with_fps((opt.fps, opt.denominator));
         writer.set_video_codec(enc.fourcc(), [0; 4], Vec::new());
         Encoder::Intra(enc)
     } else {
-        let bitrate = (u128::from(pixels) * u128::from(rounded) / 4000)
-            .clamp(800, u128::from(u32::MAX)) as u32;
-        let mut cfg =
-            H264EncoderConfig::new_rational(width, height, opt.fps, opt.denominator, bitrate);
-        cfg.rate_control = RateControlMode::Crf { crf: 18 };
+        let mut cfg = H264EncoderConfig::new_rational(
+            width,
+            height,
+            opt.fps,
+            opt.denominator,
+            effective_h264_bitrate,
+        );
+        cfg.rate_control = h264_rate_control;
+        match h264_rate_control {
+            RateControlMode::Crf { .. } | RateControlMode::Cqp { .. } => {
+                cfg.qp_min = 0;
+                cfg.qp_max = 51;
+            }
+            RateControlMode::Lossless => {
+                cfg.qp_min = 0;
+            }
+            _ => {}
+        }
         cfg.color_primaries = Some(1);
         cfg.transfer_characteristics = Some(1);
         cfg.matrix_coefficients = Some(1);
@@ -985,7 +1319,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     };
 
     let mut buf = base.clone();
-    let mut rgba = vec![0u16; pixels as usize * 4];
+    let mut rgba = try_vec(pixels as usize * 4, 0u16, "frame RGBA buffer")?;
     for index in 0..frames {
         let start = frame_start(index, rate, opt.fps, opt.denominator, total);
         let end = frame_start(index + 1, rate, opt.fps, opt.denominator, total);
@@ -1023,7 +1357,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
             rgba[i * 4 + 3] = 0xffff;
         }
         let picture = Picture::new(w, h, rgba)?;
-        rgba = vec![0u16; pixels as usize * 4];
+        rgba = try_vec(pixels as usize * 4, 0u16, "frame RGBA buffer")?;
         match &mut encoder {
             Encoder::Avc(enc) => {
                 let (y, u, v) = planes_420(&picture, workers);
@@ -1032,8 +1366,17 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
                 writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
             }
             Encoder::Intra(enc) => {
-                let (y, u, v) = planes_422(&picture, workers);
-                let sample = enc.encode_yuv422p10(&y, &u, &v)?;
+                let sample = if enc.profile.is_444() {
+                    let pixels_16: Vec<[u16; 4]> = picture
+                        .samples()
+                        .chunks_exact(4)
+                        .map(|c| [c[0], c[1], c[2], c[3]])
+                        .collect();
+                    enc.encode_rgba16_with_alpha_type(&pixels_16, 0)?
+                } else {
+                    let (y, u, v) = planes_422(&picture, workers);
+                    enc.encode_yuv422p10(&y, &u, &v)?
+                };
                 writer.write_video_sample(&sample, true)?;
             }
         }
@@ -1045,7 +1388,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         .iter()
         .find(|t| t.is_video())
         .ok_or("Missing movie picture track")?;
-    if video.codec != if high { "apch" } else { "avc1" }
+    if video.codec != expected_video_fourcc
         || video.width != w
         || video.height != h
         || video.sizes.len() != frames as usize
@@ -1082,12 +1425,28 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
 
     let bytes = fs::metadata(&staged.0).map_err(|e| e.to_string())?.len();
     crate::queue::publish(&staged.0, &output)?;
+    let bit_depth = if high {
+        if rdd36_profile.is_444() {
+            12
+        } else {
+            10
+        }
+    } else {
+        8
+    };
     Ok(json!({
         "output":output,"source":source,"frames":frames,"width":w,"height":h,
         "fps":opt.fps,"denominator":opt.denominator,"duration_ms":opt.ticks(frames,1000),
-        "codec":if high {"rdd36"} else {"h264"},"bit_depth":if high {10} else {8},
+        "codec":if high {"rdd36"} else {"h264"},"bit_depth":bit_depth,
+        "rdd36_profile":rdd36_profile.rdd36_key(),
+        "h264_rate_control":opt.h264_rate_control,
+        "h264_crf":opt.h264_crf,
+        "h264_bitrate_kbps":effective_h264_bitrate,
         "container":container,"sample_rate":rate,"channels":ch,
         "audio_samples":total,"audio_track":audio_codec,
+        "audio_track_mode":opt.audio_track_mode,
+        "selected_audio_track":selected_audio_track,
+        "source_audio_tracks":source_audio_tracks,
         "fft_size":opt.fft_size,"frequency_scale":opt.frequency_scale,"colors":opt.colors,
         "background":background.is_some(),"bytes":bytes,"workers":workers}))
 }
@@ -1110,6 +1469,13 @@ mod tests {
             title: "Test".into(),
             codec: "auto".into(),
             container: "auto".into(),
+            rdd36_profile: "hq".into(),
+            h264_rate_control: "crf".into(),
+            h264_crf: 18,
+            h264_bitrate_kbps: 0,
+            audio_track_mode: "select".into(),
+            audio_track: 1,
+            workers: 0,
         }
     }
 
@@ -1241,7 +1607,7 @@ mod tests {
         opt.codec = "rdd36".into();
         assert_eq!(opt.format(Path::new("out.mov")).unwrap(), true);
         let err = opt.format(Path::new("out.mp4")).unwrap_err();
-        assert_eq!(err, "Choose a .mov file for 10-bit RDD 36 encoding");
+        assert_eq!(err, "Choose a .mov file for RDD 36 encoding");
 
         opt.codec = "auto".into();
         assert_eq!(opt.format(Path::new("out.mov")).unwrap(), true);
@@ -1258,5 +1624,153 @@ mod tests {
         let mut rejected = Map::new();
         rejected.insert("codec".into(), json!("unknown_codec"));
         assert!(validate_options(&rejected).is_err());
+    }
+
+    #[test]
+    fn fft_size_has_no_fixed_65536_ceiling_and_honors_memory_budget() {
+        let mut valid = Map::new();
+        valid.insert("fft_size".into(), json!(131_072));
+        assert!(validate_options(&valid).is_ok());
+
+        let mut larger = Map::new();
+        larger.insert("fft_size".into(), json!(262_144));
+        assert!(validate_options(&larger).is_ok());
+
+        for bad in [32u64, 65, 100_000] {
+            let mut m = Map::new();
+            m.insert("fft_size".into(), json!(bad));
+            assert!(validate_options(&m).is_err(), "fft_size={bad} should be rejected");
+        }
+
+        let mut opt = test_options();
+        opt.fft_size = 131_072;
+
+        // Fits in an ordinary 32 GiB Standard budget.
+        let standard_ok = ComputeTopology::discover_with_memory(
+            32 * 1024 * 1024 * 1024,
+            None,
+            MemoryPolicy::Standard,
+            false,
+        );
+        let spec = Spectrum::new(&opt, 48_000, &standard_ok)
+            .expect("131072-point FFT fits in 32 GiB Standard budget");
+        assert_eq!(spec.n, 131_072);
+
+        // Refused when working memory exceeds an explicit tight Standard ceiling.
+        let tight = ComputeTopology::discover_with_memory(
+            32 * 1024 * 1024 * 1024,
+            Some(2 * 1024 * 1024),
+            MemoryPolicy::Standard,
+            false,
+        );
+        let err = Spectrum::new(&opt, 48_000, &tight)
+            .err()
+            .expect("131072-point FFT (~3.67 MiB) must be refused under 2 MiB ceiling");
+        assert!(err.contains("memory budget ceiling"), "{err}");
+
+        // YOLO mode lifts software budget caps.
+        let yolo = ComputeTopology::discover_with_memory(
+            32 * 1024 * 1024 * 1024,
+            Some(2 * 1024 * 1024),
+            MemoryPolicy::Yolo,
+            false,
+        );
+        let spec_yolo = Spectrum::new(&opt, 48_000, &yolo)
+            .expect("YOLO mode lifts software FFT budget ceiling");
+        assert_eq!(spec_yolo.n, 131_072);
+    }
+
+    #[test]
+    fn rdd36_profile_h264_rate_control_and_workers_are_configurable_without_clamping() {
+        let mut opt = test_options();
+        for (name, expected_fourcc) in [
+            ("proxy", *b"apco"),
+            ("lt", *b"apcs"),
+            ("standard", *b"apcn"),
+            ("hq", *b"apch"),
+            ("4444", *b"ap4h"),
+            ("4444_xq", *b"ap4x"),
+        ] {
+            opt.rdd36_profile = name.into();
+            assert_eq!(opt.rdd36_profile().unwrap().fourcc(), expected_fourcc);
+        }
+
+        for (mode, crf, expected) in [
+            ("crf", 24, RateControlMode::Crf { crf: 24 }),
+            ("cqp", 16, RateControlMode::Cqp { qp: 16 }),
+            ("vbr", 18, RateControlMode::Vbr),
+            ("cbr", 18, RateControlMode::Cbr),
+            ("lossless", 0, RateControlMode::Lossless),
+        ] {
+            opt.h264_rate_control = mode.into();
+            opt.h264_crf = crf;
+            assert_eq!(opt.h264_rate_control().unwrap(), expected);
+        }
+
+        // Explicit user-requested workers are honored without clamping to cpu_cores.
+        let std_topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let yolo_topo = ComputeTopology::discover(MemoryPolicy::Yolo, false);
+        let explicit = (std_topo.cpu_cores as u32).saturating_mul(3).saturating_add(5);
+        opt.workers = explicit;
+        assert_eq!(opt.resolve_workers(&std_topo, 16), explicit as usize);
+        assert_eq!(opt.resolve_workers(&yolo_topo, 16), explicit as usize);
+
+        // YOLO with automatic workers (0) uses all available CPU cores.
+        opt.workers = 0;
+        assert_eq!(opt.resolve_workers(&yolo_topo, 1080), yolo_topo.cpu_cores.max(1));
+    }
+
+    #[test]
+    fn multi_track_select_and_mix_preserve_precision_and_reject_out_of_range() {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let track1 = Soundtrack::new(44_100, 1, vec![0.5, -0.5, 0.25, -0.25]);
+        let f64_samples = vec![
+            0.12345678901234566f64,
+            -0.23456789012345678f64,
+            0.34567890123456789f64,
+            -0.45678901234567890f64,
+        ];
+        let mut track2 = Soundtrack::new(
+            48_000,
+            2,
+            f64_samples.iter().map(|&v| v as f32).collect(),
+        );
+        track2.source_pcm_float = true;
+        track2.source_pcm_bits = Some(64);
+        track2.source_f64_samples = Some(f64_samples.clone());
+        let tracks = vec![track1, track2];
+
+        let mut opt = test_options();
+        opt.audio_track_mode = "select".into();
+        opt.audio_track = 1;
+        let (sel1, idx1) = prepare_audio(&tracks, &opt, &topo).unwrap();
+        assert_eq!(idx1, 1);
+        assert_eq!(sel1.sample_rate, 44_100);
+        assert_eq!(sel1.channels, 1);
+
+        opt.audio_track = 2;
+        let (sel2, idx2) = prepare_audio(&tracks, &opt, &topo).unwrap();
+        assert_eq!(idx2, 2);
+        assert_eq!(sel2.sample_rate, 48_000);
+        assert_eq!(sel2.channels, 2);
+        assert_eq!(sel2.source_f64_samples.as_deref(), Some(f64_samples.as_slice()));
+
+        opt.audio_track = 3;
+        let err = prepare_audio(&tracks, &opt, &topo).unwrap_err();
+        assert!(err.contains("out of range") && err.contains("2 audio tracks"), "{err}");
+
+        opt.audio_track_mode = "mix".into();
+        let (mixed, idx_mix) = prepare_audio(&tracks, &opt, &topo).unwrap();
+        assert_eq!(idx_mix, 0);
+        assert_eq!(mixed.sample_rate, 48_000);
+        assert_eq!(mixed.channels, 2);
+        let mixed_f64 = mixed
+            .source_f64_samples
+            .as_deref()
+            .expect("mixing a Float64 track preserves Float64 precision");
+        assert!(mixed_f64.len() >= 4);
+        // Frame 0: average of track1[0]=0.5 (mono -> L&R) and track2[0]=(L, R).
+        assert!((mixed_f64[0] - (0.5 + f64_samples[0]) * 0.5).abs() < 1e-12);
+        assert!((mixed_f64[1] - (0.5 + f64_samples[1]) * 0.5).abs() < 1e-12);
     }
 }

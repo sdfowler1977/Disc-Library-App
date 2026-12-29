@@ -795,13 +795,16 @@ fn read_mp4_inner(
                     pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);
                 }
                 (pictures, None)
-            } else if matches!(video.codec.as_str(), "apco" | "apcs" | "apcn" | "apch") {
+            } else if matches!(
+                video.codec.as_str(),
+                "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x"
+            ) {
                 let mut pictures = Vec::with_capacity(video.sizes.len());
                 for index in 0..video.sizes.len() {
                     let sample = mp4::read_sample(&mut file, video, index)?;
-                    let frame = crate::media_pipeline::prores::decode_prores_frame(&sample)?;
+                    let frame = crate::media_pipeline::rdd36::decode_rdd36_frame(&sample)?;
                     if frame.width != video.width as usize || frame.height != video.height as usize {
-                        return Err("ProRes picture dimensions differ from the track".into());
+                        return Err("SMPTE RDD 36 picture dimensions differ from the track".into());
                     }
                     let (y, u, v) = frame.to_yuv420p_8bit();
                     pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);

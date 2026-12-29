@@ -161,10 +161,10 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "profile.rs"]
     pub mod profile;
-    #[path = "prores.rs"]
-    pub mod prores;
-    /// Neutral SMPTE RDD 36 10-bit intraframe codec module alias.
-    pub use prores as rdd36;
+    #[path = "rdd36.rs"]
+    pub mod rdd36;
+    /// Compatibility alias for legacy callers of the SMPTE RDD 36 codec module.
+    pub use rdd36 as prores;
     #[path = "ps.rs"]
     pub mod ps;
     #[path = "quality.rs"]

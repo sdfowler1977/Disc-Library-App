@@ -825,3 +825,393 @@ fn neutral_rdd36_codec_encodes_decodes_and_widget_digest_verifies() {
         .unwrap()
         .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")));
 }
+
+/// Write a real two-track MP4/MOV media file with distinct sample rates,
+/// frequencies, and lossless PCM audio tracks so multi-track selection and
+/// mixing are verified on real decoded container bytes.
+fn write_multitrack_media(path: &Path) -> (Vec<f32>, Vec<f32>) {
+    use disc_library::media_pipeline::{
+        h264::{H264EncoderConfig, RealH264Encoder},
+        mp4::{AudioTrackSpec, Mp4Writer, PcmDepth},
+        types::{MediaTags, MemoryPolicy},
+        compute::ComputeTopology,
+    };
+
+    let rate1 = 44_100u32;
+    let frames1 = 4_410usize; // 0.1s
+    let track1: Vec<f32> = (0..frames1)
+        .flat_map(|i| {
+            let t = i as f64 / rate1 as f64;
+            let s = ((t * 440.0 * std::f64::consts::TAU).sin() * 0.5) as f32;
+            [s, s]
+        })
+        .collect();
+
+    let rate2 = 48_000u32;
+    let frames2 = 4_800usize; // 0.1s
+    let track2: Vec<f32> = (0..frames2)
+        .flat_map(|i| {
+            let t = i as f64 / rate2 as f64;
+            let s = ((t * 1_760.0 * std::f64::consts::TAU).sin() * 0.45) as f32;
+            [s, -s]
+        })
+        .collect();
+
+    let mut writer =
+        Mp4Writer::create(path, 32, 32, 10, &MediaTags::default(), &[]).unwrap();
+    let cfg = H264EncoderConfig::new_rational(32, 32, 10, 1, 800);
+    let mut enc = RealH264Encoder::with_config(cfg);
+    writer.set_video_config(enc.avcc_record());
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let y = vec![32u8; 32 * 32];
+    let uv = vec![128u8; 16 * 16];
+    let (sample, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, 0, true);
+    writer
+        .write_video_sample(&sample.avcc_sample, sample.keyframe)
+        .unwrap();
+
+    let idx1 = writer.add_audio(AudioTrackSpec::pcm(
+        "Track One",
+        *b"eng",
+        rate1,
+        2,
+        PcmDepth::Float32,
+    ));
+    let idx2 = writer.add_audio(AudioTrackSpec::pcm(
+        "Track Two",
+        *b"fra",
+        rate2,
+        2,
+        PcmDepth::Float32,
+    ));
+    writer.write_pcm_samples(idx1, &track1).unwrap();
+    writer.write_pcm_samples(idx2, &track2).unwrap();
+    writer.finish().unwrap();
+    (track1, track2)
+}
+
+#[test]
+fn fft_size_above_65536_renders_and_workers_are_not_clamped() {
+    let stage = Stage::new("fft-unbounded");
+    let dir = &stage.0;
+    let tone = dir.join("tone.wav");
+    stereo_tone(&tone, 44_100, 4_410);
+
+    // Direct CLI settings probe that previously failed at 65536 now succeeds.
+    stage.cli(&["--settings-set", "audio_visualization.fft_size=131072"]);
+    let got = stage.cli(&["--settings-get", "audio_visualization.fft_size"]);
+    assert_eq!(got["value"], json!(131_072), "{got}");
+
+    let out = dir.join("fft_131072.mp4");
+    let req = json!({
+        "source": tone,
+        "output": out,
+        "width": 64,
+        "height": 48,
+        "fps": 10,
+        "fft_size": 131_072,
+        "workers": 12,
+    });
+    let receipt = stage.cli(&["--audio-visualization", &req.to_string()]);
+    assert_eq!(receipt["fft_size"], 131_072, "{receipt}");
+    assert_eq!(receipt["workers"], 12, "explicit workers must not be clamped: {receipt}");
+    assert_eq!(receipt["frames"], 1);
+
+    let tracks = mp4::read_tracks(&out).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!((video.width, video.height), (64, 48));
+    let mut file = fs::File::open(&out).unwrap();
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+    let sample = mp4::read_sample(&mut file, video, 0).unwrap();
+    let frame = decoder.decode_avcc_sample(&sample).unwrap();
+    assert!(frame.y.iter().copied().max().unwrap() > 80);
+
+    // YOLO without explicit workers uses all available CPU cores.
+    let yolo_out = dir.join("yolo_auto.mp4");
+    let yolo_req = json!({
+        "source": tone,
+        "output": yolo_out,
+        "width": 64,
+        "height": 48,
+        "fps": 10,
+        "fft_size": 131_072,
+        "workers": 0,
+    });
+    let yolo_receipt = stage.cli(&[
+        "--audio-visualization",
+        &yolo_req.to_string(),
+        "--memory-budget-mode",
+        "yolo",
+    ]);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+    assert_eq!(
+        yolo_receipt["workers"].as_u64(),
+        Some(cores),
+        "YOLO auto workers should use all available CPU cores: {yolo_receipt}"
+    );
+}
+
+#[test]
+fn rdd36_profiles_and_h264_rate_controls_are_configurable_and_decode() {
+    let stage = Stage::new("profiles-quality");
+    let dir = &stage.0;
+    let tone = dir.join("tone.wav");
+    stereo_tone(&tone, 44_100, 4_410);
+
+    // 1. RDD 36 profiles (proxy, standard, hq, 4444) emit exact FourCCs & bit depths.
+    for (profile, expected_fourcc, expected_bits) in [
+        ("proxy", "apco", 10u64),
+        ("standard", "apcn", 10u64),
+        ("hq", "apch", 10u64),
+        ("4444", "ap4h", 12u64),
+    ] {
+        let out = dir.join(format!("rdd36_{profile}.mov"));
+        let req = json!({
+            "source": tone,
+            "output": out,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+            "codec": "rdd36",
+            "container": "mov",
+            "rdd36_profile": profile,
+        });
+        let receipt = stage.cli(&["--audio-visualization", &req.to_string()]);
+        assert_eq!(receipt["codec"], "rdd36", "{receipt}");
+        assert_eq!(receipt["rdd36_profile"], profile, "{receipt}");
+        assert_eq!(receipt["bit_depth"], expected_bits, "{receipt}");
+
+        let tracks = mp4::read_tracks(&out).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(video.codec, expected_fourcc);
+        let mut file = fs::File::open(&out).unwrap();
+        let sample = mp4::read_sample(&mut file, video, 0).unwrap();
+        let decoded = rdd36::decode_rdd36_frame(&sample)
+            .unwrap_or_else(|e| panic!("decode RDD 36 {profile}: {e}"));
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        assert_eq!(u64::from(decoded.bit_depth), expected_bits);
+        assert!(decoded.y10.iter().copied().max().unwrap() > 150);
+    }
+
+    // 2. H.264 rate control modes & CRF genuinely steer the encoder.
+    let crf_high_q = dir.join("h264_crf10.mp4");
+    let crf_low_q = dir.join("h264_crf42.mp4");
+    let cqp_out = dir.join("h264_cqp22.mp4");
+    let cbr_out = dir.join("h264_cbr.mp4");
+    let vbr_out = dir.join("h264_vbr.mp4");
+    let lossless_out = dir.join("h264_lossless.mp4");
+
+    for (out, mode, crf, kbps) in [
+        (&crf_high_q, "crf", 10u64, 0u64),
+        (&crf_low_q, "crf", 42u64, 0u64),
+        (&cqp_out, "cqp", 22u64, 0u64),
+        (&cbr_out, "cbr", 18u64, 1500u64),
+        (&vbr_out, "vbr", 18u64, 2200u64),
+        (&lossless_out, "lossless", 0u64, 0u64),
+    ] {
+        let req = json!({
+            "source": tone,
+            "output": out,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+            "codec": "h264",
+            "container": "mp4",
+            "h264_rate_control": mode,
+            "h264_crf": crf,
+            "h264_bitrate_kbps": kbps,
+        });
+        let receipt = stage.cli(&["--audio-visualization", &req.to_string()]);
+        assert_eq!(receipt["h264_rate_control"], mode, "{receipt}");
+        assert_eq!(receipt["h264_crf"], crf, "{receipt}");
+        if kbps > 0 {
+            assert_eq!(receipt["h264_bitrate_kbps"], kbps, "{receipt}");
+        }
+        let tracks = mp4::read_tracks(out).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(video.codec, "avc1");
+        assert!(!video.sizes.contains(&0));
+        if mode != "lossless" {
+            let mut file = fs::File::open(out).unwrap();
+            let mut dec = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+            let sample = mp4::read_sample(&mut file, video, 0).unwrap();
+            let frame = dec.decode_avcc_sample(&sample).unwrap();
+            assert!(frame.y.iter().copied().max().unwrap() > 80);
+        }
+    }
+    assert!(
+        fs::metadata(&crf_high_q).unwrap().len() > fs::metadata(&crf_low_q).unwrap().len(),
+        "CRF 10 should encode with more bits than CRF 42"
+    );
+
+    // 3. Compatibility aliases in disc_library::media_pipeline::prores remain functional.
+    let enc = disc_library::media_pipeline::prores::ProResEncoder::new(
+        16,
+        16,
+        disc_library::media_pipeline::prores::ProResProfile::Standard,
+    );
+    assert_eq!(enc.fourcc(), rdd36::Rdd36Profile::Standard.fourcc());
+}
+
+#[test]
+fn multi_track_audio_supports_selection_mixing_rpc_and_scoped_refusal() {
+    let stage = Stage::new("multitrack");
+    let dir = &stage.0;
+    let source = dir.join("two_tracks.mp4");
+    let (track1_samples, track2_samples) = write_multitrack_media(&source);
+
+    // Track 1 selection via CLI shorthand flags.
+    let out1 = dir.join("track1.mp4");
+    let r1 = stage.cli(&[
+        "--audio-visualization",
+        source.to_str().unwrap(),
+        out1.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "48",
+        "--fps",
+        "10",
+        "--audio-track-mode",
+        "select",
+        "--audio-track",
+        "1",
+    ]);
+    assert_eq!(r1["audio_track_mode"], "select", "{r1}");
+    assert_eq!(r1["selected_audio_track"], 1, "{r1}");
+    assert_eq!(r1["source_audio_tracks"], 2, "{r1}");
+    assert_eq!(r1["sample_rate"], 44_100, "{r1}");
+    assert_eq!(r1["audio_track"], "fl32", "{r1}");
+
+    // Track 2 selection via JSON request.
+    let out2 = dir.join("track2.mp4");
+    let r2 = stage.cli(&[
+        "--audio-visualization",
+        &json!({
+            "source": source,
+            "output": out2,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+            "audio_track_mode": "select",
+            "audio_track": 2,
+        })
+        .to_string(),
+    ]);
+    assert_eq!(r2["audio_track_mode"], "select", "{r2}");
+    assert_eq!(r2["selected_audio_track"], 2, "{r2}");
+    assert_eq!(r2["source_audio_tracks"], 2, "{r2}");
+    assert_eq!(r2["sample_rate"], 48_000, "{r2}");
+    assert_eq!(r2["audio_track"], "fl32", "{r2}");
+
+    // Verify Track 1 & Track 2 soundtracks survived bitwise identically.
+    for (path, expected, rate) in [
+        (&out1, &track1_samples, 44_100u32),
+        (&out2, &track2_samples, 48_000u32),
+    ] {
+        let tracks = mp4::read_tracks(path).unwrap();
+        let sound = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(sound.sample_rate, rate);
+        let fmt = sound.pcm.expect("fl32 PCM format");
+        let mut f = fs::File::open(path).unwrap();
+        let mut decoded = Vec::new();
+        for i in 0..sound.sizes.len() {
+            let raw = mp4::read_sample(&mut f, sound, i).unwrap();
+            fmt.decode(&raw, 2, &mut decoded).unwrap();
+        }
+        assert_eq!(decoded.len(), expected.len());
+        assert!(decoded
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    // Mix mode combines both tracks at max sample rate (48 kHz) and renders cleanly.
+    let out_mix = dir.join("mix.mp4");
+    let r_mix = stage.cli(&[
+        "--audio-visualization",
+        &json!({
+            "source": source,
+            "output": out_mix,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+            "audio_track_mode": "mix",
+        })
+        .to_string(),
+    ]);
+    assert_eq!(r_mix["audio_track_mode"], "mix", "{r_mix}");
+    assert_eq!(r_mix["source_audio_tracks"], 2, "{r_mix}");
+    assert_eq!(r_mix["sample_rate"], 48_000, "{r_mix}");
+    assert_eq!(r_mix["channels"], 2, "{r_mix}");
+    assert_ne!(fs::read(&out1).unwrap(), fs::read(&out2).unwrap());
+    assert_ne!(fs::read(&out2).unwrap(), fs::read(&out_mix).unwrap());
+
+    // Served RPC exposes all new controls, refuses out-of-range track cleanly,
+    // and stays online for a subsequent multi-track mix request.
+    enable_mcp_settings(dir);
+    let (_server, port, key) = start_serve(dir);
+    let catalog = rpc_call(port, &key, "tools/list", json!({}));
+    let tool = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "audio_visualization")
+        .unwrap();
+    let props = &tool["inputSchema"]["properties"];
+    for field in [
+        "rdd36_profile",
+        "h264_rate_control",
+        "h264_crf",
+        "h264_bitrate_kbps",
+        "audio_track_mode",
+        "audio_track",
+        "workers",
+    ] {
+        assert!(props.get(field).is_some(), "missing RPC property {field}");
+    }
+
+    let bad_out = dir.join("bad_track.mp4");
+    let bad_reply = rpc_reply(
+        port,
+        &key,
+        "audio_visualization",
+        json!({
+            "source": source,
+            "output": bad_out,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+            "audio_track_mode": "select",
+            "audio_track": 5,
+        }),
+    );
+    assert!(
+        bad_reply["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("out of range"),
+        "{bad_reply}"
+    );
+    assert!(!bad_out.exists());
+
+    let rpc_mix_out = dir.join("rpc_mix.mp4");
+    let ok_reply = rpc_reply(
+        port,
+        &key,
+        "audio_visualization",
+        json!({
+            "source": source,
+            "output": rpc_mix_out,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+            "audio_track_mode": "mix",
+        }),
+    );
+    assert_eq!(ok_reply["result"]["audio_track_mode"], "mix", "{ok_reply}");
+    assert_eq!(ok_reply["result"]["source_audio_tracks"], 2, "{ok_reply}");
+    assert!(rpc_mix_out.exists());
+}
