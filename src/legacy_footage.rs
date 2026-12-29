@@ -2809,6 +2809,7 @@ fn read_avi_audio_track_inner(
     }
     let mut sound = Soundtrack::new(sound_rate, sound_channels, samples);
     if matches!(codec, 1 | 3) { sound.source_pcm_bits = Some(bits); }
+    if codec == 3 { sound.source_pcm_float = true; }
     sound.name = format!("Sound {}", audio_track_index + 1);
     sound.language = *b"und";
     Ok(Some((sound, bytes_read, decode_peak_bytes)))

@@ -1910,6 +1910,7 @@ mod tests {
     #[test]
     fn per_request_resource_override_never_mutates_shared_budget_config() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("dpx-local-budget-isolation");
         let ppm = data.path.join("primaries.ppm");
         fs::write(&ppm, b"P6\n4 4\n255\n".iter().copied().chain(std::iter::repeat_n(0x80u8, 4 * 4 * 3)).collect::<Vec<_>>())

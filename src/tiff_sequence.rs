@@ -9,7 +9,7 @@
 //! succeeds—so a mid-run error or cancellation leaves no partial sequence
 //! behind.
 
-use disc_library::memory_budget::{shared_mode, shared_status};
+use disc_library::memory_budget::{effective_config, shared_mode, shared_status, AccountedVec};
 use disc_library::preview_media_io::{
     read_source_frame, read_source_frame_timestamps_ms, FrameSelector,
 };
@@ -743,13 +743,14 @@ fn verify_written(
 }
 
 /// Collect per-frame presentation timestamps for the source when time-based
-/// filtering is requested.
+/// filtering is requested. The returned [`AccountedVec`] keeps its R16
+/// [`disc_library::memory_budget::BudgetLease`] alive until dropped.
 fn source_timestamps_for_range(
     source: &Path,
     total: usize,
     options: &ExportOptions,
     cancel: Option<&AtomicBool>,
-) -> Result<Option<Vec<u64>>, String> {
+) -> Result<Option<AccountedVec<u64>>, String> {
     if options.start_time_ms.is_none() && options.end_time_ms.is_none() {
         return Ok(None);
     }
@@ -759,7 +760,13 @@ fn source_timestamps_for_range(
             return Ok(Some(indexed));
         }
     }
-    let mut times = Vec::with_capacity(total);
+    let yolo = effective_config().mode.is_yolo();
+    let mut times = AccountedVec::try_with_exact_capacity(
+        total,
+        "tiff_sequence:timestamp_index",
+        "TIFF sequence frame timestamp index",
+        yolo,
+    )?;
     for idx in 0..total {
         check_cancelled(cancel)?;
         let frame = read_source_frame(
@@ -771,7 +778,7 @@ fn source_timestamps_for_range(
             0,
         )
         .map_err(|error| format!("{OPERATION_NAME}: frame {idx}: {error}"))?;
-        times.push(frame.media.time_ms);
+        times.push(frame.media.time_ms)?;
     }
     Ok(Some(times))
 }
@@ -889,6 +896,9 @@ pub fn export_with_cancel(
     check_cancelled(cancel)?;
     let timestamps_ms = source_timestamps_for_range(&source, total, options, cancel)?;
     let frames = selected_frames(total, fps, timestamps_ms.as_deref(), options)?;
+    // Release the timestamp index and its R16 memory lease once frame
+    // selection finishes so export workers can use the freed headroom.
+    drop(timestamps_ms);
     if frames.is_empty() {
         return Err(format!(
             "{OPERATION_NAME}: the frame range holds no frames of {} \
