@@ -5881,9 +5881,54 @@ impl Studio {
         }))
     }
 
+    fn is_active_push_to_talk_release(&self, event: &crate::hotkey_macros::KeyEvent) -> bool {
+        if event.pressed {
+            return false;
+        }
+        let st = self.lock();
+        st.hotkeys
+            .as_ref()
+            .is_some_and(|e| e.matches_active_push_to_talk_release(&event.stroke))
+            || st
+                .active_builtin_ptt_stroke
+                .as_ref()
+                .is_some_and(|active| active == &event.stroke || active.key() == event.stroke.key())
+    }
+
+    fn inline_shortcut_releases_active_ptt(&self, x: &V) -> bool {
+        if x["pressed"].as_bool().unwrap_or(true) {
+            return false;
+        }
+        let mut ptt_sources: Vec<Option<String>> = Vec::new();
+        let ok = crate::dispatch_shortcut(x, |operation| {
+            if let crate::hotkey_macros::ExpandedAction::PushToTalkEnd { source } = operation {
+                ptt_sources.push(source);
+            }
+            Ok(V::Null)
+        })
+        .is_ok();
+        if !ok || ptt_sources.is_empty() {
+            return false;
+        }
+        let st = self.lock();
+        ptt_sources.iter().any(|source| {
+            let key = source.as_deref().unwrap_or("1");
+            resolve_audio_source_track(&st, key)
+                .is_ok_and(|track| st.ptt_mute_before.contains_key(&track))
+        })
+    }
+
     fn dispatch_key_event(&self, event: &crate::hotkey_macros::KeyEvent, context: &V) -> R<V> {
         use crate::hotkey_macros::ExpandedAction;
-        let (enabled, focus_policy, focus_behavior, builtin_hotkeys, has_profile_binding) = {
+        let (
+            enabled,
+            focus_policy,
+            focus_behavior,
+            builtin_hotkeys,
+            has_profile_binding,
+            profile_active_ptt_release,
+            builtin_active_ptt_release,
+        ) = {
             let st = self.lock();
             let enabled = st.limits.get_bool("hotkeys.enabled").unwrap_or(true);
             let focus_policy = st
@@ -5911,17 +5956,32 @@ impl Studio {
                 .hotkeys
                 .as_ref()
                 .is_some_and(|e| e.profile().bindings.iter().any(|b| b.stroke == event.stroke));
+            let profile_active_ptt_release = !event.pressed
+                && st
+                    .hotkeys
+                    .as_ref()
+                    .is_some_and(|e| e.matches_active_push_to_talk_release(&event.stroke));
+            let builtin_active_ptt_release = !event.pressed
+                && st
+                    .active_builtin_ptt_stroke
+                    .as_ref()
+                    .is_some_and(|active| {
+                        active == &event.stroke || active.key() == event.stroke.key()
+                    });
             (
                 enabled,
                 focus_policy,
                 focus_behavior,
                 builtin,
                 has_profile_binding,
+                profile_active_ptt_release,
+                builtin_active_ptt_release,
             )
         };
         if !enabled {
             return Ok(json!({"matched": false, "enabled": false, "actions_run": 0, "results": []}));
         }
+        let is_active_ptt_release = profile_active_ptt_release || builtin_active_ptt_release;
         if let Some(focused) = context.get("focused").and_then(V::as_bool) {
             let allowed_policy = match focus_policy.as_str() {
                 "focused" => focused,
@@ -5933,7 +5993,7 @@ impl Studio {
                 "disable_when_focused" => !focused,
                 _ => true,
             };
-            if !allowed_policy || !allowed_behavior {
+            if (!allowed_policy || !allowed_behavior) && !is_active_ptt_release {
                 return Ok(json!({
                     "matched": false,
                     "focus_blocked": true,
@@ -6015,7 +6075,9 @@ impl Studio {
         // release state survives across press and release events (including
         // when a modifier is released before the bound primary key).
         let mut plan: Vec<(u64, crate::hotkey_macros::Operation)> = Vec::new();
-        let hit = {
+        let hit = if builtin_active_ptt_release && !profile_active_ptt_release {
+            None
+        } else {
             let st = self.lock();
             if let Some(engine) = st.hotkeys.as_ref() {
                 let pending_delay = std::cell::Cell::new(0u64);
@@ -7782,6 +7844,12 @@ impl State {
         thread::spawn(move || {
             let _ = result.send(shared.dispatch(&name, &input));
         });
+    }
+    pub(crate) fn is_active_push_to_talk_release(
+        &self,
+        event: &crate::hotkey_macros::KeyEvent,
+    ) -> bool {
+        self.shared.studio.is_active_push_to_talk_release(event)
     }
     pub(crate) fn dispatch_hotkey_event_with_focus(
         &self,
@@ -11427,23 +11495,35 @@ impl App for Desktop {
                     );
                 }
                 if let Some(focused) = x.get("focused").and_then(V::as_bool) {
-                    let focus_policy = self
-                        .studio
-                        .lock()
-                        .limits
-                        .get_text("hotkeys.focus_policy")
-                        .unwrap_or_else(|_| "always".to_owned());
-                    let allowed = match focus_policy.as_str() {
+                    let (focus_policy, focus_behavior) = {
+                        let st = self.studio.lock();
+                        (
+                            st.limits
+                                .get_text("hotkeys.focus_policy")
+                                .unwrap_or_else(|_| "always".to_owned()),
+                            st.limits
+                                .get_text("hotkeys.focus_behavior")
+                                .unwrap_or_else(|_| "never_disable".to_owned()),
+                        )
+                    };
+                    let allowed_policy = match focus_policy.as_str() {
                         "focused" => focused,
                         "unfocused" => !focused,
                         _ => true,
                     };
-                    if !allowed {
+                    let allowed_behavior = match focus_behavior.as_str() {
+                        "disable_when_not_focused" => focused,
+                        "disable_when_focused" => !focused,
+                        _ => true,
+                    };
+                    let is_active_ptt_release = self.studio.inline_shortcut_releases_active_ptt(x);
+                    if (!allowed_policy || !allowed_behavior) && !is_active_ptt_release {
                         return Ok(json!({
                             "matched": false,
                             "focus_blocked": true,
                             "blocked_by_focus_policy": true,
                             "focus_policy": focus_policy,
+                            "focus_behavior": focus_behavior,
                             "actions_run": 0,
                             "results": [],
                         }));
@@ -12381,10 +12461,13 @@ impl App for Desktop {
                 }
                 Ok(self.studio.status(0)?["workspace"]["virtual_camera"].take())
             }
-            "studio_hotkey" => self.studio.dispatch_key_event(&crate::hotkey_macros::KeyEvent {
-                pressed: x["pressed"].as_bool().unwrap_or(true),
-                stroke: crate::hotkey_macros::KeyStroke::parse(field(x, "stroke")?)?,
-            }, x),
+            "studio_hotkey" => {
+                self.studio.refresh_settings()?;
+                self.studio.dispatch_key_event(&crate::hotkey_macros::KeyEvent {
+                    pressed: x["pressed"].as_bool().unwrap_or(true),
+                    stroke: crate::hotkey_macros::KeyStroke::parse(field(x, "stroke")?)?,
+                }, x)
+            }
             "stream_start" => self.studio.stream_start(x["endpoint"].as_str()),
             "stream_stop" => self.studio.stream_stop(),
             "capture_start" => self.studio.capture_start(

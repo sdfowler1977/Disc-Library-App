@@ -730,7 +730,7 @@ impl App {
             "unfocused" => !focused,
             _ => true,
         };
-        if !allowed {
+        if !allowed && !self.mcp.is_active_push_to_talk_release(event) {
             return false;
         }
         match self.mcp.dispatch_hotkey_event_with_focus(event, focused) {
@@ -9828,6 +9828,148 @@ audio_mute track=3 mute=true
             !track1_muted(&app),
             "GUI modifier-first push-to-talk release must restore initially unmuted track"
         );
+    }
+
+    #[test]
+    fn gui_push_to_talk_release_bypasses_focus_policy_when_unfocused() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-ptt-unfocused-release");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "hotkeys.focus_policy=focused".to_owned(),
+        ])
+        .unwrap();
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "hotkeys.push_to_talk=f15".to_owned(),
+        ])
+        .unwrap();
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "hotkeys.mute_master=f16".to_owned(),
+        ])
+        .unwrap();
+
+        let mut app = App::try_new(start(true)).unwrap();
+        app.hk_enabled = true;
+        app.hk_focus_policy = "focused".to_owned();
+
+        let track1_muted = |app: &App| -> bool {
+            let status = app
+                .mcp
+                .studio_audio_source_command("studio_status", &serde_json::json!({}))
+                .unwrap();
+            status["audio_tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["track"] == serde_json::json!(1))
+                .unwrap()["muted"]
+                .as_bool()
+                .unwrap()
+        };
+
+        // 1. Built-in hotkeys.push_to_talk: unfocused press blocked; focused press -> unfocused release restores mute.
+        let builtin_press = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke: crate::hotkey_macros::KeyStroke::parse("f15").unwrap(),
+        };
+        let builtin_release = crate::hotkey_macros::KeyEvent {
+            pressed: false,
+            stroke: crate::hotkey_macros::KeyStroke::parse("f15").unwrap(),
+        };
+        let mute_master_press = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke: crate::hotkey_macros::KeyStroke::parse("f16").unwrap(),
+        };
+
+        app.mcp
+            .studio_audio_source_command("mute_source", &serde_json::json!({"source": "1"}))
+            .unwrap();
+        assert!(track1_muted(&app));
+        assert!(
+            !app.dispatch_platform_hotkey_with_focus(&builtin_press, false),
+            "starting built-in PTT while unfocused must stay blocked"
+        );
+        assert!(track1_muted(&app));
+        assert!(
+            !app.dispatch_platform_hotkey_with_focus(&mute_master_press, false),
+            "other hotkeys while unfocused must stay blocked"
+        );
+        assert!(app.dispatch_platform_hotkey_with_focus(&builtin_press, true));
+        assert!(!track1_muted(&app));
+        assert!(
+            app.dispatch_platform_hotkey_with_focus(&builtin_release, false),
+            "built-in PTT release while unfocused must bypass focus policy"
+        );
+        assert!(
+            track1_muted(&app),
+            "built-in PTT release while unfocused must restore prior muted state"
+        );
+
+        // 2. Profile binding (exact and modifier-first release) while unfocused.
+        let profile = home().join("gui-ptt-focus-profile.json");
+        fs::write(
+            &profile,
+            serde_json::to_string(&serde_json::json!({
+                "format": "hotkey-macro-profile",
+                "bindings": [
+                    {"stroke": "control+f13", "operation": {"kind": "push_to_talk", "source": "1"}}
+                ],
+                "macros": [],
+                "rules": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = app
+            .mcp
+            .load_studio_hotkey_profile(&serde_json::json!({
+                "path": profile.to_str().unwrap(),
+                "persist": false
+            }))
+            .unwrap();
+        assert_eq!(loaded["loaded"], serde_json::json!(true));
+
+        let chord_press = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke: crate::hotkey_macros::KeyStroke::parse("control+f13").unwrap(),
+        };
+        let chord_release = crate::hotkey_macros::KeyEvent {
+            pressed: false,
+            stroke: crate::hotkey_macros::KeyStroke::parse("control+f13").unwrap(),
+        };
+        let bare_release = crate::hotkey_macros::KeyEvent {
+            pressed: false,
+            stroke: crate::hotkey_macros::KeyStroke::parse("f13").unwrap(),
+        };
+
+        // Initially muted: exact unfocused release restores muted=true.
+        app.mcp
+            .studio_audio_source_command("mute_source", &serde_json::json!({"source": "1"}))
+            .unwrap();
+        assert!(!app.dispatch_platform_hotkey_with_focus(&chord_press, false));
+        assert!(track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&chord_press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&chord_release, false));
+        assert!(track1_muted(&app));
+
+        // Initially muted: modifier-first unfocused release restores muted=true.
+        assert!(app.dispatch_platform_hotkey_with_focus(&chord_press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&bare_release, false));
+        assert!(track1_muted(&app));
+
+        // Initially unmuted: unfocused release restores muted=false.
+        app.mcp
+            .studio_audio_source_command("unmute_source", &serde_json::json!({"source": "1"}))
+            .unwrap();
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&chord_press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&chord_release, false));
+        assert!(!track1_muted(&app));
     }
 }
 

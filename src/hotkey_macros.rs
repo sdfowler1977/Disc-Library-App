@@ -1131,6 +1131,19 @@ impl Engine {
         }
     }
 
+    /// Whether releasing `stroke` ends an active push-to-talk binding
+    /// (matching either the exact bound stroke or a modifier-first release of
+    /// its primary key).
+    pub fn matches_active_push_to_talk_release(&self, stroke: &KeyStroke) -> bool {
+        let active = self
+            .active_push_to_talk
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        active
+            .iter()
+            .any(|entry| entry == stroke || entry.key() == stroke.key())
+    }
+
     /// Deliver one key event. A press that matches a binding applies the
     /// bound operation - running a named macro through the macro library, or
     /// applying a direct operation - and reports the hit. A release ends a

@@ -1319,3 +1319,331 @@ fn modifier_first_push_to_talk_release_restores_mute_state_end_to_end() {
     assert_eq!(released["results"][0]["muted"], json!(true));
     assert!(track_muted(&server, 1));
 }
+
+#[test]
+fn push_to_talk_release_bypasses_focus_policy_and_restores_mute_when_unfocused() {
+    let scratch = Scratch::new("ptt-focus-release");
+    let media_path = write_real_media_mp4(&scratch);
+    let media_str = media_path.to_str().unwrap();
+
+    // Configure built-in push-to-talk and mute_master, with focus_policy=focused.
+    assert_eq!(
+        scratch.cli(&["--settings-set", "hotkeys.push_to_talk=f13"])["value"],
+        json!("f13")
+    );
+    assert_eq!(
+        scratch.cli(&["--settings-set", "hotkeys.mute_master=f16"])["value"],
+        json!("f16")
+    );
+    assert_eq!(
+        scratch.cli(&["--settings-set", "hotkeys.focus_policy=focused"])["value"],
+        json!("focused")
+    );
+
+    let server = LiveServer::start(scratch.path());
+    let conn = scratch.path().join("studio.conn");
+    fs::write(
+        &conn,
+        format!("http://127.0.0.1:{}/mcp\n{}\n", server.port, server.key),
+    )
+    .unwrap();
+    let conn_str = conn.to_str().unwrap();
+
+    let switched = server.ok(
+        "source_switch",
+        json!({"kind": "media", "id": media_str, "layer": "focus_ptt_media"}),
+    );
+    assert!(switched["layers"].is_array());
+
+    let track_muted = |server: &LiveServer, track: u64| -> bool {
+        let status = server.ok("studio_status", json!({}));
+        status["audio_tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track"] == json!(track))
+            .unwrap()["muted"]
+            .as_bool()
+            .unwrap()
+    };
+
+    // 1. Built-in binding under focus_policy=focused:
+    //    Starting PTT while unfocused must stay blocked; stray unfocused release stays blocked.
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    let blocked_start = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": true, "focused": false}),
+    );
+    assert_eq!(blocked_start["matched"], json!(false));
+    assert_eq!(blocked_start["focus_blocked"], json!(true));
+    assert_eq!(blocked_start["actions_run"], json!(0));
+    assert!(track_muted(&server, 1), "unfocused built-in PTT press must not unmute track 1");
+
+    let blocked_idle_release = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": false, "focused": false}),
+    );
+    assert_eq!(blocked_idle_release["matched"], json!(false));
+    assert_eq!(blocked_idle_release["focus_blocked"], json!(true));
+    assert!(track_muted(&server, 1));
+
+    //    Other built-in hotkeys remain focus-blocked while unfocused.
+    let blocked_other = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f16", "pressed": true, "focused": false}),
+    );
+    assert_eq!(blocked_other["matched"], json!(false));
+    assert_eq!(blocked_other["focus_blocked"], json!(true));
+    assert!(track_muted(&server, 1));
+
+    //    Press while focused -> unmutes; release while unfocused -> ends talk and restores muted=true.
+    let pressed = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": true, "focused": true}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    assert_eq!(pressed["builtin_action"], json!("push_to_talk"));
+    assert_eq!(pressed["results"][0]["muted"], json!(false));
+    assert!(!track_muted(&server, 1));
+
+    let released = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": false, "focused": false}),
+    );
+    assert_eq!(
+        released["matched"],
+        json!(true),
+        "built-in PTT release while unfocused must bypass focus policy: {released}"
+    );
+    assert_ne!(released["focus_blocked"], json!(true));
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(released["actions_run"], json!(1));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(
+        track_muted(&server, 1),
+        "studio_status must report track 1 re-muted after unfocused built-in PTT release"
+    );
+
+    //    Same built-in path when track 1 started unmuted -> restores muted=false.
+    assert_eq!(server.ok("unmute_source", json!({"source": "1"}))["muted"], json!(false));
+    let pressed = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": true, "focused": true}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    let released = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": false, "focused": false}),
+    );
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(released["results"][0]["muted"], json!(false));
+    assert!(!track_muted(&server, 1));
+
+    //    Built-in chord under hotkeys.focus_behavior=disable_when_not_focused + modifier-first release.
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.focus_policy", "value": "always"}))["value"],
+        json!("always")
+    );
+    assert_eq!(
+        server.ok(
+            "settings_set",
+            json!({"key": "hotkeys.focus_behavior", "value": "disable_when_not_focused"})
+        )["value"],
+        json!("disable_when_not_focused")
+    );
+    assert_eq!(
+        server.ok(
+            "settings_set",
+            json!({"key": "hotkeys.push_to_talk", "value": "control+f15"})
+        )["value"],
+        json!("control+f15")
+    );
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    let blocked_behavior = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "control+f15", "pressed": true, "focused": false}),
+    );
+    assert_eq!(blocked_behavior["focus_blocked"], json!(true));
+    assert!(track_muted(&server, 1));
+    let pressed = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "control+f15", "pressed": true, "focused": true}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    assert!(!track_muted(&server, 1));
+    let released = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f15", "pressed": false, "focused": false}),
+    );
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 1));
+
+    // Restore focus_behavior=never_disable and focus_policy=focused for profile binding tests.
+    assert_eq!(
+        server.ok(
+            "settings_set",
+            json!({"key": "hotkeys.focus_behavior", "value": "never_disable"})
+        )["value"],
+        json!("never_disable")
+    );
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.focus_policy", "value": "focused"}))["value"],
+        json!("focused")
+    );
+
+    // 2. Loaded profile bindings (exact + modifier-first release on real media track 2):
+    let profile = scratch.path().join("ptt-focus-profile.json");
+    fs::write(
+        &profile,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "f13", "operation": {"kind": "push_to_talk", "source": "1"}},
+                {"stroke": "control+f14", "operation": {"kind": "push_to_talk", "source": "2"}},
+                {"stroke": "f17", "operation": {"kind": "mute_source", "source": "2"}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        server.ok(
+            "hotkey_profile_load",
+            json!({"path": profile.to_str().unwrap(), "persist": false})
+        )["loaded"],
+        json!(true)
+    );
+
+    //    Unfocused press of profile PTT and non-PTT bindings stay blocked.
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    assert_eq!(server.ok("unmute_source", json!({"source": "2"}))["muted"], json!(false));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true, "focused": false}))
+            ["focus_blocked"],
+        json!(true)
+    );
+    assert!(track_muted(&server, 1));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f17", "pressed": true, "focused": false}))
+            ["focus_blocked"],
+        json!(true)
+    );
+    assert!(!track_muted(&server, 2));
+
+    //    Profile exact PTT: press focused -> unmutes; release unfocused -> restores muted=true.
+    let pressed = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": true, "focused": true}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    assert_eq!(pressed["results"][0]["muted"], json!(false));
+    assert!(!track_muted(&server, 1));
+
+    let released = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": false, "focused": false}),
+    );
+    assert_eq!(
+        released["matched"],
+        json!(true),
+        "profile PTT release while unfocused must bypass focus policy: {released}"
+    );
+    assert_ne!(released["focus_blocked"], json!(true));
+    assert_eq!(released["actions_run"], json!(1));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 1));
+
+    //    Profile chord PTT on real media track 2: press focused, release bare key unfocused.
+    assert_eq!(server.ok("mute_source", json!({"source": "2"}))["muted"], json!(true));
+    let pressed = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "control+f14", "pressed": true, "focused": true}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    assert!(!track_muted(&server, 2));
+
+    let released = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f14", "pressed": false, "focused": false}),
+    );
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["stroke"], json!("control+f14"));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 2));
+
+    // 3. `studio_hotkey` RPC + `--studio <conn> studio_hotkey` CLI entry path:
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    let pressed = server.ok(
+        "studio_hotkey",
+        json!({"stroke": "f13", "pressed": true, "focused": true}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    assert!(!track_muted(&server, 1));
+
+    let released = scratch.cli(&[
+        "--studio",
+        conn_str,
+        "studio_hotkey",
+        &json!({"stroke": "f13", "pressed": false, "focused": false}).to_string(),
+    ]);
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 1));
+
+    // 4. Inline `hotkey_macros` bindings payload entry path:
+    let inline_bindings = json!({"f18": {"kind": "push_to_talk", "source": "2"}});
+    assert_eq!(server.ok("mute_source", json!({"source": "2"}))["muted"], json!(true));
+    let blocked = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f18", "pressed": true, "focused": false, "bindings": inline_bindings}),
+    );
+    assert_eq!(blocked["focus_blocked"], json!(true));
+    assert!(track_muted(&server, 2));
+
+    let pressed = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f18", "pressed": true, "focused": true, "bindings": inline_bindings}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    assert!(!track_muted(&server, 2));
+
+    let released = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f18", "pressed": false, "focused": false, "bindings": inline_bindings}),
+    );
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 2));
+
+    // 5. Reverse policy (`hotkeys.focus_policy=unfocused`): press unfocused, release focused.
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.focus_policy", "value": "unfocused"}))
+            ["value"],
+        json!("unfocused")
+    );
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true, "focused": true}))
+            ["focus_blocked"],
+        json!(true)
+    );
+    assert!(track_muted(&server, 1));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true, "focused": false}))
+            ["matched"],
+        json!(true)
+    );
+    assert!(!track_muted(&server, 1));
+    let released = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f13", "pressed": false, "focused": true}),
+    );
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 1));
+}

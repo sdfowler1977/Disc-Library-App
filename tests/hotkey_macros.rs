@@ -1147,3 +1147,80 @@ fn push_to_talk_modifier_first_release_ends_active_talk() {
         }]
     );
 }
+
+#[test]
+fn matches_active_push_to_talk_release_tracks_exact_and_modifier_first_state() {
+    let profile = Profile {
+        bindings: vec![
+            Binding {
+                stroke: stroke("f13"),
+                operation: Operation::PushToTalk {
+                    source: Some("1".to_owned()),
+                },
+            },
+            Binding {
+                stroke: stroke("control+f14"),
+                operation: Operation::PushToTalk {
+                    source: Some("2".to_owned()),
+                },
+            },
+            Binding {
+                stroke: stroke("f15"),
+                operation: Operation::ToggleRecording,
+            },
+        ],
+        ..Default::default()
+    };
+    let eng = engine(profile);
+
+    // Nothing is active initially.
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("f13")));
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("control+f14")));
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("f14")));
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("f15")));
+
+    // Press non-PTT binding: never marks PTT active.
+    eng.dispatch(
+        &KeyEvent {
+            pressed: true,
+            stroke: stroke("f15"),
+        },
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("f15")));
+
+    // Press chord PTT binding: matches both exact and modifier-first release.
+    eng.dispatch(
+        &KeyEvent {
+            pressed: true,
+            stroke: stroke("control+f14"),
+        },
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(eng.matches_active_push_to_talk_release(&stroke("control+f14")));
+    assert!(eng.matches_active_push_to_talk_release(&stroke("f14")));
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("f13")));
+
+    // Cancel clears active tracking; restore puts it back.
+    eng.cancel_active_push_to_talk(&stroke("control+f14"));
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("control+f14")));
+    eng.restore_active_push_to_talk(stroke("control+f14"));
+    assert!(eng.matches_active_push_to_talk_release(&stroke("f14")));
+
+    // Dispatching the release clears active tracking.
+    eng.dispatch(
+        &KeyEvent {
+            pressed: false,
+            stroke: stroke("f14"),
+        },
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("control+f14")));
+    assert!(!eng.matches_active_push_to_talk_release(&stroke("f14")));
+}
