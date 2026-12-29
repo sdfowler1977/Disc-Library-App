@@ -2633,6 +2633,73 @@ impl PrecisionVideoReader {
                         }
                         result.ok_or_else(|| "Matroska AVC returned no frame".into())
                     }
+                    "V_VP9" => {
+                        let gop_start = (0..=dec_idx)
+                            .rev()
+                            .find(|&i| index.frames[i].2)
+                            .unwrap_or(0);
+                        let mut dec = crate::media_pipeline::vp9::Vp9Decoder::new();
+                        let mut result = None;
+                        for i in gop_start..=dec_idx {
+                            let (fo, fl, _) = index.frames[i];
+                            let raw = read_raw(file, fo, fl)?;
+                            let f = dec.decode_packet(&raw)?;
+                            if i == dec_idx {
+                                let shift = u32::from(f.bit_depth.saturating_sub(8));
+                                let y: Vec<u8> =
+                                    f.y.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                                let u: Vec<u8> =
+                                    f.u.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                                let v: Vec<u8> =
+                                    f.v.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                                result = Some(PrecisionFrame::Yuv(
+                                    disc_library::time_remap::YuvPicture::from_yuv420p8(
+                                        f.width, f.height, col, &y, &u, &v,
+                                    )
+                                    .map_err(|e| e.to_string())?,
+                                ));
+                            }
+                        }
+                        result.ok_or_else(|| "Matroska VP9 returned no frame".into())
+                    }
+                    "V_AV1" => {
+                        let gop_start = (0..=dec_idx)
+                            .rev()
+                            .find(|&i| index.frames[i].2)
+                            .unwrap_or(0);
+                        let mut dec: Option<crate::media_pipeline::av1::SoftwareAv1Decoder> =
+                            if !index.private.is_empty() {
+                                Some(crate::media_pipeline::av1::SoftwareAv1Decoder::from_av1c(
+                                    &index.private,
+                                )?)
+                            } else {
+                                None
+                            };
+                        let mut result = None;
+                        for i in gop_start..=dec_idx {
+                            let (fo, fl, _) = index.frames[i];
+                            let raw = read_raw(file, fo, fl)?;
+                            if dec.is_none() {
+                                dec = Some(
+                                    crate::media_pipeline::av1::SoftwareAv1Decoder::from_sequence_obu(
+                                        &raw,
+                                    )?,
+                                );
+                            }
+                            let decoded = dec.as_mut().unwrap().decode_temporal_unit(&raw)?;
+                            if i == dec_idx {
+                                if let Some(f) = decoded.into_iter().last() {
+                                    result = Some(PrecisionFrame::Yuv(
+                                        disc_library::time_remap::YuvPicture::from_yuv420p8(
+                                            f.width, f.height, col, &f.y, &f.u, &f.v,
+                                        )
+                                        .map_err(|e| e.to_string())?,
+                                    ));
+                                }
+                            }
+                        }
+                        result.ok_or_else(|| "Matroska AV1 returned no frame".into())
+                    }
                     other => Err(format!("Unsupported Matroska video codec {other}")),
                 }
             }

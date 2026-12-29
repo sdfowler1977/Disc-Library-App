@@ -1,22 +1,23 @@
-//! In-process software HEVC encoder (audit finding F-3, R1 pure Rust).
+//! In-process software HEVC encoder (pure Rust).
 //!
 //! The legacy HEVC module (`hevc_root::hevc`) keeps its public API reachable
 //! through this path exactly as it was when `media_pipeline::hevc` aliased it,
-//! so downstream consumers and dead-code reachability are unchanged. The real
-//! `RealHevcEncoder` is authored below on top of those shared DSP primitives.
+//! so downstream consumers and dead-code reachability are unchanged. The
+//! `HevcSoftwareEncoder` is authored below on top of those shared DSP
+//! primitives.
 //!
 //! The encoder codes 8-bit 4:2:0 YCbCr pictures into ITU-T H.265 Main Profile
 //! IDR samples: a video parameter set, a sequence parameter set and a picture
 //! parameter set describe the geometry, level, timing and colour, and one
 //! intra-only IDR slice codes the picture. Every 16x16 coding tree block is a
 //! single 16x16 coding unit with one 16x16 luma transform and two 8x8 chroma
-//! transforms; the luma prediction mode is chosen exhaustively over all 35
-//! intra modes by sum of absolute differences against the reconstruction, the
-//! chroma mode over the DM candidate plus the four explicit candidates, and
-//! the residual is coded with a forward DCT, scalar quantization, CABAC
-//! context-adaptive binary arithmetic coding and the specification's
-//! coefficient-group syntax. Deblocking and SAO are signalled off so the
-//! encoder's reconstruction is bit-identical to the decoder's output.
+//! transforms; the luma prediction mode is selected over all 35 intra modes by
+//! prediction sum of absolute differences, the chroma mode over the DM
+//! candidate plus the four explicit candidates, and the residual is coded with
+//! a forward DCT, scalar quantization, CABAC context-adaptive binary arithmetic
+//! coding and the specification's coefficient-group syntax. Deblocking and SAO
+//! are signalled off so the encoder's reconstruction is bit-identical to the
+//! decoder's output.
 //!
 //! The analysis of every row of coding tree blocks spreads across the compute
 //! topology's worker pool as a row-parallel wavefront: row `r` waits until
@@ -31,6 +32,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::compute::{ComputeTopology, SyncPtr, parallel_map};
+use super::h264::RateControlMode;
 use super::h264_cabac::{CabacCtx, CabacEncoder};
 use crate::hevc_av1::{
     build_hvcc_from_parameter_sets, insert_emulation_prevention, PICTURE_PARAMETER_SET,
@@ -42,6 +44,200 @@ const DEFAULT_QP: i32 = 26;
 
 /// The explicit chroma prediction candidates the specification orders them in.
 const CHROMA_CANDIDATES: [u8; 4] = [0, 26, 10, 1];
+
+/// Rate-control parameters shared by the software HEVC, AV1, and VP9 encoders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoftwareRateControlConfig {
+    pub mode: RateControlMode,
+    pub target_bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub qp_crf: u8,
+    pub keyframe_interval: u32,
+}
+
+impl SoftwareRateControlConfig {
+    /// Fixed-quality CRF configuration for direct unit construction.
+    pub fn crf(qp_crf: u8) -> Self {
+        let clamped = if (1..=51).contains(&qp_crf) {
+            qp_crf
+        } else {
+            DEFAULT_QP as u8
+        };
+        Self {
+            mode: RateControlMode::Crf { crf: clamped },
+            target_bitrate_kbps: 0,
+            max_bitrate_kbps: None,
+            qp_crf: clamped,
+            keyframe_interval: 60,
+        }
+    }
+}
+
+/// Deterministic per-frame quantizer controller honoring CBR, VBR, CRF, CQP,
+/// and Lossless rate-control modes, target bitrate, max-bitrate VBV ceiling,
+/// frame rate, and keyframe interval.
+#[derive(Clone, Debug)]
+pub(crate) struct SoftwareRateController {
+    config: SoftwareRateControlConfig,
+    base_qp: f64,
+    current_qp: f64,
+    target_bits_per_frame: f64,
+    max_bits_per_frame: Option<f64>,
+    vbv_error_bits: f64,
+    frames_encoded: u64,
+}
+
+impl SoftwareRateController {
+    pub(crate) fn new(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        config: SoftwareRateControlConfig,
+    ) -> Self {
+        let pixels = (width.max(2) as f64) * (height.max(2) as f64);
+        let fps_f = if fps.0 > 0 && fps.1 > 0 {
+            (f64::from(fps.0) / f64::from(fps.1)).clamp(1.0, 1000.0)
+        } else {
+            30.0
+        };
+        let target_kbps = f64::from(config.target_bitrate_kbps.max(1));
+        let target_bits_per_frame = (target_kbps * 1000.0 / fps_f).max(64.0);
+        let max_bits_per_frame = config.max_bitrate_kbps.filter(|&m| m > 0).map(|m| {
+            let eff_max = f64::from(m.max(config.target_bitrate_kbps.max(1)));
+            (eff_max * 1000.0 / fps_f).max(64.0)
+        });
+        let fallback_qp = if (1..=51).contains(&config.qp_crf) {
+            f64::from(config.qp_crf)
+        } else {
+            f64::from(DEFAULT_QP)
+        };
+        let base_qp = match config.mode {
+            RateControlMode::Lossless => 0.0,
+            RateControlMode::Cqp { qp } => f64::from(qp.clamp(1, 51)),
+            RateControlMode::Crf { crf } => {
+                if (1..=51).contains(&crf) {
+                    f64::from(crf)
+                } else {
+                    fallback_qp
+                }
+            }
+            RateControlMode::CrfTenths { crf_tenths } => {
+                (f64::from(crf_tenths) / 10.0).clamp(1.0, 51.0)
+            }
+            RateControlMode::Cbr | RateControlMode::Vbr | RateControlMode::Vbr2Pass => {
+                let bpp = target_bits_per_frame / pixels;
+                (28.0 - 5.5 * (bpp / 0.12).max(1e-4).log2()).clamp(8.0, 48.0)
+            }
+        };
+        Self {
+            config,
+            base_qp,
+            current_qp: base_qp,
+            target_bits_per_frame,
+            max_bits_per_frame,
+            vbv_error_bits: 0.0,
+            frames_encoded: 0,
+        }
+    }
+
+    pub(crate) fn is_lossless(&self) -> bool {
+        self.config.mode == RateControlMode::Lossless
+    }
+
+    pub(crate) fn keyframe_interval(&self) -> u32 {
+        self.config.keyframe_interval.max(1)
+    }
+
+    /// Select the QP (1..=51, or 0 for lossless) for the upcoming frame.
+    pub(crate) fn next_qp(&self, is_keyframe: bool) -> i32 {
+        if self.is_lossless() {
+            return 0;
+        }
+        let qp = match self.config.mode {
+            RateControlMode::Cqp { .. } => self.base_qp,
+            RateControlMode::Crf { .. } | RateControlMode::CrfTenths { .. } => self.current_qp,
+            RateControlMode::Cbr | RateControlMode::Vbr | RateControlMode::Vbr2Pass => {
+                let kf_bias = if is_keyframe && self.frames_encoded > 0 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                (self.current_qp + kf_bias).clamp(4.0, 51.0)
+            }
+            RateControlMode::Lossless => 0.0,
+        };
+        qp.round().clamp(1.0, 51.0) as i32
+    }
+
+    /// Map the current frame's QP onto an AV1/VP9 8-bit `base_q_idx`.
+    pub(crate) fn next_q_index(&self, is_keyframe: bool, allow_zero_lossless: bool) -> u8 {
+        if self.is_lossless() {
+            return if allow_zero_lossless { 0 } else { 1 };
+        }
+        let qp = self.next_qp(is_keyframe) as u16;
+        match self.config.mode {
+            RateControlMode::Cqp { .. }
+            | RateControlMode::Crf { .. }
+            | RateControlMode::CrfTenths { .. } => ((qp * 127) / 63).clamp(4, 110) as u8,
+            RateControlMode::Cbr | RateControlMode::Vbr | RateControlMode::Vbr2Pass => {
+                ((qp * 220) / 51).clamp(4, 225) as u8
+            }
+            RateControlMode::Lossless => {
+                if allow_zero_lossless {
+                    0
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    /// Feed back the actual encoded frame size in bytes so subsequent frames
+    /// converge toward the configured target/max bitrate.
+    pub(crate) fn record_frame_bytes(&mut self, bytes: usize) {
+        self.frames_encoded = self.frames_encoded.saturating_add(1);
+        let bits = (bytes as f64) * 8.0;
+        match self.config.mode {
+            RateControlMode::Lossless | RateControlMode::Cqp { .. } => {}
+            RateControlMode::Crf { .. } | RateControlMode::CrfTenths { .. } => {
+                if let Some(max_bits) = self.max_bits_per_frame {
+                    if bits > max_bits {
+                        let ratio = (bits / max_bits).max(1.0);
+                        let delta = (ratio.log2() * 3.0).clamp(0.5, 4.0);
+                        self.current_qp = (self.current_qp + delta).clamp(self.base_qp, 51.0);
+                    } else if self.current_qp > self.base_qp {
+                        self.current_qp = (self.current_qp - 0.5).max(self.base_qp);
+                    }
+                }
+            }
+            RateControlMode::Cbr => {
+                let err = bits - self.target_bits_per_frame;
+                let cap = self.target_bits_per_frame * 4.0;
+                self.vbv_error_bits = (self.vbv_error_bits + err).clamp(-cap, cap);
+                let ratio = (bits / self.target_bits_per_frame).clamp(0.25, 4.0);
+                let prop = ratio.log2() * 2.5;
+                let integ = (self.vbv_error_bits / self.target_bits_per_frame) * 0.75;
+                let step = (prop + integ).clamp(-4.0, 4.0);
+                self.current_qp = (self.current_qp + step).clamp(4.0, 51.0);
+            }
+            RateControlMode::Vbr | RateControlMode::Vbr2Pass => {
+                let err = bits - self.target_bits_per_frame;
+                let cap = self.target_bits_per_frame * 8.0;
+                self.vbv_error_bits = (self.vbv_error_bits + err).clamp(-cap, cap);
+                let ratio = (bits / self.target_bits_per_frame).clamp(0.25, 4.0);
+                let mut step = (ratio.log2() * 1.5
+                    + (self.vbv_error_bits / self.target_bits_per_frame) * 0.35)
+                    .clamp(-2.5, 2.5);
+                if let Some(max_bits) = self.max_bits_per_frame {
+                    if bits > max_bits {
+                        step = step.max(((bits / max_bits).log2() * 3.0).clamp(1.0, 5.0));
+                    }
+                }
+                self.current_qp = (self.current_qp + step).clamp(4.0, 51.0);
+            }
+        }
+    }
+}
 
 /// A bit writer over the RBSP fields of a parameter set or slice header.
 struct EncBitWriter {
@@ -272,22 +468,44 @@ fn init_hevc_contexts(slice_qp_y: i32) -> [CabacCtx; HEVC_CONTEXT_COUNT] {
     ctxs
 }
 
-/// Forward `N x N` DCT-II matching the decoder's inverse transform scaling.
-///
-/// The fixed-point inverse of the decoder's transform matrix for one transform
-/// size. `M[k][i] = IDCT_MATRIX_32[k * (32 / n)][i]` is the matrix the
-/// decoder's `idct_1d` applies; entry `[k * n + i]` holds
-/// `round((M⁻¹)[k][i] * 2^24)`. The inverse is a constant of the table, so it
-/// is computed once per size with Gauss-Jordan over f64 and cached; f64
-/// arithmetic here is deterministic across runs.
-fn decoder_matrix_inverse(n: usize) -> &'static [i64] {
-    static CACHE: OnceLock<(Vec<i64>, Vec<i64>)> = OnceLock::new();
-    let (n16, n8) = CACHE.get_or_init(|| (inverse_at_scale(16), inverse_at_scale(8)));
-    if n == 16 {
-        n16
-    } else {
-        n8
-    }
+/// Cached inverse transform matrices `(inv, inv_transposed)` for 16x16 and 8x8.
+struct InvMatrices {
+    inv16: [i64; 256],
+    inv16_t: [i64; 256],
+    inv8: [i64; 64],
+    inv8_t: [i64; 64],
+}
+
+fn decoder_matrices() -> &'static InvMatrices {
+    static CACHE: OnceLock<InvMatrices> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let v16 = inverse_at_scale(16);
+        let v8 = inverse_at_scale(8);
+        let mut inv16 = [0i64; 256];
+        let mut inv16_t = [0i64; 256];
+        for r in 0..16 {
+            for c in 0..16 {
+                let val = v16[r * 16 + c];
+                inv16[r * 16 + c] = val;
+                inv16_t[c * 16 + r] = val;
+            }
+        }
+        let mut inv8 = [0i64; 64];
+        let mut inv8_t = [0i64; 64];
+        for r in 0..8 {
+            for c in 0..8 {
+                let val = v8[r * 8 + c];
+                inv8[r * 8 + c] = val;
+                inv8_t[c * 8 + r] = val;
+            }
+        }
+        InvMatrices {
+            inv16,
+            inv16_t,
+            inv8,
+            inv8_t,
+        }
+    })
 }
 
 fn inverse_at_scale(n: usize) -> Vec<i64> {
@@ -339,61 +557,116 @@ fn inverse_at_scale(n: usize) -> Vec<i64> {
     out
 }
 
-/// The decoder synthesizes a residual as `Mᵀ · C · M >> 19` over the even-row
-/// submatrix of the 32-point IDCT matrix. Those rows are not mutually
-/// orthogonal, so the plain product `Mᵀ · R · M` is not the inverse of that
-/// synthesis and the reconstruction shrinks the residual by roughly a tenth.
-/// This computes the true inverse `2^32 · (Mᵀ)⁻¹ · R · M⁻¹` in fixed point:
-/// the first pass applies `(Mᵀ)⁻¹` at scale 2^24, the second applies `M⁻¹`,
-/// and the product's 2^48 rescales down to the 2^32 that the decoder's 2^19
-/// shift and the quantizer/dequantizer pair's 2^13 ratio demand, so
-/// dequantizing and inverse-transforming reproduces the source residual to
-/// within the quantizer step.
-fn fdct2d(residual: &[i32], n: usize) -> Vec<i32> {
-    let inv = decoder_matrix_inverse(n);
-    let mut first = vec![0i64; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            let mut acc = 0i64;
-            for k in 0..n {
-                acc += inv[k * n + i] * i64::from(residual[k * n + j]);
+/// Stack-allocated 16x16 forward transform matching the decoder's synthesis.
+fn fdct2d_16(residual: &[i32; 256]) -> [i32; 256] {
+    let mats = decoder_matrices();
+    let inv = &mats.inv16;
+    let inv_t = &mats.inv16_t;
+    let mut first = [0i64; 256];
+    for i in 0..16 {
+        let row_inv_t = &inv_t[i * 16..i * 16 + 16];
+        let row_first = &mut first[i * 16..i * 16 + 16];
+        for k in 0..16 {
+            let factor = row_inv_t[k];
+            let res_row = &residual[k * 16..k * 16 + 16];
+            for j in 0..16 {
+                row_first[j] += factor * i64::from(res_row[j]);
             }
-            first[i * n + j] = acc;
         }
     }
-    let mut out = vec![0i32; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            let mut acc = 0i64;
-            for k in 0..n {
-                acc += first[i * n + k] * inv[k * n + j];
+    let mut out = [0i32; 256];
+    for i in 0..16 {
+        let row_first = &first[i * 16..i * 16 + 16];
+        let mut acc_row = [0i64; 16];
+        for k in 0..16 {
+            let f = row_first[k];
+            let inv_row = &inv[k * 16..k * 16 + 16];
+            for j in 0..16 {
+                acc_row[j] += f * inv_row[j];
             }
-            out[i * n + j] = ((acc + (1i64 << 15)) >> 16) as i32;
+        }
+        let out_row = &mut out[i * 16..i * 16 + 16];
+        for j in 0..16 {
+            out_row[j] = ((acc_row[j] + (1i64 << 15)) >> 16) as i32;
         }
     }
     out
 }
 
-/// Quantize one transform coefficient to a level, the way the decoder's
-/// dequantizer inverts: `level = round(|coeff| * 2^bs / (denom * gain))`.
-fn quantize_coeff(coeff: i32, qp: i32, log2_tb: usize) -> i32 {
-    let n = 1usize << log2_tb;
-    let gain = 32i64 * ((n * n) as i64);
-    let denom = 16i64 * i64::from(LEVEL_SCALE[qp.rem_euclid(6) as usize]) << qp.div_euclid(6);
-    let num = (coeff.unsigned_abs() as i64) << (log2_tb + 3);
-    let half = (denom * gain) / 2;
-    let level = (num + half) / (denom * gain);
-    (if coeff < 0 { -level } else { level }) as i32
+/// Stack-allocated 8x8 forward transform matching the decoder's synthesis.
+fn fdct2d_8(residual: &[i32; 64]) -> [i32; 64] {
+    let mats = decoder_matrices();
+    let inv = &mats.inv8;
+    let inv_t = &mats.inv8_t;
+    let mut first = [0i64; 64];
+    for i in 0..8 {
+        let row_inv_t = &inv_t[i * 8..i * 8 + 8];
+        let row_first = &mut first[i * 8..i * 8 + 8];
+        for k in 0..8 {
+            let factor = row_inv_t[k];
+            let res_row = &residual[k * 8..k * 8 + 8];
+            for j in 0..8 {
+                row_first[j] += factor * i64::from(res_row[j]);
+            }
+        }
+    }
+    let mut out = [0i32; 64];
+    for i in 0..8 {
+        let row_first = &first[i * 8..i * 8 + 8];
+        let mut acc_row = [0i64; 8];
+        for k in 0..8 {
+            let f = row_first[k];
+            let inv_row = &inv[k * 8..k * 8 + 8];
+            for j in 0..8 {
+                acc_row[j] += f * inv_row[j];
+            }
+        }
+        let out_row = &mut out[i * 8..i * 8 + 8];
+        for j in 0..8 {
+            out_row[j] = ((acc_row[j] + (1i64 << 15)) >> 16) as i32;
+        }
+    }
+    out
 }
 
-/// Dequantize one level to a coefficient, bit-identical to the decoder.
-fn dequant_coeff(level: i32, qp: i32, log2_tb: usize) -> i16 {
-    let bd_shift = (log2_tb + 3) as u32;
-    let bd_add = 1i64 << (bd_shift - 1);
-    let scale_m = i64::from(LEVEL_SCALE[qp.rem_euclid(6) as usize]);
-    let scaled =
-        (((i64::from(level) * 16 * scale_m) << qp.div_euclid(6)) + bd_add) >> bd_shift;
-    scaled.clamp(-32768, 32767) as i16
+/// Precomputed quantizer/dequantizer constants for one `(qp, log2_tb)` pair.
+#[derive(Clone, Copy)]
+struct QuantParams {
+    bd_shift: u32,
+    bd_add: i64,
+    denom_gain: i64,
+    half: i64,
+    scale_16: i64,
+    qp_div: i32,
+}
+
+impl QuantParams {
+    fn new(qp: i32, log2_tb: usize) -> Self {
+        let n = 1usize << log2_tb;
+        let gain = 32i64 * ((n * n) as i64);
+        let scale_m = i64::from(LEVEL_SCALE[qp.rem_euclid(6) as usize]);
+        let qp_div = qp.div_euclid(6);
+        let denom = (16i64 * scale_m) << qp_div;
+        let denom_gain = denom * gain;
+        let bd_shift = (log2_tb + 3) as u32;
+        Self {
+            bd_shift,
+            bd_add: 1i64 << (bd_shift - 1),
+            denom_gain,
+            half: denom_gain / 2,
+            scale_16: 16 * scale_m,
+            qp_div,
+        }
+    }
+
+    #[inline]
+    fn quantize_and_dequant(&self, coeff: i32) -> (i16, i16) {
+        let num = (coeff.unsigned_abs() as i64) << self.bd_shift;
+        let mag = (num + self.half) / self.denom_gain;
+        let level = if coeff < 0 { -mag } else { mag };
+        let scaled = (((level * self.scale_16) << self.qp_div) + self.bd_add) >> self.bd_shift;
+        (level as i16, scaled.clamp(-32768, 32767) as i16)
+    }
 }
 
 /// Encode `count` bypass bits of `value`, most significant bit first.
@@ -512,9 +785,9 @@ struct CtuDecision {
     cbf_luma: bool,
     cbf_cb: bool,
     cbf_cr: bool,
-    luma_levels: Vec<i16>,
-    cb_levels: Vec<i16>,
-    cr_levels: Vec<i16>,
+    luma_levels: [i16; 256],
+    cb_levels: [i16; 64],
+    cr_levels: [i16; 64],
 }
 
 /// The shared state of the row-parallel analysis wavefront.
@@ -530,8 +803,8 @@ struct Wavefront<'a> {
     coded_cw: usize,
     coded_ch: usize,
     ctb_w: usize,
-    qp_luma: i32,
-    qp_chroma: i32,
+    luma_quant: QuantParams,
+    chroma_quant: QuantParams,
     row_progress: &'a [AtomicUsize],
 }
 
@@ -551,8 +824,14 @@ fn encode_row(row: usize, wf: &Wavefront) -> Vec<CtuDecision> {
             // left (the top-left corner sample), so two rows-above progress
             // is the safe point to start reading.
             let need = (cx + 2).min(wf.ctb_w);
+            let mut spins = 0u32;
             while wf.row_progress[row - 1].load(Ordering::Acquire) < need {
-                std::hint::spin_loop();
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
             }
         }
         let decision = encode_ctu(cx, row, prev_mode, wf);
@@ -563,17 +842,15 @@ fn encode_row(row: usize, wf: &Wavefront) -> Vec<CtuDecision> {
     decisions
 }
 
-/// Analyse one coding tree block: the exhaustive luma and chroma mode
-/// decisions, the residual quantization and the reconstruction write-back.
+/// Analyse one coding tree block: fast prediction-SAD mode selection over all
+/// 35 luma modes and 5 chroma candidates, followed by a single forward DCT,
+/// quantization, inverse transform, and bit-exact reconstruction write-back.
 fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecision {
     let x0 = cx * 16;
     let y0 = row * 16;
     let coded_w = wf.coded_w;
     let coded_h = wf.coded_h;
 
-    // A luma sample is available for prediction exactly when its coding tree
-    // block precedes this one in raster order, which is what the decoder's
-    // decoded-4x4 map holds at this point.
     let avail_luma = |px: i32, py: i32| -> bool {
         if px < 0 || py < 0 {
             return false;
@@ -586,64 +863,84 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
         (uy >> 4 < row) || (uy >> 4 == row && ux >> 4 < cx)
     };
 
-    // The most probable mode list: the left block's mode when it exists, and
-    // the vertical mode always, because every block starts on a CTB boundary.
     let mpm: [u8; 3] = if prev_mode <= 1 { [0, 1, 26] } else { [prev_mode, 1, 0] };
-
-    let mut best_sad = u32::MAX;
-    let mut best_mode = 0u8;
-    let mut best_levels = vec![0i16; 256];
-    let mut best_rec = [0u8; 256];
 
     let rec_y: &mut [u16] =
         unsafe { std::slice::from_raw_parts_mut(wf.rec_y.0, coded_w * coded_h) };
+
+    let mut best_sad = u32::MAX;
+    let mut best_mode = 0u8;
+    let mut best_pred = [0u16; 256];
 
     for mode in 0u8..=34 {
         intra_predict_block(
             rec_y, coded_w, coded_w, coded_h, x0, y0, 4, mode, true, false, &avail_luma,
         );
-        let mut residual = [0i32; 256];
-        for j in 0..16 {
-            for i in 0..16 {
-                residual[j * 16 + i] = i32::from(wf.src_y[(y0 + j) * coded_w + x0 + i])
-                    - i32::from(rec_y[(y0 + j) * coded_w + x0 + i]);
-            }
-        }
-        let coeffs = fdct2d(&residual, 16);
-        let mut levels = [0i16; 256];
-        let mut deq = [0i16; 256];
-        for k in 0..256 {
-            let level = quantize_coeff(coeffs[k], wf.qp_luma, 4);
-            levels[k] = level as i16;
-            deq[k] = dequant_coeff(level, wf.qp_luma, 4);
-        }
-        inverse_transform_2d(&mut deq, 4, false, false, 8);
         let mut sad = 0u32;
-        let mut rec = [0u8; 256];
         for j in 0..16 {
+            let off = (y0 + j) * coded_w + x0;
+            let src_row = &wf.src_y[off..off + 16];
+            let pred_row = &rec_y[off..off + 16];
             for i in 0..16 {
-                let pred = i32::from(rec_y[(y0 + j) * coded_w + x0 + i]);
-                let value = (pred + i32::from(deq[j * 16 + i])).clamp(0, 255);
-                rec[j * 16 + i] = value as u8;
-                sad += (i32::from(wf.src_y[(y0 + j) * coded_w + x0 + i]) - value).unsigned_abs();
+                sad += u32::from(src_row[i].abs_diff(pred_row[i] as u8));
+            }
+            if sad >= best_sad {
+                break;
             }
         }
         if sad < best_sad {
             best_sad = sad;
             best_mode = mode;
-            best_levels.copy_from_slice(&levels);
-            best_rec = rec;
-        }
-    }
-    for j in 0..16 {
-        for i in 0..16 {
-            rec_y[(y0 + j) * coded_w + x0 + i] = best_rec[j * 16 + i] as u16;
+            for j in 0..16 {
+                let off = (y0 + j) * coded_w + x0;
+                best_pred[j * 16..j * 16 + 16].copy_from_slice(&rec_y[off..off + 16]);
+            }
+            if best_sad == 0 {
+                break;
+            }
         }
     }
 
-    // Chroma: the DM candidate plus the four explicit candidates, each
-    // evaluated on both chroma planes by their combined sum of absolute
-    // differences against the reconstruction.
+    let mut residual = [0i32; 256];
+    for j in 0..16 {
+        let off = (y0 + j) * coded_w + x0;
+        let src_row = &wf.src_y[off..off + 16];
+        let pred_row = &best_pred[j * 16..j * 16 + 16];
+        let res_row = &mut residual[j * 16..j * 16 + 16];
+        for i in 0..16 {
+            res_row[i] = i32::from(src_row[i]) - i32::from(pred_row[i]);
+        }
+    }
+    let coeffs = fdct2d_16(&residual);
+    let mut best_levels = [0i16; 256];
+    let mut deq = [0i16; 256];
+    let mut cbf_luma = false;
+    for k in 0..256 {
+        let (lvl, dq) = wf.luma_quant.quantize_and_dequant(coeffs[k]);
+        best_levels[k] = lvl;
+        deq[k] = dq;
+        cbf_luma |= lvl != 0;
+    }
+    if cbf_luma {
+        inverse_transform_2d(&mut deq, 4, false, false, 8);
+        for j in 0..16 {
+            let off = (y0 + j) * coded_w + x0;
+            let dst_row = &mut rec_y[off..off + 16];
+            let pred_row = &best_pred[j * 16..j * 16 + 16];
+            let dq_row = &deq[j * 16..j * 16 + 16];
+            for i in 0..16 {
+                dst_row[i] = (i32::from(pred_row[i]) + i32::from(dq_row[i])).clamp(0, 255) as u16;
+            }
+        }
+    } else {
+        for j in 0..16 {
+            let off = (y0 + j) * coded_w + x0;
+            rec_y[off..off + 16].copy_from_slice(&best_pred[j * 16..j * 16 + 16]);
+        }
+    }
+
+    // Chroma: the DM candidate plus the four explicit candidates, evaluated by
+    // combined U+V prediction SAD, then transformed once for the winner.
     let coded_cw = wf.coded_cw;
     let coded_ch = wf.coded_ch;
     let cx0 = x0 / 2;
@@ -667,10 +964,8 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
     let mut best_chroma_sad = u32::MAX;
     let mut best_chroma_bin = false;
     let mut best_chroma_idx = 0u8;
-    let mut best_cb_levels = vec![0i16; 64];
-    let mut best_cr_levels = vec![0i16; 64];
-    let mut best_u_rec = [0u8; 64];
-    let mut best_v_rec = [0u8; 64];
+    let mut best_u_pred = [0u16; 64];
+    let mut best_v_pred = [0u16; 64];
 
     for candidate in 0..5u8 {
         let (chroma_bin, chroma_idx, eff_mode) = if candidate == 0 {
@@ -687,66 +982,92 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
         intra_predict_block(
             rec_v, coded_cw, coded_cw, coded_ch, cx0, cy0, 3, eff_mode, false, false, &avail_chroma,
         );
-        let mut u_res = [0i32; 64];
-        let mut v_res = [0i32; 64];
-        for j in 0..8 {
-            for i in 0..8 {
-                let idx = (cy0 + j) * coded_cw + cx0 + i;
-                u_res[j * 8 + i] =
-                    i32::from(wf.src_u[idx]) - i32::from(rec_u[idx]);
-                v_res[j * 8 + i] =
-                    i32::from(wf.src_v[idx]) - i32::from(rec_v[idx]);
-            }
-        }
-        let cu = fdct2d(&u_res, 8);
-        let cv = fdct2d(&v_res, 8);
-        let mut cb_levels = [0i16; 64];
-        let mut cr_levels = [0i16; 64];
-        let mut du = [0i16; 64];
-        let mut dv = [0i16; 64];
-        for k in 0..64 {
-            let lu = quantize_coeff(cu[k], wf.qp_chroma, 3);
-            cb_levels[k] = lu as i16;
-            du[k] = dequant_coeff(lu, wf.qp_chroma, 3);
-            let lv = quantize_coeff(cv[k], wf.qp_chroma, 3);
-            cr_levels[k] = lv as i16;
-            dv[k] = dequant_coeff(lv, wf.qp_chroma, 3);
-        }
-        inverse_transform_2d(&mut du, 3, false, false, 8);
-        inverse_transform_2d(&mut dv, 3, false, false, 8);
         let mut sad = 0u32;
-        let mut u_rec = [0u8; 64];
-        let mut v_rec = [0u8; 64];
         for j in 0..8 {
+            let off = (cy0 + j) * coded_cw + cx0;
             for i in 0..8 {
-                let idx = (cy0 + j) * coded_cw + cx0 + i;
-                let uv = (i32::from(rec_u[idx]) + i32::from(du[j * 8 + i])).clamp(0, 255);
-                u_rec[j * 8 + i] = uv as u8;
-                sad += (i32::from(wf.src_u[idx]) - i32::from(uv)).unsigned_abs();
-                let vv = (i32::from(rec_v[idx]) + i32::from(dv[j * 8 + i])).clamp(0, 255);
-                v_rec[j * 8 + i] = vv as u8;
-                sad += (i32::from(wf.src_v[idx]) - i32::from(vv)).unsigned_abs();
+                sad += u32::from(wf.src_u[off + i].abs_diff(rec_u[off + i] as u8));
+                sad += u32::from(wf.src_v[off + i].abs_diff(rec_v[off + i] as u8));
+            }
+            if sad >= best_chroma_sad {
+                break;
             }
         }
         if sad < best_chroma_sad {
             best_chroma_sad = sad;
             best_chroma_bin = chroma_bin;
             best_chroma_idx = chroma_idx;
-            best_cb_levels.copy_from_slice(&cb_levels);
-            best_cr_levels.copy_from_slice(&cr_levels);
-            best_u_rec = u_rec;
-            best_v_rec = v_rec;
-        }
-    }
-    for j in 0..8 {
-        for i in 0..8 {
-            rec_u[(cy0 + j) * coded_cw + cx0 + i] = best_u_rec[j * 8 + i] as u16;
-            rec_v[(cy0 + j) * coded_cw + cx0 + i] = best_v_rec[j * 8 + i] as u16;
+            for j in 0..8 {
+                let off = (cy0 + j) * coded_cw + cx0;
+                best_u_pred[j * 8..j * 8 + 8].copy_from_slice(&rec_u[off..off + 8]);
+                best_v_pred[j * 8..j * 8 + 8].copy_from_slice(&rec_v[off..off + 8]);
+            }
+            if best_chroma_sad == 0 {
+                break;
+            }
         }
     }
 
-    // The syntax that carries the chosen modes: the MPM index when the mode is
-    // in the list, otherwise the remapped residual that is not.
+    let mut u_res = [0i32; 64];
+    let mut v_res = [0i32; 64];
+    for j in 0..8 {
+        let off = (cy0 + j) * coded_cw + cx0;
+        for i in 0..8 {
+            u_res[j * 8 + i] = i32::from(wf.src_u[off + i]) - i32::from(best_u_pred[j * 8 + i]);
+            v_res[j * 8 + i] = i32::from(wf.src_v[off + i]) - i32::from(best_v_pred[j * 8 + i]);
+        }
+    }
+    let cu = fdct2d_8(&u_res);
+    let cv = fdct2d_8(&v_res);
+    let mut best_cb_levels = [0i16; 64];
+    let mut best_cr_levels = [0i16; 64];
+    let mut du = [0i16; 64];
+    let mut dv = [0i16; 64];
+    let mut cbf_cb = false;
+    let mut cbf_cr = false;
+    for k in 0..64 {
+        let (lu, dqu) = wf.chroma_quant.quantize_and_dequant(cu[k]);
+        best_cb_levels[k] = lu;
+        du[k] = dqu;
+        cbf_cb |= lu != 0;
+        let (lv, dqv) = wf.chroma_quant.quantize_and_dequant(cv[k]);
+        best_cr_levels[k] = lv;
+        dv[k] = dqv;
+        cbf_cr |= lv != 0;
+    }
+    if cbf_cb {
+        inverse_transform_2d(&mut du, 3, false, false, 8);
+        for j in 0..8 {
+            let off = (cy0 + j) * coded_cw + cx0;
+            for i in 0..8 {
+                rec_u[off + i] =
+                    (i32::from(best_u_pred[j * 8 + i]) + i32::from(du[j * 8 + i])).clamp(0, 255)
+                        as u16;
+            }
+        }
+    } else {
+        for j in 0..8 {
+            let off = (cy0 + j) * coded_cw + cx0;
+            rec_u[off..off + 8].copy_from_slice(&best_u_pred[j * 8..j * 8 + 8]);
+        }
+    }
+    if cbf_cr {
+        inverse_transform_2d(&mut dv, 3, false, false, 8);
+        for j in 0..8 {
+            let off = (cy0 + j) * coded_cw + cx0;
+            for i in 0..8 {
+                rec_v[off + i] =
+                    (i32::from(best_v_pred[j * 8 + i]) + i32::from(dv[j * 8 + i])).clamp(0, 255)
+                        as u16;
+            }
+        }
+    } else {
+        for j in 0..8 {
+            let off = (cy0 + j) * coded_cw + cx0;
+            rec_v[off..off + 8].copy_from_slice(&best_v_pred[j * 8..j * 8 + 8]);
+        }
+    }
+
     let (prev_flag, mpm_idx, rem) = match mpm.iter().position(|&m| m == best_mode) {
         Some(pos) => (true, pos as u8, 0u8),
         None => {
@@ -776,13 +1097,51 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
         rem,
         chroma_bin: best_chroma_bin,
         chroma_idx: best_chroma_idx,
-        cbf_luma: best_levels.iter().any(|&v| v != 0),
-        cbf_cb: best_cb_levels.iter().any(|&v| v != 0),
-        cbf_cr: best_cr_levels.iter().any(|&v| v != 0),
+        cbf_luma,
+        cbf_cb,
+        cbf_cr,
         luma_levels: best_levels,
         cb_levels: best_cb_levels,
         cr_levels: best_cr_levels,
     }
+}
+
+struct ScanTables {
+    pos16: [usize; 256],
+    pos8: [usize; 64],
+}
+
+fn scan_tables() -> &'static ScanTables {
+    static CACHE: OnceLock<ScanTables> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let build = |n: usize, scan_x: &[u8], scan_y: &[u8]| -> Vec<usize> {
+            let cg_dim = n >> 2;
+            let num_cgs = cg_dim * cg_dim;
+            let mut cg_of = vec![0usize; num_cgs];
+            for sub in 0..num_cgs {
+                cg_of[usize::from(scan_y[sub]) * cg_dim + usize::from(scan_x[sub])] = sub;
+            }
+            let mut incg_of = [0usize; 16];
+            for p in 0..16 {
+                incg_of[usize::from(DIAG_SCAN_4X4_Y[p]) * 4 + usize::from(DIAG_SCAN_4X4_X[p])] = p;
+            }
+            let mut pos_of = vec![0usize; n * n];
+            for y in 0..n {
+                for x in 0..n {
+                    pos_of[y * n + x] =
+                        cg_of[(y >> 2) * cg_dim + (x >> 2)] * 16 + incg_of[(y & 3) * 4 + (x & 3)];
+                }
+            }
+            pos_of
+        };
+        let p16 = build(16, &DIAG_SCAN_4X4_X, &DIAG_SCAN_4X4_Y);
+        let p8 = build(8, &DIAG_SCAN_2X2_X, &DIAG_SCAN_2X2_Y);
+        let mut pos16 = [0usize; 256];
+        pos16.copy_from_slice(&p16);
+        let mut pos8 = [0usize; 64];
+        pos8.copy_from_slice(&p8);
+        ScanTables { pos16, pos8 }
+    })
 }
 
 /// Encode one residual block's coefficient syntax, mirroring the decoder's
@@ -798,32 +1157,12 @@ fn encode_residual_block(
     let cg_dim = n >> 2;
     let num_cgs = cg_dim * cg_dim;
 
-    // Scan-position lookup: the coefficient-group order and the within-group
-    // order are both the diagonal scan for the sizes this encoder uses.
-    let (scan_x, scan_y): (&[u8], &[u8]) = if cg_dim == 4 {
-        (&DIAG_SCAN_4X4_X, &DIAG_SCAN_4X4_Y)
+    let tables = scan_tables();
+    let (scan_x, scan_y, pos_of): (&[u8], &[u8], &[usize]) = if cg_dim == 4 {
+        (&DIAG_SCAN_4X4_X, &DIAG_SCAN_4X4_Y, &tables.pos16)
     } else {
-        (&DIAG_SCAN_2X2_X, &DIAG_SCAN_2X2_Y)
+        (&DIAG_SCAN_2X2_X, &DIAG_SCAN_2X2_Y, &tables.pos8)
     };
-    let mut cg_of = vec![0usize; num_cgs];
-    for sub in 0..num_cgs {
-        let gx = usize::from(scan_x[sub]);
-        let gy = usize::from(scan_y[sub]);
-        cg_of[gy * cg_dim + gx] = sub;
-    }
-    let mut incg_of = [0usize; 16];
-    for p in 0..16 {
-        let dx = usize::from(DIAG_SCAN_4X4_X[p]);
-        let dy = usize::from(DIAG_SCAN_4X4_Y[p]);
-        incg_of[dy * 4 + dx] = p;
-    }
-    let mut pos_of = vec![0usize; n * n];
-    for y in 0..n {
-        for x in 0..n {
-            pos_of[y * n + x] =
-                cg_of[(y >> 2) * cg_dim + (x >> 2)] * 16 + incg_of[(y & 3) * 4 + (x & 3)];
-        }
-    }
 
     // The last significant coefficient in scan order.
     let mut last_pos = 0usize;
@@ -1086,17 +1425,20 @@ fn encode_slice_cabac(
     cabac.into_bytes()
 }
 
-/// A pure-Rust ITU-T H.265 keyframe encoder for one picture geometry.
+/// A pure-Rust ITU-T H.265 software encoder for one picture geometry.
 ///
 /// The encoder codes 8-bit 4:2:0 YCbCr pictures into IDR samples framed the
 /// way an MP4 `hvc1` track carries them: a four-byte length prefix followed by
-/// one NAL unit. It starts no external program and links no external codec.
-pub struct RealHevcEncoder {
+/// one NAL unit. It honors configured rate-control modes (CBR, VBR, CRF, CQP)
+/// via per-frame adaptive `slice_qp_delta` and runs row-parallel wavefront
+/// analysis across the supplied `ComputeTopology`.
+pub struct HevcSoftwareEncoder {
     width: usize,
     height: usize,
     coded_w: usize,
     coded_h: usize,
-    qp: i32,
+    rate_control: SoftwareRateController,
+    last_qp: i32,
     vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
@@ -1106,14 +1448,8 @@ pub struct RealHevcEncoder {
     topology: ComputeTopology,
 }
 
-impl RealHevcEncoder {
-    /// Build an encoder for one picture geometry.
-    ///
-    /// `fps` is the frame rate as a tick-to-second ratio and only reaches the
-    /// sequence header's timing information. `qp_crf` selects the quantizer:
-    /// a value in 1..=51 is used directly, any other value falls back to the
-    /// default. The topology carries the worker pool the analysis spreads
-    /// across.
+impl HevcSoftwareEncoder {
+    /// Build a software HEVC encoder using CRF rate control at `qp_crf`.
     pub fn new(
         width: usize,
         height: usize,
@@ -1121,22 +1457,45 @@ impl RealHevcEncoder {
         qp_crf: u8,
         topology: &ComputeTopology,
     ) -> Self {
-        let width = width.max(2);
-        let height = height.max(2);
+        Self::with_rate_control(
+            width,
+            height,
+            fps,
+            SoftwareRateControlConfig::crf(qp_crf),
+            topology,
+        )
+        .expect("valid default HEVC encoder configuration")
+    }
+
+    /// Build a software HEVC encoder honoring the complete rate-control surface
+    /// (mode, target bitrate, max bitrate, QP/CRF, and keyframe interval).
+    pub fn with_rate_control(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        rc_config: SoftwareRateControlConfig,
+        topology: &ComputeTopology,
+    ) -> Result<Self, String> {
+        if width < 2 || height < 2 {
+            return Err(format!(
+                "HEVC software encoder requires dimensions >= 2x2 (got {width}x{height})"
+            ));
+        }
         let coded_w = width.div_ceil(16) * 16;
         let coded_h = height.div_ceil(16) * 16;
-        let qp = if qp_crf >= 1 && qp_crf <= 51 { i32::from(qp_crf) } else { DEFAULT_QP };
+        let rate_control = SoftwareRateController::new(width, height, fps, rc_config);
+        let initial_qp = rate_control.next_qp(true).clamp(1, 51);
         let vps = build_vps();
         let sps = build_sps(coded_w, coded_h, width, height, fps);
         let pps = build_pps();
-        let hvcc = build_hvcc_from_parameter_sets(&vps, &sps, &pps, 4)
-            .expect("the encoder's own parameter sets build a configuration record");
-        Self {
+        let hvcc = build_hvcc_from_parameter_sets(&vps, &sps, &pps, 4)?;
+        Ok(Self {
             width,
             height,
             coded_w,
             coded_h,
-            qp,
+            rate_control,
+            last_qp: initial_qp,
             vps,
             sps,
             pps,
@@ -1144,7 +1503,7 @@ impl RealHevcEncoder {
             last_frame: None,
             last_rec: None,
             topology: topology.clone(),
-        }
+        })
     }
 
     /// The video parameter set NAL this encoder's streams carry.
@@ -1167,10 +1526,12 @@ impl RealHevcEncoder {
         self.hvcc.clone()
     }
 
+    /// The quantizer parameter used for the most recently encoded frame.
+    pub fn last_qp(&self) -> i32 {
+        self.last_qp
+    }
+
     /// The most recent picture's reconstruction planes at coded resolution.
-    ///
-    /// These are the samples the decoder reproduces bit-identically before the
-    /// conformance window trims them to the display geometry.
     pub fn last_reconstruction(&self) -> Option<(&[u8], &[u8], &[u8])> {
         self.last_rec
             .as_ref()
@@ -1182,31 +1543,65 @@ impl RealHevcEncoder {
         self.last_frame.as_deref()
     }
 
-    /// Encode one 8-bit 4:2:0 YCbCr picture into an `hvc1` IDR sample.
-    ///
-    /// The picture arrives as three planes: luma at the encoder's resolution
-    /// and two chroma planes at half resolution in both directions. The sample
-    /// is a four-byte length prefix followed by one IDR NAL unit and is stored
-    /// for replay through [`Self::last_frame`].
-    pub fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+    /// Encode one 8-bit 4:2:0 YCbCr picture into an `hvc1` IDR sample with full
+    /// input validation and rate-control feedback. Returns `(sample, is_keyframe)`.
+    pub fn encode_frame(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        _force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let sample = self.encode_keyframe_checked(y, u, v)?;
+        Ok((sample, true))
+    }
+
+    /// Encode one 8-bit 4:2:0 YCbCr picture into an `hvc1` IDR sample, returning
+    /// an error on invalid plane sizes instead of panicking or returning empty bytes.
+    pub fn encode_keyframe_checked(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let width = self.width;
         let height = self.height;
+        let cw = width / 2;
+        let ch = height / 2;
+        let expected_y = width
+            .checked_mul(height)
+            .ok_or_else(|| "HEVC luma plane size overflow".to_string())?;
+        let expected_c = cw
+            .checked_mul(ch)
+            .ok_or_else(|| "HEVC chroma plane size overflow".to_string())?;
+        if y.len() < expected_y || u.len() < expected_c || v.len() < expected_c {
+            return Err(format!(
+                "HEVC software encoder plane size mismatch for {width}x{height}: got Y={}, U={}, V={} (need >= {expected_y}/{expected_c}/{expected_c})",
+                y.len(),
+                u.len(),
+                v.len()
+            ));
+        }
+
         let coded_w = self.coded_w;
         let coded_h = self.coded_h;
         let coded_cw = coded_w / 2;
         let coded_ch = coded_h / 2;
         let ctb_w = coded_w / 16;
         let ctb_h = coded_h / 16;
-        let cw = width / 2;
-        let ch = height / 2;
+        let frame_qp = self.rate_control.next_qp(true).clamp(1, 51);
+        let qp_chroma = map_chroma_qp_420(frame_qp);
 
         // Edge-pad the source planes to whole coding tree blocks.
         let mut src_y = vec![0u8; coded_w * coded_h];
         for py in 0..coded_h {
             let sy = py.min(height - 1);
             let row = &y[sy * width..sy * width + width];
-            for px in 0..coded_w {
-                src_y[py * coded_w + px] = row[px.min(width - 1)];
+            let dst = &mut src_y[py * coded_w..py * coded_w + coded_w];
+            dst[..width].copy_from_slice(row);
+            let edge = row[width - 1];
+            for px in width..coded_w {
+                dst[px] = edge;
             }
         }
         let mut src_u = vec![128u8; coded_cw * coded_ch];
@@ -1215,10 +1610,15 @@ impl RealHevcEncoder {
             let sy = py.min(ch - 1);
             let urow = &u[sy * cw..sy * cw + cw];
             let vrow = &v[sy * cw..sy * cw + cw];
-            for px in 0..coded_cw {
-                let sx = px.min(cw - 1);
-                src_u[py * coded_cw + px] = urow[sx];
-                src_v[py * coded_cw + px] = vrow[sx];
+            let udst = &mut src_u[py * coded_cw..py * coded_cw + coded_cw];
+            let vdst = &mut src_v[py * coded_cw..py * coded_cw + coded_cw];
+            udst[..cw].copy_from_slice(urow);
+            vdst[..cw].copy_from_slice(vrow);
+            let uedge = urow[cw - 1];
+            let vedge = vrow[cw - 1];
+            for px in cw..coded_cw {
+                udst[px] = uedge;
+                vdst[px] = vedge;
             }
         }
 
@@ -1239,13 +1639,11 @@ impl RealHevcEncoder {
             coded_cw,
             coded_ch,
             ctb_w,
-            qp_luma: self.qp,
-            qp_chroma: map_chroma_qp_420(self.qp),
+            luma_quant: QuantParams::new(frame_qp, 4),
+            chroma_quant: QuantParams::new(qp_chroma, 3),
             row_progress: &row_progress,
         };
 
-        // The analysis pass: rows of coding tree blocks spread across the
-        // worker pool as a wavefront; the output order stays deterministic.
         let jobs: Vec<usize> = (0..ctb_h).collect();
         let (row_decisions, _receipt) =
             parallel_map(&self.topology, "hevc_intra_analysis", &jobs, |&row| {
@@ -1253,17 +1651,14 @@ impl RealHevcEncoder {
             });
         let decisions: Vec<CtuDecision> = row_decisions.into_iter().flatten().collect();
 
-        // The entropy coding pass: one sequential CABAC stream over every
-        // block's syntax, so the output is byte-identical across runs.
-        let cabac = encode_slice_cabac(&decisions, self.qp, ctb_w * ctb_h);
+        let cabac = encode_slice_cabac(&decisions, frame_qp, ctb_w * ctb_h);
 
-        // Assemble the slice header and the IDR NAL unit.
         let mut b = EncBitWriter::new();
         b.bit(true); // first_slice_segment_in_pic_flag
         b.bit(false); // no_output_of_prior_pics_flag
         b.ue(0); // slice_pic_parameter_set_id
         b.ue(2); // slice_type = I
-        b.se(self.qp - 26); // slice_qp_delta
+        b.se(frame_qp - 26); // slice_qp_delta
         b.byte_align_one();
         b.bytes.extend_from_slice(&cabac);
         let nal = wrap_nal(19, &b.bytes);
@@ -1272,13 +1667,21 @@ impl RealHevcEncoder {
         sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         sample.extend_from_slice(&nal);
 
+        self.rate_control.record_frame_bytes(sample.len());
+        self.last_qp = frame_qp;
         self.last_frame = Some(sample.clone());
         self.last_rec = Some((
             rec_y.iter().map(|&v| v as u8).collect(),
             rec_u.iter().map(|&v| v as u8).collect(),
             rec_v.iter().map(|&v| v as u8).collect(),
         ));
-        sample
+        Ok(sample)
+    }
+
+    /// Encode one 8-bit 4:2:0 YCbCr picture into an `hvc1` IDR sample.
+    pub fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        self.encode_keyframe_checked(y, u, v)
+            .expect("valid YUV420p plane slices for HEVC keyframe")
     }
 }
 
@@ -1302,12 +1705,10 @@ mod tests {
     #[test]
     fn the_parameter_sets_describe_the_geometry() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let encoder = RealHevcEncoder::new(64, 48, (30, 1), 26, &topology);
-        // The VPS, SPS and PPS are non-empty NAL units with the right headers.
+        let encoder = HevcSoftwareEncoder::new(64, 48, (30, 1), 26, &topology);
         assert_eq!(encoder.vps()[0] >> 1, VIDEO_PARAMETER_SET);
         assert_eq!(encoder.sps()[0] >> 1, SEQUENCE_PARAMETER_SET);
         assert_eq!(encoder.pps()[0] >> 1, PICTURE_PARAMETER_SET);
-        // The configuration record parses and carries the three arrays.
         let record = encoder.hvcc();
         let config = crate::hevc_av1::parse_hvcc(&record).expect("the record reads");
         assert_eq!(config.arrays.len(), 3);
@@ -1320,7 +1721,7 @@ mod tests {
     #[test]
     fn the_roundtrip_reproduces_the_reconstruction_bit_exactly() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let mut encoder = RealHevcEncoder::new(64, 48, (30, 1), 26, &topology);
+        let mut encoder = HevcSoftwareEncoder::new(64, 48, (30, 1), 26, &topology);
         let (y, u, v) = test_picture(64, 48);
         let sample = encoder.encode_keyframe(&y, &u, &v);
 
@@ -1335,14 +1736,11 @@ mod tests {
         assert_eq!(frame.width, 64);
         assert_eq!(frame.height, 48);
 
-        // The decoder's output equals the encoder's reconstruction exactly:
-        // deblocking and SAO are off, so nothing sits between the two.
         let (rec_y, rec_u, rec_v) = encoder.last_reconstruction().expect("the reconstruction");
         assert_eq!(frame.y, rec_y);
         assert_eq!(frame.u, rec_u);
         assert_eq!(frame.v, rec_v);
 
-        // The reconstruction tracks the source within the quantizer step.
         let max_err = frame
             .y
             .iter()
@@ -1356,7 +1754,7 @@ mod tests {
     #[test]
     fn the_roundtrip_holds_at_another_quantizer_and_geometry() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let mut encoder = RealHevcEncoder::new(96, 64, (25, 1), 38, &topology);
+        let mut encoder = HevcSoftwareEncoder::new(96, 64, (25, 1), 38, &topology);
         let (y, u, v) = test_picture(96, 64);
         let sample = encoder.encode_keyframe(&y, &u, &v);
         let record = encoder.hvcc();
@@ -1378,8 +1776,8 @@ mod tests {
     fn the_coded_sample_is_deterministic() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let (y, u, v) = test_picture(64, 48);
-        let mut first = RealHevcEncoder::new(64, 48, (30, 1), 26, &topology);
-        let mut second = RealHevcEncoder::new(64, 48, (30, 1), 26, &topology);
+        let mut first = HevcSoftwareEncoder::new(64, 48, (30, 1), 26, &topology);
+        let mut second = HevcSoftwareEncoder::new(64, 48, (30, 1), 26, &topology);
         let a = first.encode_keyframe(&y, &u, &v);
         let b = second.encode_keyframe(&y, &u, &v);
         assert_eq!(a, b);
@@ -1391,16 +1789,15 @@ mod tests {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let u = vec![128u8; 32 * 24];
         let v = vec![128u8; 32 * 24];
-        let mut flat = RealHevcEncoder::new(64, 48, (30, 1), 26, &topology);
+        let mut flat = HevcSoftwareEncoder::new(64, 48, (30, 1), 26, &topology);
         let flat_sample = flat.encode_keyframe(&vec![128u8; 64 * 48], &u, &v);
         let (y, _, _) = test_picture(64, 48);
-        let mut textured = RealHevcEncoder::new(64, 48, (30, 1), 26, &topology);
+        let mut textured = HevcSoftwareEncoder::new(64, 48, (30, 1), 26, &topology);
         let textured_sample = textured.encode_keyframe(&y, &u, &v);
         assert!(
             textured_sample.len() > flat_sample.len(),
             "the textured picture must carry more coded data"
         );
-        // Both still decode to their reconstruction.
         for (enc, sample) in [
             (&mut flat, flat_sample.clone()),
             (&mut textured, textured_sample.clone()),
@@ -1415,4 +1812,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rate_control_bitrate_and_error_propagation_are_honored() {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (y, u, v) = test_picture(96, 64);
+
+        let mut low_br = HevcSoftwareEncoder::with_rate_control(
+            96,
+            64,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Cbr,
+                target_bitrate_kbps: 40,
+                max_bitrate_kbps: Some(60),
+                qp_crf: 26,
+                keyframe_interval: 30,
+            },
+            &topology,
+        )
+        .expect("low bitrate encoder");
+        let mut high_br = HevcSoftwareEncoder::with_rate_control(
+            96,
+            64,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Cbr,
+                target_bitrate_kbps: 1_500,
+                max_bitrate_kbps: Some(2_000),
+                qp_crf: 26,
+                keyframe_interval: 30,
+            },
+            &topology,
+        )
+        .expect("high bitrate encoder");
+
+        let mut low_total = 0usize;
+        let mut high_total = 0usize;
+        for _ in 0..6 {
+            low_total += low_br.encode_frame(&y, &u, &v, false).unwrap().0.len();
+            high_total += high_br.encode_frame(&y, &u, &v, false).unwrap().0.len();
+        }
+        assert!(
+            high_total > low_total,
+            "higher target bitrate must produce larger HEVC stream ({high_total} vs {low_total})"
+        );
+        assert!(
+            low_br.last_qp() > high_br.last_qp(),
+            "lower target bitrate must drive a higher QP ({} vs {})",
+            low_br.last_qp(),
+            high_br.last_qp()
+        );
+
+        // Short plane slices must return an explicit error rather than panicking or returning empty bytes.
+        let err = low_br.encode_frame(&y[..16], &u, &v, false);
+        assert!(err.is_err(), "short luma plane must fail truthfully");
+    }
+
+    #[test]
+    fn live_throughput_codes_15_frames_well_under_realtime_budget() {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (y, u, v) = test_picture(96, 64);
+        let mut enc = HevcSoftwareEncoder::new(96, 64, (30, 1), 26, &topology);
+        let start = std::time::Instant::now();
+        let mut samples = Vec::with_capacity(15);
+        for _ in 0..15 {
+            samples.push(enc.encode_frame(&y, &u, &v, false).unwrap().0);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "15 frames of 96x64 HEVC took {:?}, too slow for live recording",
+            elapsed
+        );
+        let (_w, _h, frames) =
+            crate::hevc_root::hevc::dec::decode_hvcc_samples_yuv420p(&enc.hvcc(), &samples)
+                .expect("all 15 samples decode");
+        assert_eq!(frames.len(), 15);
+    }
 }

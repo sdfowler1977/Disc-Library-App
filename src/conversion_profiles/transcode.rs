@@ -1951,6 +1951,19 @@ impl Source {
                 } else {
                     None
                 };
+                let mut vp9_dec = if vt.codec_id == "V_VP9" {
+                    Some(crate::media_pipeline::vp9::Vp9Decoder::new())
+                } else {
+                    None
+                };
+                let mut av1_dec: Option<crate::media_pipeline::av1::SoftwareAv1Decoder> =
+                    if vt.codec_id == "V_AV1" && !vt.codec_private.is_empty() {
+                        Some(crate::media_pipeline::av1::SoftwareAv1Decoder::from_av1c(
+                            &vt.codec_private,
+                        )?)
+                    } else {
+                        None
+                    };
                 let mut index = 0usize;
                 mkv::stream_mkv_file(path, |_, blk| {
                     if blk.track_number != vt.track_number {
@@ -1981,6 +1994,37 @@ impl Source {
                                 if (frame.width, frame.height) != (self.width, self.height) {
                                     return Err(
                                         "Matroska HEVC picture size differs from track".into()
+                                    );
+                                }
+                                emit(index, Picture::Planar(&frame.y, &frame.u, &frame.v))?;
+                                index += 1;
+                            }
+                        }
+                        "V_VP9" => {
+                            let frame = vp9_dec.as_mut().unwrap().decode_packet(&blk.data)?;
+                            if (frame.width, frame.height) != (self.width, self.height) {
+                                return Err("Matroska VP9 picture size differs from track".into());
+                            }
+                            let shift = u32::from(frame.bit_depth.saturating_sub(8));
+                            let y: Vec<u8> = frame.y.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                            let u: Vec<u8> = frame.u.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                            let v: Vec<u8> = frame.v.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                            emit(index, Picture::Planar(&y, &u, &v))?;
+                            index += 1;
+                        }
+                        "V_AV1" => {
+                            if av1_dec.is_none() {
+                                av1_dec = Some(
+                                    crate::media_pipeline::av1::SoftwareAv1Decoder::from_sequence_obu(
+                                        &blk.data,
+                                    )?,
+                                );
+                            }
+                            let frames = av1_dec.as_mut().unwrap().decode_temporal_unit(&blk.data)?;
+                            for frame in frames {
+                                if (frame.width, frame.height) != (self.width, self.height) {
+                                    return Err(
+                                        "Matroska AV1 picture size differs from track".into()
                                     );
                                 }
                                 emit(index, Picture::Planar(&frame.y, &frame.u, &frame.v))?;

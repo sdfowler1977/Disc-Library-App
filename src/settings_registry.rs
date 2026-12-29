@@ -145,7 +145,7 @@ pub const VIDEO_CAPTURE_PIXEL_FORMATS: [&str; 13] = [
 pub const VIDEO_CAPTURE_CONTAINERS: [&str; 5] = ["mp4", "mkv", "webm", "mov", "ts"];
 
 /// The video codecs a video capture device recording can be encoded with.
-pub const VIDEO_CAPTURE_CODECS: [&str; 4] = ["auto", "h264", "hevc", "av1"];
+pub const VIDEO_CAPTURE_CODECS: [&str; 5] = ["auto", "h264", "hevc", "av1", "vp9"];
 
 /// The persisted video capture device camera control settings, one per control
 /// the operation can name.

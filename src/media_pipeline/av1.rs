@@ -6416,6 +6416,44 @@ impl RealAv1Encoder {
         self.av1c.clone()
     }
 
+    /// Update the base quantizer index for subsequent frames (rate control).
+    pub fn set_base_q_idx(&mut self, base_q_idx: u8) {
+        self.base_q_idx = base_q_idx.clamp(1, 255);
+    }
+
+    /// Override the sequence header OBU and `av1C` record (preserving exact
+    /// rational timing and level signaling while keeping matching coding tools).
+    pub fn set_sequence_header_obu(&mut self, seq_obu: Vec<u8>, av1c: Vec<u8>) {
+        self.seq_obu = seq_obu;
+        self.av1c = av1c;
+    }
+
+    /// Encode one 8-bit YUV 4:2:0 frame across the supplied `ComputeTopology`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_yuv420p_with_topology(
+        &mut self,
+        topology: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        keyframe: bool,
+        show_frame: bool,
+        refresh_frame_flags: u8,
+    ) -> Result<Vec<u8>, String> {
+        let y16: Vec<u16> = y.iter().map(|&b| u16::from(b)).collect();
+        let u16p: Vec<u16> = u.iter().map(|&b| u16::from(b)).collect();
+        let v16p: Vec<u16> = v.iter().map(|&b| u16::from(b)).collect();
+        self.encode_yuv_u16_inner(
+            Some(topology),
+            &y16,
+            &u16p,
+            &v16p,
+            keyframe,
+            show_frame,
+            refresh_frame_flags,
+        )
+    }
+
     /// Build a standalone `show_existing_frame` OBU displaying reference buffer `slot` (`0..8`).
     ///
     /// Per AV1 §5.9.2 / §7.20, when `slot` holds a `KEY_FRAME`, all eight encoder
@@ -6471,6 +6509,20 @@ impl RealAv1Encoder {
         show_frame: bool,
         refresh_frame_flags: u8,
     ) -> Result<Vec<u8>, String> {
+        self.encode_yuv_u16_inner(None, y, u, v, keyframe, show_frame, refresh_frame_flags)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_yuv_u16_inner(
+        &mut self,
+        topology: Option<&ComputeTopology>,
+        y: &[u16],
+        u: &[u16],
+        v: &[u16],
+        keyframe: bool,
+        show_frame: bool,
+        refresh_frame_flags: u8,
+    ) -> Result<Vec<u8>, String> {
         let w = self.width;
         let h = self.height;
         let bd = self.bit_depth;
@@ -6518,14 +6570,11 @@ impl RealAv1Encoder {
         let c_w4 = c_bw >> 2;
         let c_h4 = c_bh >> 2;
 
-        let mut recon_y16 = vec![mid; w * h];
-        let mut recon_u16 = vec![mid; cw * ch];
-        let mut recon_v16 = vec![mid; cw * ch];
-        let mut encoded_tiles: Vec<Vec<u8>> = Vec::with_capacity(num_tiles);
-
-        for &(tx0, tw) in &tile_ranges {
+        let base_q_idx = self.base_q_idx;
+        let ref_pic_opt = self.refs[0].as_ref();
+        let encode_one_tile = |tx0: usize, tw: usize| -> (Vec<u8>, Vec<u16>, Vec<u16>, Vec<u16>) {
             let mut enc = Av1SymbolEncoder::new(false);
-            let mut cdfs = TileCdfs::default_for_q(self.base_q_idx);
+            let mut cdfs = TileCdfs::default_for_q(base_q_idx);
             let tcw = if mono { 0 } else { tw >> sx };
             let mut ty_buf = vec![mid; tw * h];
             let mut tu_buf = vec![mid; tcw * ch];
@@ -6659,7 +6708,7 @@ impl RealAv1Encoder {
                         };
                         enc.write_symbol(1, &mut cdfs.new_mv[new_mv_ctx]);
                         enc.write_symbol(0, &mut cdfs.zero_mv[0]);
-                        let ref_pic = self.refs[0].as_ref().unwrap();
+                        let ref_pic = ref_pic_opt.unwrap();
                         for r in 0..16 {
                             for c in 0..16 {
                                 let idx = (by + r) * w + (tx0 + bx + c);
@@ -6972,6 +7021,33 @@ impl RealAv1Encoder {
                 }
             }
 
+            (enc.finish(), ty_buf, tu_buf, tv_buf)
+        };
+
+        let tile_results: Vec<(Vec<u8>, Vec<u16>, Vec<u16>, Vec<u16>)> =
+            if num_tiles > 1 && topology.is_some() {
+                let (res, _receipt) = parallel_map(
+                    topology.unwrap(),
+                    "av1_tile_encode",
+                    &tile_ranges,
+                    |&(tx0, tw)| encode_one_tile(tx0, tw),
+                );
+                res
+            } else {
+                tile_ranges
+                    .iter()
+                    .map(|&(tx0, tw)| encode_one_tile(tx0, tw))
+                    .collect()
+            };
+
+        let mut recon_y16 = vec![mid; w * h];
+        let mut recon_u16 = vec![mid; cw * ch];
+        let mut recon_v16 = vec![mid; cw * ch];
+        let mut encoded_tiles: Vec<Vec<u8>> = Vec::with_capacity(num_tiles);
+        for (&(tx0, tw), (tile_bytes, ty_buf, tu_buf, tv_buf)) in
+            tile_ranges.iter().zip(tile_results.into_iter())
+        {
+            let tcw = if mono { 0 } else { tw >> sx };
             for r in 0..h {
                 for c in 0..tw {
                     recon_y16[r * w + tx0 + c] = ty_buf[r * tw + c];
@@ -6987,7 +7063,7 @@ impl RealAv1Encoder {
                     }
                 }
             }
-            encoded_tiles.push(enc.finish());
+            encoded_tiles.push(tile_bytes);
         }
 
         let max_tile_sz = encoded_tiles

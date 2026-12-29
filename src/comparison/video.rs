@@ -822,6 +822,10 @@ enum VideoDecoder {
         dec: Box<crate::media_pipeline::av1_comparison_codec::Av1Decoder>,
         container_color: VideoColorSpec,
     },
+    Vp9 {
+        dec: Box<crate::media_pipeline::vp9::Vp9Decoder>,
+        container_color: VideoColorSpec,
+    },
 }
 impl VideoDecoder {
     fn new(
@@ -875,12 +879,22 @@ impl VideoDecoder {
         })
     }
 
+    fn vp9(container_color: VideoColorSpec, budget: &BudgetGuard) -> R<Self> {
+        check_cancelled()?;
+        budget.check(64 * 1024, "VP9 decoder state")?;
+        Ok(Self::Vp9 {
+            dec: Box::new(crate::media_pipeline::vp9::Vp9Decoder::new()),
+            container_color,
+        })
+    }
+
     fn resident_bytes(&self) -> u64 {
         match self {
             Self::Avc { dec, .. } => dec.resident_bytes(),
             Self::Hevc { dec, .. } => HEVC_PARAMETERS.saturating_add(dec.picture_bytes()),
             Self::ProRes { .. } => 0,
             Self::Av1 { dec, .. } => dec.resident_bytes(),
+            Self::Vp9 { dec, .. } => dec.resident_bytes(),
         }
     }
 
@@ -1002,6 +1016,55 @@ impl VideoDecoder {
                         emit(&pic, &live)
                     },
                 )
+            }
+            Self::Vp9 {
+                dec,
+                container_color,
+            } => {
+                let frame = dec.decode_packet(sample)?;
+                if !frame.show_frame {
+                    return Ok(());
+                }
+                let vp9_matrix = match frame.color_space {
+                    1 | 3 => Some(6u8),
+                    2 => Some(1u8),
+                    4 => Some(7u8),
+                    5 => Some(9u8),
+                    7 => Some(0u8),
+                    _ => None,
+                };
+                let color = ResolvedVideoColor::resolve(
+                    VideoColorSpec {
+                        primaries: None,
+                        transfer: None,
+                        matrix: vp9_matrix,
+                        full_range: Some(frame.full_range),
+                    },
+                    *container_color,
+                    frame.width,
+                    frame.height,
+                );
+                let frame_bytes =
+                    ((frame.y.capacity() + frame.u.capacity() + frame.v.capacity()) * 2) as u64;
+                let conv_budget = budget.with_reserved(frame_bytes, "VP9 decoded YUV planes")?;
+                let pic = yuv_u16_to_decoded_picture(
+                    frame.width,
+                    frame.height,
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.bit_depth,
+                    frame.subsampling_x != 0,
+                    frame.subsampling_y != 0,
+                    false,
+                    color,
+                    &conv_budget,
+                )?;
+                let pic_bytes = pic.rgb24.capacity()
+                    + pic.rgba16.as_ref().map_or(0, |v| v.capacity() * 8);
+                let live =
+                    conv_budget.with_reserved(pic_bytes as u64, "VP9 decoded RGB picture")?;
+                emit(&pic, &live)
             }
         }
     }
@@ -1813,6 +1876,7 @@ fn load_matroska_video(
         "V_MPEG4/ISO/AVC" => VideoDecoder::new(false, &track.private, container_color, &base)?,
         "V_MPEGH/ISO/HEVC" => VideoDecoder::new(true, &track.private, container_color, &base)?,
         "V_AV1" => VideoDecoder::av1(&track.private, container_color, &base)?,
+        "V_VP9" => VideoDecoder::vp9(container_color, &base)?,
         "V_QUICKTIME"
             if track
                 .private

@@ -2438,6 +2438,87 @@ fn read_matroska_inner(
                 shape = Some((width, height));
                 frames = decoded;
             }
+            "V_VP9" => {
+                let mut dec = crate::media_pipeline::vp9::Vp9Decoder::new();
+                for &(off, len, _) in &timeline.frames {
+                    let packet =
+                        MediaSpan { start: off, end: off + len as u64 }.read(&mut file, &budget)?;
+                    let frame = dec.decode_packet(&packet)?;
+                    let dims = (frame.width, frame.height);
+                    if shape.replace(dims).is_some_and(|prev| prev != dims) {
+                        return Err("Matroska VP9 picture dimensions change".into());
+                    }
+                    let shift = u32::from(frame.bit_depth.saturating_sub(8));
+                    let y: Vec<u8> = frame.y.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                    let u: Vec<u8> = frame.u.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                    let v: Vec<u8> = frame.v.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                    let matrix = match frame.color_space {
+                        1 | 3 => 6u16,
+                        2 => 1u16,
+                        4 => 7u16,
+                        5 => 9u16,
+                        _ => video
+                            .colour
+                            .matrix
+                            .and_then(|m| u16::try_from(m).ok())
+                            .filter(|&m| m != 2)
+                            .unwrap_or(1),
+                    };
+                    frames.push(crate::media_pipeline::color::yuv420p_matrix_to_rgb24(
+                        &y,
+                        &u,
+                        &v,
+                        frame.width,
+                        frame.height,
+                        matrix,
+                        frame.full_range,
+                    )?);
+                }
+            }
+            "V_AV1" => {
+                let mut dec: Option<crate::media_pipeline::av1::SoftwareAv1Decoder> =
+                    if !video.private.is_empty() {
+                        Some(crate::media_pipeline::av1::SoftwareAv1Decoder::from_av1c(
+                            &video.private,
+                        )?)
+                    } else {
+                        None
+                    };
+                let matrix = video
+                    .colour
+                    .matrix
+                    .and_then(|m| u16::try_from(m).ok())
+                    .filter(|&m| m != 2)
+                    .unwrap_or(1);
+                let full_range = video.colour.range == Some(2);
+                for &(off, len, _) in &timeline.frames {
+                    let packet =
+                        MediaSpan { start: off, end: off + len as u64 }.read(&mut file, &budget)?;
+                    if dec.is_none() {
+                        dec = Some(
+                            crate::media_pipeline::av1::SoftwareAv1Decoder::from_sequence_obu(
+                                &packet,
+                            )?,
+                        );
+                    }
+                    let decoded = dec.as_mut().unwrap().decode_temporal_unit(&packet)?;
+                    for frame in decoded {
+                        let dims = (frame.width, frame.height);
+                        if shape.replace(dims).is_some_and(|prev| prev != dims) {
+                            return Err("Matroska AV1 picture dimensions change".into());
+                        }
+                        frames.push(crate::media_pipeline::color::yuv420p_matrix_to_rgb24(
+                            &frame.y,
+                            &frame.u,
+                            &frame.v,
+                            frame.width,
+                            frame.height,
+                            matrix,
+                            full_range,
+                        )?);
+                    }
+                }
+            }
             "V_FFV1" => {
                 let w = video.width;
                 let h = video.height;
@@ -3023,6 +3104,95 @@ pub(crate) fn read_matroska_precision(path: &Path) -> Result<crate::footage::Pre
                 out,
             )
         }
+        "V_VP9" => {
+            let mut dec = crate::media_pipeline::vp9::Vp9Decoder::new();
+            let mut out = Vec::with_capacity(timeline.frames.len());
+            let mut dims = None;
+            for &(start, len, _) in &timeline.frames {
+                let packet =
+                    MediaSpan { start, end: start + len as u64 }.read(&mut file, &budget)?;
+                let f = dec.decode_packet(&packet)?;
+                if dims.is_some_and(|prev| prev != (f.width, f.height)) {
+                    return Err("Matroska VP9 picture dimensions change".into());
+                }
+                dims = Some((f.width, f.height));
+                let shift = u32::from(f.bit_depth.saturating_sub(8));
+                let y: Vec<u8> = f.y.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                let u: Vec<u8> = f.u.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                let v: Vec<u8> = f.v.iter().map(|&s| (s >> shift).min(255) as u8).collect();
+                out.push(crate::footage::PrecisionFrame::Yuv(
+                    disc_library::time_remap::YuvPicture::from_yuv420p8(
+                        f.width,
+                        f.height,
+                        fallback_color,
+                        &y,
+                        &u,
+                        &v,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ));
+            }
+            let (w, h) = dims.ok_or("Matroska VP9 contains no pictures")?;
+            (
+                w,
+                h,
+                8u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv420,
+                false,
+                fallback_color,
+                out,
+            )
+        }
+        "V_AV1" => {
+            let mut dec: Option<crate::media_pipeline::av1::SoftwareAv1Decoder> =
+                if !video.private.is_empty() {
+                    Some(crate::media_pipeline::av1::SoftwareAv1Decoder::from_av1c(
+                        &video.private,
+                    )?)
+                } else {
+                    None
+                };
+            let mut out = Vec::with_capacity(timeline.frames.len());
+            let mut dims = None;
+            for &(start, len, _) in &timeline.frames {
+                let packet =
+                    MediaSpan { start, end: start + len as u64 }.read(&mut file, &budget)?;
+                if dec.is_none() {
+                    dec = Some(
+                        crate::media_pipeline::av1::SoftwareAv1Decoder::from_sequence_obu(
+                            &packet,
+                        )?,
+                    );
+                }
+                for f in dec.as_mut().unwrap().decode_temporal_unit(&packet)? {
+                    if dims.is_some_and(|prev| prev != (f.width, f.height)) {
+                        return Err("Matroska AV1 picture dimensions change".into());
+                    }
+                    dims = Some((f.width, f.height));
+                    out.push(crate::footage::PrecisionFrame::Yuv(
+                        disc_library::time_remap::YuvPicture::from_yuv420p8(
+                            f.width,
+                            f.height,
+                            fallback_color,
+                            &f.y,
+                            &f.u,
+                            &f.v,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ));
+                }
+            }
+            let (w, h) = dims.ok_or("Matroska AV1 contains no pictures")?;
+            (
+                w,
+                h,
+                8u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv420,
+                false,
+                fallback_color,
+                out,
+            )
+        }
         "V_UNCOMPRESSED" => {
             use disc_library::time_remap::ChromaSubsampling;
             use crate::footage::PrecisionFrame;
@@ -3166,7 +3336,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                 video.color.or(sps_col).unwrap_or(fallback_color),
             )
         }
-        "V_MPEG4/ISO/AVC" => (
+        "V_MPEG4/ISO/AVC" | "V_VP9" | "V_AV1" => (
             8u8,
             disc_library::time_remap::ChromaSubsampling::Yuv420,
             false,

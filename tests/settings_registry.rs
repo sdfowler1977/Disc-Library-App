@@ -2490,3 +2490,32 @@ fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_d
         u64::MAX
     );
 }
+
+#[test]
+fn video_capture_device_and_output_video_codecs_include_vp9_hevc_and_av1() {
+    use disc_library::settings_registry::VIDEO_CAPTURE_CODECS;
+    assert!(
+        VIDEO_CAPTURE_CODECS.contains(&"vp9"),
+        "VIDEO_CAPTURE_CODECS must include vp9: {VIDEO_CAPTURE_CODECS:?}"
+    );
+    assert!(VIDEO_CAPTURE_CODECS.contains(&"hevc"));
+    assert!(VIDEO_CAPTURE_CODECS.contains(&"av1"));
+    assert!(VIDEO_CAPTURE_CODECS.contains(&"h264"));
+    assert!(VIDEO_CAPTURE_CODECS.contains(&"auto"));
+
+    let mut registry = SettingsRegistry::new();
+    for key in ["video_capture_device.video_codec", "output.video_encoder"] {
+        for codec in ["auto", "h264", "hevc", "av1", "vp9"] {
+            let req = json!({"method": "settings.set", "key": key, "value": codec});
+            let reply: Value =
+                serde_json::from_str(&rpc_dispatch(&mut registry, &req.to_string())).unwrap();
+            assert_eq!(reply["ok"], json!(true), "{key}={codec}: {reply}");
+            assert_eq!(registry.get_text(key).unwrap(), codec);
+        }
+        let bad = json!({"method": "settings.set", "key": key, "value": "not-a-codec"});
+        let reply: Value =
+            serde_json::from_str(&rpc_dispatch(&mut registry, &bad.to_string())).unwrap();
+        assert_eq!(reply["ok"], json!(false), "{key} must refuse unknown codec");
+    }
+    assert!(registry.audit().is_empty());
+}

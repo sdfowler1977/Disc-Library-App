@@ -8,6 +8,7 @@
 //!
 //! 100% pure Rust (zero `unsafe`, zero external binaries or libraries, R1 compliant).
 
+use super::compute::{parallel_map, ComputeTopology};
 use std::f64::consts::PI;
 
 /// Decoded VP9 video frame in planar YUV (`u16` samples in `0..=(1<<bit_depth)-1`).
@@ -1926,6 +1927,16 @@ impl Vp9Decoder {
         }
     }
 
+    /// Resident heap bytes held by the decoder's reference-frame slots.
+    pub fn resident_bytes(&self) -> u64 {
+        self.refs
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .map(|f| ((f.y.capacity() + f.u.capacity() + f.v.capacity()) * 2) as u64)
+            .sum::<u64>()
+            .saturating_add(64 * 1024)
+    }
+
     /// Decode one VP9 packet (including superframes) and return the last displayed frame.
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<Vp9Frame, String> {
         let subframes = unpack_superframe(packet);
@@ -2610,10 +2621,44 @@ pub fn encode_vp9_frame(
     base_q_idx: u8,
     reference: Option<&Vp9Frame>,
 ) -> Result<Vec<u8>, String> {
+    encode_vp9_frame_with_recon(width, height, y_in, u_in, v_in, base_q_idx, reference, None)
+        .map(|(pkt, _)| pkt)
+}
+
+/// Encode a standard VP9 Profile 0 keyframe (`reference == None`) or inter
+/// P-frame (`reference == Some(...)`) and return both the encoded packet and
+/// the exact reconstructed `Vp9Frame` for subsequent inter prediction.
+///
+/// When `topology` exposes multiple workers and the frame is an inter P-frame
+/// wide enough for VP9 tile columns (`sb_cols >= 4`), independent tile columns
+/// are encoded in parallel across the compute topology and assembled in
+/// deterministic column order.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_vp9_frame_with_recon(
+    width: usize,
+    height: usize,
+    y_in: &[u8],
+    u_in: &[u8],
+    v_in: &[u8],
+    base_q_idx: u8,
+    reference: Option<&Vp9Frame>,
+    topology: Option<&ComputeTopology>,
+) -> Result<(Vec<u8>, Vp9Frame), String> {
+    if width == 0 || height == 0 {
+        return Err(format!("VP9 encoder requires positive dimensions (got {width}x{height})"));
+    }
     let cw = width.div_ceil(2);
     let ch = height.div_ceil(2);
     if y_in.len() < width * height || u_in.len() < cw * ch || v_in.len() < cw * ch {
         return Err("VP9 encoder input plane size mismatch".into());
+    }
+    if let Some(rf) = reference {
+        if rf.width != width || rf.height != height {
+            return Err(format!(
+                "VP9 reference frame dimensions {}x{} do not match {}x{}",
+                rf.width, rf.height, width, height
+            ));
+        }
     }
     let is_inter_frame = reference.is_some();
     let lossless = base_q_idx == 0;
@@ -2718,7 +2763,7 @@ pub fn encode_vp9_frame(
     uh.write_bit(false); // delta_q_uv_dc = 0
     uh.write_bit(false); // delta_q_uv_ac = 0
     uh.write_bit(false); // segmentation_enabled = 0
-    // Tile info: single tile (min_log2)
+    // Tile info: multi-tile columns for wide inter frames when multicore topology is available.
     let sb64_cols = width.div_ceil(64).max(1);
     let mut min_log2 = 0usize;
     while (64usize << min_log2) < sb64_cols {
@@ -2728,7 +2773,22 @@ pub fn encode_vp9_frame(
     while (sb64_cols >> max_log2) >= 4 {
         max_log2 += 1;
     }
-    if min_log2 < max_log2 {
+    let tile_cols_log2 = if is_inter_frame && max_log2 > min_log2 {
+        let workers = topology
+            .map(|t| t.resolve_workers(0, 1usize << max_log2))
+            .unwrap_or(1);
+        let mut chosen = min_log2;
+        while chosen < max_log2 && (1usize << (chosen + 1)) <= workers {
+            chosen += 1;
+        }
+        chosen
+    } else {
+        min_log2
+    };
+    for _ in min_log2..tile_cols_log2 {
+        uh.write_bit(true);
+    }
+    if tile_cols_log2 < max_log2 {
         uh.write_bit(false);
     }
     uh.write_bit(false); // tile_rows_log2 = 0
@@ -2736,24 +2796,10 @@ pub fn encode_vp9_frame(
     let mut out = uh.finish();
     out.extend_from_slice(&ch_bytes);
 
-    // 3. Encode single tile (8x8 leaf blocks via recursive superblock partition)
-    let mut tenc = BoolEncoder::new();
-    tenc.write_bool(false, 128); // marker bit: first bool of the tile's entropy partition
     let dc_q = vp9_dc_q(i32::from(base_q_idx), 8);
     let ac_q = vp9_ac_q(i32::from(base_q_idx), 8);
-    let mut recon_y = vec![128u16; width * height];
-    let mut recon_u = vec![128u16; cw * ch];
-    let mut recon_v = vec![128u16; cw * ch];
     let mi_cols = width.div_ceil(8);
     let mi_rows = height.div_ceil(8);
-    let mut above_nz_y = vec![0u8; mi_cols * 2];
-    let mut left_nz_y = vec![0u8; mi_rows * 2];
-    let mut above_nz_u = vec![0u8; mi_cols * 2];
-    let mut left_nz_u = vec![0u8; mi_rows * 2];
-    let mut above_nz_v = vec![0u8; mi_cols * 2];
-    let mut left_nz_v = vec![0u8; mi_rows * 2];
-    let mut above_part = vec![0u8; mi_cols];
-    let mut left_part = vec![0u8; mi_rows];
 
     #[allow(clippy::too_many_arguments)]
     fn enc_part(
@@ -3033,42 +3079,120 @@ pub fn encode_vp9_frame(
 
     let sb_rows = height.div_ceil(64);
     let sb_cols = width.div_ceil(64);
-    for sbr in 0..sb_rows {
-        for sbc in 0..sb_cols {
-            enc_part(
-                &mut tenc,
-                &ctx,
-                is_inter_frame,
-                lossless,
-                dc_q,
-                ac_q,
-                width,
-                height,
-                cw,
-                ch,
-                y_in,
-                u_in,
-                v_in,
-                reference,
-                sbr * 64,
-                sbc * 64,
-                64,
-                &mut recon_y,
-                &mut recon_u,
-                &mut recon_v,
-                &mut above_nz_y,
-                &mut left_nz_y,
-                &mut above_nz_u,
-                &mut left_nz_u,
-                &mut above_nz_v,
-                &mut left_nz_v,
-                &mut above_part,
-                &mut left_part,
-            );
+    let tile_cols = 1usize << tile_cols_log2;
+
+    let encode_tile_range = |sb_c0: usize, sb_c1: usize| -> (Vec<u8>, Vec<u16>, Vec<u16>, Vec<u16>) {
+        let mut tenc = BoolEncoder::new();
+        tenc.write_bool(false, 128);
+        let mut recon_y = vec![128u16; width * height];
+        let mut recon_u = vec![128u16; cw * ch];
+        let mut recon_v = vec![128u16; cw * ch];
+        let mut above_nz_y = vec![0u8; mi_cols * 2];
+        let mut left_nz_y = vec![0u8; mi_rows * 2];
+        let mut above_nz_u = vec![0u8; mi_cols * 2];
+        let mut left_nz_u = vec![0u8; mi_rows * 2];
+        let mut above_nz_v = vec![0u8; mi_cols * 2];
+        let mut left_nz_v = vec![0u8; mi_rows * 2];
+        let mut above_part = vec![0u8; mi_cols];
+        let mut left_part = vec![0u8; mi_rows];
+        for sbr in 0..sb_rows {
+            for sbc in sb_c0..sb_c1 {
+                enc_part(
+                    &mut tenc,
+                    &ctx,
+                    is_inter_frame,
+                    lossless,
+                    dc_q,
+                    ac_q,
+                    width,
+                    height,
+                    cw,
+                    ch,
+                    y_in,
+                    u_in,
+                    v_in,
+                    reference,
+                    sbr * 64,
+                    sbc * 64,
+                    64,
+                    &mut recon_y,
+                    &mut recon_u,
+                    &mut recon_v,
+                    &mut above_nz_y,
+                    &mut left_nz_y,
+                    &mut above_nz_u,
+                    &mut left_nz_u,
+                    &mut above_nz_v,
+                    &mut left_nz_v,
+                    &mut above_part,
+                    &mut left_part,
+                );
+            }
         }
-    }
-    out.extend_from_slice(&tenc.finish());
-    Ok(out)
+        (tenc.finish(), recon_y, recon_u, recon_v)
+    };
+
+    let (recon_y, recon_u, recon_v) = if tile_cols == 1 {
+        let (tile_bytes, ry, ru, rv) = encode_tile_range(0, sb_cols);
+        out.extend_from_slice(&tile_bytes);
+        (ry, ru, rv)
+    } else {
+        let ranges: Vec<(usize, usize)> = (0..tile_cols)
+            .map(|tc| ((tc * sb_cols) / tile_cols, ((tc + 1) * sb_cols) / tile_cols))
+            .collect();
+        let results: Vec<(Vec<u8>, Vec<u16>, Vec<u16>, Vec<u16>)> = if let Some(topo) = topology {
+            let (res, _receipt) = parallel_map(topo, "vp9_tile_encode", &ranges, |&(c0, c1)| {
+                encode_tile_range(c0, c1)
+            });
+            res
+        } else {
+            ranges.iter().map(|&(c0, c1)| encode_tile_range(c0, c1)).collect()
+        };
+        let mut merged_y = vec![128u16; width * height];
+        let mut merged_u = vec![128u16; cw * ch];
+        let mut merged_v = vec![128u16; cw * ch];
+        for (idx, ((c0, c1), (tile_bytes, ry, ru, rv))) in
+            ranges.iter().zip(results.into_iter()).enumerate()
+        {
+            if idx + 1 < tile_cols {
+                out.extend_from_slice(&(tile_bytes.len() as u32).to_be_bytes());
+            }
+            out.extend_from_slice(&tile_bytes);
+            let x_start = c0 * 64;
+            let x_end = (c1 * 64).min(width);
+            for row in 0..height {
+                let off = row * width;
+                merged_y[off + x_start..off + x_end].copy_from_slice(&ry[off + x_start..off + x_end]);
+            }
+            let cx_start = x_start >> 1;
+            let cx_end = x_end.div_ceil(2).min(cw);
+            for row in 0..ch {
+                let off = row * cw;
+                merged_u[off + cx_start..off + cx_end]
+                    .copy_from_slice(&ru[off + cx_start..off + cx_end]);
+                merged_v[off + cx_start..off + cx_end]
+                    .copy_from_slice(&rv[off + cx_start..off + cx_end]);
+            }
+        }
+        (merged_y, merged_u, merged_v)
+    };
+
+    let recon_frame = Vp9Frame {
+        profile: 0,
+        keyframe: !is_inter_frame,
+        show_frame: true,
+        width,
+        height,
+        bit_depth: 8,
+        subsampling_x: 1,
+        subsampling_y: 1,
+        color_space: 2,
+        full_range: false,
+        y: recon_y,
+        u: recon_u,
+        v: recon_v,
+    };
+    Ok((out, recon_frame))
 }
 
 #[cfg(test)]

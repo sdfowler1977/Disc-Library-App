@@ -146,7 +146,7 @@ impl Server {
         Self { child, addr, key }
     }
 
-    fn call(&self, name: &str, arguments: Value) -> Value {
+    fn call_raw(&self, name: &str, arguments: Value) -> Value {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -171,7 +171,11 @@ impl Server {
         let envelope: Value =
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(envelope.get("error").is_none(), "{envelope}");
-        let result = &envelope["result"];
+        envelope["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call_raw(name, arguments);
         assert_eq!(result["isError"], false, "{name}: {result}");
         result["structuredContent"].clone()
     }
@@ -623,11 +627,6 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             streams.iter().any(|s| s["codec_name"] == expected_a),
             "container {container}: expected audio codec {expected_a}, got {streams:?}"
         );
-        if v_enc == "vp9" {
-            let keep = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/scratch/vp9probe");
-            let _ = fs::create_dir_all(&keep);
-            let _ = fs::copy(&out_path, keep.join("rec_mkv.mkv"));
-        }
         assert_ffmpeg_decodes_cleanly(&out_path);
     }
 
@@ -1310,5 +1309,207 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
             }
         }
         assert!(saw_xml && saw_edl && saw_aaf);
+    }
+}
+
+#[test]
+fn software_av1_vp9_hevc_public_recording_and_roundtrip_source_decode_e2e() {
+    use disc_library::media_pipeline::{
+        av1::SoftwareAv1Decoder,
+        av1_comparison_codec::Av1Decoder as ComparisonAv1Decoder,
+        mkv::extract_mkv_video_any,
+        vp9::Vp9Decoder,
+    };
+
+    // 1. Scoped malformed-codec failure must remain local and never take down the backend.
+    {
+        let work = Work::new("sw-enc-scoped-fail");
+        let server = Server::start(&work);
+        let bad = server.call_raw(
+            "encode_profile",
+            json!({"codec": "not-a-codec", "preference": "software"}),
+        );
+        assert_eq!(bad["isError"], true, "malformed codec must fail: {bad}");
+        let status = server.call("studio_status", json!({}));
+        assert!(status.is_object(), "backend must stay healthy after scoped failure");
+    }
+
+    // 2. Public served-RPC software AV1, VP9, and HEVC MKV recording + in-tree decode +
+    //    public Matroska source roundtrip (re-feeding each recorded MKV into source_switch + capture).
+    for (codec, rate_control, expected_mkv_id) in [
+        ("av1", "vbr", "V_AV1"),
+        ("vp9", "vbr", "V_VP9"),
+        ("hevc", "cbr", "V_MPEGH/ISO/HEVC"),
+    ] {
+        let work = Work::new(&format!("sw-public-{codec}"));
+        work.set_setting("capture.mode", "professional");
+        work.set_setting("output.container", "mkv");
+        work.set_setting("output.video_encoder", codec);
+        work.set_setting("output.audio_encoder", "flac");
+        work.set_setting("output.rate_control", rate_control);
+        work.set_setting("output.video_bitrate_kbps", "600");
+        work.set_setting("output.keyframe_interval_sec", "1");
+
+        let media_src = work.media_fixture_with_sound("src", 115, 330.0, 550.0);
+        let server = Server::start(&work);
+        server.call(
+            "encode_profile",
+            json!({"codec": codec, "preference": "software"}),
+        );
+        server.call(
+            "scene_new",
+            json!({"name": "SwEncScene", "width": 96, "height": 64}),
+        );
+        server.call(
+            "source_switch",
+            json!({"kind": "media", "id": media_src, "scene": "SwEncScene"}),
+        );
+        server.call(
+            "capture_start",
+            json!({"name": format!("sw_{codec}"), "scene": "SwEncScene"}),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = server.call("studio_status", json!({}));
+            if st["capture"]["frames"].as_u64().unwrap_or(0) >= 12 {
+                break;
+            }
+            if st["capture"]["state"].as_str() == Some("finished") {
+                let stop_diag = server.call_raw("capture_stop", json!({}));
+                panic!(
+                    "capture finished early in software {codec} MKV: status={st} stop={stop_diag}"
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for >= 12 frames in software {codec} MKV: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(60));
+        }
+
+        let stopped = server.call("capture_stop", json!({}));
+        let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
+        assert!(out_path.is_file(), "missing output for {codec}: {stopped}");
+        let bytes = fs::read(&out_path).unwrap();
+        assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3], "{codec} MKV missing EBML magic");
+        assert!(
+            bytes.windows(8).any(|w| w == b"matroska"),
+            "{codec} MKV missing matroska doctype"
+        );
+
+        // Verify Matroska track header and decode every recorded video packet in-tree.
+        let vtrack = extract_mkv_video_any(&out_path)
+            .expect("extract recorded MKV video track")
+            .expect("recorded MKV must carry a video track");
+        assert_eq!(vtrack.codec_id, expected_mkv_id);
+        assert_eq!((vtrack.width, vtrack.height), (96, 64));
+        let packets: Vec<Vec<u8>> = vtrack.packets.iter().map(|p| p.data.clone()).collect();
+        assert!(
+            packets.len() >= 12,
+            "recorded {codec} MKV must contain >= 12 video packets, got {}",
+            packets.len()
+        );
+
+        match codec {
+            "av1" => {
+                // Verify both in-tree AV1 decoders read the recorded AV1 MKV stream cleanly.
+                let mut primary_dec = if !vtrack.codec_private.is_empty() {
+                    SoftwareAv1Decoder::from_av1c(&vtrack.codec_private)
+                        .expect("open primary AV1 decoder from av1C")
+                } else {
+                    SoftwareAv1Decoder::from_sequence_obu(&packets[0])
+                        .expect("open primary AV1 decoder from sequence OBU")
+                };
+                let mut cmp_dec = ComparisonAv1Decoder::new();
+                if !vtrack.codec_private.is_empty() {
+                    cmp_dec
+                        .load_av1c(&vtrack.codec_private)
+                        .expect("load av1C from recorded MKV");
+                }
+                let mut primary_frames = 0usize;
+                let mut cmp_frames = 0usize;
+                for pkt in &packets {
+                    let dec = primary_dec
+                        .decode_temporal_unit(pkt)
+                        .expect("primary AV1 decoder must decode recorded packet");
+                    for f in dec {
+                        assert_eq!((f.width, f.height), (96, 64));
+                        primary_frames += 1;
+                    }
+                    cmp_dec
+                        .decode_temporal_unit(
+                            pkt,
+                            |_| Ok(()),
+                            |f| {
+                                assert_eq!((f.width, f.height), (96, 64));
+                                cmp_frames += 1;
+                                Ok(())
+                            },
+                        )
+                        .expect("comparison AV1 decoder must decode recorded packet");
+                }
+                assert!(primary_frames >= 12, "AV1 primary decoded {primary_frames} frames");
+                assert!(cmp_frames >= 12, "AV1 comparison decoded {cmp_frames} frames");
+            }
+            "vp9" => {
+                let mut dec = Vp9Decoder::new();
+                let mut keyframes = 0usize;
+                let mut inter_frames = 0usize;
+                for pkt in &packets {
+                    let f = dec
+                        .decode_packet(pkt)
+                        .expect("VP9 decoder must decode recorded packet");
+                    assert_eq!((f.width, f.height), (96, 64));
+                    if f.keyframe {
+                        keyframes += 1;
+                    } else {
+                        inter_frames += 1;
+                    }
+                }
+                assert!(keyframes >= 1, "VP9 recording must contain at least one keyframe");
+                assert!(
+                    inter_frames >= 1,
+                    "VP9 recording must use inter P-frames within the GOP (kf={keyframes}, inter={inter_frames})"
+                );
+            }
+            "hevc" => {
+                let (_w, _h, frames) =
+                    disc_library::media_pipeline::hevc::dec::decode_hvcc_samples_yuv420p(
+                        &vtrack.codec_private,
+                        &packets,
+                    )
+                    .expect("HEVC decoder must decode recorded MKV samples");
+                assert!(frames.len() >= 12);
+                assert_eq!((frames[0].width, frames[0].height), (96, 64));
+            }
+            _ => unreachable!(),
+        }
+
+        // 3. Public Matroska source roundtrip: feed the product's own recorded MKV
+        //    back into source_switch + capture_start and verify it decodes cleanly.
+        server.call(
+            "source_switch",
+            json!({"kind": "media", "id": out_path, "scene": "SwEncScene"}),
+        );
+        server.call(
+            "capture_start",
+            json!({"name": format!("roundtrip_{codec}"), "scene": "SwEncScene"}),
+        );
+        let rt_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = server.call("studio_status", json!({}));
+            if st["capture"]["frames"].as_u64().unwrap_or(0) >= 6 {
+                break;
+            }
+            assert!(
+                Instant::now() < rt_deadline,
+                "timeout decoding recorded {codec} MKV back through public source path: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let rt_stopped = server.call("capture_stop", json!({}));
+        let rt_out = PathBuf::from(rt_stopped["output"].as_str().unwrap());
+        assert!(rt_out.is_file(), "roundtrip output missing for {codec}");
     }
 }

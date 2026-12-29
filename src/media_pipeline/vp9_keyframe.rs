@@ -1,44 +1,41 @@
-//! Pure-Rust VP9 keyframe encoder for software picture coding.
+//! Pure-Rust VP9 software encoder for picture coding.
 //!
 //! Encodes 8-bit 4:2:0 YCbCr pictures into standard VP9 Profile 0 keyframes
-//! that the crate's own VP9 decoder reads back. Every frame opens with an
-//! uncompressed header that carries the frame marker, the profile and frame
-//! type, the picture geometry, the base quantizer index and the colour
-//! description, followed by a boolean-arithmetic-coded payload of superblock
-//! partitions, intra prediction modes and quantized coefficient tokens. The
-//! picture is coded through the crate's VP9 encoder, so the recorded
-//! elementary stream is the same format the playback decoder consumes.
+//! and inter-coded P-frames that the crate's own VP9 decoder reads back. Every
+//! frame opens with an uncompressed header carrying the frame marker, profile,
+//! frame type, geometry/reference state, base quantizer index, tile layout, and
+//! colour description, followed by a compressed header and boolean-arithmetic-
+//! coded superblock tiles.
 //!
-//! The encoder is pure Rust: it starts no external program, links no external
-//! codec library and consumes no supplied calibration. The frame width and
-//! height travel as the sixteen-bit minus-one fields of the VP9 frame size,
-//! and the picture timing is carried by the container rather than the frame.
+//! The encoder honors configured rate-control modes (CBR, VBR, CRF, CQP, and
+//! lossless), target and maximum bitrates, frame rate, keyframe intervals, and
+//! multicore `ComputeTopology` tile scheduling, propagating all encoder and
+//! input-validation errors truthfully.
 
 use super::compute::ComputeTopology;
+use super::hevc::{SoftwareRateControlConfig, SoftwareRateController};
+use super::vp9::{encode_vp9_frame_with_recon, Vp9Frame};
 
-/// The default quantizer index when the caller's quality override is out of range.
-const DEFAULT_Q_INDEX: u8 = 20;
-
-/// A pure-Rust VP9 keyframe encoder for one picture geometry.
+/// Pure-Rust VP9 Profile 0 software encoder for one picture geometry.
 ///
-/// The encoder codes 8-bit 4:2:0 YCbCr pictures into standard VP9 Profile 0
-/// keyframes. It starts no external program and links no external codec.
-pub struct RealVp9Encoder {
+/// Supports keyframes, inter-coded P-frames with reference tracking across the
+/// configured GOP interval, per-frame rate control, multicore tile encoding,
+/// and truthful error propagation.
+pub struct Vp9SoftwareEncoder {
     width: usize,
     height: usize,
-    q_index: u8,
+    fps: (u32, u32),
+    rate_control: SoftwareRateController,
+    last_q_index: u8,
+    frame_index: u64,
+    last_ref: Option<Vp9Frame>,
     last_frame: Option<Vec<u8>>,
+    last_was_keyframe: bool,
+    topology: ComputeTopology,
 }
 
-impl RealVp9Encoder {
-    /// Build an encoder for one picture geometry.
-    ///
-    /// `fps` is the frame rate as a tick-to-second ratio; a VP9 frame carries no
-    /// timing of its own, so the value is accepted for a uniform encoder
-    /// contract and the container records it instead. `qp_crf` selects the
-    /// quantizer: a value in 1..=51 maps onto the quantizer index scale, any
-    /// other value falls back to the default. `topology` is accepted for the
-    /// uniform encoder contract as well.
+impl Vp9SoftwareEncoder {
+    /// Build a software VP9 encoder using CRF rate control at `qp_crf`.
     pub fn new(
         width: usize,
         height: usize,
@@ -46,53 +43,148 @@ impl RealVp9Encoder {
         qp_crf: u8,
         topology: &ComputeTopology,
     ) -> Self {
-        let _ = (fps, topology);
-        let q_index = if qp_crf > 0 && qp_crf <= 51 {
-            ((u16::from(qp_crf) * 127) / 63).clamp(4, 110) as u8
+        let rc = if qp_crf == 0 || qp_crf > 51 {
+            SoftwareRateControlConfig {
+                mode: super::h264::RateControlMode::Crf { crf: 10 },
+                target_bitrate_kbps: 0,
+                max_bitrate_kbps: None,
+                qp_crf: 10,
+                keyframe_interval: 60,
+            }
         } else {
-            DEFAULT_Q_INDEX
+            SoftwareRateControlConfig::crf(qp_crf)
         };
-        Self {
-            width,
-            height,
-            q_index,
-            last_frame: None,
-        }
+        Self::with_rate_control(width, height, fps, rc, topology)
+            .expect("valid default VP9 encoder configuration")
     }
 
-    /// Encode one 8-bit 4:2:0 YCbCr picture into a VP9 keyframe.
+    /// Build a software VP9 encoder honoring the complete rate-control surface
+    /// (mode, target bitrate, max bitrate, QP/CRF, and keyframe interval).
+    pub fn with_rate_control(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        rc_config: SoftwareRateControlConfig,
+        topology: &ComputeTopology,
+    ) -> Result<Self, String> {
+        if width < 2 || height < 2 {
+            return Err(format!(
+                "VP9 software encoder requires dimensions >= 2x2 (got {width}x{height})"
+            ));
+        }
+        let rate_control = SoftwareRateController::new(width, height, fps, rc_config);
+        let initial_q = rate_control.next_q_index(true, true);
+        Ok(Self {
+            width,
+            height,
+            fps,
+            rate_control,
+            last_q_index: initial_q,
+            frame_index: 0,
+            last_ref: None,
+            last_frame: None,
+            last_was_keyframe: false,
+            topology: topology.clone(),
+        })
+    }
+
+    /// The configured frame rate numerator/denominator used for rate control.
+    pub fn fps(&self) -> (u32, u32) {
+        self.fps
+    }
+
+    /// The quantizer index used for the most recently encoded frame.
+    pub fn last_q_index(&self) -> u8 {
+        self.last_q_index
+    }
+
+    /// Encode one 8-bit 4:2:0 YCbCr picture into a VP9 keyframe or inter
+    /// P-frame according to `force_keyframe` and the configured GOP interval.
     ///
-    /// The picture arrives as three planes: luma at the encoder's resolution
-    /// and two chroma planes at half resolution in both directions. The keyframe
-    /// is a standard VP9 Profile 0 frame that the crate's VP9 decoder reads
-    /// back, so a recording made with this encoder plays through the same
-    /// decode path as any other VP9 source. The frame is stored for replay
-    /// through [`Self::last_frame`].
-    pub fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
-        let frame = super::vp9::encode_vp9_frame(
+    /// Returns `(packet_bytes, is_keyframe)` and propagates validation or
+    /// encoding failures truthfully.
+    pub fn encode_frame(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let interval = u64::from(self.rate_control.keyframe_interval());
+        let is_keyframe = force_keyframe
+            || self.last_ref.is_none()
+            || self.rate_control.is_lossless()
+            || (self.frame_index % interval == 0);
+        let q_index = self.rate_control.next_q_index(is_keyframe, true);
+        let reference = if is_keyframe {
+            None
+        } else {
+            self.last_ref.as_ref()
+        };
+        let (frame, recon) = encode_vp9_frame_with_recon(
             self.width,
             self.height,
             y,
             u,
             v,
-            self.q_index,
-            None,
-        )
-        .unwrap_or_default();
+            q_index,
+            reference,
+            Some(&self.topology),
+        )?;
+        self.rate_control.record_frame_bytes(frame.len());
+        self.last_q_index = q_index;
+        self.frame_index = self.frame_index.saturating_add(1);
+        self.last_ref = Some(recon);
         self.last_frame = Some(frame.clone());
-        frame
+        self.last_was_keyframe = is_keyframe;
+        Ok((frame, is_keyframe))
     }
 
-    /// The most recent keyframe this encoder produced, for replay.
+    /// Encode a duplicate frame holding the most recent reconstructed picture.
+    pub fn encode_duplicate_frame(&mut self) -> Result<(Vec<u8>, bool), String> {
+        let Some(ref_frame) = self.last_ref.clone() else {
+            return Err("No encoded VP9 picture available to hold".into());
+        };
+        let y: Vec<u8> = ref_frame.y.iter().map(|&s| s.min(255) as u8).collect();
+        let u: Vec<u8> = ref_frame.u.iter().map(|&s| s.min(255) as u8).collect();
+        let v: Vec<u8> = ref_frame.v.iter().map(|&s| s.min(255) as u8).collect();
+        self.encode_frame(&y, &u, &v, false)
+    }
+
+    /// Encode one 8-bit 4:2:0 YCbCr picture as a VP9 keyframe, propagating any
+    /// input or encoder error truthfully.
+    pub fn encode_keyframe_checked(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.encode_frame(y, u, v, true).map(|(pkt, _)| pkt)
+    }
+
+    /// Encode one 8-bit 4:2:0 YCbCr picture into a VP9 keyframe.
+    pub fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        self.encode_keyframe_checked(y, u, v)
+            .expect("valid YUV420p plane slices for VP9 keyframe")
+    }
+
+    /// The most recent frame this encoder produced, for replay.
     pub fn last_frame(&self) -> Option<&[u8]> {
         self.last_frame.as_deref()
+    }
+
+    /// Whether the most recently produced frame was a keyframe.
+    pub fn last_was_keyframe(&self) -> bool {
+        self.last_was_keyframe
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_pipeline::h264::RateControlMode;
     use crate::media_pipeline::types::MemoryPolicy;
+    use crate::media_pipeline::vp9::Vp9Decoder;
 
     /// Read `count` bits starting at bit `start` of a byte slice, most
     /// significant bit first.
@@ -107,7 +199,9 @@ mod tests {
     }
 
     fn planes(width: usize, height: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        let y: Vec<u8> = (0..width * height).map(|i| ((i * 7) % 220 + 16) as u8).collect();
+        let y: Vec<u8> = (0..width * height)
+            .map(|i| ((i * 7) % 220 + 16) as u8)
+            .collect();
         let u = vec![110u8; (width / 2) * (height / 2)];
         let v = vec![145u8; (width / 2) * (height / 2)];
         (y, u, v)
@@ -115,16 +209,13 @@ mod tests {
 
     #[test]
     fn the_encoded_keyframe_decodes_with_the_in_tree_decoder() {
-        use crate::media_pipeline::vp9::Vp9Decoder;
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let (w, h) = (64usize, 48usize);
         let (y, u, v) = planes(w, h);
 
-        let mut enc = RealVp9Encoder::new(w, h, (30, 1), 24, &topology);
+        let mut enc = Vp9SoftwareEncoder::new(w, h, (30, 1), 24, &topology);
         let frame = enc.encode_keyframe(&y, &u, &v);
 
-        // The recorded keyframe must come back through the product's own VP9
-        // decode path at the geometry it was coded at.
         let mut dec = Vp9Decoder::new();
         let decoded = dec
             .decode_packet(&frame)
@@ -138,12 +229,10 @@ mod tests {
     fn the_keyframe_opens_with_the_vp9_frame_sync_code() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let (y, u, v) = planes(64, 48);
-        let mut encoder = RealVp9Encoder::new(64, 48, (30, 1), 24, &topology);
+        let mut encoder = Vp9SoftwareEncoder::new(64, 48, (30, 1), 24, &topology);
         let frame = encoder.encode_keyframe(&y, &u, &v);
 
-        // The frame opens with the two-bit frame sync code that marks VP9.
         assert_eq!(read_bits(&frame, 0, 2), 2);
-        // Profile 0, a coded keyframe that is shown.
         assert_eq!(read_bits(&frame, 2, 1), 0); // profile_low_bit
         assert_eq!(read_bits(&frame, 4, 1), 0); // show_existing_frame
         assert_eq!(read_bits(&frame, 5, 1), 0); // frame_type: keyframe
@@ -154,12 +243,9 @@ mod tests {
     fn the_frame_header_carries_the_picture_geometry() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let (y, u, v) = planes(320, 240);
-        let mut encoder = RealVp9Encoder::new(320, 240, (25, 1), 24, &topology);
+        let mut encoder = Vp9SoftwareEncoder::new(320, 240, (25, 1), 24, &topology);
         let frame = encoder.encode_keyframe(&y, &u, &v);
 
-        // The frame sync code and the keyframe marker open the header, then the
-        // colour description, then the sixteen-bit width and height fields
-        // carry the geometry minus one.
         assert_eq!(read_bits(&frame, 0, 2), 2); // frame sync code
         assert_eq!(read_bits(&frame, 8, 24), 0x49_83_42); // keyframe marker
         assert_eq!(read_bits(&frame, 36, 16), 319); // width minus one
@@ -170,14 +256,11 @@ mod tests {
     fn the_frame_header_carries_the_quantizer_and_colour() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let (y, u, v) = planes(64, 64);
-        let mut encoder = RealVp9Encoder::new(64, 64, (30, 1), 24, &topology);
+        let mut encoder = Vp9SoftwareEncoder::new(64, 64, (30, 1), 24, &topology);
         let frame = encoder.encode_keyframe(&y, &u, &v);
 
-        // The colour description follows the keyframe marker: an 8-bit 4:2:0
-        // picture in the BT.709 colour space at limited range.
         assert_eq!(read_bits(&frame, 32, 3), 2); // colour space: BT.709
         assert_eq!(read_bits(&frame, 35, 1), 0); // limited range
-        // The base quantizer index follows the loop filter state.
         let expected_q = ((24u16 * 127) / 63).clamp(4, 110) as u64;
         assert_eq!(read_bits(&frame, 81, 8), expected_q);
     }
@@ -186,12 +269,11 @@ mod tests {
     fn the_last_frame_replays_the_most_recent_keyframe() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let (y, u, v) = planes(32, 32);
-        let mut encoder = RealVp9Encoder::new(32, 32, (25, 1), 20, &topology);
+        let mut encoder = Vp9SoftwareEncoder::new(32, 32, (25, 1), 20, &topology);
         assert!(encoder.last_frame().is_none());
         let frame = encoder.encode_keyframe(&y, &u, &v);
         assert_eq!(encoder.last_frame(), Some(frame.as_slice()));
 
-        // A second, different picture replaces the replay buffer.
         let y2: Vec<u8> = (0..32 * 32).map(|i| ((i * 13) % 200 + 20) as u8).collect();
         let second = encoder.encode_keyframe(&y2, &u, &v);
         assert_ne!(frame, second);
@@ -204,12 +286,10 @@ mod tests {
         let u = vec![128u8; 32 * 24];
         let v = vec![128u8; 32 * 24];
 
-        // A flat picture codes to empty coefficient blocks.
-        let mut flat = RealVp9Encoder::new(64, 48, (30, 1), 24, &topology);
+        let mut flat = Vp9SoftwareEncoder::new(64, 48, (30, 1), 24, &topology);
         let flat_frame = flat.encode_keyframe(&vec![128u8; 64 * 48], &u, &v);
 
-        // A textured picture codes to nonzero coefficients.
-        let mut textured = RealVp9Encoder::new(64, 48, (30, 1), 24, &topology);
+        let mut textured = Vp9SoftwareEncoder::new(64, 48, (30, 1), 24, &topology);
         let y: Vec<u8> = (0..64 * 48).map(|i| ((i * 37) % 255) as u8).collect();
         let textured_frame = textured.encode_keyframe(&y, &u, &v);
         assert_ne!(flat_frame, textured_frame);
@@ -218,9 +298,96 @@ mod tests {
             "the textured frame must carry more coded data than the flat frame"
         );
 
-        // The same picture codes to the same bytes on every run.
-        let mut again = RealVp9Encoder::new(64, 48, (30, 1), 24, &topology);
+        let mut again = Vp9SoftwareEncoder::new(64, 48, (30, 1), 24, &topology);
         let repeat = again.encode_keyframe(&y, &u, &v);
         assert_eq!(textured_frame, repeat);
+    }
+
+    #[test]
+    fn inter_frames_gop_multi_tile_rate_control_and_errors_work_end_to_end() {
+        let topology = ComputeTopology::discover(MemoryPolicy::Performance, false);
+        let (w, h) = (320usize, 128usize);
+        let (y0, u0, v0) = planes(w, h);
+        let y1: Vec<u8> = y0.iter().map(|&p| p.saturating_add(12).min(235)).collect();
+
+        // GOP of 3: keyframe, inter, inter, keyframe (multi-tile inter at width 320).
+        let mut enc = Vp9SoftwareEncoder::with_rate_control(
+            w,
+            h,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Vbr,
+                target_bitrate_kbps: 800,
+                max_bitrate_kbps: Some(1_200),
+                qp_crf: 24,
+                keyframe_interval: 3,
+            },
+            &topology,
+        )
+        .expect("vp9 encoder");
+
+        let (p0, k0) = enc.encode_frame(&y0, &u0, &v0, false).unwrap();
+        let (p1, k1) = enc.encode_frame(&y1, &u0, &v0, false).unwrap();
+        let (p2, k2) = enc.encode_frame(&y1, &u0, &v0, false).unwrap();
+        let (p3, k3) = enc.encode_frame(&y0, &u0, &v0, false).unwrap();
+        assert!(k0, "frame 0 must be a keyframe");
+        assert!(!k1, "frame 1 must be an inter P-frame");
+        assert!(!k2, "frame 2 must be an inter P-frame");
+        assert!(k3, "frame 3 must start the next GOP with a keyframe");
+
+        // All 4 packets must decode cleanly through the in-tree VP9 decoder.
+        let mut dec = Vp9Decoder::new();
+        let d0 = dec.decode_packet(&p0).expect("decode kf 0");
+        let d1 = dec.decode_packet(&p1).expect("decode inter 1");
+        let d2 = dec.decode_packet(&p2).expect("decode inter 2");
+        let d3 = dec.decode_packet(&p3).expect("decode kf 3");
+        assert!(d0.keyframe && !d1.keyframe && !d2.keyframe && d3.keyframe);
+        assert_eq!((d1.width, d1.height), (w, h));
+
+        // Higher target bitrate must produce a larger bitstream than lower bitrate.
+        let mut low_enc = Vp9SoftwareEncoder::with_rate_control(
+            96,
+            64,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Cbr,
+                target_bitrate_kbps: 30,
+                max_bitrate_kbps: Some(45),
+                qp_crf: 24,
+                keyframe_interval: 30,
+            },
+            &topology,
+        )
+        .unwrap();
+        let mut high_enc = Vp9SoftwareEncoder::with_rate_control(
+            96,
+            64,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Cbr,
+                target_bitrate_kbps: 2_000,
+                max_bitrate_kbps: Some(2_500),
+                qp_crf: 24,
+                keyframe_interval: 30,
+            },
+            &topology,
+        )
+        .unwrap();
+        let (sy, su, sv) = planes(96, 64);
+        let mut low_bytes = 0usize;
+        let mut high_bytes = 0usize;
+        for _ in 0..5 {
+            low_bytes += low_enc.encode_frame(&sy, &su, &sv, false).unwrap().0.len();
+            high_bytes += high_enc.encode_frame(&sy, &su, &sv, false).unwrap().0.len();
+        }
+        assert!(
+            high_bytes > low_bytes,
+            "higher bitrate must emit more VP9 bytes ({high_bytes} vs {low_bytes})"
+        );
+        assert!(low_enc.last_q_index() > high_enc.last_q_index());
+
+        // Short plane slice must return Err (never silently swallow into empty Vec).
+        let err = low_enc.encode_frame(&sy[..10], &su, &sv, false);
+        assert!(err.is_err(), "short plane must propagate an explicit error");
     }
 }

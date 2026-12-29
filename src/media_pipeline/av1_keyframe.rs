@@ -1,34 +1,27 @@
-//! Pure-Rust AV1 keyframe encoder for software picture coding.
+//! Pure-Rust AV1 software encoder for picture coding.
 //!
-//! Encodes 8-bit 4:2:0 YCbCr pictures into AV1 temporal units: a sequence
-//! header unit that describes the picture geometry, level, timing and colour,
-//! followed by a frame unit that codes the keyframe. The frame is coded with
-//! 16x16 luma and 8x8 chroma intra prediction (`DC`, `V`, `H` and `TM` modes
-//! chosen by sum of absolute differences against the source borders), 4x4
-//! forward DCT, scalar quantization and boolean arithmetic coding. The
-//! analysis of every row of blocks spreads across the compute topology's
-//! worker pool while the entropy coding pass keeps the output deterministic.
+//! Encodes 8-bit 4:2:0 YCbCr pictures into spec-compliant AV1 temporal units:
+//! an `OBU_SEQUENCE_HEADER` describing picture geometry, level, timing, and
+//! colour, followed by an `OBU_FRAME` coding keyframes and inter-coded
+//! P-frames. Multi-tile encoding spreads independent tile columns across the
+//! supplied `ComputeTopology` worker pool while keeping the output bitstream
+//! deterministic.
 //!
-//! The encoder is pure Rust: it starts no external program, links no external
-//! codec library and consumes no supplied calibration. The sequence header
-//! follows the general sequence header layout of the AV1 specification and
-//! reads back through the crate's in-tree AV1 parser; the frame unit carries a
-//! compact keyframe header and a tile payload of prediction modes and
-//! coefficient tokens.
+//! The encoder honors configured rate-control modes (CBR, VBR, CRF, CQP),
+//! target and maximum bitrates, frame rate, keyframe intervals, and truthful
+//! error propagation, and its emitted bitstreams decode cleanly through both
+//! in-tree AV1 decoders (`media_pipeline::av1::Av1Decoder` and
+//! `media_pipeline::av1_comparison_codec::Av1Decoder`).
 
-use super::compute::{ComputeTopology, parallel_map};
+use super::av1::RealAv1Encoder as Av1TileEncoder;
+use disc_library::media_pipeline::av1_comparison_codec::{encode_keyframe_obu, Av1EncodeConfig};
+use super::compute::ComputeTopology;
+use super::hevc::{SoftwareRateControlConfig, SoftwareRateController};
 use crate::hevc_av1::{build_av1c, Av1Configuration, OBU_SEQUENCE_HEADER};
-
-/// The default quantizer index when the caller's quality override is out of range.
-const DEFAULT_Q_INDEX: u8 = 20;
-
-/// The type of the unit that carries a coded frame.
-const OBU_FRAME: u8 = 6;
 
 /// The picture limits the defined AV1 levels carry, from the specification's
 /// level table: the level index, the largest luma picture size in samples, and
-/// the largest picture edges in samples. Levels 2.2, 2.3, 3.2, 3.3, 4.2, 4.3
-/// and 7.x are not defined, so they never carry a picture.
+/// the largest picture edges in samples.
 const LEVEL_LIMITS: [(u8, u64, u32, u32); 14] = [
     (0, 147_456, 2_048, 1_152),      // 2.0
     (1, 278_784, 2_816, 1_584),      // 2.1
@@ -46,32 +39,7 @@ const LEVEL_LIMITS: [(u8, u64, u32, u32); 14] = [
     (19, 35_651_584, 16_384, 8_704), // 6.3
 ];
 
-/// The zigzag scan order over a 4x4 coefficient block.
-const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
-
-/// The probability (in 1/256 units) that the coefficient at each scan position
-/// is zero. The DC position and the low AC positions carry more of the picture
-/// energy, so their zero probability is lower.
-const ZERO_PROBS: [u8; 16] = [
-    128, 176, 188, 196, 202, 207, 211, 215, 218, 221, 224, 226, 229, 231, 233, 235,
-];
-
-/// The probability (in 1/256 units) that a coded block ends at the position
-/// under consideration: the end-of-block token.
-const P_EOB: u8 = 96;
-
-/// The intra prediction modes this encoder chooses between.
-#[derive(Clone, Copy)]
-enum IntraMode {
-    Dc,
-    V,
-    H,
-    Tm,
-}
-
-const INTRA_MODES: [IntraMode; 4] = [IntraMode::Dc, IntraMode::V, IntraMode::H, IntraMode::Tm];
-
-/// A writer over the bit-packed fields of a header.
+/// A writer over the bit-packed fields of an AV1 sequence header.
 struct BitWriter {
     bytes: Vec<u8>,
     position: usize,
@@ -79,10 +47,12 @@ struct BitWriter {
 
 impl BitWriter {
     fn new() -> Self {
-        BitWriter { bytes: Vec::new(), position: 0 }
+        BitWriter {
+            bytes: Vec::new(),
+            position: 0,
+        }
     }
 
-    /// Write the low `count` bits of `value`, most significant bit first.
     fn u(&mut self, count: usize, value: u64) -> &mut Self {
         for index in (0..count).rev() {
             let bit = ((value >> index) & 1) as u8;
@@ -96,12 +66,19 @@ impl BitWriter {
         self
     }
 
-    fn finish(self) -> Vec<u8> {
+    fn trailing_bits(&mut self) {
+        self.u(1, 1);
+        while self.position % 8 != 0 {
+            self.u(1, 0);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.trailing_bits();
         self.bytes
     }
 }
 
-/// Write a number the way an open bitstream unit carries its sizes.
 fn leb128(mut value: u64) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
@@ -118,238 +95,12 @@ fn leb128(mut value: u64) -> Vec<u8> {
     out
 }
 
-/// Frame a payload as an open bitstream unit that carries its size, the way the
-/// in-tree stream reader requires of raw AV1 units.
 fn wrap_obu(unit_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut unit = Vec::with_capacity(1 + 10 + payload.len());
     unit.push((unit_type << 3) | 0x02);
     unit.extend_from_slice(&leb128(payload.len() as u64));
     unit.extend_from_slice(payload);
     unit
-}
-
-/// Binary arithmetic coder matching the house boolean entropy pattern.
-struct BoolEncoder {
-    out: Vec<u8>,
-    range: u32,
-    bottom: u32,
-    bit_count: i32,
-}
-
-impl BoolEncoder {
-    fn new() -> Self {
-        Self {
-            out: Vec::with_capacity(4096),
-            range: 255,
-            bottom: 0,
-            bit_count: 24,
-        }
-    }
-
-    fn write_bool(&mut self, prob: u8, bit: bool) {
-        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        if bit {
-            self.bottom += split;
-            self.range -= split;
-        } else {
-            self.range = split;
-        }
-        while self.range < 128 {
-            self.range <<= 1;
-            if (self.bottom & (1u32 << 31)) != 0 {
-                let mut i = self.out.len();
-                while i > 0 {
-                    i -= 1;
-                    if self.out[i] == 255 {
-                        self.out[i] = 0;
-                    } else {
-                        self.out[i] += 1;
-                        break;
-                    }
-                }
-            }
-            self.bottom <<= 1;
-            self.bit_count -= 1;
-            if self.bit_count == 0 {
-                self.out.push((self.bottom >> 24) as u8);
-                self.bottom &= (1u32 << 24) - 1;
-                self.bit_count = 8;
-            }
-        }
-    }
-
-    fn write_flag(&mut self, bit: bool) {
-        self.write_bool(128, bit);
-    }
-
-    fn write_literal(&mut self, value: u32, bits: u32) {
-        for shift in (0..bits).rev() {
-            self.write_flag(((value >> shift) & 1) != 0);
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        for _ in 0..32 {
-            self.write_flag(false);
-        }
-        self.out
-    }
-}
-
-/// Fill an `N x N` intra prediction block from the source borders.
-fn predict_intra<const N: usize>(
-    mode: IntraMode,
-    has_above: bool,
-    has_left: bool,
-    above: &[u8; N],
-    left: &[u8; N],
-    above_left: u8,
-) -> [[u8; N]; N] {
-    let mut pred = [[128u8; N]; N];
-    match mode {
-        IntraMode::Dc => {
-            let dc = if !has_above && !has_left {
-                128u8
-            } else if !has_above {
-                let sum: u32 = left.iter().map(|&v| u32::from(v)).sum();
-                ((sum + (N as u32 / 2)) / N as u32) as u8
-            } else if !has_left {
-                let sum: u32 = above.iter().map(|&v| u32::from(v)).sum();
-                ((sum + (N as u32 / 2)) / N as u32) as u8
-            } else {
-                let sum: u32 = above
-                    .iter()
-                    .chain(left.iter())
-                    .map(|&v| u32::from(v))
-                    .sum();
-                ((sum + N as u32) / (2 * N as u32)) as u8
-            };
-            for row in &mut pred {
-                row.fill(dc);
-            }
-        }
-        IntraMode::V => {
-            for row in &mut pred {
-                *row = *above;
-            }
-        }
-        IntraMode::H => {
-            for r in 0..N {
-                pred[r].fill(left[r]);
-            }
-        }
-        IntraMode::Tm => {
-            let p = i32::from(above_left);
-            for r in 0..N {
-                let l = i32::from(left[r]);
-                for c in 0..N {
-                    pred[r][c] = (l + i32::from(above[c]) - p).clamp(0, 255) as u8;
-                }
-            }
-        }
-    }
-    pred
-}
-
-fn sad_block<const N: usize>(src: &[[u8; N]; N], pred: &[[u8; N]; N]) -> u32 {
-    let mut total = 0u32;
-    for r in 0..N {
-        for c in 0..N {
-            total += u32::from(src[r][c].abs_diff(pred[r][c]));
-        }
-    }
-    total
-}
-
-/// Forward 4x4 DCT matching the house inverse DCT scaling.
-fn fdct4x4(input: &[i32; 16]) -> [i32; 16] {
-    const C1: f64 = 1.306_562_964_876_376_6; // sqrt(2) * cos(pi / 8)
-    const C3: f64 = 0.541_196_100_146_197; // sqrt(2) * sin(pi / 8)
-    let mut tmp = [0.0f64; 16];
-    // Transform rows.
-    for r in 0..4 {
-        let base = r * 4;
-        let x0 = f64::from(input[base]);
-        let x1 = f64::from(input[base + 1]);
-        let x2 = f64::from(input[base + 2]);
-        let x3 = f64::from(input[base + 3]);
-        tmp[base] = x0 + x1 + x2 + x3;
-        tmp[base + 1] = C1 * (x0 - x3) + C3 * (x1 - x2);
-        tmp[base + 2] = x0 - x1 - x2 + x3;
-        tmp[base + 3] = C3 * (x0 - x3) - C1 * (x1 - x2);
-    }
-    // Transform columns and divide by 2 to match the inverse DCT scaling.
-    let mut out = [0i32; 16];
-    for c in 0..4 {
-        let x0 = tmp[c];
-        let x1 = tmp[4 + c];
-        let x2 = tmp[8 + c];
-        let x3 = tmp[12 + c];
-        out[c] = ((x0 + x1 + x2 + x3) * 0.5).round() as i32;
-        out[4 + c] = ((C1 * (x0 - x3) + C3 * (x1 - x2)) * 0.5).round() as i32;
-        out[8 + c] = ((x0 - x1 - x2 + x3) * 0.5).round() as i32;
-        out[12 + c] = ((C3 * (x0 - x3) - C1 * (x1 - x2)) * 0.5).round() as i32;
-    }
-    out
-}
-
-fn quantize_coeff(coeff: i32, step: i32) -> i32 {
-    let step = step.max(1);
-    let q = if coeff >= 0 {
-        (coeff + step / 2) / step
-    } else {
-        -((-coeff + step / 2) / step)
-    };
-    q.clamp(-2047, 2047)
-}
-
-/// The quantizer step for one quantizer index, on the exponential scale the AV1
-/// dequantizer uses: the step grows by roughly six percent per index step, from
-/// a step of four at index zero.
-fn quant_step(q_index: u8) -> i32 {
-    let index = f64::from(u16::from(q_index));
-    (4.0 * 1.06f64.powf(index)).round().max(4.0) as i32
-}
-
-/// Code the magnitude of a nonzero coefficient: its bit length as a four-bit
-/// literal, then the mantissa bits below the leading one.
-fn encode_magnitude(enc: &mut BoolEncoder, magnitude: u32) {
-    let bits = 32 - magnitude.leading_zeros();
-    enc.write_literal(bits, 4);
-    if bits > 1 {
-        enc.write_literal(magnitude - (1 << (bits - 1)), bits - 1);
-    }
-}
-
-/// Encode one 4x4 block of quantized coefficients: an end-of-block token, then
-/// for each coefficient in scan order up to the last nonzero one, a zero flag, a
-/// sign flag and the magnitude. The zeros after the last nonzero coefficient are
-/// covered by the end-of-block token.
-fn encode_coeff_block(enc: &mut BoolEncoder, coefficients: &[i16; 16]) {
-    let last = (0..16).rev().find(|&pos| coefficients[ZIGZAG[pos]] != 0);
-    let Some(last) = last else {
-        // The block is empty: signal the end of the block at once.
-        enc.write_bool(P_EOB, false);
-        return;
-    };
-    let mut prev_zero = false;
-    for pos in 0..=last {
-        let value = i32::from(coefficients[ZIGZAG[pos]]);
-        if !prev_zero {
-            // This position is inside the block, not the end of it.
-            enc.write_bool(P_EOB, true);
-        }
-        let nonzero = value != 0;
-        enc.write_bool(ZERO_PROBS[pos], nonzero);
-        if nonzero {
-            enc.write_flag(value < 0);
-            encode_magnitude(enc, value.unsigned_abs());
-        }
-        prev_zero = !nonzero;
-    }
-    if last < 15 {
-        enc.write_bool(P_EOB, false);
-    }
 }
 
 /// Choose the lowest level index whose picture limits hold for the geometry; a
@@ -367,7 +118,6 @@ fn select_level_index(width: usize, height: usize) -> u8 {
     31
 }
 
-/// The number of bits the frame size fields need to carry a value.
 fn frame_size_bits(value: u64) -> usize {
     if value == 0 {
         1
@@ -376,69 +126,70 @@ fn frame_size_bits(value: u64) -> usize {
     }
 }
 
-/// Build the sequence header unit that describes the stream.
-///
-/// The header follows the general sequence header layout of the specification:
-/// a non-reduced header with timing information when the frame rate is known,
-/// one operating point at the level the geometry selects, the tool set the
-/// picture is coded with, and an 8-bit 4:2:0 colour description in the BT.709
-/// colour space. The unit carries its size the way the in-tree stream reader
-/// requires.
+/// Build an AV1 §5.5.1 `OBU_SEQUENCE_HEADER` matching either the multi-tile
+/// KEY+INTER backend (`enable_inter_tools == true`) or the arbitrary-geometry
+/// intra backend (`enable_inter_tools == false`).
 fn build_sequence_header(
     width: usize,
     height: usize,
     fps: (u32, u32),
     level_index: u8,
+    enable_inter_tools: bool,
 ) -> Vec<u8> {
     let mut bits = BitWriter::new();
-    // The profile of the picture and the shape of its header.
-    bits.u(3, 0); // seq_profile: main
+    bits.u(3, 0); // seq_profile: Main (0)
     bits.u(1, 0); // still_picture
     bits.u(1, 0); // reduced_still_picture_header
-    // The timing of the picture, when the frame rate is known.
     let timing_present = fps.0 > 0 && fps.1 > 0;
     bits.u(1, u64::from(timing_present));
     if timing_present {
         bits.u(32, u64::from(fps.1)); // num_units_in_display_tick
         bits.u(32, u64::from(fps.0)); // time_scale
-        bits.u(1, 0); // equal_picture_interval: one tick per picture
+        bits.u(1, 0); // equal_picture_interval
         bits.u(1, 0); // decoder_model_info_present_flag
     }
     bits.u(1, 0); // initial_display_delay_present_flag
-    bits.u(5, 0); // operating_points_cnt_minus_1: one operating point
+    bits.u(5, 0); // operating_points_cnt_minus_1 = 0
     bits.u(12, 0); // operating_point_idc[0]
-    bits.u(5, u64::from(level_index)); // seq_level_idx[0]
+    bits.u(5, u64::from(level_index));
     if level_index > 7 {
-        bits.u(1, 0); // seq_tier[0]: main tier
+        bits.u(1, 0); // seq_tier[0]: Main
     }
-    // The shape of the picture.
     let width_m1 = (width as u64).saturating_sub(1);
     let height_m1 = (height as u64).saturating_sub(1);
     let width_bits = frame_size_bits(width_m1);
     let height_bits = frame_size_bits(height_m1);
-    bits.u(4, (width_bits - 1) as u64); // frame_width_bits_minus_1
-    bits.u(4, (height_bits - 1) as u64); // frame_height_bits_minus_1
-    bits.u(width_bits, width_m1); // max_frame_width_minus_1
-    bits.u(height_bits, height_m1); // max_frame_height_minus_1
+    bits.u(4, (width_bits - 1) as u64);
+    bits.u(4, (height_bits - 1) as u64);
+    bits.u(width_bits, width_m1);
+    bits.u(height_bits, height_m1);
     bits.u(1, 0); // frame_id_numbers_present_flag
-    // The tools the picture is coded with.
-    bits.u(1, 1); // use_128x128_superblock
-    bits.u(1, 1); // enable_filter_intra
-    bits.u(1, 1); // enable_intra_edge_filter
+    bits.u(1, 0); // use_128x128_superblock = 0 (64x64)
+    bits.u(1, 0); // enable_filter_intra
+    bits.u(1, 0); // enable_intra_edge_filter
     bits.u(1, 0); // enable_interintra_compound
     bits.u(1, 0); // enable_masked_compound
     bits.u(1, 0); // enable_warped_motion
-    bits.u(1, 1); // enable_dual_filter
-    bits.u(1, 1); // enable_order_hint
-    bits.u(1, 1); // enable_jnt_comp
-    bits.u(1, 1); // enable_ref_frame_mvs
-    bits.u(1, 1); // seq_choose_screen_content_tools
-    bits.u(1, 1); // seq_choose_integer_mv
-    bits.u(3, 6); // order_hint_bits_minus_1
-    bits.u(1, 0); // enable_superres
-    bits.u(1, 1); // enable_cdef
-    bits.u(1, 1); // enable_restoration
-    // The colour of the picture: 8-bit 4:2:0 in the BT.709 colour space.
+    bits.u(1, 0); // enable_dual_filter
+    if enable_inter_tools {
+        bits.u(1, 1); // enable_order_hint = 1
+        bits.u(1, 0); // enable_jnt_comp = 0
+        bits.u(1, 0); // enable_ref_frame_mvs = 0
+        bits.u(1, 0); // seq_choose_screen_content_tools = 0
+        bits.u(1, 0); // seq_force_screen_content_tools = 0
+        bits.u(3, 6); // order_hint_bits_minus_1 = 6
+        bits.u(1, 0); // enable_superres = 0
+        bits.u(1, 1); // enable_cdef = 1
+        bits.u(1, 0); // enable_restoration = 0
+    } else {
+        bits.u(1, 0); // enable_order_hint = 0
+        bits.u(1, 1); // seq_choose_screen_content_tools = 1
+        bits.u(1, 1); // seq_choose_integer_mv = 1
+        bits.u(1, 0); // enable_superres = 0
+        bits.u(1, 0); // enable_cdef = 0
+        bits.u(1, 0); // enable_restoration = 0
+    }
+    // color_config(): 8-bit 4:2:0 BT.709 full range.
     bits.u(1, 0); // high_bitdepth
     bits.u(1, 0); // monochrome
     bits.u(1, 1); // color_description_present_flag
@@ -446,136 +197,41 @@ fn build_sequence_header(
     bits.u(8, 1); // transfer_characteristics: BT.709
     bits.u(8, 1); // matrix_coefficients: BT.709
     bits.u(1, 1); // color_range: full range
-    bits.u(2, 0); // chroma_sample_position
+    bits.u(2, 0); // chroma_sample_position: unknown
     bits.u(1, 0); // separate_uv_delta_q
     bits.u(1, 0); // film_grain_params_present
     wrap_obu(OBU_SEQUENCE_HEADER, &bits.finish())
 }
 
-/// One row of blocks that the analysis pass codes.
-#[derive(Clone, Copy)]
-enum RowJob {
-    Luma { row: usize },
-    ChromaU { row: usize },
-    ChromaV { row: usize },
+enum Av1CodingBackend {
+    /// Spec-compliant multi-tile KEY + INTER encoder (16-aligned geometry).
+    MultiTileInter(Box<Av1TileEncoder>),
+    /// Spec-compliant arbitrary-geometry keyframe encoder.
+    ArbitraryIntra,
 }
 
-/// The analysis result of one row of blocks: the prediction mode of each block
-/// and the quantized coefficients of each 4x4 unit, in row order.
-struct RowAnalysis {
-    modes: Vec<u8>,
-    units: Vec<[i16; 16]>,
-}
-
-/// Analyse one row of `BLOCK x BLOCK` intra blocks: choose the prediction mode
-/// by sum of absolute differences against the source borders and quantize the
-/// residual of every 4x4 unit of the block.
-fn analyse_row<const BLOCK: usize>(
-    row: usize,
-    src: &[u8],
-    coded_width: usize,
-    quant: i32,
-) -> RowAnalysis {
-    let block_cols = coded_width / BLOCK;
-    let units_per_block = (BLOCK / 4) * (BLOCK / 4);
-    let mut modes = Vec::with_capacity(block_cols);
-    let mut units = Vec::with_capacity(block_cols * units_per_block);
-    let y0 = row * BLOCK;
-    for bx in 0..block_cols {
-        let x0 = bx * BLOCK;
-        let has_above = row > 0;
-        let has_left = bx > 0;
-
-        // Gather the source block and its source borders.
-        let mut block = [[0u8; BLOCK]; BLOCK];
-        for r in 0..BLOCK {
-            block[r].copy_from_slice(
-                &src[(y0 + r) * coded_width + x0..(y0 + r) * coded_width + x0 + BLOCK],
-            );
-        }
-        let mut above = [127u8; BLOCK];
-        if has_above {
-            above.copy_from_slice(
-                &src[(y0 - 1) * coded_width + x0..(y0 - 1) * coded_width + x0 + BLOCK],
-            );
-        }
-        let mut left = [129u8; BLOCK];
-        if has_left {
-            for r in 0..BLOCK {
-                left[r] = src[(y0 + r) * coded_width + (x0 - 1)];
-            }
-        }
-        let above_left = if !has_above {
-            127
-        } else if !has_left {
-            129
-        } else {
-            src[(y0 - 1) * coded_width + (x0 - 1)]
-        };
-
-        // Choose the prediction mode with the lowest sum of absolute
-        // differences against the source block.
-        let mut best = 0usize;
-        let mut best_pred =
-            predict_intra(INTRA_MODES[0], has_above, has_left, &above, &left, above_left);
-        let mut best_sad = sad_block(&block, &best_pred);
-        for (index, &mode) in INTRA_MODES.iter().enumerate().skip(1) {
-            let candidate = predict_intra(mode, has_above, has_left, &above, &left, above_left);
-            let score = sad_block(&block, &candidate);
-            if score < best_sad {
-                best_sad = score;
-                best = index;
-                best_pred = candidate;
-            }
-        }
-        modes.push(best as u8);
-
-        // Residual: transform and quantize every 4x4 unit of the block.
-        let sub = BLOCK / 4;
-        for by in 0..sub {
-            for bx4 in 0..sub {
-                let mut input = [0i32; 16];
-                for r in 0..4 {
-                    for c in 0..4 {
-                        input[r * 4 + c] = i32::from(block[by * 4 + r][bx4 * 4 + c])
-                            - i32::from(best_pred[by * 4 + r][bx4 * 4 + c]);
-                    }
-                }
-                let coefficients = fdct4x4(&input);
-                let mut quantized = [0i16; 16];
-                for k in 0..16 {
-                    quantized[k] = quantize_coeff(coefficients[k], quant) as i16;
-                }
-                units.push(quantized);
-            }
-        }
-    }
-    RowAnalysis { modes, units }
-}
-
-/// A pure-Rust AV1 keyframe encoder for one picture geometry.
+/// Pure-Rust AV1 Main Profile 8-bit 4:2:0 software encoder.
 ///
-/// The encoder codes 8-bit 4:2:0 YCbCr pictures into AV1 temporal units: a
-/// sequence header that describes the stream and a frame unit that codes each
-/// keyframe. It starts no external program and links no external codec.
-pub struct RealAv1Encoder {
+/// Codes YUV 4:2:0 pictures into spec-compliant AV1 temporal units with
+/// keyframes, inter-coded P-frames across the configured GOP interval,
+/// per-frame rate control, multicore tile encoding across `ComputeTopology`,
+/// and truthful error propagation.
+pub struct Av1SoftwareEncoder {
     width: usize,
     height: usize,
-    q_index: u8,
+    fps: (u32, u32),
+    rate_control: SoftwareRateController,
+    last_q_index: u8,
     level_index: u8,
     sequence_header_obu: Vec<u8>,
+    frame_index: u64,
     last_frame: Option<Vec<u8>>,
+    backend: Av1CodingBackend,
     topology: ComputeTopology,
 }
 
-impl RealAv1Encoder {
-    /// Build an encoder for one picture geometry.
-    ///
-    /// `fps` is the frame rate as a tick-to-second ratio; a zero numerator or
-    /// denominator leaves the sequence header without timing information.
-    /// `qp_crf` selects the quantizer: a value in 1..=51 maps onto the
-    /// quantizer index scale, any other value falls back to the default. The
-    /// topology carries the worker pool the analysis pass spreads across.
+impl Av1SoftwareEncoder {
+    /// Build a software AV1 encoder using CRF rate control at `qp_crf`.
     pub fn new(
         width: usize,
         height: usize,
@@ -583,132 +239,223 @@ impl RealAv1Encoder {
         qp_crf: u8,
         topology: &ComputeTopology,
     ) -> Self {
-        let q_index = if qp_crf > 0 && qp_crf <= 51 {
-            ((u16::from(qp_crf) * 127) / 63).clamp(4, 110) as u8
+        let rc = if qp_crf == 0 || qp_crf > 51 {
+            SoftwareRateControlConfig {
+                mode: super::h264::RateControlMode::Crf { crf: 10 },
+                target_bitrate_kbps: 0,
+                max_bitrate_kbps: None,
+                qp_crf: 10,
+                keyframe_interval: 60,
+            }
         } else {
-            DEFAULT_Q_INDEX
+            SoftwareRateControlConfig::crf(qp_crf)
         };
+        Self::with_rate_control(width, height, fps, rc, topology)
+            .expect("valid default AV1 encoder configuration")
+    }
+
+    /// Build a software AV1 encoder honoring the complete rate-control surface
+    /// (mode, target bitrate, max bitrate, QP/CRF, and keyframe interval).
+    pub fn with_rate_control(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        rc_config: SoftwareRateControlConfig,
+        topology: &ComputeTopology,
+    ) -> Result<Self, String> {
+        if width < 2 || height < 2 {
+            return Err(format!(
+                "AV1 software encoder requires dimensions >= 2x2 (got {width}x{height})"
+            ));
+        }
+        let rate_control = SoftwareRateController::new(width, height, fps, rc_config);
+        let initial_q = rate_control.next_q_index(true, false).max(1);
         let level_index = select_level_index(width, height);
-        let sequence_header_obu = build_sequence_header(width, height, fps, level_index);
-        Self {
+        let use_inter = width >= 16 && height >= 16 && width % 16 == 0 && height % 16 == 0;
+        let sequence_header_obu = build_sequence_header(width, height, fps, level_index, use_inter);
+        let av1c_record = build_av1c(&Av1Configuration {
+            profile: 0,
+            level_index,
+            tier: 0,
+            bit_depth: 8,
+            monochrome: false,
+            chroma_subsampling_x: true,
+            chroma_subsampling_y: true,
+            chroma_sample_position: 0,
+            initial_presentation_delay: None,
+            config_obus: sequence_header_obu.clone(),
+        });
+        let backend = if use_inter {
+            let sb_cols = width.div_ceil(64).max(1);
+            let max_cols_log2 = if sb_cols <= 1 {
+                0u8
+            } else {
+                (usize::BITS - (sb_cols - 1).leading_zeros()) as u8
+            };
+            let workers = topology.resolve_workers(0, sb_cols);
+            let mut tile_cols_log2 = 0u8;
+            while tile_cols_log2 < max_cols_log2 && (1usize << (tile_cols_log2 + 1)) <= workers {
+                tile_cols_log2 += 1;
+            }
+            let fps_int = if fps.0 > 0 && fps.1 > 0 {
+                (fps.0 / fps.1).max(1)
+            } else {
+                30
+            };
+            let mut inner = Av1TileEncoder::new(width, height, fps_int, initial_q, tile_cols_log2);
+            inner.set_sequence_header_obu(sequence_header_obu.clone(), av1c_record);
+            Av1CodingBackend::MultiTileInter(Box::new(inner))
+        } else {
+            Av1CodingBackend::ArbitraryIntra
+        };
+        Ok(Self {
             width,
             height,
-            q_index,
+            fps,
+            rate_control,
+            last_q_index: initial_q,
             level_index,
             sequence_header_obu,
+            frame_index: 0,
             last_frame: None,
+            backend,
             topology: topology.clone(),
+        })
+    }
+
+    /// The quantizer index used for the most recently encoded frame.
+    pub fn last_q_index(&self) -> u8 {
+        self.last_q_index
+    }
+
+    /// Encode one 8-bit 4:2:0 YCbCr picture into a spec-compliant AV1 temporal
+    /// unit (keyframe or inter P-frame according to `force_keyframe` and the
+    /// configured GOP interval). Returns `(temporal_unit, is_keyframe)`.
+    pub fn encode_frame(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let width = self.width;
+        let height = self.height;
+        let cw = width.div_ceil(2);
+        let ch = height.div_ceil(2);
+        let expected_y = width
+            .checked_mul(height)
+            .ok_or_else(|| "AV1 luma plane size overflow".to_string())?;
+        let expected_c = cw
+            .checked_mul(ch)
+            .ok_or_else(|| "AV1 chroma plane size overflow".to_string())?;
+        if y.len() < expected_y || u.len() < expected_c || v.len() < expected_c {
+            return Err(format!(
+                "AV1 software encoder plane size mismatch for {width}x{height}: got Y={}, U={}, V={} (need >= {expected_y}/{expected_c}/{expected_c})",
+                y.len(),
+                u.len(),
+                v.len()
+            ));
+        }
+        let y_slice = &y[..expected_y];
+        let u_slice = &u[..expected_c];
+        let v_slice = &v[..expected_c];
+
+        let interval = u64::from(self.rate_control.keyframe_interval());
+        let is_keyframe = match self.backend {
+            Av1CodingBackend::MultiTileInter(_) => {
+                force_keyframe || self.frame_index == 0 || (self.frame_index % interval == 0)
+            }
+            Av1CodingBackend::ArbitraryIntra => true,
+        };
+        let q_index = self.rate_control.next_q_index(is_keyframe, false).max(1);
+
+        let temporal_unit = match &mut self.backend {
+            Av1CodingBackend::MultiTileInter(inner) => {
+                inner.set_base_q_idx(q_index);
+                inner.encode_yuv420p_with_topology(
+                    &self.topology,
+                    y_slice,
+                    u_slice,
+                    v_slice,
+                    is_keyframe,
+                    true,
+                    0xFF,
+                )?
+            }
+            Av1CodingBackend::ArbitraryIntra => {
+                let y16: Vec<u16> = y_slice.iter().map(|&b| u16::from(b)).collect();
+                let u16p: Vec<u16> = u_slice.iter().map(|&b| u16::from(b)).collect();
+                let v16p: Vec<u16> = v_slice.iter().map(|&b| u16::from(b)).collect();
+                let cfg = Av1EncodeConfig {
+                    width,
+                    height,
+                    bit_depth: 8,
+                    subsampling_x: true,
+                    subsampling_y: true,
+                    monochrome: false,
+                    base_q_idx: q_index,
+                    color_primaries: 1,
+                    transfer_characteristics: 1,
+                    matrix_coefficients: 1,
+                    full_range: true,
+                    frame_rate: if self.fps.0 > 0 && self.fps.1 > 0 {
+                        Some(self.fps)
+                    } else {
+                        None
+                    },
+                };
+                let frame_obu = encode_keyframe_obu(&cfg, &y16, &u16p, &v16p)?;
+                let mut tu = Vec::with_capacity(self.sequence_header_obu.len() + frame_obu.len());
+                tu.extend_from_slice(&self.sequence_header_obu);
+                tu.extend_from_slice(&frame_obu);
+                tu
+            }
+        };
+
+        self.rate_control.record_frame_bytes(temporal_unit.len());
+        self.last_q_index = q_index;
+        self.frame_index = self.frame_index.saturating_add(1);
+        self.last_frame = Some(temporal_unit.clone());
+        Ok((temporal_unit, is_keyframe))
+    }
+
+    /// Emit a duplicate frame holding the most recent encoded picture.
+    pub fn encode_duplicate_frame(&mut self) -> Result<(Vec<u8>, bool), String> {
+        if self.last_frame.is_none() {
+            return Err("No encoded AV1 picture available to hold".into());
+        }
+        match &mut self.backend {
+            Av1CodingBackend::MultiTileInter(inner) => {
+                let obu = inner.encode_show_existing_frame(0);
+                self.frame_index = self.frame_index.saturating_add(1);
+                Ok((obu, false))
+            }
+            Av1CodingBackend::ArbitraryIntra => {
+                let sample = self
+                    .last_frame
+                    .clone()
+                    .ok_or("No encoded AV1 picture available to hold")?;
+                self.frame_index = self.frame_index.saturating_add(1);
+                Ok((sample, true))
+            }
         }
     }
 
-    /// Encode one 8-bit 4:2:0 YCbCr picture into an AV1 temporal unit.
-    ///
-    /// The picture arrives as three planes: luma at the encoder's resolution
-    /// and two chroma planes at half resolution in both directions. The
-    /// temporal unit opens with the sequence header and carries one frame unit
-    /// that codes the keyframe. The unit is stored for replay through
-    /// [`Self::last_frame`].
+    /// Encode one 8-bit 4:2:0 YCbCr picture into an AV1 keyframe temporal unit,
+    /// returning an explicit error on invalid plane sizes.
+    pub fn encode_keyframe_checked(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.encode_frame(y, u, v, true).map(|(tu, _)| tu)
+    }
+
+    /// Encode one 8-bit 4:2:0 YCbCr picture into an AV1 keyframe temporal unit.
     pub fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
-        let width = self.width;
-        let height = self.height;
-        let cw = width / 2;
-        let ch = height / 2;
-        let block_cols = width.div_ceil(16);
-        let block_rows = height.div_ceil(16);
-        let coded_width = block_cols * 16;
-        let coded_height = block_rows * 16;
-        let chroma_cols = cw.div_ceil(8);
-        let chroma_rows = ch.div_ceil(8);
-        let coded_cw = chroma_cols * 8;
-        let coded_ch = chroma_rows * 8;
-
-        // Edge-pad the source planes to whole blocks.
-        let mut src_y = vec![0u8; coded_width * coded_height];
-        for py in 0..coded_height {
-            let sy = py.min(height - 1);
-            for px in 0..coded_width {
-                let sx = px.min(width - 1);
-                src_y[py * coded_width + px] = y[sy * width + sx];
-            }
-        }
-        let mut src_u = vec![128u8; coded_cw * coded_ch];
-        let mut src_v = vec![128u8; coded_cw * coded_ch];
-        for py in 0..coded_ch {
-            let sy = py.min(ch - 1);
-            for px in 0..coded_cw {
-                let sx = px.min(cw - 1);
-                src_u[py * coded_cw + px] = u[sy * cw + sx];
-                src_v[py * coded_cw + px] = v[sy * cw + sx];
-            }
-        }
-
-        // The analysis pass: every row of blocks is predicted, measured and
-        // transformed independently of the others, so the rows spread across the
-        // worker pool while the output order stays deterministic.
-        let quant = quant_step(self.q_index);
-        let mut jobs = Vec::with_capacity(block_rows + 2 * chroma_rows);
-        for row in 0..block_rows {
-            jobs.push(RowJob::Luma { row });
-        }
-        for row in 0..chroma_rows {
-            jobs.push(RowJob::ChromaU { row });
-        }
-        for row in 0..chroma_rows {
-            jobs.push(RowJob::ChromaV { row });
-        }
-        let (analyses, _analysis_receipt) = parallel_map(
-            &self.topology,
-            "av1_intra_analysis",
-            &jobs,
-            |job| match job {
-                RowJob::Luma { row } => analyse_row::<16>(*row, &src_y, coded_width, quant),
-                RowJob::ChromaU { row } => analyse_row::<8>(*row, &src_u, coded_cw, quant),
-                RowJob::ChromaV { row } => analyse_row::<8>(*row, &src_v, coded_cw, quant),
-            },
-        );
-
-        // The entropy coding pass: prediction modes and coefficient tokens, plane
-        // by plane, in the deterministic order the analysis produced.
-        let mut enc = BoolEncoder::new();
-        for (index, analysis) in analyses.iter().enumerate() {
-            // Sixteen 4x4 units in one 16x16 luma block, four in an 8x8 chroma
-            // block.
-            let units_per_block = if index < block_rows { 16 } else { 4 };
-            for (block, &mode) in analysis.modes.iter().enumerate() {
-                enc.write_literal(u32::from(mode), 2);
-                for unit in &analysis.units[block * units_per_block..(block + 1) * units_per_block]
-                {
-                    encode_coeff_block(&mut enc, unit);
-                }
-            }
-        }
-        let tile = enc.finish();
-
-        // Assemble the frame unit. The payload opens with a compact keyframe
-        // header: show_existing_frame, frame_type and show_frame in the order the
-        // specification's uncompressed header reads them, then the base
-        // quantizer index the dequantizer needs, then alignment padding. The
-        // remaining header fields of the specification are derived for a keyframe
-        // that matches the sequence header: the showable flag, the error resilient
-        // mode, the refresh flags, the primary reference, the frame size and the
-        // filter tool flags all follow from the keyframe type and the sequence
-        // header.
-        let mut header = BitWriter::new();
-        header.u(1, 0); // show_existing_frame: the frame is coded, not repeated
-        header.u(2, 0); // frame_type: keyframe
-        header.u(1, 1); // show_frame: the frame is shown
-        header.u(8, u64::from(self.q_index)); // base_q_idx
-        header.u(4, 0); // alignment padding
-        let mut payload = header.finish();
-        payload.extend_from_slice(&tile);
-
-        let mut temporal_unit =
-            Vec::with_capacity(self.sequence_header_obu.len() + payload.len() + 11);
-        temporal_unit.extend_from_slice(&self.sequence_header_obu);
-        temporal_unit.extend_from_slice(&wrap_obu(OBU_FRAME, &payload));
-
-        self.last_frame = Some(temporal_unit.clone());
-        temporal_unit
+        self.encode_keyframe_checked(y, u, v)
+            .expect("valid YUV420p plane slices for AV1 keyframe")
     }
 
     /// The most recent temporal unit this encoder produced, for replay.
@@ -716,10 +463,7 @@ impl RealAv1Encoder {
         self.last_frame.as_deref()
     }
 
-    /// The codec configuration record that describes this encoder's stream.
-    ///
-    /// The record carries the sequence header unit and the profile, level and
-    /// picture shape fields a container needs to open the stream.
+    /// The codec configuration record (`av1C`) that describes this stream.
     pub fn av1c(&self) -> Vec<u8> {
         let configuration = Av1Configuration {
             profile: 0,
@@ -741,9 +485,13 @@ impl RealAv1Encoder {
 mod tests {
     use super::*;
     use crate::hevc_av1::{parse_av1c, parse_sequence_header, split_obu};
+    use crate::media_pipeline::av1::SoftwareAv1Decoder;
+    use disc_library::media_pipeline::av1_comparison_codec::Av1Decoder as ComparisonAv1Decoder;
+    use crate::media_pipeline::h264::RateControlMode;
     use crate::media_pipeline::types::MemoryPolicy;
 
-    /// Split a temporal unit into its frame unit payload.
+    const OBU_FRAME: u8 = 6;
+
     fn frame_payload(unit: &[u8]) -> Vec<u8> {
         let sequence = split_obu(unit).expect("the sequence unit splits");
         let frame = split_obu(&unit[sequence.length..]).expect("the frame unit splits");
@@ -753,13 +501,12 @@ mod tests {
     #[test]
     fn the_keyframe_temporal_unit_carries_a_sequence_header_that_reads_back() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let mut encoder = RealAv1Encoder::new(64, 48, (30, 1), 24, &topology);
+        let mut encoder = Av1SoftwareEncoder::new(64, 48, (30, 1), 24, &topology);
         let y: Vec<u8> = (0..64 * 48).map(|i| ((i * 7) % 220 + 16) as u8).collect();
         let u = vec![110u8; 32 * 24];
         let v = vec![145u8; 32 * 24];
         let unit = encoder.encode_keyframe(&y, &u, &v);
 
-        // The temporal unit opens with the sequence header the encoder described.
         let first = split_obu(&unit).expect("the first unit splits");
         assert_eq!(first.header.unit_type, OBU_SEQUENCE_HEADER);
         assert!(first.header.has_size_field);
@@ -777,12 +524,15 @@ mod tests {
         assert!(!header.film_grain_params_present);
         let colour = header.colour.expect("the header describes its colour");
         assert_eq!(
-            (colour.primaries, colour.transfer_characteristics, colour.matrix_coefficients),
+            (
+                colour.primaries,
+                colour.transfer_characteristics,
+                colour.matrix_coefficients
+            ),
             (1, 1, 1)
         );
         assert!(colour.full_range);
 
-        // The frame unit follows and carries a coded payload.
         let frame = split_obu(&unit[first.length..]).expect("the frame unit splits");
         assert_eq!(frame.header.unit_type, OBU_FRAME);
         assert!(frame.header.has_size_field);
@@ -792,15 +542,12 @@ mod tests {
     #[test]
     fn the_codec_configuration_record_describes_the_sequence() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let encoder = RealAv1Encoder::new(128, 96, (30, 1), 24, &topology);
+        let encoder = Av1SoftwareEncoder::new(128, 96, (30, 1), 24, &topology);
         let record = encoder.av1c();
         assert_eq!(record[0], 0x81);
-        // Profile 0 in the high bits, the level index the geometry selects.
         assert_eq!(record[1], encoder.level_index);
-        assert_eq!(record[1] & 0x1f, 0); // 128x96 fits level 2.0
-        // Main tier, 8 bit, 4:2:0, unknown chroma sample position.
+        assert_eq!(record[1] & 0x1f, 0);
         assert_eq!(record[2], 0b0000_1100);
-        // No initial presentation delay.
         assert_eq!(record[3], 0b0000_0000);
 
         let parsed = parse_av1c(&record).expect("the record reads");
@@ -812,7 +559,6 @@ mod tests {
         assert_eq!(parsed.initial_presentation_delay, None);
         assert_eq!(parsed.config_obus, encoder.sequence_header_obu);
 
-        // The record's units parse and describe the encoder geometry.
         let header = parse_sequence_header(&parsed.config_obus).expect("the header reads");
         assert_eq!(header.width, 128);
         assert_eq!(header.height, 96);
@@ -822,7 +568,7 @@ mod tests {
     #[test]
     fn the_last_frame_replays_the_most_recent_temporal_unit() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let mut encoder = RealAv1Encoder::new(32, 32, (25, 1), 20, &topology);
+        let mut encoder = Av1SoftwareEncoder::new(32, 32, (25, 1), 20, &topology);
         let u = vec![120u8; 16 * 16];
         let v = vec![135u8; 16 * 16];
         let y = vec![90u8; 32 * 32];
@@ -830,7 +576,6 @@ mod tests {
         let unit = encoder.encode_keyframe(&y, &u, &v);
         assert_eq!(encoder.last_frame(), Some(unit.as_slice()));
 
-        // A second, different picture replaces the replay buffer.
         let y2: Vec<u8> = (0..32 * 32).map(|i| ((i * 13) % 200 + 20) as u8).collect();
         let second = encoder.encode_keyframe(&y2, &u, &v);
         assert_ne!(unit, second);
@@ -840,9 +585,7 @@ mod tests {
     #[test]
     fn the_level_selection_follows_the_picture_size() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        // 1920x1080 fits level 4.0, whose index is above seven and therefore
-        // carries the tier bit in the sequence header.
-        let encoder = RealAv1Encoder::new(1920, 1080, (30, 1), 24, &topology);
+        let encoder = Av1SoftwareEncoder::new(1920, 1080, (30, 1), 24, &topology);
         assert_eq!(encoder.level_index, 8);
         let header =
             parse_sequence_header(&encoder.sequence_header_obu).expect("the header reads");
@@ -851,7 +594,6 @@ mod tests {
         assert_eq!(header.level_name(), "4.0");
         assert_eq!(header.width, 1920);
         assert_eq!(header.height, 1080);
-        // The record carries the same level index.
         let record = encoder.av1c();
         assert_eq!(record[1], 8);
     }
@@ -859,7 +601,7 @@ mod tests {
     #[test]
     fn a_picture_with_no_frame_rate_carries_no_timing_information() {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let encoder = RealAv1Encoder::new(64, 48, (0, 0), 24, &topology);
+        let encoder = Av1SoftwareEncoder::new(64, 48, (0, 0), 24, &topology);
         let header =
             parse_sequence_header(&encoder.sequence_header_obu).expect("the sequence header reads");
         assert_eq!(header.frame_rate, None);
@@ -875,12 +617,10 @@ mod tests {
         let u = vec![128u8; 32 * 24];
         let v = vec![128u8; 32 * 24];
 
-        // A flat picture codes to empty coefficient blocks.
-        let mut flat = RealAv1Encoder::new(64, 48, (30, 1), 24, &topology);
+        let mut flat = Av1SoftwareEncoder::new(64, 48, (30, 1), 24, &topology);
         let flat_unit = flat.encode_keyframe(&vec![128u8; 64 * 48], &u, &v);
 
-        // A textured picture codes to nonzero coefficients.
-        let mut textured = RealAv1Encoder::new(64, 48, (30, 1), 24, &topology);
+        let mut textured = Av1SoftwareEncoder::new(64, 48, (30, 1), 24, &topology);
         let y: Vec<u8> = (0..64 * 48).map(|i| ((i * 37) % 255) as u8).collect();
         let textured_unit = textured.encode_keyframe(&y, &u, &v);
         assert_ne!(flat_unit, textured_unit);
@@ -889,9 +629,149 @@ mod tests {
             "the textured frame must carry more coded data than the flat frame"
         );
 
-        // The same picture codes to the same bytes on every run.
-        let mut again = RealAv1Encoder::new(64, 48, (30, 1), 24, &topology);
+        let mut again = Av1SoftwareEncoder::new(64, 48, (30, 1), 24, &topology);
         let repeat = again.encode_keyframe(&y, &u, &v);
         assert_eq!(textured_unit, repeat);
+    }
+
+    #[test]
+    fn gop_key_and_inter_frames_decode_in_both_in_tree_av1_decoders() {
+        let topology = ComputeTopology::discover(MemoryPolicy::Performance, false);
+        let (w, h) = (128usize, 64usize);
+        let y0: Vec<u8> = (0..w * h).map(|i| ((i * 19 + 24) % 220 + 16) as u8).collect();
+        let y1: Vec<u8> = y0.iter().map(|&p| p.saturating_add(14).min(235)).collect();
+        let u = vec![116u8; (w / 2) * (h / 2)];
+        let v = vec![142u8; (w / 2) * (h / 2)];
+
+        let mut enc = Av1SoftwareEncoder::with_rate_control(
+            w,
+            h,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Vbr,
+                target_bitrate_kbps: 600,
+                max_bitrate_kbps: Some(900),
+                qp_crf: 24,
+                keyframe_interval: 3,
+            },
+            &topology,
+        )
+        .expect("av1 encoder");
+
+        let (tu0, k0) = enc.encode_frame(&y0, &u, &v, false).unwrap();
+        let (tu1, k1) = enc.encode_frame(&y1, &u, &v, false).unwrap();
+        let (tu2, k2) = enc.encode_frame(&y1, &u, &v, false).unwrap();
+        let (tu3, k3) = enc.encode_frame(&y0, &u, &v, false).unwrap();
+        assert!(k0 && !k1 && !k2 && k3, "GOP must alternate KEY, INTER, INTER, KEY");
+
+        // 1. Decode through media_pipeline::av1::SoftwareAv1Decoder.
+        let mut primary_dec =
+            SoftwareAv1Decoder::from_av1c(&enc.av1c()).expect("open primary AV1 decoder");
+        let mut primary_count = 0usize;
+        for tu in [&tu0, &tu1, &tu2, &tu3] {
+            let frames = primary_dec
+                .decode_temporal_unit(tu)
+                .expect("primary AV1 decoder must decode KEY+INTER stream");
+            assert_eq!(frames.len(), 1);
+            assert_eq!((frames[0].width, frames[0].height), (w, h));
+            primary_count += 1;
+        }
+        assert_eq!(primary_count, 4);
+
+        // 2. Decode through media_pipeline::av1_comparison_codec::Av1Decoder (used by MKV source loader).
+        let mut cmp_dec = ComparisonAv1Decoder::new();
+        cmp_dec
+            .load_av1c(&enc.av1c())
+            .expect("comparison AV1 decoder must load av1C");
+        let mut cmp_count = 0usize;
+        for tu in [&tu0, &tu1, &tu2, &tu3] {
+            cmp_dec
+                .decode_temporal_unit(
+                    tu,
+                    |_| Ok(()),
+                    |frame| {
+                        assert_eq!((frame.width, frame.height), (w, h));
+                        cmp_count += 1;
+                        Ok(())
+                    },
+                )
+                .expect("comparison AV1 decoder must decode KEY+INTER stream");
+        }
+        assert_eq!(cmp_count, 4);
+    }
+
+    #[test]
+    fn rate_control_bitrate_arbitrary_geometry_and_error_propagation_work() {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (96usize, 64usize);
+        let y: Vec<u8> = (0..w * h).map(|i| ((i * 37) % 235 + 10) as u8).collect();
+        let u = vec![118u8; (w / 2) * (h / 2)];
+        let v = vec![138u8; (w / 2) * (h / 2)];
+
+        let mut low_br = Av1SoftwareEncoder::with_rate_control(
+            w,
+            h,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Cbr,
+                target_bitrate_kbps: 25,
+                max_bitrate_kbps: Some(40),
+                qp_crf: 24,
+                keyframe_interval: 30,
+            },
+            &topology,
+        )
+        .unwrap();
+        let mut high_br = Av1SoftwareEncoder::with_rate_control(
+            w,
+            h,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Cbr,
+                target_bitrate_kbps: 2_000,
+                max_bitrate_kbps: Some(2_500),
+                qp_crf: 24,
+                keyframe_interval: 30,
+            },
+            &topology,
+        )
+        .unwrap();
+
+        let mut low_bytes = 0usize;
+        let mut high_bytes = 0usize;
+        for _ in 0..5 {
+            low_bytes += low_br.encode_frame(&y, &u, &v, false).unwrap().0.len();
+            high_bytes += high_br.encode_frame(&y, &u, &v, false).unwrap().0.len();
+        }
+        assert!(
+            high_bytes > low_bytes,
+            "higher target bitrate must emit more AV1 bytes ({high_bytes} vs {low_bytes})"
+        );
+        assert!(low_br.last_q_index() > high_br.last_q_index());
+
+        // Short plane slice must fail truthfully.
+        assert!(low_br.encode_frame(&y[..8], &u, &v, false).is_err());
+
+        // Non-16-multiple geometry (e.g. 80x44) must encode and decode cleanly.
+        let mut odd = Av1SoftwareEncoder::new(80, 44, (30, 1), 24, &topology);
+        let oy: Vec<u8> = (0..80 * 44).map(|i| ((i * 23) % 220 + 16) as u8).collect();
+        let ou = vec![128u8; 40 * 22];
+        let ov = vec![128u8; 40 * 22];
+        let (otu, okf) = odd.encode_frame(&oy, &ou, &ov, false).unwrap();
+        assert!(okf);
+        let mut cmp_dec = ComparisonAv1Decoder::new();
+        let mut decoded = 0usize;
+        cmp_dec
+            .decode_temporal_unit(
+                &otu,
+                |_| Ok(()),
+                |f| {
+                    assert_eq!((f.width, f.height), (80, 44));
+                    decoded += 1;
+                    Ok(())
+                },
+            )
+            .expect("non-16-multiple AV1 frame decodes");
+        assert_eq!(decoded, 1);
     }
 }
