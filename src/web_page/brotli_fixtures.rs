@@ -563,3 +563,26 @@ const FIX_RAW: &[u8] = &[
     17, 45, 159, 139, 17, 255, 105, 151, 0, 88, 254, 11, 0,
 ];
 
+
+
+#[test]
+fn table_streams_and_truncation() {
+    use super::decode;
+    assert_eq!(decode(FIX_EMPTY_INPUT, 0).unwrap(), b"");
+    assert_eq!(decode(FIX_HELLO, 5).unwrap(), b"hello");
+    assert_eq!(decode(FIX_PARAGRAPH, FIX_PARAGRAPH_TEXT.len()).unwrap(), FIX_PARAGRAPH_TEXT.as_bytes());
+    let lines: String = (0..3000).map(|i| format!("line {}: the value of the widget is {}\n", i%977, 7*i+3)).collect();
+    let decoded = decode(FIX_MULTI, lines.len()).unwrap();
+    for (i,(a,b)) in decoded.split(|&c|c==10).zip(lines.lines()).enumerate() {
+        assert_eq!(String::from_utf8_lossy(a),b,"line {i}");
+    }
+    assert_eq!(decoded.len(),lines.len());
+    let repeat = decode(FIX_REPEAT, 35002).unwrap();
+    assert_eq!(repeat.len(), 35002);
+    assert!(repeat.starts_with(b"abcdeabcde") && repeat.ends_with(b"abcdeabcde"));
+    for stream in [FIX_MIXED, FIX_RAW] {
+        assert_eq!(decode(stream, 20000).unwrap().len(), 20000);
+        assert!(decode(stream, 19999).is_err());
+        assert!(decode(&stream[..stream.len()-1], 20000).is_err());
+    }
+}

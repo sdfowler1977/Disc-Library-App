@@ -54,7 +54,7 @@ fn resolve_with(
     let Some(deadline) = deadline else {
         return resolver(host, port);
     };
-    let remaining = deadline
+    deadline
         .checked_duration_since(Instant::now())
         .ok_or("Web request timed out")?;
     let (tx, rx) = mpsc::channel();
@@ -64,7 +64,11 @@ fn resolve_with(
             let _ = tx.send(resolver(host, port));
         })
         .map_err(|e| format!("DNS resolver thread failed: {e}"))?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or("Web request timed out")?;
     match rx.recv_timeout(remaining) {
+        Ok(_) if Instant::now() >= deadline => Err("Web request timed out".into()),
         Ok(result) => result,
         Err(RecvTimeoutError::Timeout) => Err("Web request timed out".into()),
         Err(RecvTimeoutError::Disconnected) => Err("DNS resolution failed".into()),
@@ -80,14 +84,16 @@ fn resolve_addresses(host: &str, port: u16, deadline: Option<Instant>) -> R<Vec<
     })
 }
 
-pub(super) fn fetch(
-    url: &str,
-    max_bytes: Option<usize>,
-    timeout: Option<Duration>,
-) -> R<Vec<u8>> {
+pub(super) fn fetch(url: &str, max_bytes: Option<usize>, timeout: Option<Duration>) -> R<Vec<u8>> {
     let mut current = url.to_owned();
     let origin = ParsedUrl::parse(url)?.origin();
-    let deadline = timeout.map(|dur| Instant::now() + dur);
+    let deadline = timeout
+        .map(|dur| {
+            Instant::now()
+                .checked_add(dur)
+                .ok_or("Web request deadline overflow")
+        })
+        .transpose()?;
     let body_limit = max_bytes.unwrap_or(usize::MAX);
     loop {
         let p = ParsedUrl::parse(current.split('#').next().unwrap_or_default())?;

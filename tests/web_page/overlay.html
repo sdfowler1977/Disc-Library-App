@@ -1,0 +1,57 @@
+<!doctype html><html><head><title>Overlay</title><style>
+body { margin:0; background:#101010; }
+canvas, object, embed { position:absolute; top:0; width:32px; height:32px; }
+</style></head><body>
+<object data="panel.html" style="left:0"><div style="background:red;width:32px;height:32px"></div></object>
+<embed src="badge.svg" style="left:32px">
+<canvas width="32" height="32" id="left" style="left:64px"></canvas>
+<canvas width="32" height="32" id="right" style="left:96px"></canvas>
+<script>
+const gl=document.getElementById('left').getContext('webgl2');
+gl.clearColor(0,0,1,1);
+gl.clear(gl.COLOR_BUFFER_BIT);
+const rgba=new Uint8Array(4);
+gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+console.log('blue',rgba[2]);
+const adapter=await navigator.gpu.requestAdapter();
+const device=await adapter.requestDevice();
+const ctx=document.getElementById('right').getContext('webgpu');
+ctx.configure({device:device,format:navigator.gpu.getPreferredCanvasFormat()});
+const encoder=device.createCommandEncoder();
+const view=ctx.getCurrentTexture().createView();
+const pass=encoder.beginRenderPass({colorAttachments:[{view:view,loadOp:'clear',storeOp:'store',clearValue:{r:1,g:1,b:0,a:1}}]});
+pass.end();
+device.queue.submit([encoder.finish()]);
+</script>
+<script>
+const registration=await navigator.serviceWorker.register('worker.js');
+const reply=await fetch('caption');
+const label=await reply.text();
+console.log('worker',label);
+const open=indexedDB.open('overlay',1);
+open.onupgradeneeded=function(e) { e.target.result.createObjectStore('titles',{keyPath:'id'}); };
+open.onsuccess=function(e) {
+    const db=e.target.result;
+    const tx=db.transaction('titles','readwrite');
+    const store=tx.objectStore('titles');
+    store.put({id:7,text:label});
+    const q=store.get(7);
+    q.onsuccess=function(){console.log('record',q.result.text);};
+};
+</script>
+<script>
+const first=new RTCPeerConnection();
+const second=new RTCPeerConnection();
+const channel=first.createDataChannel('caption');
+second.ondatachannel=function(e){
+    e.channel.onmessage=function(msg){document.title=msg.data;};
+};
+channel.onopen=function(){channel.send('Live caption');};
+const offer=await first.createOffer();
+await first.setLocalDescription(offer);
+await second.setRemoteDescription(first.localDescription);
+const answer=await second.createAnswer();
+await second.setLocalDescription(answer);
+await first.setRemoteDescription(second.localDescription);
+</script>
+</body></html>

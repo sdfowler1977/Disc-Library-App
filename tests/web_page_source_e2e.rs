@@ -166,11 +166,10 @@ fn the_status_action_reports_the_source_surface() {
             .is_some_and(|text| text.contains("javascript"))),
         "the report names in-house javascript execution as supported"
     );
-    let unsupported = status["unsupported"].as_array().expect("an unsupported list");
-    assert!(
-        !unsupported.is_empty(),
-        "the report still names genuinely unsupported surfaces"
-    );
+    for name in ["object_embed", "webgl", "webgpu", "webrtc", "service_workers", "indexeddb", "woff", "woff2"] {
+        assert!(status["contract"]["capabilities"].as_array().unwrap().contains(&json!(name)), "{name}");
+        assert!(!status["unsupported"].to_string().to_lowercase().contains(name));
+    }
 
     // A request that names no action reads the same report.
     let silent = web_page::operation(&json!({})).expect("the silent status is read");
@@ -3335,3 +3334,6 @@ fn feature_contract_negotiation_and_persisted_source_migration_work_over_mcp_and
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "web_page/capabilities.rs"]
+mod capabilities;

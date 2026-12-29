@@ -111,6 +111,7 @@ pub(crate) enum TemplatePart {
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
 pub(crate) enum UnaryOp {
+    Await,
     Neg,
     Pos,
     Not,
@@ -1129,7 +1130,10 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Await => {
                 self.advance();
-                self.parse_unary_expr()
+                Ok(Expr::Unary {
+                    op: UnaryOp::Await,
+                    expr: Box::new(self.parse_unary_expr()?),
+                })
             }
             TokenKind::Bang => {
                 self.advance();

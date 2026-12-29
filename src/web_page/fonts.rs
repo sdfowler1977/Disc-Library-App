@@ -7,7 +7,7 @@
 //! [`motion_graphics::Font`](crate::motion_graphics::Font) glyphs without any
 //! external font library.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::motion_graphics::{
     Contour, FillRule, Font, FontBook, Glyph, GlyphCoverage, Path as GraphicsPath, Point,
@@ -95,7 +95,10 @@ fn extract_first_css_url(value: &str) -> Option<String> {
     let idx = lower.find("url(")?;
     let rest = &value[idx + 4..];
     let end = rest.find(')')?;
-    let inner = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    let inner = rest[..end]
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
     if inner.is_empty() {
         None
     } else {
@@ -122,6 +125,19 @@ fn be_u32(data: &[u8], off: usize) -> Option<u32> {
 /// copying fallback glyphs from `fallback` for any ASCII characters not mapped
 /// by the font so mixed text never drops letters.
 pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
+    decode_face(bytes, fallback, None)
+}
+
+pub(super) fn decode_face(
+    bytes: &[u8],
+    fallback: &Font,
+    needed: Option<&BTreeSet<char>>,
+) -> R<Font> {
+    if bytes.starts_with(b"wOFF") || bytes.starts_with(b"wOF2") {
+        let unpacked = super::woff::unpack(bytes)?;
+        let tables = unpacked.iter().map(|(&k, v)| (k, v.as_slice())).collect();
+        return decode_tables(tables, fallback, needed);
+    }
     if bytes.len() < 12 {
         return Err("font binary is too short for sfnt header".into());
     }
@@ -136,7 +152,12 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
     let mut tables: BTreeMap<[u8; 4], &[u8]> = BTreeMap::new();
     for i in 0..num_tables {
         let base = 12 + i * 16;
-        let tag = [bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]];
+        let tag = [
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ];
         let offset = be_u32(bytes, base + 8).ok_or("truncated table offset")? as usize;
         let length = be_u32(bytes, base + 12).ok_or("truncated table length")? as usize;
         if let Some(slice) = bytes.get(offset..offset.saturating_add(length)) {
@@ -144,13 +165,35 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
         }
     }
 
-    let head = *tables.get(b"head").ok_or("TrueType font missing head table")?;
-    let maxp = *tables.get(b"maxp").ok_or("TrueType font missing maxp table")?;
-    let hhea = *tables.get(b"hhea").ok_or("TrueType font missing hhea table")?;
-    let hmtx = *tables.get(b"hmtx").ok_or("TrueType font missing hmtx table")?;
-    let cmap = *tables.get(b"cmap").ok_or("TrueType font missing cmap table")?;
-    let loca = *tables.get(b"loca").ok_or("TrueType font missing loca table")?;
-    let glyf = *tables.get(b"glyf").ok_or("TrueType font missing glyf table")?;
+    decode_tables(tables, fallback, needed)
+}
+
+fn decode_tables(
+    tables: BTreeMap<[u8; 4], &[u8]>,
+    fallback: &Font,
+    needed: Option<&BTreeSet<char>>,
+) -> R<Font> {
+    let head = *tables
+        .get(b"head")
+        .ok_or("TrueType font missing head table")?;
+    let maxp = *tables
+        .get(b"maxp")
+        .ok_or("TrueType font missing maxp table")?;
+    let hhea = *tables
+        .get(b"hhea")
+        .ok_or("TrueType font missing hhea table")?;
+    let hmtx = *tables
+        .get(b"hmtx")
+        .ok_or("TrueType font missing hmtx table")?;
+    let cmap = *tables
+        .get(b"cmap")
+        .ok_or("TrueType font missing cmap table")?;
+    let loca = *tables
+        .get(b"loca")
+        .ok_or("TrueType font missing loca table")?;
+    let glyf = *tables
+        .get(b"glyf")
+        .ok_or("TrueType font missing glyf table")?;
 
     let units_per_em = be_u16(head, 18).ok_or("truncated head.unitsPerEm")? as f64;
     if units_per_em < 16.0 {
@@ -166,6 +209,9 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
     }
 
     let char_to_gid = parse_cmap(cmap)?;
+    if !char_to_gid.iter().any(|(_, gid)| *gid < num_glyphs) {
+        return Err("TrueType font cmap mapped no decodable characters".into());
+    }
     let scale = RASTER_EM / units_per_em;
     let total_v = (ascender - descender).max(units_per_em);
     let ascent_px = (ascender * scale).max(1.0);
@@ -177,7 +223,12 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
     // unmapped characters remain legible at consistent size.
     let fb_scale = (ascent_px + descent_px) / font_em_height(fallback);
     for (&ch, fb_glyph) in &fallback.glyphs {
-        if let GlyphCoverage::Bitmap { width, height, data } = &fb_glyph.coverage {
+        if let GlyphCoverage::Bitmap {
+            width,
+            height,
+            data,
+        } = &fb_glyph.coverage
+        {
             let nw = ((*width as f64 * fb_scale).round() as u32).max(1);
             let nh = ((*height as f64 * fb_scale).round() as u32).max(1);
             let mut resampled = vec![0.0f64; (nw * nh) as usize];
@@ -206,13 +257,10 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
         }
     }
 
-    // Rasterize mapped characters (ASCII + common Latin-1 / Unicode subset up to 512 glyphs).
-    let mut rendered = 0usize;
+    // A page needs only the current document's glyphs, regardless of their
+    // position in the character map.
     for (ch, gid) in char_to_gid {
-        if rendered >= 512 {
-            break;
-        }
-        if gid >= num_glyphs {
+        if gid >= num_glyphs || needed.is_some_and(|set| !set.contains(&ch)) {
             continue;
         }
         let adv_units = read_advance_width(hmtx, num_h_metrics, gid) as f64;
@@ -233,7 +281,6 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
                     },
                 ),
             );
-            rendered += 1;
             continue;
         }
 
@@ -307,11 +354,6 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
                 },
             ),
         );
-        rendered += 1;
-    }
-
-    if rendered == 0 {
-        return Err("TrueType font cmap mapped no decodable characters".into());
     }
     Ok(font)
 }
@@ -351,9 +393,12 @@ fn parse_cmap(cmap: &[u8]) -> R<Vec<(char, usize)>> {
         }
     }
     let sub_off = best_offset.ok_or("TrueType cmap contains no supported encoding subtable")?;
-    let sub = cmap.get(sub_off..).ok_or("TrueType cmap subtable out of bounds")?;
+    let sub = cmap
+        .get(sub_off..)
+        .ok_or("TrueType cmap subtable out of bounds")?;
     let format = be_u16(sub, 0).ok_or("truncated cmap subtable format")?;
     let mut map = Vec::new();
+    let mut previous_end = None;
     match format {
         4 => {
             let seg_count = (be_u16(sub, 6).ok_or("truncated cmap4 segCount")? / 2) as usize;
@@ -371,6 +416,12 @@ fn parse_cmap(cmap: &[u8]) -> R<Vec<(char, usize)>> {
                 if start_code == 0xffff && end_code == 0xffff {
                     break;
                 }
+                if start_code > end_code
+                    || previous_end.is_some_and(|end| end >= u32::from(start_code))
+                {
+                    return Err("Invalid cmap segment range".into());
+                }
+                previous_end = Some(u32::from(end_code));
                 let delta = be_i16(sub, delta_base + seg * 2).unwrap_or(0);
                 let range_off_pos = range_base + seg * 2;
                 let range_off = be_u16(sub, range_off_pos).unwrap_or(0) as usize;
@@ -381,7 +432,8 @@ fn parse_cmap(cmap: &[u8]) -> R<Vec<(char, usize)>> {
                     let gid = if range_off == 0 {
                         code.wrapping_add_signed(delta) as usize
                     } else {
-                        let idx_pos = range_off_pos + range_off + usize::from(code - start_code) * 2;
+                        let idx_pos =
+                            range_off_pos + range_off + usize::from(code - start_code) * 2;
                         let raw = be_u16(sub, idx_pos).unwrap_or(0);
                         if raw == 0 {
                             0
@@ -392,12 +444,6 @@ fn parse_cmap(cmap: &[u8]) -> R<Vec<(char, usize)>> {
                     if gid != 0 || code == 32 {
                         map.push((ch, gid));
                     }
-                    if map.len() >= 1024 {
-                        break;
-                    }
-                }
-                if map.len() >= 1024 {
-                    break;
                 }
             }
         }
@@ -414,17 +460,21 @@ fn parse_cmap(cmap: &[u8]) -> R<Vec<(char, usize)>> {
                 let Some(start_gid) = be_u32(sub, base + 8) else {
                     break;
                 };
+                if start_code > end_code
+                    || end_code > char::MAX as u32
+                    || previous_end.is_some_and(|end| end >= start_code)
+                {
+                    return Err("Invalid cmap group range".into());
+                }
+                previous_end = Some(end_code);
                 for code in start_code..=end_code {
                     if let Some(ch) = char::from_u32(code) {
-                        let gid = (start_gid + (code - start_code)) as usize;
+                        let gid = start_gid
+                            .checked_add(code - start_code)
+                            .ok_or("cmap glyph overflow")?
+                            as usize;
                         map.push((ch, gid));
-                        if map.len() >= 1024 {
-                            break;
-                        }
                     }
-                }
-                if map.len() >= 1024 {
-                    break;
                 }
             }
         }

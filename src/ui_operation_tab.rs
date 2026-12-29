@@ -1689,6 +1689,16 @@ fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
         }
         _ => {}
     }
+    if matches!(action, "" | "status" | "negotiate") {
+        if let Some(capabilities) = response["contract"]["capabilities"].as_array() {
+            let labels = capabilities.iter().filter_map(OperationValue::as_str)
+                .map(|name| name.replace('_', " ")).collect::<Vec<_>>();
+            push_wrapped(&mut lines, format!("Page capabilities · {}", labels.join(", ")));
+        }
+    }
+    for warning in response["warnings"].as_array().into_iter().flatten().filter_map(OperationValue::as_str) {
+        push_wrapped(&mut lines, warning.to_owned());
+    }
     lines
 }
 

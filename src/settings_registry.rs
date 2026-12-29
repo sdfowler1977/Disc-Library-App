@@ -12966,7 +12966,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "web_page.javascript",
-        "Execute inline and external JavaScript and apply live DOM updates in the web page source",
+        "Run inline and external page scripts, DOM updates, canvas graphics, data channels, workers and database requests",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),

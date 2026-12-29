@@ -5094,6 +5094,33 @@ mod ui_tests {
     }
 
     #[test]
+    fn operations_tab_gui_renders_web_page_capabilities() {
+        mod material {
+            include!("../tests/web_page/material.rs");
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("web-page-overlay");
+        let page = material::overlay(&data.path);
+        let output = data.path.join("overlay.ppm");
+        let mut app = App::try_new(start(true)).unwrap();
+        for action in ["operations_page", "op:kind:web_page", "op:action:render"] {
+            app.action(action).unwrap();
+        }
+        for (key, value) in [
+            ("url", page.to_str().unwrap()),
+            ("width", "128"),
+            ("height", "32"),
+            ("output", output.to_str().unwrap()),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        let payload = app.operation.payload().unwrap();
+        let result = crate::engine_cli::gui_operation("web_page", &payload).unwrap();
+        material::verify(&result, &output);
+    }
+
+    #[test]
     fn operations_tab_gui_wires_web_page_javascript_controls() {
         let _env_lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("ops-tab-web-page-js");

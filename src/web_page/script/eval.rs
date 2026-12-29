@@ -16,6 +16,9 @@ use super::parser::{
 };
 use crate::web_page::{child_resource_with_limits, resolve_reference, EffectiveResourceLimits};
 
+#[path = "browser.rs"]
+mod browser;
+
 const MAX_CALL_DEPTH: usize = 256;
 
 /// Per-item byte footprint of a [`JsValue`] for workspace-proportional iterable defaults.
@@ -107,6 +110,7 @@ pub(crate) enum JsFunction {
 
 #[derive(Clone)]
 pub(crate) enum NativeFn {
+    Host(Rc<dyn Fn(&mut Runtime, &JsValue, &[JsValue]) -> EvalResult>),
     // Global functions
     ParseInt,
     ParseFloat,
@@ -251,6 +255,7 @@ struct TimerEntry {
 }
 
 pub(crate) struct Runtime {
+    browser: browser::Realm,
     pub arena: DomArena,
     pub global_env: Rc<RefCell<Env>>,
     pub window_obj: Rc<RefCell<JsObject>>,
@@ -312,6 +317,7 @@ impl Runtime {
         }
 
         let mut rt = Self {
+            browser: browser::Realm::default(),
             arena,
             global_env,
             window_obj,
@@ -339,6 +345,7 @@ impl Runtime {
             session_storage: BTreeMap::new(),
         };
         rt.install_globals();
+        browser::install(&mut rt);
         rt
     }
 
@@ -1363,6 +1370,10 @@ impl Runtime {
                             _ => {}
                         }
                         Ok(JsValue::Bool(true))
+                    }
+                    UnaryOp::Await => {
+                        let value = self.eval_expr(expr, env, this_val)?;
+                        browser::settled(value)
                     }
                     UnaryOp::Not => {
                         let v = self.eval_expr(expr, env, this_val)?;
@@ -3845,11 +3856,7 @@ impl Runtime {
                 .unwrap_or(JsValue::Null)),
             "getContext" => {
                 let kind = arg_str(0).to_ascii_lowercase();
-                if kind == "2d" && self.arena.ensure_canvas_2d(id) {
-                    Ok(JsValue::Canvas2d(id))
-                } else {
-                    Ok(JsValue::Null)
-                }
+                browser::context(self, id, &kind)
             }
             "getBoundingClientRect" => {
                 let w = to_number(&self.get_dom_property(id, "clientWidth"));
@@ -4182,6 +4189,7 @@ impl Runtime {
                 .unwrap_or_default()
         };
         match kind {
+            NativeFn::Host(callback) => callback(self, _this_val, args),
             NativeFn::ParseInt => {
                 let s = arg_str(0);
                 let trimmed = s.trim();
@@ -4346,8 +4354,15 @@ impl Runtime {
                 Ok(JsValue::Undefined)
             }
             NativeFn::Fetch => {
-                let req_url = arg_str(0);
+                let req_url = match args.first() {
+                    Some(JsValue::Object(request)) => request.borrow().get("url")
+                        .map(|v| self.to_string_val(&v)).unwrap_or_default(),
+                    _ => arg_str(0),
+                };
                 let resolved = resolve_reference(&self.base_url, &req_url);
+                if let Some(response) = browser::intercept(self, &resolved)? {
+                    return Ok(response);
+                }
                 let res = child_resource_with_limits(&self.base_url, &resolved, &self.limits);
                 let promise = match res {
                     Ok(bytes) => {

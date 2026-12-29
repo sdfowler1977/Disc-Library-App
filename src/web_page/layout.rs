@@ -116,7 +116,7 @@ fn clamp_dimension(val: f64, min_v: Option<f64>, max_v: Option<f64>) -> f64 {
 }
 
 fn is_replaced_element(name: &str) -> bool {
-    matches!(name, "img" | "svg" | "video" | "audio" | "iframe")
+    matches!(name, "img" | "svg" | "video" | "audio" | "iframe" | "object" | "embed")
 }
 
 fn is_out_of_flow(style: &ComputedStyle) -> bool {
@@ -176,7 +176,7 @@ fn resolve_element_width(
         let intrinsic = picture
             .map(|p| p.width as f64)
             .unwrap_or_else(|| match element.name.as_str() {
-                "iframe" | "video" | "svg" => 300.0,
+                "iframe" | "object" | "embed" | "video" | "svg" => 300.0,
                 "audio" => {
                     if element.attribute("controls").is_some() {
                         300.0
@@ -217,7 +217,7 @@ fn estimate_intrinsic_width(element: &Element, ctx: &LayoutContext) -> f64 {
         if let Some(pic) = ctx.picture_of(element) {
             return pic.width as f64 + box_chrome_h(&style);
         }
-        if matches!(element.name.as_str(), "canvas" | "iframe" | "video" | "svg") {
+        if matches!(element.name.as_str(), "canvas" | "iframe" | "object" | "embed" | "video" | "svg") {
             return 300.0 + box_chrome_h(&style);
         }
         return box_chrome_h(&style);
@@ -297,7 +297,7 @@ fn layout_element_inner(
     }
 
     let picture = ctx.picture_of(element);
-    let is_replaced = is_replaced_element(&element.name);
+    let is_replaced = is_replaced_element(&element.name) && (element.name != "object" || picture.is_some());
     let chrome_h = box_chrome_h(&style);
     let chrome_v = box_chrome_v(&style);
 
@@ -546,7 +546,7 @@ fn layout_element_inner(
             .as_ref()
             .map(|p| p.height as f64)
             .unwrap_or_else(|| match element.name.as_str() {
-                "iframe" | "video" | "svg" => 150.0,
+                "iframe" | "object" | "embed" | "video" | "svg" => 150.0,
                 "audio" => {
                     if element.attribute("controls").is_some() {
                         48.0
@@ -735,7 +735,7 @@ fn append_inline_element_ext(
     if style.display == "none" {
         return;
     }
-    if matches!(element.name.as_str(), "img" | "svg" | "video" | "audio") {
+    if matches!(element.name.as_str(), "img" | "svg" | "video" | "audio" | "object" | "embed") {
         let picture = ctx
             .picture_of(element)
             .unwrap_or_else(|| Rc::new(Picture::solid(0, 0, Rgba::transparent())));

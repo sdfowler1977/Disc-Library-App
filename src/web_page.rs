@@ -18,6 +18,8 @@
 //! element is decoded and carried with the picture so the studio mixer can
 //! route it.
 
+mod brotli;
+mod woff;
 pub mod fonts;
 pub mod images;
 pub mod layout;
@@ -67,6 +69,14 @@ pub const CAPABILITIES: &[&str] = &[
     "css_transitions",
     "javascript_dom",
     "canvas_2d",
+    "object_embed",
+    "webgl",
+    "webgpu",
+    "webrtc",
+    "service_workers",
+    "indexeddb",
+    "woff",
+    "woff2",
     "svg_raster",
     "image_raster_png_bmp_jpeg_gif_webp_avif",
     "web_font_face_truetype",
@@ -132,9 +142,11 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_
 /// same list the renderer enforces.
 pub const SUPPORTED: &[&str] = &[
     "documents read from a local path, a file:// URL or an http(s):// URL",
-    "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta, script",
+    "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, object, embed, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta, script",
+    "WebGL canvas clears and triangle rasterization, WebGPU canvas render passes and command queues",
+    "WebRTC in-document peer data channels, service workers for scoped fetch handlers and IndexedDB object stores",
     "in-house rust javascript execution and live DOM/CSSOM updates (inline and external scripts, defer, DOMContentLoaded/load, Promises/microtasks, deterministic setTimeout/setInterval/requestAnimationFrame, querySelector/querySelectorAll, innerHTML/textContent/classList/style/dataset, Canvas 2D drawing, and isolated local/same-origin fetch)",
-    "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face TrueType binary loading and custom properties (--var / var())",
+    "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face TrueType, WOFF and WOFF2 loading and custom properties (--var / var())",
     "the box model, table layout (colspan/rowspan), flexbox, css grid (fr/repeat/minmax), positioned layout (static/relative/absolute/fixed/sticky/z-index), floats and clear, inline-block and overflow clipping",
     "colour as a named colour, #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla() and transparent",
     "lengths in px, %, em, rem, pt, vw, vh, vmin, vmax, ch and calc()",
@@ -147,9 +159,8 @@ pub const SUPPORTED: &[&str] = &[
 /// What this renderer does not carry, named so a document that relies on it is
 /// reported instead of drawn wrongly.
 pub const UNSUPPORTED: &[&str] = &[
-    "external plugin elements: object and embed",
-    "browser-only web apis: webgl, webgpu, webrtc, service workers and indexeddb",
-    "compressed web font wrappers (woff/woff2) beyond raw TrueType (.ttf) @font-face binaries",
+    "external executable plugins, remote peer transports and hardware shader execution",
+    "non-TrueType outlines and explicit collection face selection",
 ];
 
 // ---------------------------------------------------------------------------
@@ -2781,7 +2792,7 @@ fn user_agent_style(name: &str) -> Vec<Declaration> {
         "u" => push("text-decoration", "underline"),
         "s" | "strike" | "del" => push("text-decoration", "line-through"),
         "img" | "br" => push("display", "inline"),
-        "svg" | "canvas" | "video" | "audio" | "iframe" => push("display", "block"),
+        "svg" | "canvas" | "video" | "audio" | "iframe" | "object" | "embed" => push("display", "block"),
         "head" | "script" | "style" | "title" | "meta" | "link" | "base" | "template" => {
             push("display", "none");
         }
@@ -5731,7 +5742,7 @@ fn draw_page(
     limits: &EffectiveResourceLimits,
     warnings: &mut Vec<String>,
 ) -> R<RenderedPage> {
-    draw_page_inner(request, bytes, limits, warnings, 0)
+    draw_page_inner(request, bytes, limits, warnings, &mut Vec::new())
 }
 
 fn parse_css_time_ms(token: &str) -> Option<f64> {
@@ -6004,7 +6015,7 @@ fn draw_page_inner(
     bytes: &[u8],
     limits: &EffectiveResourceLimits,
     warnings: &mut Vec<String>,
-    depth: usize,
+    ancestry: &mut Vec<(String, [u8; 32])>,
 ) -> R<RenderedPage> {
     let width = request.width;
     let height = request.height;
@@ -6226,6 +6237,17 @@ fn draw_page_inner(
     if !font_face_rules.is_empty() {
         let doc_base = request.url.clone();
         let font_limits = *limits;
+        let mut lettering = std::collections::BTreeSet::new();
+        for element in document.root.walk() {
+            for child in &element.children {
+                if let Node::Text(text) = child {
+                    lettering.extend(text.chars());
+                    lettering.extend(text.chars().flat_map(char::to_uppercase));
+                    lettering.extend(text.chars().flat_map(char::to_lowercase));
+                }
+            }
+        }
+        lettering.insert(' ');
         let resolved_faces: Vec<(String, String)> = font_face_rules
             .into_iter()
             .map(|(sheet_base, ff)| {
@@ -6240,12 +6262,14 @@ fn draw_page_inner(
             });
         for (family, url, outcome) in fetched_fonts {
             match outcome {
-                Ok(font_bytes) => match fonts::decode_truetype_font(&font_bytes, &default_font) {
-                    Ok(decoded) => book.insert(&family, decoded),
-                    Err(error) => warnings.push(format!(
+                Ok(font_bytes) => {
+                    match fonts::decode_face(&font_bytes, &default_font, Some(&lettering)) {
+                        Ok(decoded) => book.insert(&family, decoded),
+                        Err(error) => warnings.push(format!(
                         "the @font-face font {url} for family '{family}' was not decoded: {error}"
                     )),
-                },
+                    }
+                }
                 Err(error) => warnings.push(format!(
                     "the @font-face font {url} for family '{family}' was not read: {error}"
                 )),
@@ -6294,16 +6318,24 @@ fn draw_page_inner(
     }
     let mut wanted: Vec<(String, String, ResourceKind)> = Vec::new();
     for element in document.root.walk() {
-        if let Some(source) = element.attribute("src") {
+        let source_attr = if element.name == "object" {
+            "data"
+        } else {
+            "src"
+        };
+        if let Some(source) = element.attribute(source_attr) {
             let resolved = resolve_reference(&request.url, source);
             let kind = if matches!(element.name.as_str(), "audio" | "video" | "source") {
                 ResourceKind::Media
-            } else if element.name == "iframe" {
+            } else if matches!(element.name.as_str(), "iframe" | "object" | "embed") {
                 ResourceKind::Iframe
             } else {
                 ResourceKind::Image
             };
-            if !wanted.iter().any(|(held, _, k)| *held == resolved && *k == kind) {
+            if !wanted
+                .iter()
+                .any(|(held, _, k)| *held == resolved && *k == kind)
+            {
                 wanted.push((resolved, element.name.clone(), kind));
             }
         }
@@ -6420,7 +6452,7 @@ fn draw_page_inner(
                     iframe_sources.insert(source, doc_bytes);
                 }
                 Err(error) => {
-                    warnings.push(format!("the iframe {source} was not read: {error}"));
+                    warnings.push(format!("the {element} {source} was not read: {error}"));
                 }
             },
         }
@@ -6524,10 +6556,14 @@ fn draw_page_inner(
                         }
                     }
                 }
-                "iframe" if depth < 4 => {
+                "iframe" | "object" | "embed" => {
                     let iw = st
                         .and_then(|s| s.width)
-                        .or_else(|| element.attribute("width").and_then(|v| parse_length(v, 16.0)))
+                        .or_else(|| {
+                            element
+                                .attribute("width")
+                                .and_then(|v| parse_length(v, 16.0))
+                        })
                         .unwrap_or(300.0)
                         .round()
                         .clamp(1.0, width as f64) as u32;
@@ -6544,13 +6580,61 @@ fn draw_page_inner(
                     let sub_payload: Option<(String, Vec<u8>)> =
                         if let Some(srcdoc) = element.attribute("srcdoc") {
                             Some(("data:text/html,".to_string(), srcdoc.as_bytes().to_vec()))
-                        } else if let Some(src) = element.attribute("src") {
+                        } else if let Some(src) = element.attribute(if element.name == "object" {
+                            "data"
+                        } else {
+                            "src"
+                        }) {
                             let resolved = resolve_reference(&request.url, src);
                             iframe_sources.get(&resolved).map(|b| (resolved, b.clone()))
                         } else {
                             None
                         };
                     if let Some((sub_url, sub_bytes)) = sub_payload {
+                        if element.name != "iframe" && !looks_like_markup(&sub_bytes) {
+                            let decoded =
+                                picture_with_budget(&sub_bytes, available).or_else(|_| {
+                                    media::decode_media_resource(&sub_url, sub_bytes, available)
+                                        .and_then(|m| {
+                                            if audio.is_none() {
+                                                audio = m.audio;
+                                            }
+                                            m.picture
+                                                .ok_or_else(|| "no displayable frame".to_string())
+                                        })
+                                });
+                            match decoded {
+                                Ok(pic) => {
+                                    available = available.saturating_sub(
+                                        pic.pixels.len() * std::mem::size_of::<Rgba>(),
+                                    );
+                                    picture_reports.push(PictureReport {
+                                        source: sub_url,
+                                        width: pic.width,
+                                        height: pic.height,
+                                        decoded: true,
+                                        reason: String::new(),
+                                    });
+                                    element_pictures.insert(key, Rc::new(pic));
+                                }
+                                Err(e) => warnings.push(format!(
+                                    "the {} {sub_url} was not decoded: {e}",
+                                    element.name
+                                )),
+                            }
+                            continue;
+                        }
+                        use sha2::{Digest, Sha256};
+                        let child_digest: [u8; 32] = Sha256::digest(&sub_bytes).into();
+                        if ancestry
+                            .iter()
+                            .any(|(url, digest)| url == &sub_url || *digest == child_digest)
+                            || sub_url == request.url
+                            || sub_bytes == bytes
+                        {
+                            warnings.push(format!("recursive {} document {sub_url}", element.name));
+                            continue;
+                        }
                         let sub_req = WebPageRequest {
                             url: sub_url,
                             width: iw,
@@ -6572,22 +6656,30 @@ fn draw_page_inner(
                             max_js_iterable_items: request.max_js_iterable_items,
                         };
                         let mut sub_warn = Vec::new();
-                        if let Ok(sub_page) =
-                            draw_page_inner(&sub_req, &sub_bytes, limits, &mut sub_warn, depth + 1)
-                        {
-                            let mut sub_pixels =
-                                Vec::with_capacity((sub_page.width * sub_page.height) as usize);
-                            for bgra in sub_page.bgra.chunks_exact(4) {
-                                sub_pixels.push(Rgba::new(bgra[2], bgra[1], bgra[0], bgra[3]));
+                        ancestry.push((request.url.clone(), Sha256::digest(bytes).into()));
+                        let nested =
+                            draw_page_inner(&sub_req, &sub_bytes, limits, &mut sub_warn, ancestry);
+                        ancestry.pop();
+                        warnings.extend(sub_warn);
+                        match nested {
+                            Err(e) => {
+                                warnings.push(format!("the {} document failed: {e}", element.name))
                             }
-                            element_pictures.insert(
-                                key,
-                                Rc::new(Picture {
-                                    width: sub_page.width,
-                                    height: sub_page.height,
-                                    pixels: sub_pixels,
-                                }),
-                            );
+                            Ok(sub_page) => {
+                                let mut sub_pixels =
+                                    Vec::with_capacity((sub_page.width * sub_page.height) as usize);
+                                for bgra in sub_page.bgra.chunks_exact(4) {
+                                    sub_pixels.push(Rgba::new(bgra[2], bgra[1], bgra[0], bgra[3]));
+                                }
+                                element_pictures.insert(
+                                    key,
+                                    Rc::new(Picture {
+                                        width: sub_page.width,
+                                        height: sub_page.height,
+                                        pixels: sub_pixels,
+                                    }),
+                                );
+                            }
                         }
                     }
                 }
@@ -6780,6 +6872,8 @@ fn looks_like_markup(bytes: &[u8]) -> bool {
         || lowered.contains("<audio")
         || lowered.contains("<canvas")
         || lowered.contains("<iframe")
+        || lowered.contains("<object")
+        || lowered.contains("<embed")
         || lowered.contains("<script")
         || lowered.contains("<section")
         || lowered.contains("<main")

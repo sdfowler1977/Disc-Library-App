@@ -100,3 +100,44 @@ $peer = Join-Path $env:LOCALAPPDATA 'DiscLibrary\worker.peer'
 The render command targets a processing node. It writes the result and uses a .transfer sidecar for resumption. The desktop can run without its window using --serve after enabling MCP in Connections. This mode serves the applied queue settings and MCP calls. Use the GUI for insertion and recording-folder automation. Do not launch two listeners on the same port.
 
 Protocol references include [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources).
+
+
+## Web page sources
+
+Use `web_page` through the served tool or pass the same JSON to `--web-page`.
+The Operations panel exposes Status, Negotiate, Inspect and Render. For example,
+this request negotiates the content features needed by a local overlay.
+
+```json
+{"action":"negotiate","required_capabilities":["object_embed","webgl","webgpu","webrtc","service_workers","indexeddb","woff","woff2"]}
+```
+
+The following capabilities describe the renderer's current scope.
+
+* Object data and embed sources use the page's resource policy. They accept
+  images, media frames and nested documents. An unreadable object displays its
+  fallback children. External executable plugins cannot run.
+* Canvas graphics run on the CPU. WebGL supports clears, float position
+  attributes, triangle lists and strips, constant fragment colors and RGBA
+  readback. WebGPU supports canvas configuration, command submission, render
+  pass clears and vertex-indexed triangle lists with literal positions and
+  constant fragment colors. General shader programs and compute passes are
+  outside this subset.
+* Peer connections negotiate ordered data channels between peers in the
+  same document. They do not exchange traffic with remote peers.
+* Each document can register a scoped worker script for install, activate
+  and fetch events during the render. Worker responses can supply text or
+  JSON to page fetches. No worker stays running after rendering.
+* IndexedDB stores JSON records by string or number key. Database names are
+  scoped by network origin or canonical local directory. Writes persist under
+  the application data directory. Transactions support read-only and
+  read-write access, object store creation during upgrades, and abort.
+* Font faces accept raw TrueType, WOFF and WOFF2 with TrueType outlines.
+  Collections use the first TrueType face.
+* The JavaScript setting controls page scripts, including script-driven
+  graphics, peers, workers and storage. Embedded images and font loading also
+  work with scripting disabled. The fetch timeout includes DNS resolution.
+
+Inspect `warnings`, `script_errors` and `console_logs` for per-page diagnostics.
+A missing top-level input returns an operation error. A failed subresource
+does not disable the renderer.
