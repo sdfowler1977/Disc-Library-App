@@ -2957,7 +2957,8 @@ fn decode_smpte_coding_unit(
 }
 
 /// Decode one SMPTE ST 2019-1 VC-3 frame (progressive or field-coded interlaced,
-/// with or without normative alpha, produced by this product or by FFmpeg).
+/// with or without normative alpha, produced by this product or any conformant
+/// SMPTE ST 2019-1 encoder).
 pub fn decode_vc3_frame(bytes: &[u8]) -> R<DecodedVc3Frame> {
     let hdr0 = parse_smpte_header(bytes)?;
     let spec = codebooks_for_cid(hdr0.cid, hdr0.wire_bit_depth)?;

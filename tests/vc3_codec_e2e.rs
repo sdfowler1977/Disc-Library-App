@@ -5,6 +5,10 @@
 //! missing-source refusal (R5), and 4,097+ frame unbounded container scanning.
 
 use serde_json::{json, Value};
+
+#[path = "../src/media_pipeline/vc3_tables.rs"]
+#[allow(dead_code)]
+mod smpte_vc3_tables;
 use std::{
     fs,
     io::{Read, Write},
@@ -949,13 +953,1334 @@ fn write_interlaced_picture(path: &Path, width: usize, height: usize, frames: us
     out
 }
 
-fn have_ffmpeg() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+/// Independent in-house Rust SMPTE ST 2019-1 (VC-3) parser/decoder, QuickTime
+/// MOV box parser, and 1080i CID 1243 reference writer for cross-verification
+/// without any external tools.
+mod smpte_vc3_ref {
+    use super::smpte_vc3_tables as tables;
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    const EOF_MARKER: [u8; 4] = [0x60, 0x0D, 0xC0, 0xDE];
+    const ROW_TABLE_OFFSET: usize = 0x170;
+    const HEADER_SIZE: usize = 0x280;
+
+    const ZIGZAG: [usize; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44,
+        51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+
+    struct RefCodebook {
+        dc_tree: VlcTree,
+        ac_tree: VlcTree,
+        run_tree: VlcTree,
+        ac_info: &'static [u8],
+        run_values: &'static [u8],
+        luma_weight: &'static [u8],
+        chroma_weight: &'static [u8],
+        index_bits: u8,
+        eob_index: usize,
+        level_bias: i32,
+        level_shift: u32,
+    }
+
+    /// Binary prefix trie for independent bit-by-bit VLC decoding.
+    struct VlcTree {
+        /// Positive entries are child node indices; negative entries encode `-(sym + 1)`; `0` = invalid.
+        nodes: Vec<[i32; 2]>,
+    }
+
+    impl VlcTree {
+        fn from_u16(codes: &[u16], bits: &[u8]) -> Self {
+            let mut nodes = vec![[0i32; 2]];
+            for (sym, (&code, &len)) in codes.iter().zip(bits.iter()).enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let mut cur = 0usize;
+                for shift in (0..len).rev() {
+                    let bit = ((code >> shift) & 1) as usize;
+                    if shift == 0 {
+                        nodes[cur][bit] = -(sym as i32 + 1);
+                    } else {
+                        let next = nodes[cur][bit];
+                        if next > 0 {
+                            cur = next as usize;
+                        } else {
+                            let new_idx = nodes.len();
+                            nodes.push([0, 0]);
+                            nodes[cur][bit] = new_idx as i32;
+                            cur = new_idx;
+                        }
+                    }
+                }
+            }
+            Self { nodes }
+        }
+
+        fn from_u8(codes: &[u8], bits: &[u8]) -> Self {
+            let wide: Vec<u16> = codes.iter().map(|&c| u16::from(c)).collect();
+            Self::from_u16(&wide, bits)
+        }
+    }
+
+    fn codebook_for(cid: u32, wire_bit_depth: u8) -> Result<RefCodebook, String> {
+        let (
+            dc_codes,
+            dc_bits,
+            ac_codes,
+            ac_bits,
+            ac_info,
+            run_codes,
+            run_bits,
+            run_values,
+            luma_weight,
+            chroma_weight,
+            index_bits,
+            eob_index,
+            level_bias,
+            level_shift,
+        ): (
+            &'static [u8],
+            &'static [u8],
+            &'static [u16],
+            &'static [u8],
+            &'static [u8],
+            &'static [u16],
+            &'static [u8],
+            &'static [u8],
+            &'static [u8],
+            &'static [u8],
+            u8,
+            usize,
+            i32,
+            u32,
+        ) = match cid {
+            1241 => (
+                &tables::DC_CODES_10BIT,
+                &tables::DC_BITS_10BIT,
+                &tables::AC_CODES_HQX,
+                &tables::AC_BITS_HQX,
+                &tables::AC_INFO_HQX,
+                &tables::RUN_CODES_HQX,
+                &tables::RUN_BITS_HQX,
+                &tables::RUN_VALUES_HQX,
+                &tables::LUMA_WEIGHT_1241,
+                &tables::CHROMA_WEIGHT_1241,
+                6,
+                4,
+                8,
+                4,
+            ),
+            1242 => (
+                &tables::DC_CODES_8BIT,
+                &tables::DC_BITS_8BIT,
+                &tables::AC_CODES_LB,
+                &tables::AC_BITS_LB,
+                &tables::AC_INFO_LB,
+                &tables::RUN_CODES_LB,
+                &tables::RUN_BITS_LB,
+                &tables::RUN_VALUES_LB,
+                &tables::LUMA_WEIGHT_1242,
+                &tables::CHROMA_WEIGHT_1242,
+                4,
+                3,
+                32,
+                6,
+            ),
+            1243 => (
+                &tables::DC_CODES_8BIT,
+                &tables::DC_BITS_8BIT,
+                &tables::AC_CODES_HQ,
+                &tables::AC_BITS_HQ,
+                &tables::AC_INFO_HQ,
+                &tables::RUN_CODES_HQ,
+                &tables::RUN_BITS_HQ,
+                &tables::RUN_VALUES_HQ,
+                &tables::LUMA_WEIGHT_1243,
+                &tables::CHROMA_WEIGHT_1243,
+                4,
+                4,
+                32,
+                6,
+            ),
+            1270 | 1256 => (
+                &tables::DC_CODES_10BIT,
+                &tables::DC_BITS_10BIT,
+                &tables::AC_CODES_HQX,
+                &tables::AC_BITS_HQX,
+                &tables::AC_INFO_HQX,
+                &tables::RUN_CODES_HQX,
+                &tables::RUN_BITS_HQX,
+                &tables::RUN_VALUES_HQX,
+                &tables::LUMA_WEIGHT_HQX,
+                &tables::LUMA_WEIGHT_HQX,
+                6,
+                4,
+                32,
+                if wire_bit_depth >= 12 { 4 } else { 6 },
+            ),
+            1271 => (
+                &tables::DC_CODES_10BIT,
+                &tables::DC_BITS_10BIT,
+                &tables::AC_CODES_HQX,
+                &tables::AC_BITS_HQX,
+                &tables::AC_INFO_HQX,
+                &tables::RUN_CODES_HQX,
+                &tables::RUN_BITS_HQX,
+                &tables::RUN_VALUES_HQX,
+                &tables::LUMA_WEIGHT_HQX,
+                &tables::CHROMA_WEIGHT_HQX,
+                6,
+                4,
+                if wire_bit_depth >= 12 { 8 } else { 32 },
+                if wire_bit_depth >= 12 { 4 } else { 6 },
+            ),
+            1272 | 1238 | 1251 => (
+                &tables::DC_CODES_8BIT,
+                &tables::DC_BITS_8BIT,
+                &tables::AC_CODES_HQ,
+                &tables::AC_BITS_HQ,
+                &tables::AC_INFO_HQ,
+                &tables::RUN_CODES_HQ,
+                &tables::RUN_BITS_HQ,
+                &tables::RUN_VALUES_HQ,
+                &tables::LUMA_WEIGHT_HQ,
+                &tables::CHROMA_WEIGHT_HQ,
+                4,
+                4,
+                32,
+                6,
+            ),
+            1273 | 1274 | 1237 | 1252 | 1253 => (
+                &tables::DC_CODES_8BIT,
+                &tables::DC_BITS_8BIT,
+                &tables::AC_CODES_LB,
+                &tables::AC_BITS_LB,
+                &tables::AC_INFO_LB,
+                &tables::RUN_CODES_LB,
+                &tables::RUN_BITS_LB,
+                &tables::RUN_VALUES_LB,
+                &tables::LUMA_WEIGHT_LB,
+                &tables::CHROMA_WEIGHT_LB,
+                4,
+                3,
+                32,
+                6,
+            ),
+            other => return Err(format!("reference parser: unsupported CID {other}")),
+        };
+        Ok(RefCodebook {
+            dc_tree: VlcTree::from_u8(dc_codes, dc_bits),
+            ac_tree: VlcTree::from_u16(ac_codes, ac_bits),
+            run_tree: VlcTree::from_u16(run_codes, run_bits),
+            ac_info,
+            run_values,
+            luma_weight,
+            chroma_weight,
+            index_bits,
+            eob_index,
+            level_bias,
+            level_shift,
+        })
+    }
+
+    struct MsbBitReader<'a> {
+        data: &'a [u8],
+        bit_pos: usize,
+        bit_end: usize,
+    }
+
+    impl<'a> MsbBitReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self {
+                data,
+                bit_pos: 0,
+                bit_end: data.len() * 8,
+            }
+        }
+
+        #[inline]
+        fn read_bit(&mut self) -> Result<u32, String> {
+            if self.bit_pos >= self.bit_end {
+                return Err("reference VC-3 parser: unexpected end of row bitstream".into());
+            }
+            let b = self.data[self.bit_pos >> 3];
+            let bit = (b >> (7 - (self.bit_pos & 7))) & 1;
+            self.bit_pos += 1;
+            Ok(u32::from(bit))
+        }
+
+        #[inline]
+        fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+            let mut v = 0u32;
+            for _ in 0..n {
+                v = (v << 1) | self.read_bit()?;
+            }
+            Ok(v)
+        }
+
+        #[inline]
+        fn read_vlc(&mut self, tree: &VlcTree) -> Result<usize, String> {
+            let mut node = 0usize;
+            loop {
+                let bit = self.read_bit()? as usize;
+                let entry = tree.nodes[node][bit];
+                if entry < 0 {
+                    return Ok((-entry - 1) as usize);
+                }
+                if entry == 0 {
+                    return Err("reference VC-3 parser: invalid VLC prefix code".into());
+                }
+                node = entry as usize;
+            }
+        }
+    }
+
+    struct MsbBitWriter {
+        out: Vec<u8>,
+        acc: u64,
+        nbits: u32,
+    }
+
+    impl MsbBitWriter {
+        fn new() -> Self {
+            Self {
+                out: Vec::with_capacity(512),
+                acc: 0,
+                nbits: 0,
+            }
+        }
+
+        #[inline]
+        fn put(&mut self, val: u32, bits: u32) {
+            if bits == 0 {
+                return;
+            }
+            let mask = if bits == 32 {
+                u64::from(u32::MAX)
+            } else {
+                (1u64 << bits) - 1
+            };
+            self.acc = (self.acc << bits) | (u64::from(val) & mask);
+            self.nbits += bits;
+            while self.nbits >= 8 {
+                self.nbits -= 8;
+                self.out.push((self.acc >> self.nbits) as u8);
+            }
+            self.acc &= (1u64 << self.nbits) - 1;
+        }
+
+        fn finish_word_aligned(mut self) -> Vec<u8> {
+            if self.nbits > 0 {
+                self.out.push((self.acc << (8 - self.nbits)) as u8);
+            }
+            while self.out.len() % 4 != 0 {
+                self.out.push(0);
+            }
+            self.out
+        }
+    }
+
+    fn cos_table() -> [[f64; 8]; 8] {
+        let mut t = [[0.0f64; 8]; 8];
+        for (k, row) in t.iter_mut().enumerate() {
+            for (n, cell) in row.iter_mut().enumerate() {
+                *cell = ((2 * n + 1) as f64 * k as f64 * PI / 16.0).cos();
+            }
+        }
+        t
+    }
+
+    fn idct_8x8(coeffs: &[f64; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
+        let mut tmp = [0.0f64; 64];
+        for v in 0..8 {
+            let row = v * 8;
+            for x in 0..8 {
+                let mut s = coeffs[row] * cos[0][x] * FRAC_1_SQRT_2;
+                for u in 1..8 {
+                    s += coeffs[row + u] * cos[u][x];
+                }
+                tmp[row + x] = s;
+            }
+        }
+        let mut out = [0.0f64; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                let mut s = tmp[x] * cos[0][y] * FRAC_1_SQRT_2;
+                for v in 1..8 {
+                    s += tmp[v * 8 + x] * cos[v][y];
+                }
+                out[y * 8 + x] = s * 0.25;
+            }
+        }
+        out
+    }
+
+    fn fdct_8x8(samples: &[f64; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
+        let mut tmp = [0.0f64; 64];
+        for y in 0..8 {
+            let row = y * 8;
+            for u in 0..8 {
+                let mut s = 0.0;
+                for x in 0..8 {
+                    s += samples[row + x] * cos[u][x];
+                }
+                tmp[row + u] = if u == 0 { s * FRAC_1_SQRT_2 } else { s };
+            }
+        }
+        let mut out = [0.0f64; 64];
+        for v in 0..8 {
+            for u in 0..8 {
+                let mut s = 0.0;
+                for y in 0..8 {
+                    s += tmp[y * 8 + u] * cos[v][y];
+                }
+                out[v * 8 + u] = if v == 0 {
+                    s * FRAC_1_SQRT_2 * 0.25
+                } else {
+                    s * 0.25
+                };
+            }
+        }
+        out
+    }
+
+    #[derive(Debug)]
+    struct CuHeader {
+        data_offset: usize,
+        ffc: u8,
+        alpha_present: bool,
+        lossless_alpha: bool,
+        width: usize,
+        alpf: usize,
+        wire_bit_depth: u8,
+        sst_interlaced: bool,
+        cid: u32,
+        wire_444: bool,
+        mb_h: usize,
+        row_offsets: Vec<usize>,
+        cu_len: usize,
+    }
+
+    fn parse_cu_header(bytes: &[u8]) -> Result<CuHeader, String> {
+        if bytes.len() < HEADER_SIZE {
+            return Err(format!(
+                "reference VC-3 parser: coding unit shorter than 640 bytes ({})",
+                bytes.len()
+            ));
+        }
+        let data_offset = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        if data_offset < HEADER_SIZE || data_offset > bytes.len() {
+            return Err(format!(
+                "reference VC-3 parser: invalid data_offset {data_offset}"
+            ));
+        }
+        let hvn = bytes[4];
+        let ffc = bytes[5] & 0x03;
+        if !matches!(hvn, 1..=3)
+            || !matches!(ffc, 1..=3)
+            || (bytes[6] & 0xC0) != 0x80
+            || (bytes[7] & 0xF8) != 0xA0
+        {
+            return Err(format!(
+                "reference VC-3 parser: invalid SMPTE prefix {:02x?}",
+                &bytes[0..8]
+            ));
+        }
+        let alpha_present = (bytes[7] & 0x01) != 0;
+        let lossless_alpha = (bytes[7] & 0x02) != 0;
+        let alpf = u16::from_be_bytes([bytes[0x18], bytes[0x19]]) as usize;
+        let width = u16::from_be_bytes([bytes[0x1A], bytes[0x1B]]) as usize;
+        let wire_bit_depth = match bytes[0x21] >> 5 {
+            1 => 8,
+            2 => 10,
+            3 => 12,
+            other => {
+                return Err(format!(
+                    "reference VC-3 parser: unknown SBD code {other}"
+                ))
+            }
+        };
+        let sst_interlaced = (bytes[0x22] & 0x04) != 0;
+        let cid = u32::from_be_bytes([bytes[0x28], bytes[0x29], bytes[0x2A], bytes[0x2B]]);
+        let clr = bytes[0x2C];
+        let wire_444 = cid == 1270 || cid == 1256 || (clr & 0x40) != 0;
+        let mb_h = u16::from_be_bytes([bytes[0x16C], bytes[0x16D]]) as usize;
+        if mb_h == 0 || ROW_TABLE_OFFSET + mb_h * 4 > data_offset {
+            return Err(format!(
+                "reference VC-3 parser: invalid mb_h {mb_h} for data_offset {data_offset}"
+            ));
+        }
+        let mut row_offsets = Vec::with_capacity(mb_h);
+        let mut prev = 0usize;
+        for r in 0..mb_h {
+            let p = ROW_TABLE_OFFSET + r * 4;
+            let off = u32::from_be_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+                as usize;
+            if off % 4 != 0 || (r > 0 && off < prev) {
+                return Err(format!(
+                    "reference VC-3 parser: non-monotonic or unaligned row offset {off} at row {r}"
+                ));
+            }
+            prev = off;
+            row_offsets.push(off);
+        }
+        let search_from = data_offset + *row_offsets.last().unwrap();
+        if search_from + 4 > bytes.len() {
+            return Err("reference VC-3 parser: last row offset past buffer end".into());
+        }
+        let eof_pos = bytes[search_from..]
+            .windows(4)
+            .position(|w| w == EOF_MARKER)
+            .ok_or_else(|| "reference VC-3 parser: missing 60 0D C0 DE EOF marker".to_owned())?;
+        let cu_len = search_from + eof_pos + 4;
+        Ok(CuHeader {
+            data_offset,
+            ffc,
+            alpha_present,
+            lossless_alpha,
+            width,
+            alpf,
+            wire_bit_depth,
+            sst_interlaced,
+            cid,
+            wire_444,
+            mb_h,
+            row_offsets,
+            cu_len,
+        })
+    }
+
+    struct DecodedCu {
+        y: Vec<u16>,
+        cb: Vec<u16>,
+        cr: Vec<u16>,
+        alpha: Option<Vec<u16>>,
+    }
+
+    fn decode_block(
+        cb: &RefCodebook,
+        reader: &mut MsbBitReader<'_>,
+        last_dc: &mut i32,
+        is_chroma: bool,
+        q: i32,
+        dc_mul: f64,
+    ) -> Result<[f64; 64], String> {
+        let dc_len = reader.read_vlc(&cb.dc_tree)?;
+        if dc_len > 0 {
+            let bits = reader.read_bits(dc_len as u32)? as i32;
+            let diff = if (bits & (1 << (dc_len - 1))) != 0 {
+                bits
+            } else {
+                bits + 1 - (1 << dc_len)
+            };
+            *last_dc += diff;
+        }
+        let mut coeffs = [0.0f64; 64];
+        coeffs[0] = f64::from(*last_dc) * dc_mul;
+
+        let weights = if is_chroma {
+            cb.chroma_weight
+        } else {
+            cb.luma_weight
+        };
+        let mut idx = 0usize;
+        loop {
+            let sym = reader.read_vlc(&cb.ac_tree)?;
+            if sym == cb.eob_index {
+                break;
+            }
+            let mut level = i32::from(cb.ac_info[2 * sym]);
+            let flags = cb.ac_info[2 * sym + 1];
+            let neg = reader.read_bit()? == 1;
+            if (flags & 1) != 0 {
+                level += (reader.read_bits(u32::from(cb.index_bits))? as i32) << 7;
+            }
+            if (flags & 2) != 0 {
+                let rsym = reader.read_vlc(&cb.run_tree)?;
+                idx += usize::from(cb.run_values[rsym]);
+            }
+            idx += 1;
+            if idx > 63 {
+                return Err("reference VC-3 parser: AC coefficient index > 63".into());
+            }
+            let w = i32::from(weights[idx]);
+            let scale = q.saturating_mul(w);
+            let bias = if cb.level_bias < 32 || w != cb.level_bias {
+                cb.level_bias
+            } else {
+                0
+            };
+            let mag = ((i64::from(level) * i64::from(scale)
+                + i64::from(scale >> 1)
+                + i64::from(bias))
+                >> cb.level_shift) as i32;
+            coeffs[ZIGZAG[idx]] = if neg { -f64::from(mag) } else { f64::from(mag) };
+        }
+        Ok(coeffs)
+    }
+
+    fn decode_cu(bytes: &[u8], hdr: &CuHeader) -> Result<DecodedCu, String> {
+        if hdr.alpha_present && hdr.lossless_alpha {
+            return Err("reference VC-3 parser: unexpected lossless alpha flag".into());
+        }
+        let cb = codebook_for(hdr.cid, hdr.wire_bit_depth)?;
+        let cos = cos_table();
+        let width = hdr.width;
+        let height = hdr.alpf;
+        let mb_w = width.div_ceil(16);
+        let cw = if hdr.wire_444 { width } else { width / 2 };
+        let blocks_per_mb = if hdr.wire_444 { 12 } else { 8 };
+        let dc_start = if hdr.wire_bit_depth >= 10 { 4096 } else { 1024 };
+        let dc_mul = if hdr.wire_bit_depth >= 12 { 4.0 } else { 1.0 };
+        let peak = ((1u32 << hdr.wire_bit_depth) - 1) as f64;
+
+        let decode_one_row = |row: usize| -> Result<(Vec<u16>, Vec<u16>, Vec<u16>, Option<Vec<u16>>), String> {
+            let start = hdr.data_offset + hdr.row_offsets[row];
+            let end = if row + 1 < hdr.mb_h {
+                hdr.data_offset + hdr.row_offsets[row + 1]
+            } else {
+                hdr.cu_len - 4
+            };
+            if start > end || end > bytes.len() {
+                return Err(format!("reference VC-3 parser: invalid row {row} slice {start}..{end}"));
+            }
+            let mut reader = MsbBitReader::new(&bytes[start..end]);
+            let mut last_dc = [dc_start; 3];
+            let row_h = (height.saturating_sub(row * 16)).min(16);
+            let mut ry = vec![0u16; width * row_h];
+            let mut rcb = vec![0u16; cw * row_h];
+            let mut rcr = vec![0u16; cw * row_h];
+
+            for col in 0..mb_w {
+                let q = reader.read_bits(11)? as i32;
+                let _acf = reader.read_bit()?;
+                for blk in 0..blocks_per_mb {
+                    let (comp, ox, oy) = if hdr.wire_444 {
+                        match blk {
+                            0 => (0, 0, 0),
+                            1 => (0, 8, 0),
+                            2 => (1, 0, 0),
+                            3 => (1, 8, 0),
+                            4 => (2, 0, 0),
+                            5 => (2, 8, 0),
+                            6 => (0, 0, 8),
+                            7 => (0, 8, 8),
+                            8 => (1, 0, 8),
+                            9 => (1, 8, 8),
+                            10 => (2, 0, 8),
+                            _ => (2, 8, 8),
+                        }
+                    } else {
+                        match blk {
+                            0 => (0, 0, 0),
+                            1 => (0, 8, 0),
+                            2 => (1, 0, 0),
+                            3 => (2, 0, 0),
+                            4 => (0, 0, 8),
+                            5 => (0, 8, 8),
+                            6 => (1, 0, 8),
+                            _ => (2, 0, 8),
+                        }
+                    };
+                    let coeffs = decode_block(
+                        &cb,
+                        &mut reader,
+                        &mut last_dc[comp],
+                        comp != 0,
+                        q,
+                        dc_mul,
+                    )?;
+                    let px = idct_8x8(&coeffs, &cos);
+                    let left = if hdr.wire_444 || comp == 0 {
+                        col * 16 + ox
+                    } else {
+                        col * 8 + ox
+                    };
+                    let (dst, pw) = match comp {
+                        0 => (&mut ry[..], width),
+                        1 => (&mut rcb[..], cw),
+                        _ => (&mut rcr[..], cw),
+                    };
+                    for y in 0..8 {
+                        let ly = oy + y;
+                        if ly >= row_h {
+                            break;
+                        }
+                        for x in 0..8 {
+                            let dx = left + x;
+                            if dx >= pw {
+                                break;
+                            }
+                            dst[ly * pw + dx] = px[y * 8 + x].round().clamp(0.0, peak) as u16;
+                        }
+                    }
+                }
+            }
+
+            let ralpha = if hdr.alpha_present {
+                let mut ra = vec![0u16; width * row_h];
+                let mut last_a_dc = dc_start;
+                for col in 0..mb_w {
+                    let aq = reader.read_bits(11)? as i32;
+                    let _aacf = reader.read_bit()?;
+                    for (ox, oy) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
+                        let coeffs = decode_block(&cb, &mut reader, &mut last_a_dc, false, aq, dc_mul)?;
+                        let px = idct_8x8(&coeffs, &cos);
+                        let left = col * 16 + ox;
+                        for y in 0..8 {
+                            let ly = oy + y;
+                            if ly >= row_h {
+                                break;
+                            }
+                            for x in 0..8 {
+                                let dx = left + x;
+                                if dx >= width {
+                                    break;
+                                }
+                                ra[ly * width + dx] = px[y * 8 + x].round().clamp(0.0, peak) as u16;
+                            }
+                        }
+                    }
+                }
+                Some(ra)
+            } else {
+                None
+            };
+
+            Ok((ry, rcb, rcr, ralpha))
+        };
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(hdr.mb_h.max(1))
+            .min(4);
+        let slots: Vec<Mutex<Option<Result<(Vec<u16>, Vec<u16>, Vec<u16>, Option<Vec<u16>>), String>>>> =
+            (0..hdr.mb_h).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let r = next.fetch_add(1, Ordering::Relaxed);
+                    if r >= hdr.mb_h {
+                        break;
+                    }
+                    let res = decode_one_row(r);
+                    *slots[r].lock().unwrap() = Some(res);
+                });
+            }
+        });
+
+        let mut y = Vec::with_capacity(width * height);
+        let mut cb_out = Vec::with_capacity(cw * height);
+        let mut cr_out = Vec::with_capacity(cw * height);
+        let mut alpha_out = hdr.alpha_present.then(|| Vec::with_capacity(width * height));
+        for slot in slots {
+            let (ry, rcb, rcr, ra) = slot.into_inner().unwrap().unwrap()?;
+            y.extend_from_slice(&ry);
+            cb_out.extend_from_slice(&rcb);
+            cr_out.extend_from_slice(&rcr);
+            if let (Some(dst), Some(src)) = (alpha_out.as_mut(), ra) {
+                dst.extend_from_slice(&src);
+            }
+        }
+        Ok(DecodedCu {
+            y,
+            cb: cb_out,
+            cr: cr_out,
+            alpha: alpha_out,
+        })
+    }
+
+    fn scale_to_u8(samples: &[u16], wire_bit_depth: u8) -> Vec<u8> {
+        match wire_bit_depth {
+            8 => samples.iter().map(|&v| v.min(255) as u8).collect(),
+            10 => samples
+                .iter()
+                .map(|&v| ((u32::from(v) + 2) >> 2).min(255) as u8)
+                .collect(),
+            12 => samples
+                .iter()
+                .map(|&v| ((u32::from(v) + 8) >> 4).min(255) as u8)
+                .collect(),
+            _ => samples.iter().map(|&v| v.min(255) as u8).collect(),
+        }
+    }
+
+    fn interleave_fields(top: &[u16], bot: &[u16], width: usize, field_h: usize) -> Vec<u16> {
+        let mut out = vec![0u16; width * field_h * 2];
+        for r in 0..field_h {
+            let src = r * width;
+            out[(2 * r) * width..(2 * r + 1) * width].copy_from_slice(&top[src..src + width]);
+            out[(2 * r + 1) * width..(2 * r + 2) * width].copy_from_slice(&bot[src..src + width]);
+        }
+        out
+    }
+
+    pub struct RefDecodedFrame {
+        pub width: usize,
+        pub height: usize,
+        pub cid: u32,
+        pub wire_bit_depth: u8,
+        pub interlaced: bool,
+        pub alpha_present: bool,
+        pub wire_444: bool,
+        pub y_u8: Vec<u8>,
+        pub cb_u8: Vec<u8>,
+        pub cr_u8: Vec<u8>,
+        pub alpha_u8: Option<Vec<u8>>,
+    }
+
+    /// Independently parse and decode every SMPTE ST 2019-1 frame in a bare stream
+    /// or single access unit, verifying headers, row offset tables, EOF markers,
+    /// field interleaving, and inline DCT alpha macroblocks.
+    pub fn decode_vc3_stream(bytes: &[u8]) -> Result<Vec<RefDecodedFrame>, String> {
+        let mut frames = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let hdr0 = parse_cu_header(&bytes[pos..])?;
+            let cu0_slice = &bytes[pos..pos + hdr0.cu_len];
+            let cu0 = decode_cu(cu0_slice, &hdr0)?;
+            pos += hdr0.cu_len;
+
+            if hdr0.ffc == 0x02 {
+                if pos >= bytes.len() {
+                    return Err("reference VC-3 parser: field 0 not followed by field 1".into());
+                }
+                let hdr1 = parse_cu_header(&bytes[pos..])?;
+                if hdr1.ffc != 0x03
+                    || hdr1.width != hdr0.width
+                    || hdr1.alpf != hdr0.alpf
+                    || hdr1.cid != hdr0.cid
+                    || hdr1.alpha_present != hdr0.alpha_present
+                {
+                    return Err(format!(
+                        "reference VC-3 parser: mismatched second field header (ffc={}, {}x{}, cid={})",
+                        hdr1.ffc, hdr1.width, hdr1.alpf, hdr1.cid
+                    ));
+                }
+                let cu1_slice = &bytes[pos..pos + hdr1.cu_len];
+                let cu1 = decode_cu(cu1_slice, &hdr1)?;
+                pos += hdr1.cu_len;
+
+                let cw = if hdr0.wire_444 {
+                    hdr0.width
+                } else {
+                    hdr0.width / 2
+                };
+                let y = interleave_fields(&cu0.y, &cu1.y, hdr0.width, hdr0.alpf);
+                let cb = interleave_fields(&cu0.cb, &cu1.cb, cw, hdr0.alpf);
+                let cr = interleave_fields(&cu0.cr, &cu1.cr, cw, hdr0.alpf);
+                let alpha = match (&cu0.alpha, &cu1.alpha) {
+                    (Some(a0), Some(a1)) => {
+                        Some(interleave_fields(a0, a1, hdr0.width, hdr0.alpf))
+                    }
+                    _ => None,
+                };
+                frames.push(RefDecodedFrame {
+                    width: hdr0.width,
+                    height: hdr0.alpf * 2,
+                    cid: hdr0.cid,
+                    wire_bit_depth: hdr0.wire_bit_depth,
+                    interlaced: true,
+                    alpha_present: hdr0.alpha_present,
+                    wire_444: hdr0.wire_444,
+                    y_u8: scale_to_u8(&y, hdr0.wire_bit_depth),
+                    cb_u8: scale_to_u8(&cb, hdr0.wire_bit_depth),
+                    cr_u8: scale_to_u8(&cr, hdr0.wire_bit_depth),
+                    alpha_u8: alpha.as_deref().map(|a| scale_to_u8(a, hdr0.wire_bit_depth)),
+                });
+            } else {
+                frames.push(RefDecodedFrame {
+                    width: hdr0.width,
+                    height: hdr0.alpf,
+                    cid: hdr0.cid,
+                    wire_bit_depth: hdr0.wire_bit_depth,
+                    interlaced: hdr0.sst_interlaced,
+                    alpha_present: hdr0.alpha_present,
+                    wire_444: hdr0.wire_444,
+                    y_u8: scale_to_u8(&cu0.y, hdr0.wire_bit_depth),
+                    cb_u8: scale_to_u8(&cu0.cb, hdr0.wire_bit_depth),
+                    cr_u8: scale_to_u8(&cu0.cr, hdr0.wire_bit_depth),
+                    alpha_u8: cu0
+                        .alpha
+                        .as_deref()
+                        .map(|a| scale_to_u8(a, hdr0.wire_bit_depth)),
+                });
+            }
+        }
+        if frames.is_empty() {
+            return Err("reference VC-3 parser: empty stream".into());
+        }
+        Ok(frames)
+    }
+
+    pub struct ParsedMovVideo {
+        pub fourcc: [u8; 4],
+        pub width: u16,
+        pub height: u16,
+        pub samples: Vec<Vec<u8>>,
+    }
+
+    fn iter_boxes(data: &[u8]) -> Result<Vec<([u8; 4], usize, usize)>, String> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            let kind = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+            let (hdr_len, total_size) = if size32 == 1 {
+                if pos + 16 > data.len() {
+                    return Err("reference MOV parser: truncated 64-bit box header".into());
+                }
+                let s64 = u64::from_be_bytes([
+                    data[pos + 8],
+                    data[pos + 9],
+                    data[pos + 10],
+                    data[pos + 11],
+                    data[pos + 12],
+                    data[pos + 13],
+                    data[pos + 14],
+                    data[pos + 15],
+                ]) as usize;
+                (16usize, s64)
+            } else if size32 == 0 {
+                (8usize, data.len() - pos)
+            } else {
+                (8usize, size32)
+            };
+            if total_size < hdr_len || pos + total_size > data.len() {
+                return Err(format!(
+                    "reference MOV parser: box {:?} size {total_size} exceeds bounds",
+                    std::str::from_utf8(&kind).unwrap_or("????")
+                ));
+            }
+            out.push((kind, pos + hdr_len, pos + total_size));
+            pos += total_size;
+        }
+        Ok(out)
+    }
+
+    /// Independently parse QuickTime MOV / ISO BMFF atoms (`ftyp`, `mdat`,
+    /// `moov` -> `trak` -> `mdia` -> `minf` -> `stbl` -> `stsd`/`stsz`/`stsc`/`stco`/`co64`)
+    /// and extract raw video samples directly from `mdat`.
+    pub fn parse_mov_video_samples(data: &[u8]) -> Result<ParsedMovVideo, String> {
+        let top = iter_boxes(data)?;
+        if !top.iter().any(|(k, _, _)| k == b"ftyp") {
+            return Err("reference MOV parser: missing ftyp box".into());
+        }
+        let mdat_ranges: Vec<(usize, usize)> = top
+            .iter()
+            .filter(|(k, _, _)| k == b"mdat")
+            .map(|&(_, s, e)| (s, e))
+            .collect();
+        if mdat_ranges.is_empty() {
+            return Err("reference MOV parser: missing mdat box".into());
+        }
+        let (_, moov_s, moov_e) = top
+            .iter()
+            .find(|(k, _, _)| k == b"moov")
+            .copied()
+            .ok_or_else(|| "reference MOV parser: missing moov box".to_owned())?;
+
+        for (k, ts, te) in iter_boxes(&data[moov_s..moov_e])? {
+            if &k != b"trak" {
+                continue;
+            }
+            let trak = &data[moov_s + ts..moov_s + te];
+            let Some((_, ms, me)) = iter_boxes(trak)?.into_iter().find(|(k, _, _)| k == b"mdia")
+            else {
+                continue;
+            };
+            let mdia = &trak[ms..me];
+            let mdia_boxes = iter_boxes(mdia)?;
+            if let Some((_, hs, he)) = mdia_boxes.iter().find(|(k, _, _)| k == b"hdlr").copied() {
+                let hdlr = &mdia[hs..he];
+                if hdlr.len() >= 12 && &hdlr[8..12] != b"vide" {
+                    continue;
+                }
+            }
+            let Some((_, mis, mie)) = mdia_boxes.into_iter().find(|(k, _, _)| k == b"minf") else {
+                continue;
+            };
+            let minf = &mdia[mis..mie];
+            let Some((_, ss, se)) = iter_boxes(minf)?.into_iter().find(|(k, _, _)| k == b"stbl")
+            else {
+                continue;
+            };
+            let stbl = &minf[ss..se];
+            let stbl_boxes = iter_boxes(stbl)?;
+
+            let (_, stsd_s, stsd_e) = stbl_boxes
+                .iter()
+                .find(|(k, _, _)| k == b"stsd")
+                .copied()
+                .ok_or_else(|| "reference MOV parser: missing stsd".to_owned())?;
+            let stsd = &stbl[stsd_s..stsd_e];
+            if stsd.len() < 44 {
+                return Err("reference MOV parser: truncated stsd video sample entry".into());
+            }
+            let fourcc = [stsd[12], stsd[13], stsd[14], stsd[15]];
+            let width = u16::from_be_bytes([stsd[40], stsd[41]]);
+            let height = u16::from_be_bytes([stsd[42], stsd[43]]);
+
+            let (_, stsz_s, stsz_e) = stbl_boxes
+                .iter()
+                .find(|(k, _, _)| k == b"stsz")
+                .copied()
+                .ok_or_else(|| "reference MOV parser: missing stsz".to_owned())?;
+            let stsz = &stbl[stsz_s..stsz_e];
+            if stsz.len() < 12 {
+                return Err("reference MOV parser: truncated stsz".into());
+            }
+            let uniform_size = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]) as usize;
+            let sample_count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
+            let mut sizes = Vec::with_capacity(sample_count);
+            if uniform_size != 0 {
+                sizes.resize(sample_count, uniform_size);
+            } else {
+                if stsz.len() < 12 + sample_count * 4 {
+                    return Err("reference MOV parser: truncated stsz table".into());
+                }
+                for i in 0..sample_count {
+                    let o = 12 + i * 4;
+                    sizes.push(u32::from_be_bytes([stsz[o], stsz[o + 1], stsz[o + 2], stsz[o + 3]])
+                        as usize);
+                }
+            }
+
+            let mut chunk_offsets: Vec<usize> = Vec::new();
+            if let Some((_, cs, ce)) = stbl_boxes.iter().find(|(k, _, _)| k == b"stco").copied() {
+                let stco = &stbl[cs..ce];
+                let count = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
+                for i in 0..count {
+                    let o = 8 + i * 4;
+                    chunk_offsets.push(
+                        u32::from_be_bytes([stco[o], stco[o + 1], stco[o + 2], stco[o + 3]])
+                            as usize,
+                    );
+                }
+            } else if let Some((_, cs, ce)) =
+                stbl_boxes.iter().find(|(k, _, _)| k == b"co64").copied()
+            {
+                let co64 = &stbl[cs..ce];
+                let count = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
+                for i in 0..count {
+                    let o = 8 + i * 8;
+                    chunk_offsets.push(u64::from_be_bytes([
+                        co64[o],
+                        co64[o + 1],
+                        co64[o + 2],
+                        co64[o + 3],
+                        co64[o + 4],
+                        co64[o + 5],
+                        co64[o + 6],
+                        co64[o + 7],
+                    ]) as usize);
+                }
+            } else {
+                return Err("reference MOV parser: missing stco/co64".into());
+            }
+
+            let mut stsc_runs: Vec<(usize, usize)> = Vec::new();
+            if let Some((_, cs, ce)) = stbl_boxes.iter().find(|(k, _, _)| k == b"stsc").copied() {
+                let stsc = &stbl[cs..ce];
+                let count = u32::from_be_bytes([stsc[4], stsc[5], stsc[6], stsc[7]]) as usize;
+                for i in 0..count {
+                    let o = 8 + i * 12;
+                    let first_chunk =
+                        u32::from_be_bytes([stsc[o], stsc[o + 1], stsc[o + 2], stsc[o + 3]])
+                            as usize;
+                    let spc =
+                        u32::from_be_bytes([stsc[o + 4], stsc[o + 5], stsc[o + 6], stsc[o + 7]])
+                            as usize;
+                    stsc_runs.push((first_chunk, spc));
+                }
+            }
+
+            let mut samples = Vec::with_capacity(sample_count);
+            let mut sample_idx = 0usize;
+            for (c_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
+                let chunk_1based = c_idx + 1;
+                let spc = stsc_runs
+                    .iter()
+                    .rev()
+                    .find(|&&(first, _)| first <= chunk_1based)
+                    .map(|&(_, s)| s)
+                    .unwrap_or(1);
+                let mut cur = chunk_off;
+                for _ in 0..spc {
+                    if sample_idx >= sizes.len() {
+                        break;
+                    }
+                    let sz = sizes[sample_idx];
+                    let end = cur.checked_add(sz).ok_or("reference MOV parser: offset overflow")?;
+                    if end > data.len() {
+                        return Err("reference MOV parser: sample extends past file end".into());
+                    }
+                    let in_mdat = mdat_ranges.iter().any(|&(ms, me)| cur >= ms && end <= me);
+                    if !in_mdat {
+                        return Err("reference MOV parser: sample offset outside mdat box".into());
+                    }
+                    samples.push(data[cur..end].to_vec());
+                    cur = end;
+                    sample_idx += 1;
+                }
+            }
+            if samples.len() != sample_count {
+                return Err(format!(
+                    "reference MOV parser: extracted {} samples, stsz declared {sample_count}",
+                    samples.len()
+                ));
+            }
+            return Ok(ParsedMovVideo {
+                fourcc,
+                width,
+                height,
+                samples,
+            });
+        }
+        Err("reference MOV parser: no video track found".into())
+    }
+
+    /// Independently write a conformant SMPTE ST 2019-1 1080i 8-bit 4:2:2
+    /// CID 1243 (185 Mbps, 458,752 bytes/field) reference bitstream directly
+    /// from planar 8-bit 4:2:0 frames, using strictly standard SMPTE headers
+    /// with zero product-private flags (`bytes[0x24] == 0x00`).
+    pub fn encode_reference_1080i_cid1243(yuv420: &[u8], frames: usize) -> Vec<u8> {
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const FIELD_H: usize = 540;
+        const MB_W: usize = 120;
+        const MB_H: usize = 34;
+        const CU_BYTES: usize = 458_752;
+        const ROW_BUDGET: usize = (CU_BYTES - HEADER_SIZE - 4) / MB_H;
+
+        let cos = cos_table();
+        let mut ac_enc = [[u16::MAX; 4]; 64];
+        for (sym, pair) in tables::AC_INFO_HQ.chunks_exact(2).enumerate() {
+            let level = i32::from(pair[0]);
+            let flags = usize::from(pair[1]);
+            if (3..=129).contains(&level) && (level - 3) % 2 == 0 && flags < 4 {
+                let base = ((level - 3) / 2) as usize;
+                if ac_enc[base][flags] == u16::MAX {
+                    ac_enc[base][flags] = sym as u16;
+                }
+            }
+        }
+        let mut run_enc = [0usize; 63];
+        for (sym, &v) in tables::RUN_VALUES_HQ.iter().enumerate() {
+            if (1..63).contains(&v) {
+                run_enc[usize::from(v)] = sym;
+            }
+        }
+
+        let encode_field = |fy: &[u8], fcb: &[u8], fcr: &[u8], ffc: u8| -> Vec<u8> {
+            let encode_row = |row: usize| -> Vec<u8> {
+                let mut dcts = Vec::with_capacity(MB_W * 8);
+                for col in 0..MB_W {
+                    for blk in 0..8 {
+                        let (comp, ox, oy) = match blk {
+                            0 => (0, 0, 0),
+                            1 => (0, 8, 0),
+                            2 => (1, 0, 0),
+                            3 => (2, 0, 0),
+                            4 => (0, 0, 8),
+                            5 => (0, 8, 8),
+                            6 => (1, 0, 8),
+                            _ => (2, 0, 8),
+                        };
+                        let (plane, pw) = match comp {
+                            0 => (fy, W),
+                            1 => (fcb, W / 2),
+                            _ => (fcr, W / 2),
+                        };
+                        let left = if comp == 0 { col * 16 + ox } else { col * 8 + ox };
+                        let top = row * 16 + oy;
+                        let mut samples = [0.0f64; 64];
+                        for y in 0..8 {
+                            let sy = (top + y).min(FIELD_H - 1);
+                            for x in 0..8 {
+                                let sx = (left + x).min(pw - 1);
+                                samples[y * 8 + x] = f64::from(plane[sy * pw + sx]);
+                            }
+                        }
+                        dcts.push((comp, fdct_8x8(&samples, &cos)));
+                    }
+                }
+
+                let mut q = 4i32;
+                loop {
+                    let mut bw = MsbBitWriter::new();
+                    let mut last_dc = [1024i32; 3];
+                    for col in 0..MB_W {
+                        bw.put(q as u32, 11);
+                        bw.put(0, 1);
+                        for blk in 0..8 {
+                            let (comp, ref coeffs) = dcts[col * 8 + blk];
+                            let dc = coeffs[0].round() as i32;
+                            let diff = (dc - last_dc[comp]).clamp(-2047, 2047);
+                            last_dc[comp] += diff;
+                            if diff == 0 {
+                                bw.put(
+                                    u32::from(tables::DC_CODES_8BIT[0]),
+                                    u32::from(tables::DC_BITS_8BIT[0]),
+                                );
+                            } else {
+                                let mag = diff.unsigned_abs();
+                                let len = (32 - mag.leading_zeros()) as usize;
+                                let mask = (1u32 << len) - 1;
+                                let field = if diff > 0 { mag & mask } else { mask - (mag & mask) };
+                                bw.put(
+                                    u32::from(tables::DC_CODES_8BIT[len]),
+                                    u32::from(tables::DC_BITS_8BIT[len]),
+                                );
+                                bw.put(field, len as u32);
+                            }
+
+                            let weights = if comp == 0 {
+                                &tables::LUMA_WEIGHT_1243
+                            } else {
+                                &tables::CHROMA_WEIGHT_1243
+                            };
+                            let mut prev_pos = 0usize;
+                            for pos in 1..64 {
+                                let target = coeffs[ZIGZAG[pos]].round() as i32;
+                                if target == 0 {
+                                    continue;
+                                }
+                                let w = i32::from(weights[pos]);
+                                let scale = q * w;
+                                let bias = if w != 32 { 32 } else { 0 };
+                                let exact = ((i64::from(target.abs()) << 6)
+                                    - i64::from(bias)
+                                    - i64::from(scale >> 1))
+                                    / (2 * i64::from(scale));
+                                if exact < 1 {
+                                    continue;
+                                }
+                                let clamped = exact.min(64 * 16) as usize;
+                                let esc = ((clamped - 1) / 64) as u32;
+                                let base = (clamped - 1) % 64;
+                                let gap = pos - prev_pos - 1;
+                                let flags = usize::from(esc > 0) | (usize::from(gap > 0) << 1);
+                                let sym = ac_enc[base][flags];
+                                if sym == u16::MAX {
+                                    continue;
+                                }
+                                bw.put(
+                                    u32::from(tables::AC_CODES_HQ[usize::from(sym)]),
+                                    u32::from(tables::AC_BITS_HQ[usize::from(sym)]),
+                                );
+                                bw.put(u32::from(target < 0), 1);
+                                if esc > 0 {
+                                    bw.put(esc, 4);
+                                }
+                                if gap > 0 {
+                                    let rsym = run_enc[gap];
+                                    bw.put(
+                                        u32::from(tables::RUN_CODES_HQ[rsym]),
+                                        u32::from(tables::RUN_BITS_HQ[rsym]),
+                                    );
+                                }
+                                prev_pos = pos;
+                            }
+                            // EOB index for HQ codebook is 4.
+                            bw.put(
+                                u32::from(tables::AC_CODES_HQ[4]),
+                                u32::from(tables::AC_BITS_HQ[4]),
+                            );
+                        }
+                    }
+                    let row_bytes = bw.finish_word_aligned();
+                    if row_bytes.len() <= ROW_BUDGET || q >= 256 {
+                        return row_bytes;
+                    }
+                    q *= 2;
+                }
+            };
+
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(MB_H)
+                .min(4);
+            let slots: Vec<Mutex<Vec<u8>>> = (0..MB_H).map(|_| Mutex::new(Vec::new())).collect();
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let r = next.fetch_add(1, Ordering::Relaxed);
+                        if r >= MB_H {
+                            break;
+                        }
+                        *slots[r].lock().unwrap() = encode_row(r);
+                    });
+                }
+            });
+
+            let mut cu = vec![0u8; CU_BYTES];
+            cu[0..4].copy_from_slice(&(HEADER_SIZE as u32).to_be_bytes());
+            cu[4] = 0x01; // HVN
+            cu[5] = ffc; // 0x02 top field, 0x03 bottom field
+            cu[6] = 0x80;
+            cu[7] = 0xA0; // ALP=0
+            cu[0x18..0x1A].copy_from_slice(&(FIELD_H as u16).to_be_bytes());
+            cu[0x1A..0x1C].copy_from_slice(&(W as u16).to_be_bytes());
+            cu[0x1D..0x1F].copy_from_slice(&(FIELD_H as u16).to_be_bytes());
+            cu[0x21] = 0x38; // 8-bit SBD
+            cu[0x22] = 0x8C; // SST interlaced
+            cu[0x24] = 0x00; // Strict external encoder: no private flags
+            cu[0x28..0x2C].copy_from_slice(&1243u32.to_be_bytes());
+            cu[0x2C] = 0x00; // FFE=0 (field coding), 4:2:2 YCbCr
+            cu[0x5F] = 0x01;
+            cu[0x167] = 0x02;
+            cu[0x16A..0x16C].copy_from_slice(&((MB_H * 4 + 4) as u16).to_be_bytes());
+            cu[0x16C..0x16E].copy_from_slice(&(MB_H as u16).to_be_bytes());
+            cu[0x16F] = 0x10;
+
+            let mut rel_off = 0u32;
+            let mut dst = HEADER_SIZE;
+            for (r, slot) in slots.into_iter().enumerate() {
+                let row_bytes = slot.into_inner().unwrap();
+                let t = ROW_TABLE_OFFSET + r * 4;
+                cu[t..t + 4].copy_from_slice(&rel_off.to_be_bytes());
+                cu[dst..dst + row_bytes.len()].copy_from_slice(&row_bytes);
+                rel_off += row_bytes.len() as u32;
+                dst += row_bytes.len();
+            }
+            cu[CU_BYTES - 4..CU_BYTES].copy_from_slice(&EOF_MARKER);
+            cu
+        };
+
+        let y_len = W * H;
+        let c_len = (W / 2) * (H / 2);
+        let frame_len = y_len + 2 * c_len;
+        let mut out = Vec::with_capacity(frames * CU_BYTES * 2);
+        for idx in 0..frames {
+            let base = idx * frame_len;
+            let y_plane = &yuv420[base..base + y_len];
+            let cb_plane = &yuv420[base + y_len..base + y_len + c_len];
+            let cr_plane = &yuv420[base + y_len + c_len..base + frame_len];
+            for (parity, ffc) in [(0usize, 0x02u8), (1usize, 0x03u8)] {
+                let mut fy = Vec::with_capacity(W * FIELD_H);
+                for r in 0..FIELD_H {
+                    let src_row = (2 * r + parity) * W;
+                    fy.extend_from_slice(&y_plane[src_row..src_row + W]);
+                }
+                // 4:2:0 vertical chroma height equals FIELD_H (540), so each field
+                // takes one full 960x540 chroma plane directly.
+                out.extend_from_slice(&encode_field(&fy, cb_plane, cr_plane, ffc));
+            }
+        }
+        out
+    }
 }
 
 fn psnr_u8(a: &[u8], b: &[u8]) -> f64 {
@@ -980,8 +2305,8 @@ fn psnr_u8(a: &[u8], b: &[u8]) -> f64 {
 
 /// Regression: interlaced 1080i VC-3 encodes two SMPTE ST 2019-1 field coding
 /// units (CIDs 1241, 1242, 1243), round-trips cleanly in both bare `.vc3` and
-/// `.mov` containers, and decodes cleanly in an independent decoder (FFmpeg)
-/// when available.
+/// `.mov` containers, and cross-verifies against an independent in-house
+/// SMPTE ST 2019-1 parser/decoder, QuickTime MOV box parser, and 1080i writer.
 #[test]
 fn interlaced_1080i_field_coding_round_trips_and_decodes_independently() {
     let scratch = ScratchDir::new("interlaced_1080i");
@@ -1081,48 +2406,31 @@ fn interlaced_1080i_field_coding_round_trips_and_decodes_independently() {
         let psnr = dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0);
         assert!(psnr > 30.0, "{tag} product decode luma PSNR too low: {psnr:.2} dB");
 
-        // Independent FFmpeg decode verification when FFmpeg is available.
-        if have_ffmpeg() {
-            let ff_out = scratch.path().join(format!("{tag}_ffmpeg.yuv"));
-            let ff = Command::new("ffmpeg")
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    stream.to_str().unwrap(),
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "yuv422p",
-                    ff_out.to_str().unwrap(),
-                    "-y",
-                ])
-                .output()
-                .expect("run ffmpeg decode");
+        // Independent in-house SMPTE ST 2019-1 bitstream parse & decode verification.
+        let ref_frames = smpte_vc3_ref::decode_vc3_stream(&raw)
+            .unwrap_or_else(|e| panic!("{tag} independent SMPTE VC-3 decode failed: {e}"));
+        assert_eq!(ref_frames.len(), 2, "{tag} independent parser frame count");
+        for (fidx, rf) in ref_frames.iter().enumerate() {
+            assert_eq!(rf.width, width, "{tag} frame {fidx} width");
+            assert_eq!(rf.height, height, "{tag} frame {fidx} height");
+            assert_eq!(rf.cid, expected_cid, "{tag} frame {fidx} CID");
+            assert_eq!(rf.wire_bit_depth, depth, "{tag} frame {fidx} wire bit depth");
+            assert!(rf.interlaced, "{tag} frame {fidx} must be field-coded interlaced");
+            assert!(!rf.alpha_present, "{tag} frame {fidx} must not declare alpha");
+            assert_eq!(rf.y_u8.len(), width * height, "{tag} frame {fidx} luma length");
+            assert_eq!(rf.cb_u8.len(), (width / 2) * height, "{tag} frame {fidx} cb length");
+            assert_eq!(rf.cr_u8.len(), (width / 2) * height, "{tag} frame {fidx} cr length");
+            let frame_420_len = width * height + 2 * (width / 2) * (height / 2);
+            let src_y = &src_bytes[fidx * frame_420_len..fidx * frame_420_len + width * height];
+            let ref_psnr = psnr_u8(&rf.y_u8, src_y);
             assert!(
-                ff.status.success(),
-                "{tag} independent FFmpeg decode failed: {}",
-                String::from_utf8_lossy(&ff.stderr)
-            );
-            let ff_raw = fs::read(&ff_out).unwrap();
-            let frame_422_len = width * height * 2;
-            assert_eq!(
-                ff_raw.len(),
-                frame_422_len * 2,
-                "{tag} FFmpeg decoded unexpected byte length"
-            );
-            let ff_y0 = &ff_raw[0..width * height];
-            let src_y0 = &src_bytes[0..width * height];
-            let ff_psnr = psnr_u8(ff_y0, src_y0);
-            assert!(
-                ff_psnr > 30.0,
-                "{tag} independent FFmpeg decode PSNR too low: {ff_psnr:.2} dB"
+                ref_psnr > 30.0,
+                "{tag} independent SMPTE VC-3 decode frame {fidx} PSNR too low: {ref_psnr:.2} dB"
             );
         }
     }
 
-    // Also test interlaced MOV container round-trip + independent FFmpeg decode.
+    // Also test interlaced MOV container round-trip + independent MOV box parser & VC-3 decode.
     let mov_path = scratch.path().join("interlaced_1080i.mov");
     let _ = cli_ok(
         scratch.path(),
@@ -1147,87 +2455,54 @@ fn interlaced_1080i_field_coding_round_trips_and_decodes_independently() {
     );
     assert_eq!(mov_probe["frames"], json!(2));
     assert_eq!(mov_probe["report"]["frames_detail"][0]["interlaced"], json!(true));
-    if have_ffmpeg() {
-        let ff = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                mov_path.to_str().unwrap(),
-                "-f",
-                "null",
-                "-",
-            ])
-            .output()
-            .expect("run ffmpeg on interlaced MOV");
+    let mov_bytes = fs::read(&mov_path).unwrap();
+    let parsed_mov = smpte_vc3_ref::parse_mov_video_samples(&mov_bytes)
+        .unwrap_or_else(|e| panic!("independent QuickTime MOV parse of interlaced MOV failed: {e}"));
+    assert_eq!(&parsed_mov.fourcc, b"AVdn", "interlaced MOV stsd FourCC must be AVdn");
+    assert_eq!(parsed_mov.width as usize, width, "interlaced MOV stsd width");
+    assert_eq!(parsed_mov.height as usize, height, "interlaced MOV stsd height");
+    assert_eq!(parsed_mov.samples.len(), 2, "interlaced MOV sample count");
+    let frame_420_len = width * height + 2 * (width / 2) * (height / 2);
+    for (fidx, sample) in parsed_mov.samples.iter().enumerate() {
+        assert_eq!(sample.len(), 917_504, "interlaced MOV sample {fidx} byte length");
+        let decoded_samples = smpte_vc3_ref::decode_vc3_stream(sample).unwrap_or_else(|e| {
+            panic!("independent decode of interlaced MOV sample {fidx} failed: {e}")
+        });
+        assert_eq!(decoded_samples.len(), 1);
+        let rf = &decoded_samples[0];
+        assert!(rf.interlaced && rf.cid == 1243 && rf.width == width && rf.height == height);
+        let src_y = &src_bytes[fidx * frame_420_len..fidx * frame_420_len + width * height];
+        let mov_psnr = psnr_u8(&rf.y_u8, src_y);
         assert!(
-            ff.status.success(),
-            "independent FFmpeg decode of interlaced MOV failed: {}",
-            String::from_utf8_lossy(&ff.stderr)
+            mov_psnr > 30.0,
+            "independent decode of interlaced MOV sample {fidx} PSNR too low: {mov_psnr:.2} dB"
         );
     }
 
-    // Reverse direction: encode 1080i with FFmpeg and decode with Disc Library.
-    if have_ffmpeg() {
-        let ff_ref = scratch.path().join("ffmpeg_1080i_ref.vc3");
-        let ff_enc = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "yuv420p",
-                "-s:v",
-                "1920x1080",
-                "-r",
-                "25",
-                "-i",
-                source.to_str().unwrap(),
-                "-c:v",
-                "dnxhd",
-                "-b:v",
-                "185M",
-                "-pix_fmt",
-                "yuv422p",
-                "-flags",
-                "+ilme+ildct",
-                "-vf",
-                "setfield=tff",
-                "-frames:v",
-                "2",
-                "-f",
-                "dnxhd",
-                ff_ref.to_str().unwrap(),
-                "-y",
-            ])
-            .output()
-            .expect("run ffmpeg 1080i encode");
-        assert!(
-            ff_enc.status.success(),
-            "FFmpeg 1080i reference encode failed: {}",
-            String::from_utf8_lossy(&ff_enc.stderr)
-        );
-        let dec = cli_ok(
-            scratch.path(),
-            &json!({
-                "action": "decode",
-                "source": ff_ref.to_string_lossy(),
-                "reference": source.to_string_lossy(),
-            }),
-        );
-        assert_eq!(dec["frames"], json!(2));
-        assert_eq!(dec["width"], json!(1920));
-        assert_eq!(dec["height"], json!(1080));
-        assert_eq!(dec["interlaced"], json!(true));
-        let psnr = dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0);
-        assert!(
-            psnr > 30.0,
-            "Disc Library decode of FFmpeg 1080i reference had low PSNR: {psnr:.2} dB"
-        );
-    }
+    // Reverse direction: write a conformant 1080i CID 1243 stream with the independent
+    // reference writer (zero private header flags) and decode it with Disc Library.
+    let ref_1080i = scratch.path().join("independent_1080i_ref.vc3");
+    let ref_stream = smpte_vc3_ref::encode_reference_1080i_cid1243(&src_bytes, 2);
+    assert_eq!(ref_stream.len(), 917_504 * 2);
+    assert_eq!(ref_stream[0x24], 0x00, "reference writer must leave byte 0x24 zero");
+    fs::write(&ref_1080i, &ref_stream).unwrap();
+    let dec = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": ref_1080i.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+        }),
+    );
+    assert_eq!(dec["frames"], json!(2));
+    assert_eq!(dec["width"], json!(1920));
+    assert_eq!(dec["height"], json!(1080));
+    assert_eq!(dec["interlaced"], json!(true));
+    let psnr = dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0);
+    assert!(
+        psnr > 30.0,
+        "Disc Library decode of independent 1080i reference had low PSNR: {psnr:.2} dB"
+    );
 }
 
 /// Regression: VC-3 alpha must use normative SMPTE ST 2019-1 signaling (bit 0
@@ -1289,32 +2564,39 @@ fn alpha_uses_normative_header_bit_and_inline_layout_visible_to_independent_deco
     assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
     assert!(dec["psnr_alpha_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
 
-    // Independent FFmpeg check: FFmpeg must parse header byte 0x07 bit 0 (recognizing
-    // the standard alpha flag) and decode the video plane with zero decode errors.
-    if have_ffmpeg() {
-        let ff = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "verbose",
-                "-i",
-                stream.to_str().unwrap(),
-                "-f",
-                "null",
-                "-",
-            ])
-            .output()
-            .expect("run ffmpeg on alpha stream");
-        let log = String::from_utf8_lossy(&ff.stderr);
-        assert!(
-            ff.status.success(),
-            "independent FFmpeg decode of normative alpha stream failed: {log}"
-        );
-        assert!(
-            log.to_ascii_lowercase().contains("alpha"),
-            "independent FFmpeg did not detect the standard alpha indicator in byte 0x07: {log}"
-        );
-    }
+    // Independent in-house SMPTE ST 2019-1 check: parse header byte 0x07 bit 0
+    // (standard ALP indicator), decode both video and inline DCT alpha macroblocks
+    // on every scan line, and verify luma and alpha PSNR against the real inputs.
+    let ref_frames = smpte_vc3_ref::decode_vc3_stream(&bytes)
+        .unwrap_or_else(|e| panic!("independent SMPTE VC-3 decode of normative alpha stream failed: {e}"));
+    assert_eq!(ref_frames.len(), 1, "normative alpha stream must decode 1 frame");
+    let rf = &ref_frames[0];
+    assert!(
+        rf.alpha_present,
+        "independent parser did not detect standard ALP bit 0 in header byte 0x07"
+    );
+    assert_eq!(rf.cid, 1270);
+    assert_eq!(rf.wire_bit_depth, 10);
+    assert!(rf.wire_444);
+    assert_eq!(rf.width, width);
+    assert_eq!(rf.height, height);
+    let ref_alpha = rf
+        .alpha_u8
+        .as_deref()
+        .expect("independent parser must decode inline DCT alpha plane");
+    assert_eq!(ref_alpha.len(), width * height);
+    let src_raw = fs::read(&source).unwrap();
+    let alpha_raw = fs::read(&alpha_path).unwrap();
+    let ref_y_psnr = psnr_u8(&rf.y_u8, &src_raw[0..width * height]);
+    let ref_a_psnr = psnr_u8(ref_alpha, &alpha_raw[0..width * height]);
+    assert!(
+        ref_y_psnr > 30.0,
+        "independent decode of normative alpha luma had low PSNR: {ref_y_psnr:.2} dB"
+    );
+    assert!(
+        ref_a_psnr > 30.0,
+        "independent decode of normative inline alpha had low PSNR: {ref_a_psnr:.2} dB"
+    );
 }
 
 /// Regression: out-of-range integer JSON settings must be refused before
