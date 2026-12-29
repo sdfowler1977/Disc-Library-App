@@ -784,6 +784,59 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
 }
 
 #[test]
+fn planner_refusal_is_local_to_the_fragmented_repair_over_cli_and_rpc() {
+    let scratch = Scratch::new("report-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+    // Use the same encoded media for both requests. Sector mode isolates the
+    // planner from the decoder's own memory requirements.
+    let stream = clip(100);
+    let intact = stream.repeat((256usize * 512).div_ceil(stream.len()));
+    let blocks = intact.len().div_ceil(512);
+    let mut damaged = intact.clone();
+    for block in damaged.chunks_mut(512).skip(1).step_by(2) {
+        block[0] ^= 1;
+    }
+    let source = write(&root.join("source.bin"), &damaged);
+    let copy = write(&root.join("copy.bin"), &intact);
+    let output = root.join("output.bin");
+    let setting = format!("memory_budget.ceiling_bytes={}", blocks * 128);
+    let set = command(&data, &["--settings-set", &setting])
+        .output()
+        .unwrap();
+    assert!(set.status.success(), "{}", combined(&set));
+    let request = json!({
+        "source": source, "copies": [copy], "action": "repair",
+        "output": output, "block_size": 512, "workers": 1,
+    });
+    let error = cli_fails(&data, &["--copy-repair", &request.to_string()]);
+    assert!(error.contains("memory budget"), "{error}");
+    assert!(!output.exists());
+
+    let server = Server::start(&data);
+    let refused = server.call("copy_repair", request.clone());
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("memory budget"));
+    assert!(!output.exists());
+    assert!(!root.join("output.bin.part").exists());
+    assert_eq!(fs::read(&source).unwrap(), damaged);
+    let profile = server.call("layout_scaling", json!({"action": "profile"}));
+    assert_eq!(profile["isError"], false, "{profile}");
+
+    // The same server and ceiling can repair a contiguous damaged range.
+    write(&source, &zeroed(&intact, &[(512, 1024)]));
+    let repaired = server.call("copy_repair", request);
+    assert_eq!(repaired["isError"], false, "{repaired}");
+    let report = answer(&repaired);
+    assert_eq!(report["written"], true);
+    assert_eq!(report["copies"][0]["sidecar_verified"], false);
+    assert_eq!(fs::read(output).unwrap(), intact);
+}
+
+#[test]
 fn a_disc_folder_is_repaired_file_by_file() {
     let scratch = Scratch::new("folder");
     let root = scratch.path();

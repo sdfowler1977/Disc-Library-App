@@ -640,33 +640,16 @@ fn an_empty_source_is_reported_honestly() {
 
 #[test]
 fn region_merging_groups_consecutive_runs() {
-    let verdicts = vec![
-        Verdict {
-            state: BlockState::Intact,
-            from: None,
-            proof: None,
-            reason: String::new(),
-        },
-        Verdict {
-            state: BlockState::Repaired,
-            from: Some(PathBuf::from("/tmp/copy.mpg")),
-            proof: Some(Proof::Single),
-            reason: String::new(),
-        },
-        Verdict {
-            state: BlockState::Repaired,
-            from: Some(PathBuf::from("/tmp/copy.mpg")),
-            proof: Some(Proof::Single),
-            reason: String::new(),
-        },
-        Verdict {
-            state: BlockState::Unrecoverable,
-            from: None,
-            proof: None,
-            reason: String::new(),
-        },
-    ];
-    let regions = merged_regions(8 * 2048, &verdicts, 2048);
+    let scratch = Scratch::new("regions");
+    let intact = pattern(4 * 2048, 73);
+    let mut damaged = intact.clone();
+    damaged[2048..3 * 2048].fill(0);
+    let source = scratch.write("source.bin", &damaged);
+    let copy = scratch.write("copy.bin", &intact[..3 * 2048]);
+    let mut options = options_for(&source, &[&copy]);
+    options.min_match_percent = 33;
+    let report = run(&options).unwrap();
+    let regions = report["regions"].as_array().unwrap();
     assert_eq!(regions.len(), 3);
     assert_eq!(regions[0]["state"], json!("intact"));
     assert_eq!(regions[1]["state"], json!("repaired"));
@@ -1021,27 +1004,33 @@ fn shared_memory_budget_bounds_standard_mode_and_yolo_lifts_cap() {
         .unwrap_or_else(|e| e.into_inner())
         .resident_system();
 
-    // 1. A 4 KiB headroom ceiling in Standard mode is much smaller than the
-    // 32 KiB file, yet streaming repair succeeds because only hashes + bounded
-    // I/O chunks are resident at once.
-    {
+    // Both ceilings are smaller than the 32 KiB file. With 4 KiB blocks
+    // the damage is in the first block, so the report has only two regions.
+    // Default sectors split the intact prefix and suffix into separate rows.
+    for (block_size, headroom, regions, target) in [
+        (4096, 4096, 2, output.clone()),
+        (DEFAULT_BLOCK_SIZE, 8192, 3, scratch.path().join("sectors.bin")),
+    ] {
         let _guard = memory_budget::enter_local_config(BudgetConfig {
             mode: ResourceMode::Standard,
-            ceiling: Ceiling::Bytes(baseline.saturating_add(4096)),
+            ceiling: Ceiling::Bytes(baseline.saturating_add(headroom)),
             reserve: None,
         });
         let answer = run(&Options {
             source: source.clone(),
             copies: vec![copy.clone()],
-            output: Some(output.clone()),
+            output: Some(target.clone()),
             action: Action::Repair,
+            block_size,
             workers: 2,
             resource_mode: ResourceMode::Standard,
             ..Options::default()
         })
         .unwrap();
         assert_eq!(answer["written"], json!(true));
-        assert_eq!(scratch.read(&output), intact);
+        assert_eq!(answer["regions"].as_array().unwrap().len(), regions);
+        assert_eq!(scratch.read(&target), intact);
+        assert_eq!(resident_bytes(), baseline);
     }
 
     // 2. A 256-byte headroom ceiling cannot fit even the minimum 512-byte
@@ -1081,4 +1070,216 @@ fn shared_memory_budget_bounds_standard_mode_and_yolo_lifts_cap() {
         assert_eq!(yolo["written"], json!(true));
         assert_eq!(scratch.read(&output_yolo), intact);
     }
+}
+
+fn resident_bytes() -> u64 {
+    memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resident_system()
+}
+
+#[test]
+fn planner_budget_tracks_live_hashes_and_releases_them_after_classification() {
+    let scratch = Scratch::new_exclusive("hash-lifetime");
+    let _lock = memory_budget::shared_budget_test_lock();
+    let baseline = resident_bytes();
+    let config = BudgetConfig::new(ResourceMode::Standard);
+    let _guard = memory_budget::enter_local_config(config);
+    let policy = memory_budget::shared_system_policy();
+    let intact = pattern(256 * 512, 101);
+    let mut damaged = intact.clone();
+    damaged[512..1536].fill(0);
+    let source = scratch.write("source.bin", &damaged);
+    let paths = [
+        scratch.write("left.bin", &intact),
+        scratch.write("right.bin", &intact),
+    ];
+    let scans = || {
+        let source = scan_file_parallel(&source, 512, 1, false, &policy).unwrap();
+        let copies = scan_candidates(
+            &paths,
+            SourceName::File(None),
+            &source.hashes,
+            512,
+            50,
+            2,
+            config,
+            &policy,
+        )
+        .unwrap();
+        (source, copies)
+    };
+    let (scan, copies) = scans();
+    for copy in copies.entries.iter() {
+        assert_eq!(copy.candidate.hashes.len(), 256);
+        assert_eq!(
+            copy.hash_lease.reserved_bytes(),
+            (copy.candidate.hashes.capacity() * 32) as u64
+        );
+    }
+    assert!(resident_bytes() >= baseline + 3 * 256 * 32);
+    let plan = plan_verdicts(scan, copies, 512, &policy).unwrap();
+    assert_eq!(plan.regions.len(), 3);
+    assert_eq!(
+        plan.regions[1].decision,
+        Decision::Repaired(0, Proof::Consensus)
+    );
+    for copy in plan.copies.entries.iter() {
+        assert_eq!(copy.candidate.hashes.capacity(), 0);
+        assert_eq!(copy.hash_lease.reserved_bytes(), 0);
+    }
+    assert_eq!(
+        resident_bytes() - baseline,
+        plan.regions.reserved_bytes()
+            + plan.copies.entries.reserved_bytes()
+            + plan.copies.metadata.reserved_bytes()
+    );
+    drop(plan);
+    assert_eq!(resident_bytes(), baseline);
+
+    // Stop first at the temporary candidate ordering, then at the first run.
+    for (extra, scope) in [
+        (0, "groups"),
+        (std::mem::size_of_val(&[0usize; 2]), "regions"),
+    ] {
+        let (scan, copies) = scans();
+        let _tight = memory_budget::enter_local_config(BudgetConfig {
+            ceiling: Ceiling::Bytes(resident_bytes() + extra as u64),
+            ..config
+        });
+        let err = plan_verdicts(scan, copies, 512, &policy).err().unwrap();
+        assert!(
+            err.contains(scope) && err.contains("memory budget"),
+            "{err}"
+        );
+        assert_eq!(resident_bytes(), baseline);
+    }
+}
+
+#[test]
+fn planner_budget_bounds_fragmented_regions_before_publication() {
+    let scratch = Scratch::new_exclusive("fragmented");
+    let _lock = memory_budget::shared_budget_test_lock();
+    let baseline = resident_bytes();
+    // Both hash tables (16 KiB) and a scan buffer fit. Alternating damage
+    // requires 256 distinct regions, each naming its donor and reason.
+    let intact = pattern(256 * 512, 43);
+    let mut damaged = intact.clone();
+    for block in damaged.chunks_exact_mut(512).step_by(2) {
+        block.fill(0);
+    }
+    let source = scratch.write("source.bin", &damaged);
+    let copy = scratch.write("copy.bin", &intact);
+    let output = scratch.path().join("repaired.bin");
+    let mut options = Options {
+        output: Some(output.clone()),
+        block_size: 512,
+        workers: 1,
+        ..options_for(&source, &[&copy])
+    };
+    let _guard = memory_budget::enter_local_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(baseline + 28 * 1024),
+        reserve: None,
+    });
+    for mode in [ResourceMode::Standard, ResourceMode::Performance] {
+        options.resource_mode = mode;
+        for action in [Action::Preview, Action::Repair] {
+            options.action = action;
+            let err = run(&options)
+                .err()
+                .expect("the region plan must exceed the budget");
+            assert!(err.contains("memory budget"), "{err}");
+            assert_eq!(resident_bytes(), baseline);
+            assert!(!output.exists());
+            assert!(!scratch.path().join("repaired.bin.part").exists());
+            assert_eq!(scratch.read(&source), damaged);
+        }
+    }
+    options.resource_mode = ResourceMode::Yolo;
+    let report = run(&options).unwrap();
+    assert_eq!(report["regions"].as_array().unwrap().len(), 256);
+    assert_eq!(scratch.read(&output), intact);
+    assert_eq!(resident_bytes(), baseline);
+}
+
+#[test]
+fn merged_folder_repairs_preserve_the_uncovered_part_of_a_sector() {
+    let scratch = Scratch::new("partial-sector");
+    let intact = pattern(8 * 512, 57);
+    let mut damaged = intact.clone();
+    damaged[4 * 512..].fill(0);
+    let covered = 5 * 512 + 17;
+    let output = scratch.path().join("out");
+    for file in ["first.bin", "sub/second.bin"] {
+        scratch.write(&format!("source/{file}"), &damaged);
+        scratch.write(&format!("copy/{file}"), &intact[..covered]);
+    }
+    let options = Options {
+        source: scratch.path().join("source"),
+        copies: vec![scratch.path().join("copy")],
+        action: Action::Repair,
+        block_size: 512,
+        output: Some(output.clone()),
+        ..Options::default()
+    };
+    let report = run(&options).unwrap();
+    assert_eq!(report["bytes_recovered"], 2 * (512 + 17));
+    assert_eq!(report["blocks"]["repaired"], 4);
+    for file in ["first.bin", "sub/second.bin"] {
+        let bytes = scratch.read(&output.join(file));
+        assert_eq!(&bytes[..covered], &intact[..covered]);
+        assert_eq!(&bytes[covered..], &damaged[covered..]);
+    }
+    assert_eq!(run(&options).unwrap()["written"], false);
+}
+
+#[test]
+fn planner_budget_accumulates_folder_plans_before_any_file_is_written() {
+    let scratch = Scratch::new_exclusive("folder-residency");
+    let _lock = memory_budget::shared_budget_test_lock();
+    let baseline = resident_bytes();
+    let intact = pattern(64 * 512, 31);
+    let mut damaged = intact.clone();
+    damaged[512..1024].fill(0);
+    let source = scratch.path().join("disc");
+    let copy = scratch.path().join("copy");
+    let output = scratch.path().join("output");
+    let options = Options {
+        output: Some(output.clone()),
+        action: Action::Repair,
+        block_size: 512,
+        workers: 1,
+        ..options_for(&source, &[&copy])
+    };
+    {
+        let _guard = memory_budget::enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 24 * 1024),
+            reserve: None,
+        });
+        for i in 0..12 {
+            scratch.write(&format!("disc/{i}.bin"), &damaged);
+            scratch.write(&format!("copy/{i}.bin"), &intact);
+            if i == 0 {
+                let mut preview = options.clone();
+                preview.action = Action::Preview;
+                assert_eq!(run(&preview).unwrap()["files_repaired"], 1);
+                assert_eq!(resident_bytes(), baseline);
+            }
+        }
+        let err = run(&options)
+            .err()
+            .expect("retained files must share one budget");
+        assert!(err.contains("memory budget"), "{err}");
+        assert_eq!(resident_bytes(), baseline);
+        assert!(!output.exists());
+    }
+    let report = run(&options).unwrap();
+    assert_eq!(report["files_repaired"], 12);
+    for i in 0..12 {
+        assert_eq!(scratch.read(&output.join(format!("{i}.bin"))), intact);
+    }
+    assert_eq!(resident_bytes(), baseline);
 }

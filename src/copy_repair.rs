@@ -10,7 +10,6 @@
 //! choice, refuses a folder repair that fixes nothing, and reports every
 //! region no candidate copy can recover.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::media_pipeline::mpeg2::Mpeg2Reader;
 use crate::memory_budget::{
-    self, BudgetConfig, BudgetLease, BudgetPolicy, ResourceMode, UNBOUNDED_CEILING,
+    self, AccountedVec, BudgetConfig, BudgetLease, BudgetPolicy, ResourceMode, UNBOUNDED_CEILING,
 };
 
 pub type R<T> = Result<T, String>;
@@ -547,18 +546,14 @@ fn scan_file_parallel(
         let extra = num_blocks % effective_workers;
         let mut rest = hashes.as_mut_slice();
         let mut start_block = 0usize;
-        let mut slices = Vec::with_capacity(effective_workers);
-        for worker_idx in 0..effective_workers {
-            let count = base + usize::from(worker_idx < extra);
-            let (head, tail) = rest.split_at_mut(count);
-            slices.push((start_block, head));
-            start_block += count;
-            rest = tail;
-        }
-
         let first_error: Mutex<Option<ScanError>> = Mutex::new(None);
         thread::scope(|scope| {
-            for (range_start, slice) in slices {
+            for worker_idx in 0..effective_workers {
+                let count = base + usize::from(worker_idx < extra);
+                let (slice, tail) = rest.split_at_mut(count);
+                let range_start = start_block;
+                start_block += count;
+                rest = tail;
                 let err_cell = &first_error;
                 scope.spawn(move || {
                     if let Err(err) = hash_block_range(
@@ -633,122 +628,6 @@ fn block_workers_for_task(item_count: usize, total_workers: usize, task_index: u
     }
 }
 
-/// Hash the named files in parallel, keeping the caller's order. A single
-/// file uses block-parallel scanning across all resolved workers; multiple
-/// files share the worker budget without oversubscription.
-fn parallel_scan_files(
-    paths: &[PathBuf],
-    need_whole_hashes: &[bool],
-    block_size: u64,
-    workers: usize,
-    budget_config: BudgetConfig,
-    policy: &BudgetPolicy,
-) -> R<Vec<Option<FileScan>>> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    if paths.len() == 1 {
-        return match scan_file_parallel(
-            &paths[0],
-            block_size,
-            workers,
-            need_whole_hashes.first().copied().unwrap_or(false),
-            policy,
-        ) {
-            Ok(scan) => Ok(vec![Some(scan)]),
-            Err(ScanError::Io(_)) => Ok(vec![None]),
-            Err(ScanError::Budget(err)) => Err(err),
-        };
-    }
-
-    let outer_workers = workers.max(1).min(paths.len());
-    let slots: Vec<Mutex<Option<Option<FileScan>>>> =
-        (0..paths.len()).map(|_| Mutex::new(None)).collect();
-    let budget_error: Mutex<Option<String>> = Mutex::new(None);
-
-    if paths.len() < workers.max(1) {
-        thread::scope(|scope| {
-            for index in 0..paths.len() {
-                let inner_workers = block_workers_for_task(paths.len(), workers, index);
-                let path = &paths[index];
-                let need_whole = need_whole_hashes.get(index).copied().unwrap_or(false);
-                let slot = &slots[index];
-                let err_cell = &budget_error;
-                scope.spawn(move || {
-                    let _guard = memory_budget::enter_local_config(budget_config);
-                    match scan_file_parallel(path, block_size, inner_workers, need_whole, policy) {
-                        Ok(scan) => *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(scan)),
-                        Err(ScanError::Io(_)) => {
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(None)
-                        }
-                        Err(ScanError::Budget(err)) => {
-                            let mut e = err_cell.lock().unwrap_or_else(|e| e.into_inner());
-                            if e.is_none() {
-                                *e = Some(err);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-    } else {
-        let next = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            for _ in 0..outer_workers {
-                let next_ref = &next;
-                let slots_ref = &slots;
-                let err_cell = &budget_error;
-                scope.spawn(move || {
-                    let _guard = memory_budget::enter_local_config(budget_config);
-                    loop {
-                        if err_cell.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                            break;
-                        }
-                        let index = next_ref.fetch_add(1, Ordering::SeqCst);
-                        if index >= paths.len() {
-                            break;
-                        }
-                        let need_whole = need_whole_hashes.get(index).copied().unwrap_or(false);
-                        match scan_file_parallel(&paths[index], block_size, 1, need_whole, policy) {
-                            Ok(scan) => {
-                                *slots_ref[index].lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(Some(scan))
-                            }
-                            Err(ScanError::Io(_)) => {
-                                *slots_ref[index].lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(None)
-                            }
-                            Err(ScanError::Budget(err)) => {
-                                let mut e = err_cell.lock().unwrap_or_else(|e| e.into_inner());
-                                if e.is_none() {
-                                    *e = Some(err);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    if let Some(err) = budget_error
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner())
-    {
-        return Err(err);
-    }
-
-    Ok(slots
-        .into_iter()
-        .map(|slot| {
-            slot.into_inner()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .flatten()
-        })
-        .collect())
-}
-
 /// How one copy's region was proven to carry the source content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proof {
@@ -761,14 +640,6 @@ pub enum Proof {
 }
 
 impl Proof {
-    fn rank(self) -> u8 {
-        match self {
-            Proof::Sidecar => 0,
-            Proof::Consensus => 1,
-            Proof::Single => 2,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Proof::Sidecar => "sidecar",
@@ -796,6 +667,20 @@ pub struct Candidate {
     pub reason: String,
 }
 
+/// The block table and its reservation travel together, including while a
+/// scan waits in a worker slot. Drop the table before releasing the lease.
+struct ScannedCandidate {
+    candidate: Candidate,
+    hash_lease: BudgetLease,
+}
+
+impl ScannedCandidate {
+    fn discard_hashes(&mut self) {
+        self.candidate.hashes = Vec::new();
+        self.hash_lease.release();
+    }
+}
+
 /// Judge one scanned file against the source's block hashes.
 fn judge_scan(
     path: PathBuf,
@@ -805,7 +690,7 @@ fn judge_scan(
     sidecar: Option<[u8; 32]>,
     source_hashes: &[[u8; 32]],
     min_match_percent: u64,
-) -> (Candidate, BudgetLease) {
+) -> ScannedCandidate {
     let mut candidate = Candidate {
         path,
         resolved,
@@ -834,7 +719,10 @@ fn judge_scan(
         } else {
             "the candidate copy does not exist".into()
         };
-        return (candidate, BudgetLease::empty());
+        return ScannedCandidate {
+            candidate,
+            hash_lease: BudgetLease::empty(),
+        };
     };
     candidate.exists = true;
     candidate.size = size;
@@ -851,7 +739,10 @@ fn judge_scan(
         } else {
             "the candidate copy does not overlap the source".into()
         };
-        return (candidate, lease);
+        return ScannedCandidate {
+            candidate,
+            hash_lease: lease,
+        };
     }
     let matches = source_hashes[..overlap]
         .iter()
@@ -876,180 +767,207 @@ fn judge_scan(
             "matches only {percent:.1}% of the source regions, so it is a different source{coverage}"
         )
     };
-    (candidate, lease)
+    ScannedCandidate {
+        candidate,
+        hash_lease: lease,
+    }
 }
 
-/// Scan one candidate path, resolving a folder candidate to the file it is
-/// named after and honouring its `.sha256` sidecar.
+/// The file name to look up inside a donor, or the relative path for a
+/// folder repair. Both paths use the same bounded worker and result storage.
+#[derive(Clone, Copy)]
+enum SourceName<'a> {
+    File(Option<&'a str>),
+    Relative(&'a Path),
+}
+
+fn candidate_path(path: &Path, member: Option<&Path>) -> R<PathBuf> {
+    let bytes = path
+        .as_os_str()
+        .len()
+        .checked_add(member.map_or(0, |p| p.as_os_str().len()))
+        .and_then(|n| n.checked_add(usize::from(member.is_some())))
+        .ok_or("candidate path size overflow")?;
+    let mut result = PathBuf::new();
+    result
+        .try_reserve_exact(bytes)
+        .map_err(|error| format!("cannot allocate candidate path: {error}"))?;
+    result.push(path);
+    if let Some(member) = member {
+        result.push(member);
+    }
+    Ok(result)
+}
+
 fn scan_candidate(
     path: &Path,
-    source_file_name: Option<&str>,
+    name: SourceName<'_>,
     source_hashes: &[[u8; 32]],
     block_size: u64,
     min_match_percent: u64,
     workers: usize,
     policy: &BudgetPolicy,
-) -> R<(Candidate, BudgetLease)> {
-    let is_dir = path.is_dir();
-    let (scan_path, resolved) = match (is_dir, source_file_name) {
-        (true, Some(name)) => {
-            let inner = path.join(name);
-            if inner.is_file() {
-                (inner.clone(), Some(inner))
-            } else {
-                (path.to_path_buf(), None)
-            }
+) -> R<ScannedCandidate> {
+    let folder = path.is_dir();
+    let resolved = match name {
+        SourceName::File(Some(name)) if folder => {
+            let inner = candidate_path(path, Some(Path::new(name)))?;
+            inner.is_file().then_some(inner)
         }
-        _ => (path.to_path_buf(), None),
+        SourceName::File(_) => None,
+        SourceName::Relative(file) if folder => {
+            let inner = candidate_path(path, Some(file))?;
+            inner.is_file().then_some(inner)
+        }
+        SourceName::Relative(file) if path.is_file() && path.file_name() == file.file_name() => {
+            Some(candidate_path(path, None)?)
+        }
+        SourceName::Relative(_) => None,
     };
-    let sidecar = if scan_path.is_file() {
-        read_sidecar(&scan_path)
+    let missing = matches!(name, SourceName::Relative(_)) && resolved.is_none();
+    let scan_path = resolved.as_deref().unwrap_or(path);
+    let sidecar = if !missing && scan_path.is_file() {
+        read_sidecar(scan_path)
     } else {
         None
     };
-    let scanned = match scan_file_parallel(&scan_path, block_size, workers, sidecar.is_some(), policy)
-    {
-        Ok(scan) => Some(scan),
-        Err(ScanError::Io(_)) => None,
-        Err(ScanError::Budget(err)) => return Err(err),
+    let scanned = if missing {
+        None
+    } else {
+        match scan_file_parallel(scan_path, block_size, workers, sidecar.is_some(), policy) {
+            Ok(scan) => Some(scan),
+            Err(ScanError::Io(_)) => None,
+            Err(ScanError::Budget(err)) => return Err(err),
+        }
     };
-    Ok(judge_scan(
-        path.to_path_buf(),
+    let mut result = judge_scan(
+        candidate_path(path, None)?,
         resolved,
-        is_dir,
+        folder && matches!(name, SourceName::File(_)),
         scanned,
         sidecar,
         source_hashes,
         min_match_percent,
-    ))
+    );
+    if missing {
+        result.candidate.reason = if folder {
+            "the candidate folder does not hold this file".into()
+        } else if path.is_file() {
+            "the candidate copy is named after a different file".into()
+        } else {
+            "the candidate copy does not exist".into()
+        };
+    }
+    Ok(result)
 }
 
-/// Scan the candidate copies of one file source in parallel. A single donor
-/// runs a block-parallel scan across all `workers`; multiple donors share the
-/// worker budget without oversubscription.
+struct ScannedCopies {
+    entries: AccountedVec<ScannedCandidate>,
+    metadata: BudgetLease,
+}
+
+/// Keep the named and resolved paths and bounded agreement messages charged
+/// independently of the block tables, which are released after classification.
 fn scan_candidates(
     copies: &[PathBuf],
-    source_file_name: Option<&str>,
+    name: SourceName<'_>,
     source_hashes: &[[u8; 32]],
     block_size: u64,
     min_match_percent: u64,
     workers: usize,
     budget_config: BudgetConfig,
     policy: &BudgetPolicy,
-) -> R<(Vec<Candidate>, Vec<BudgetLease>)> {
-    if copies.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    if copies.len() == 1 {
-        let (candidate, lease) = scan_candidate(
-            &copies[0],
-            source_file_name,
+) -> R<ScannedCopies> {
+    let yolo = policy.mode.is_yolo();
+    let suffix = match name {
+        SourceName::File(name) => name.map_or(0, str::len),
+        SourceName::Relative(file) => file.as_os_str().len(),
+    };
+    let metadata = copies.iter().try_fold(0usize, |total, path| {
+        let len = path.as_os_str().len();
+        // The candidate can hold both its named and resolved path. The
+        // longest agreement message contains two decimal block counts.
+        total
+            .checked_add(len)
+            .and_then(|n| n.checked_add(len))
+            .and_then(|n| n.checked_add(suffix))
+            .and_then(|n| n.checked_add(1 + 256))
+            .ok_or("candidate metadata size overflow")
+    })?;
+    let mut result = ScannedCopies {
+        entries: AccountedVec::try_with_exact_capacity(
+            copies.len(),
+            "copy_repair.candidates",
+            "candidate records",
+            yolo,
+        )?,
+        metadata: BudgetLease::reserve("copy_repair.paths", metadata as u64, yolo)?,
+    };
+    let scan = |index: usize| {
+        scan_candidate(
+            &copies[index],
+            name,
             source_hashes,
             block_size,
             min_match_percent,
-            workers,
+            block_workers_for_task(copies.len(), workers, index),
             policy,
-        )?;
-        return Ok((vec![candidate], vec![lease]));
+        )
+    };
+    if copies.len() <= 1 || workers <= 1 {
+        for index in 0..copies.len() {
+            result.entries.push(scan(index)?)?;
+        }
+        return Ok(result);
     }
 
-    let slots: Vec<Mutex<Option<(Candidate, BudgetLease)>>> =
-        (0..copies.len()).map(|_| Mutex::new(None)).collect();
-    let budget_error: Mutex<Option<String>> = Mutex::new(None);
-
-    if copies.len() < workers.max(1) {
-        thread::scope(|scope| {
-            for index in 0..copies.len() {
-                let inner_workers = block_workers_for_task(copies.len(), workers, index);
-                let copy = &copies[index];
-                let slot = &slots[index];
-                let err_cell = &budget_error;
-                scope.spawn(move || {
-                    let _guard = memory_budget::enter_local_config(budget_config);
-                    match scan_candidate(
-                        copy,
-                        source_file_name,
-                        source_hashes,
-                        block_size,
-                        min_match_percent,
-                        inner_workers,
-                        policy,
-                    ) {
-                        Ok(result) => {
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-                        }
+    let mut slots = AccountedVec::try_with_exact_capacity(
+        copies.len(),
+        "copy_repair.scan_slots",
+        "candidate scan slots",
+        yolo,
+    )?;
+    for _ in copies {
+        slots.push(Mutex::new(None))?;
+    }
+    let next = AtomicUsize::new(0);
+    let error = Mutex::new(None);
+    thread::scope(|scope| {
+        for _ in 0..workers.min(copies.len()) {
+            scope.spawn(|| {
+                let _guard = memory_budget::enter_local_config(budget_config);
+                loop {
+                    if error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = slots.get(index) else { break };
+                    match scan(index) {
+                        Ok(copy) => *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy),
                         Err(err) => {
-                            let mut e = err_cell.lock().unwrap_or_else(|e| e.into_inner());
-                            if e.is_none() {
-                                *e = Some(err);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-    } else {
-        let next = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            for _ in 0..workers.max(1).min(copies.len()) {
-                let next_ref = &next;
-                let slots_ref = &slots;
-                let err_cell = &budget_error;
-                scope.spawn(move || {
-                    let _guard = memory_budget::enter_local_config(budget_config);
-                    loop {
-                        if err_cell.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(err);
                             break;
                         }
-                        let index = next_ref.fetch_add(1, Ordering::SeqCst);
-                        if index >= copies.len() {
-                            break;
-                        }
-                        match scan_candidate(
-                            &copies[index],
-                            source_file_name,
-                            source_hashes,
-                            block_size,
-                            min_match_percent,
-                            1,
-                            policy,
-                        ) {
-                            Ok(result) => {
-                                *slots_ref[index].lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(result);
-                            }
-                            Err(err) => {
-                                let mut e = err_cell.lock().unwrap_or_else(|e| e.into_inner());
-                                if e.is_none() {
-                                    *e = Some(err);
-                                }
-                                break;
-                            }
-                        }
                     }
-                });
-            }
-        });
-    }
-
-    if let Some(err) = budget_error
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner())
-    {
+                }
+            });
+        }
+    });
+    if let Some(err) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
     }
-
-    let mut candidates = Vec::with_capacity(copies.len());
-    let mut leases = Vec::with_capacity(copies.len());
-    for slot in slots {
-        let (candidate, lease) = slot
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .expect("candidate scan slot populated");
-        candidates.push(candidate);
-        leases.push(lease);
+    for slot in slots.iter_mut() {
+        let copy = slot
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or("candidate scan did not finish")?;
+        result.entries.push(copy)?;
     }
-    Ok((candidates, leases))
+    Ok(result)
 }
 
 /// The state of one source region after comparison.
@@ -1079,14 +997,6 @@ pub struct Verdict {
     pub reason: String,
 }
 
-/// Where the bytes for one planned block come from during streaming output
-/// or streaming media inspection.
-#[derive(Clone, Debug)]
-enum BlockSource {
-    Source,
-    Donor { path: PathBuf, donor_bytes: u64 },
-}
-
 /// The plan for one file: every region's verdict and the counts, with the
 /// scanned copies alongside.
 #[derive(Clone, Debug)]
@@ -1108,143 +1018,236 @@ impl FilePlan {
     }
 }
 
-/// Keep the stronger donor for one region: proof rank first, then the user's
-/// copy order, so the choice is deterministic.
-fn consider_best<'a>(
-    best: &mut Option<(u8, usize, &'a Candidate, Proof)>,
-    rank: u8,
-    order: usize,
-    donor: &'a Candidate,
-    proof: Proof,
-) {
-    let better = match best {
-        Some((best_rank, best_order, _, _)) => (rank, order) < (*best_rank, *best_order),
-        None => true,
-    };
-    if better {
-        *best = Some((rank, order, donor, proof));
+/// One decision per contiguous region. Paths and explanations are expanded
+/// only for the returned report. No block owns a copy of a donor path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    Intact(usize),
+    Repaired(usize, Proof),
+    Unrecoverable { disagreement: bool },
+}
+
+impl Decision {
+    fn state(self) -> BlockState {
+        match self {
+            Self::Intact(_) => BlockState::Intact,
+            Self::Repaired(..) => BlockState::Repaired,
+            Self::Unrecoverable { .. } => BlockState::Unrecoverable,
+        }
+    }
+
+    fn donor(self) -> Option<usize> {
+        match self {
+            Self::Intact(i) | Self::Repaired(i, _) => Some(i),
+            Self::Unrecoverable { .. } => None,
+        }
+    }
+
+    fn explanation(self, truncated: bool) -> (&'static str, &'static str) {
+        match self {
+            Self::Intact(_) => ("matches the candidate copy ", ""),
+            Self::Repaired(..) => (
+                "restored from the candidate copy ",
+                if truncated {
+                    " (the copy is truncated here)"
+                } else {
+                    ""
+                },
+            ),
+            Self::Unrecoverable { disagreement: true } => (
+                "the candidate copies disagree and none carries a proven value here",
+                "",
+            ),
+            Self::Unrecoverable {
+                disagreement: false,
+            } => (
+                "no matching copy covers this region; the original bytes are kept",
+                "",
+            ),
+        }
+    }
+
+    fn proof(self) -> Option<Proof> {
+        match self {
+            Self::Repaired(_, proof) => Some(proof),
+            _ => None,
+        }
     }
 }
 
-/// Classify every source region against the same-content copies without
-/// holding whole media files in memory. The donor for each region is chosen
-/// by proof strength, then by the user's copy order, so the result is
-/// deterministic.
-fn plan_verdicts(
-    source_len: u64,
-    source_hashes: &[[u8; 32]],
-    candidates: &[Candidate],
-    block_size: u64,
-) -> (Vec<Verdict>, Vec<BlockSource>, u64) {
-    let block_size = block_size.max(1);
-    let mut verdicts = Vec::with_capacity(source_hashes.len());
-    let mut sources = Vec::with_capacity(source_hashes.len());
-    let mut bytes_recovered = 0u64;
-    for (index, source_hash) in source_hashes.iter().enumerate() {
-        let offset = (index as u64).saturating_mul(block_size);
-        let block_len = block_size.min(source_len.saturating_sub(offset));
-        let covering: Vec<(usize, &Candidate)> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, candidate)| {
-                candidate.exists
-                    && candidate.same_content
-                    && offset < candidate.size
-                    && index < candidate.hashes.len()
-            })
-            .collect();
-        if covering.is_empty() {
-            verdicts.push(Verdict {
-                state: BlockState::Unrecoverable,
-                from: None,
-                proof: None,
-                reason: "no matching copy covers this region; the original bytes are kept".into(),
-            });
-            sources.push(BlockSource::Source);
-            continue;
-        }
-        if let Some((_, candidate)) = covering
-            .iter()
-            .find(|(_, candidate)| candidate.hashes[index] == *source_hash)
-        {
-            verdicts.push(Verdict {
-                state: BlockState::Intact,
-                from: Some(candidate.path.clone()),
-                proof: None,
-                reason: format!("matches the candidate copy {}", candidate.path.display()),
-            });
-            sources.push(BlockSource::Source);
-            continue;
-        }
-        // The source region disagrees with every covering copy. Choose the
-        // donor by proof: a sidecar-checked copy always, then a consensus
-        // between two or more copies, then a lone same-content copy. Ties
-        // break by the user's copy order, so the choice is deterministic.
-        let mut best: Option<(u8, usize, &Candidate, Proof)> = None;
-        let mut groups: BTreeMap<[u8; 32], Vec<(usize, &Candidate)>> = BTreeMap::new();
-        for (order, candidate) in covering.iter().filter(|(_, c)| c.hashes[index] != *source_hash) {
-            groups
-                .entry(candidate.hashes[index])
-                .or_default()
-                .push((*order, *candidate));
-        }
-        for (_, group) in &groups {
-            if group.len() >= 2 {
-                for (order, donor) in group {
-                    let proof = if donor.sidecar {
-                        Proof::Sidecar
-                    } else {
-                        Proof::Consensus
-                    };
-                    consider_best(&mut best, proof.rank(), *order, donor, proof);
-                }
-            }
-        }
-        for (order, donor) in &covering {
-            if donor.sidecar && donor.hashes[index] != *source_hash {
-                consider_best(
-                    &mut best,
-                    Proof::Sidecar.rank(),
-                    *order,
-                    donor,
-                    Proof::Sidecar,
-                );
-            }
-        }
-        if covering.len() == 1 {
-            let (order, donor) = covering[0];
-            consider_best(&mut best, Proof::Single.rank(), order, donor, Proof::Single);
-        }
-        let Some((_, _, donor, proof)) = best else {
-            verdicts.push(Verdict {
-                state: BlockState::Unrecoverable,
-                from: None,
-                proof: None,
-                reason: "the candidate copies disagree and none carries a proven value here"
-                    .into(),
-            });
-            sources.push(BlockSource::Source);
-            continue;
-        };
-        let donor_path = donor.resolved.clone().unwrap_or_else(|| donor.path.clone());
-        let donor_avail = block_len.min(donor.size.saturating_sub(offset));
-        bytes_recovered = bytes_recovered.saturating_add(donor_avail);
-        let mut reason = format!("restored from the candidate copy {}", donor.path.display());
-        if donor_avail < block_len {
-            reason.push_str(" (the copy is truncated here)");
-        }
-        verdicts.push(Verdict {
-            state: BlockState::Repaired,
-            from: Some(donor.path.clone()),
-            proof: Some(proof),
-            reason,
-        });
-        sources.push(BlockSource::Donor {
-            path: donor_path,
-            donor_bytes: donor_avail,
-        });
+struct Region {
+    end: u64,
+    decision: Decision,
+}
+
+struct RegionPlan {
+    size: u64,
+    counts: [u64; 3],
+    bytes_recovered: u64,
+    regions: AccountedVec<Region>,
+    copies: ScannedCopies,
+}
+
+impl RegionPlan {
+    fn copy(&self, i: usize) -> &Candidate {
+        &self.copies.entries[i].candidate
     }
-    (verdicts, sources, bytes_recovered)
+
+    fn matched(&self) -> bool {
+        self.copies.entries.iter().any(|c| c.candidate.same_content)
+    }
+}
+
+/// Reuse one candidate-index buffer across all blocks. In-place sorting
+/// groups equal hashes without a new map or group vectors on each mismatch.
+fn decide_block(
+    index: usize,
+    offset: u64,
+    source_hash: &[u8; 32],
+    copies: &[ScannedCandidate],
+    order: &mut [usize],
+) -> Decision {
+    let mut count = 0;
+    let mut verified = None;
+    for (i, copy) in copies.iter().enumerate() {
+        let c = &copy.candidate;
+        if !c.same_content || offset >= c.size || index >= c.hashes.len() {
+            continue;
+        }
+        if c.hashes[index] == *source_hash {
+            return Decision::Intact(i);
+        }
+        if c.sidecar && verified.is_none() {
+            verified = Some(i);
+        }
+        order[count] = i;
+        count += 1;
+    }
+    if let Some(i) = verified {
+        return Decision::Repaired(i, Proof::Sidecar);
+    }
+    match &mut order[..count] {
+        [] => Decision::Unrecoverable {
+            disagreement: false,
+        },
+        [i] => Decision::Repaired(*i, Proof::Single),
+        group => {
+            let hash = |i: usize| copies[i].candidate.hashes[index];
+            group.sort_unstable_by_key(|&i| hash(i));
+            // Minimize over all members of tied groups, preserving the
+            // original copy order even when the sort permutes equal hashes.
+            group
+                .windows(2)
+                .filter(|pair| hash(pair[0]) == hash(pair[1]))
+                .map(|pair| pair[0].min(pair[1]))
+                .min()
+                .map(|i| Decision::Repaired(i, Proof::Consensus))
+                .unwrap_or(Decision::Unrecoverable { disagreement: true })
+        }
+    }
+}
+
+/// Classify blocks while all scan tables are still charged. The resulting
+/// region storage remains leased throughout comparison, preview and writing.
+fn plan_verdicts(
+    source: FileScan,
+    mut copies: ScannedCopies,
+    block_size: u64,
+    policy: &BudgetPolicy,
+) -> R<RegionPlan> {
+    let block_size = block_size.max(1);
+    let yolo = policy.mode.is_yolo();
+    let mut order = AccountedVec::try_with_exact_capacity(
+        copies.entries.len(),
+        "copy_repair.groups",
+        "candidate order",
+        yolo,
+    )?;
+    order.resize_filled(copies.entries.len(), 0, "candidate order")?;
+    let mut regions: AccountedVec<Region> = AccountedVec::new("copy_repair.regions", yolo);
+    let mut counts = [0; 3];
+    let mut bytes_recovered = 0;
+    for (index, hash) in source.hashes.iter().enumerate() {
+        let offset = index as u64 * block_size;
+        let end = offset.saturating_add(block_size).min(source.size);
+        let decision = decide_block(index, offset, hash, &copies.entries, &mut order);
+        counts[decision.state() as usize] += 1;
+        if let Decision::Repaired(i, _) = decision {
+            bytes_recovered += end.min(copies.entries[i].candidate.size) - offset;
+        }
+        if let Some(last) = regions.last_mut() {
+            if last.decision == decision
+                || (last.decision.state() == BlockState::Unrecoverable
+                    && decision.state() == BlockState::Unrecoverable)
+            {
+                last.end = end;
+                continue;
+            }
+        }
+        regions.push(Region { end, decision })?;
+    }
+    let mut retained = 0usize;
+    for copy in copies.entries.iter_mut() {
+        copy.discard_hashes();
+        let c = &copy.candidate;
+        retained = retained
+            .checked_add(c.path.capacity())
+            .and_then(|n| n.checked_add(c.resolved.as_ref().map_or(0, PathBuf::capacity)))
+            .and_then(|n| n.checked_add(c.reason.capacity()))
+            .ok_or("candidate metadata size overflow")?;
+    }
+    copies
+        .metadata
+        .resize("copy_repair.paths", retained as u64, yolo)?;
+    Ok(RegionPlan {
+        size: source.size,
+        counts,
+        bytes_recovered,
+        regions,
+        copies,
+    })
+}
+
+/// Only changed byte ranges are needed after reporting. Borrow the original
+/// path components so a folder can retain all its write decisions in one
+/// charged buffer without keeping scan records or duplicating paths.
+struct Replacement<'a> {
+    start: u64,
+    end: u64,
+    donor: &'a Path,
+    member: Option<&'a Path>,
+}
+
+struct StreamPlan<'a> {
+    size: u64,
+    replacements: &'a [Replacement<'a>],
+}
+
+impl RegionPlan {
+    fn append_replacements<'a>(
+        &self,
+        options: &'a Options,
+        file: &'a Path,
+        replacements: &mut AccountedVec<Replacement<'a>>,
+    ) -> R<std::ops::Range<usize>> {
+        let first = replacements.len();
+        let mut start = 0;
+        for region in self.regions.iter() {
+            if let Decision::Repaired(i, _) = region.decision {
+                let copy = self.copy(i);
+                let donor = options.copies[i].as_path();
+                let nested = copy.resolved.as_deref().is_some_and(|path| path != donor);
+                replacements.push(Replacement {
+                    start,
+                    end: region.end.min(copy.size),
+                    donor,
+                    member: nested.then_some(file),
+                })?;
+            }
+            start = region.end;
+        }
+        Ok(first..replacements.len())
+    }
 }
 
 /// Stream a bounded byte range `[offset, offset + len)` from `file` into
@@ -1288,16 +1291,13 @@ fn stream_file_slice(
 /// `sink` returns `Ok(true)` to continue streaming or `Ok(false)` to stop early.
 fn stream_planned_bytes(
     source_path: &Path,
-    source_len: u64,
-    plan_sources: &[BlockSource],
-    block_size: u64,
+    plan: &StreamPlan<'_>,
     chunk_bytes: usize,
     mut sink: impl FnMut(&[u8]) -> R<bool>,
 ) -> R<()> {
-    if source_len == 0 {
+    if plan.size == 0 {
         return Ok(());
     }
-    let block_size = block_size.max(1);
     let mut source_file = File::open(source_path).map_err(|error| {
         format!(
             "The source cannot be read: {} ({error})",
@@ -1305,72 +1305,60 @@ fn stream_planned_bytes(
         )
     })?;
     let mut source_pos = 0u64;
-    let mut cached_donor: Option<(PathBuf, File, u64)> = None;
-    let mut buf = fallible_zero_vec(chunk_bytes.max(MIN_IO_CHUNK), "copy repair stream buffer")?;
-
-    for (index, block_source) in plan_sources.iter().enumerate() {
-        let offset = (index as u64).saturating_mul(block_size);
-        let block_len = block_size.min(source_len.saturating_sub(offset));
-        if block_len == 0 {
-            break;
+    let mut cached_donor: Option<(&Path, File, u64)> = None;
+    let mut buf = fallible_zero_vec(chunk_bytes, "copy repair stream buffer")?;
+    let mut offset = 0;
+    for replacement in plan.replacements {
+        if !stream_file_slice(
+            &mut source_file,
+            &mut source_pos,
+            offset,
+            replacement.start - offset,
+            &mut buf,
+            &mut sink,
+        )? {
+            return Ok(());
         }
-        match block_source {
-            BlockSource::Source => {
-                if !stream_file_slice(
-                    &mut source_file,
-                    &mut source_pos,
-                    offset,
-                    block_len,
-                    &mut buf,
-                    &mut sink,
-                )? {
-                    return Ok(());
-                }
-            }
-            BlockSource::Donor { path, donor_bytes } => {
-                let take_donor = (*donor_bytes).min(block_len);
-                if take_donor > 0 {
-                    let needs_open = cached_donor
-                        .as_ref()
-                        .map(|(open_path, _, _)| open_path != path)
-                        .unwrap_or(true);
-                    if needs_open {
-                        let file = File::open(path).map_err(|error| {
-                            format!(
-                                "the candidate copy {} cannot be read: {error}",
-                                path.display()
-                            )
-                        })?;
-                        cached_donor = Some((path.clone(), file, 0));
-                    }
-                    let (_, donor_file, donor_pos) = cached_donor.as_mut().unwrap();
-                    if !stream_file_slice(
-                        donor_file,
-                        donor_pos,
-                        offset,
-                        take_donor,
-                        &mut buf,
-                        &mut sink,
-                    )? {
-                        return Ok(());
-                    }
-                }
-                let rem_source = block_len - take_donor;
-                if rem_source > 0 {
-                    if !stream_file_slice(
-                        &mut source_file,
-                        &mut source_pos,
-                        offset + take_donor,
-                        rem_source,
-                        &mut buf,
-                        &mut sink,
-                    )? {
-                        return Ok(());
-                    }
-                }
-            }
+        if cached_donor
+            .as_ref()
+            .is_none_or(|(path, _, _)| *path != replacement.donor)
+        {
+            let resolved = replacement
+                .member
+                .map(|name| candidate_path(replacement.donor, Some(name)))
+                .transpose()?;
+            let path = resolved.as_deref().unwrap_or(replacement.donor);
+            let file = File::open(path).map_err(|error| {
+                format!(
+                    "the candidate copy {} cannot be read: {error}",
+                    path.display()
+                )
+            })?;
+            cached_donor = Some((replacement.donor, file, 0));
         }
+        let (_, file, pos) = cached_donor.as_mut().unwrap();
+        if !stream_file_slice(
+            file,
+            pos,
+            replacement.start,
+            replacement.end - replacement.start,
+            &mut buf,
+            &mut sink,
+        )? {
+            return Ok(());
+        }
+        offset = replacement.end;
     }
+    // A truncated donor ends before its block does. All gaps and the final
+    // suffix still come from the original.
+    stream_file_slice(
+        &mut source_file,
+        &mut source_pos,
+        offset,
+        plan.size - offset,
+        &mut buf,
+        &mut sink,
+    )?;
     Ok(())
 }
 
@@ -1379,51 +1367,48 @@ fn stream_planned_bytes(
 fn output_matches_plan(
     output: &Path,
     source_path: &Path,
-    source_len: u64,
-    plan_sources: &[BlockSource],
-    block_size: u64,
+    plan: &StreamPlan<'_>,
     policy: &BudgetPolicy,
 ) -> R<bool> {
     let Ok(meta) = fs::metadata(output) else {
         return Ok(false);
     };
-    if !meta.is_file() || meta.len() != source_len {
+    if !meta.is_file() || meta.len() != plan.size {
         return Ok(false);
     }
-    if source_len == 0 {
+    if plan.size == 0 {
         return Ok(true);
     }
     let Ok(mut existing) = File::open(output) else {
         return Ok(false);
     };
     let preferred = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
-    let (_lease, _, chunk_bytes) =
-        reserve_io_buffers("copy_repair.compare_buffers", policy, 2, preferred)?;
+    // Both buffers are live even if only one worker fits the remaining budget.
+    let (_lease, _, bytes) = reserve_io_buffers(
+        "copy_repair.compare_buffers",
+        policy,
+        1,
+        preferred.saturating_mul(2),
+    )?;
+    let chunk_bytes = bytes / 2;
     let mut existing_buf = fallible_zero_vec(chunk_bytes, "copy repair comparison buffer")?;
     let mut identical = true;
 
-    stream_planned_bytes(
-        source_path,
-        source_len,
-        plan_sources,
-        block_size,
-        chunk_bytes,
-        |planned| {
-            let mut checked = 0usize;
-            while checked < planned.len() {
-                let want = (planned.len() - checked).min(existing_buf.len());
-                let read = existing
-                    .read(&mut existing_buf[..want])
-                    .map_err(|error| format!("cannot compare existing output: {error}"))?;
-                if read == 0 || existing_buf[..read] != planned[checked..checked + read] {
-                    identical = false;
-                    return Ok(false);
-                }
-                checked += read;
+    stream_planned_bytes(source_path, plan, chunk_bytes, |planned| {
+        let mut checked = 0usize;
+        while checked < planned.len() {
+            let want = (planned.len() - checked).min(existing_buf.len());
+            let read = existing
+                .read(&mut existing_buf[..want])
+                .map_err(|error| format!("cannot compare existing output: {error}"))?;
+            if read == 0 || existing_buf[..read] != planned[checked..checked + read] {
+                identical = false;
+                return Ok(false);
             }
-            Ok(true)
-        },
-    )?;
+            checked += read;
+        }
+        Ok(true)
+    })?;
 
     Ok(identical)
 }
@@ -1434,15 +1419,13 @@ fn output_matches_plan(
 fn check_write_target(
     output: &Path,
     source_path: &Path,
-    source_len: u64,
-    plan_sources: &[BlockSource],
-    block_size: u64,
+    plan: &StreamPlan<'_>,
     overwrite: bool,
     in_place: bool,
     policy: &BudgetPolicy,
 ) -> R<bool> {
     if output.exists() {
-        if output_matches_plan(output, source_path, source_len, plan_sources, block_size, policy)? {
+        if output_matches_plan(output, source_path, plan, policy)? {
             return Ok(false);
         }
         if in_place && !overwrite {
@@ -1471,37 +1454,28 @@ fn check_write_target(
 fn stream_write_planned(
     output: &Path,
     source_path: &Path,
-    source_len: u64,
-    plan_sources: &[BlockSource],
-    block_size: u64,
+    plan: &StreamPlan<'_>,
     policy: &BudgetPolicy,
 ) -> R<()> {
+    let preferred = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
+    let (_lease, _, chunk_bytes) =
+        reserve_io_buffers("copy_repair.write_buffer", policy, 1, preferred)?;
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("the output folder cannot be created: {error}"))?;
         }
     }
-    let preferred = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
-    let (_lease, _, chunk_bytes) =
-        reserve_io_buffers("copy_repair.write_buffer", policy, 1, preferred)?;
 
     let temporary = PathBuf::from(format!("{}.part", output.display()));
     let write_result = (|| -> R<()> {
         let mut file = File::create(&temporary)
             .map_err(|error| format!("the output cannot be written: {error}"))?;
-        stream_planned_bytes(
-            source_path,
-            source_len,
-            plan_sources,
-            block_size,
-            chunk_bytes,
-            |slice| {
-                file.write_all(slice)
-                    .map_err(|error| format!("the output cannot be written: {error}"))?;
-                Ok(true)
-            },
-        )?;
+        stream_planned_bytes(source_path, plan, chunk_bytes, |slice| {
+            file.write_all(slice)
+                .map_err(|error| format!("the output cannot be written: {error}"))?;
+            Ok(true)
+        })?;
         file.sync_all()
             .map_err(|error| format!("the output cannot be flushed: {error}"))?;
         drop(file);
@@ -1521,106 +1495,206 @@ fn stream_write_planned(
 fn write_repaired_file(
     output: &Path,
     source_path: &Path,
-    source_len: u64,
-    plan_sources: &[BlockSource],
-    block_size: u64,
+    plan: &StreamPlan<'_>,
     overwrite: bool,
     in_place: bool,
     policy: &BudgetPolicy,
 ) -> R<bool> {
-    if !check_write_target(
-        output,
-        source_path,
-        source_len,
-        plan_sources,
-        block_size,
-        overwrite,
-        in_place,
-        policy,
-    )? {
+    if !check_write_target(output, source_path, plan, overwrite, in_place, policy)? {
         return Ok(false);
     }
-    stream_write_planned(output, source_path, source_len, plan_sources, block_size, policy)?;
+    stream_write_planned(output, source_path, plan, policy)?;
     Ok(true)
 }
 
-/// Merge consecutive verdicts with the same state, donor and proof into the
-/// regions the preview and the report present.
-fn merged_regions(source_len: u64, verdicts: &[Verdict], block_size: u64) -> Vec<Value> {
-    let block = block_size.max(1);
-    let region_length = |index: usize| -> u64 {
-        let offset = (index as u64).saturating_mul(block);
-        block.min(source_len.saturating_sub(offset))
+/// Each repeated report object fits one map node (at most eleven fields).
+/// Charge the node's key/value capacity and header plus its array element.
+/// Keys, labels, paths and explanations are additional allocations.
+const REPORT_OBJECT: usize = 11 * std::mem::size_of::<(String, Value)>()
+    + 2 * std::mem::size_of::<usize>()
+    + std::mem::size_of::<Value>();
+
+fn report_array(len: usize) -> R<Vec<Value>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|error| format!("cannot allocate copy repair report: {error}"))?;
+    Ok(values)
+}
+
+fn report_text(parts: &[&str]) -> R<Value> {
+    let len = parts
+        .iter()
+        .try_fold(0usize, |n, s| n.checked_add(s.len()))
+        .ok_or("report text size overflow")?;
+    let mut text = String::new();
+    text.try_reserve_exact(len)
+        .map_err(|error| format!("cannot allocate copy repair text: {error}"))?;
+    for s in parts {
+        text.push_str(s);
+    }
+    Ok(Value::String(text))
+}
+
+/// Reserve the entire variable-sized response before publication. The outer
+/// run owns the lease so previous files still count during later scans, I/O,
+/// and final assembly. Move arrays into the response without serializing a
+/// second copy of their contents.
+fn plan_report(
+    plan: &RegionPlan,
+    relative: Option<&Path>,
+    block_size: u64,
+    lease: &mut BudgetLease,
+    policy: &BudgetPolicy,
+) -> R<Value> {
+    let mut bytes = 0usize;
+    let mut charge = |amount: usize| -> R<()> {
+        bytes = bytes
+            .checked_add(amount)
+            .ok_or("repair report size overflow")?;
+        Ok(())
     };
-    let mut regions: Vec<Value> = Vec::new();
-    for (index, verdict) in verdicts.iter().enumerate() {
-        let length = region_length(index);
-        let from = verdict
-            .from
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned());
-        let proof = verdict.proof.map(|proof| proof.label().to_owned());
-        let continues = regions.last().is_some_and(|last| {
-            last["state"].as_str() == Some(verdict.state.label())
-                && last["from"].as_str() == from.as_deref()
-                && last["proof"].as_str() == proof.as_deref()
+    if let Some(file) = relative {
+        // The file object and its block totals are both retained.
+        charge(2 * REPORT_OBJECT + 96)?;
+        charge(file.to_string_lossy().len())?;
+    }
+    for copy in plan.copies.entries.iter() {
+        // Nine field names and the file/folder label.
+        charge(REPORT_OBJECT + 96)?;
+        charge(copy.candidate.path.to_string_lossy().len())?;
+        charge(copy.candidate.reason.len())?;
+    }
+    for region in plan.regions.iter() {
+        // Seven keys, labels and the explanation. Include the suffix even
+        // if the truncated block follows a full block in this same run.
+        let decision = region.decision;
+        let truncated = decision
+            .donor()
+            .is_some_and(|i| plan.copy(i).size < region.end);
+        let (prefix, suffix) = decision.explanation(truncated);
+        charge(
+            REPORT_OBJECT
+                + 40
+                + decision.state().label().len()
+                + decision.proof().map_or(0, |p| p.label().len())
+                + prefix.len()
+                + suffix.len(),
+        )?;
+        if let Some(i) = region.decision.donor() {
+            let len = plan.copy(i).path.to_string_lossy().len();
+            charge(len)?;
+            charge(len)?;
+        }
+    }
+    let total = lease
+        .reserved_bytes()
+        .checked_add(bytes as u64)
+        .ok_or("repair report size overflow")?;
+    lease.resize("copy_repair.report", total, policy.mode.is_yolo())?;
+
+    let mut copies = report_array(plan.copies.entries.len())?;
+    for copy in plan.copies.entries.iter() {
+        copies.push(candidate_report(&copy.candidate)?);
+    }
+    let mut regions = report_array(plan.regions.len())?;
+    let mut start = 0u64;
+    for region in plan.regions.iter() {
+        let decision = region.decision;
+        let path = decision
+            .donor()
+            .map(|i| plan.copy(i).path.to_string_lossy());
+        let name = path.as_deref().unwrap_or_default();
+        let first_end = region.end.min(start.saturating_add(block_size.max(1)));
+        let truncated = decision
+            .donor()
+            .is_some_and(|i| plan.copy(i).size < first_end);
+        let (prefix, suffix) = decision.explanation(truncated);
+        let reason = report_text(&[prefix, name, suffix])?;
+        let mut row = json!({
+            "start": start,
+            "end": region.end,
+            "length": region.end - start,
+            "state": decision.state().label(),
+            "proof": decision.proof().map(Proof::label),
         });
-        if continues {
-            if let Some(last) = regions.last_mut() {
-                let start = last["start"].as_u64().unwrap_or(0);
-                let end = last["end"].as_u64().unwrap_or(start) + length;
-                last["end"] = json!(end);
-                last["length"] = json!(end - start);
-            }
+        row["from"] = if path.is_some() {
+            report_text(&[name])?
         } else {
-            let start = (index as u64).saturating_mul(block);
-            regions.push(json!({
-                "start": start,
-                "end": start + length,
-                "length": length,
-                "state": verdict.state.label(),
-                "from": from,
-                "proof": proof,
-                "reason": verdict.reason,
-            }));
-        }
+            Value::Null
+        };
+        row["reason"] = reason;
+        regions.push(row);
+        start = region.end;
     }
-    regions
+    let [intact, repaired, unrecoverable] = plan.counts;
+    let mut report = json!({
+        "blocks": {
+            "total": intact + repaired + unrecoverable,
+            "intact": intact,
+            "repaired": repaired,
+            "unrecoverable": unrecoverable,
+        },
+        "bytes_recovered": plan.bytes_recovered,
+    });
+    if let Some(file) = relative {
+        report["path"] = report_text(&[&file.to_string_lossy()])?;
+        report["size"] = json!(plan.size);
+    }
+    report["copies"] = Value::Array(copies);
+    report["regions"] = Value::Array(regions);
+    Ok(report)
 }
 
-/// The files one folder holds, as sorted relative paths.
-fn folder_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    let mut stack = vec![folder.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&dir)?.filter_map(|entry| entry.ok()).collect();
-        entries.sort_by_key(|entry| entry.path());
-        for entry in entries {
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.is_dir() {
-                stack.push(path);
-            } else if metadata.is_file() {
-                if let Ok(relative) = path.strip_prefix(folder) {
-                    out.push(relative.to_path_buf());
-                }
+struct FolderFiles {
+    paths: AccountedVec<PathBuf>,
+    text: BudgetLease,
+}
+
+/// Stream directory entries and sort the resulting relative paths in place.
+/// The stack and the retained inventory share the operation's ceiling.
+fn folder_files(folder: &Path, policy: &BudgetPolicy) -> R<FolderFiles> {
+    let yolo = policy.mode.is_yolo();
+    let mut files = FolderFiles {
+        paths: AccountedVec::new("copy_repair.files", yolo),
+        text: BudgetLease::empty(),
+    };
+    let mut stack = AccountedVec::new("copy_repair.directories", yolo);
+    let root = BudgetLease::reserve(
+        "copy_repair.directory",
+        folder.as_os_str().len() as u64,
+        yolo,
+    )?;
+    stack.push((folder.to_path_buf(), root))?;
+    let listing_error = |error| format!("The source folder cannot be listed: {error}");
+    while let Some((dir, _directory)) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(listing_error)? {
+            let entry = entry.map_err(listing_error)?;
+            let kind = entry.file_type().map_err(listing_error)?;
+            if kind.is_dir() {
+                let path = entry.path();
+                let lease =
+                    BudgetLease::reserve("copy_repair.directory", path.capacity() as u64, yolo)?;
+                stack.push((path, lease))?;
+            } else if kind.is_file() {
+                let path = entry.path();
+                let relative = path.strip_prefix(folder).map_err(|e| e.to_string())?;
+                let bytes = files
+                    .text
+                    .reserved_bytes()
+                    .checked_add(relative.as_os_str().len() as u64)
+                    .ok_or("folder path size overflow")?;
+                files.text.resize("copy_repair.file_names", bytes, yolo)?;
+                let mut name = PathBuf::new();
+                name.try_reserve_exact(relative.as_os_str().len())
+                    .map_err(|e| format!("cannot allocate folder path: {e}"))?;
+                name.push(relative);
+                files.paths.push(name)?;
             }
         }
     }
-    out.sort();
-    Ok(out)
-}
-
-/// Resolve one candidate copy to the file that would supply one source file.
-fn resolve_copy_file(source_file: &Path, candidate: &Path) -> Option<PathBuf> {
-    if candidate.is_dir() {
-        let resolved = candidate.join(source_file);
-        resolved.is_file().then_some(resolved)
-    } else if candidate.is_file() && candidate.file_name() == source_file.file_name() {
-        Some(candidate.to_path_buf())
-    } else {
-        None
-    }
+    files.paths.sort_unstable();
+    Ok(files)
 }
 
 /// The whole repair run: scan, judge, plan, optionally write, and report.
@@ -1647,6 +1721,7 @@ pub fn run(options: &Options) -> R<Value> {
         .clone()
         .unwrap_or_else(|| options.default_output());
 
+    let mut report_lease = BudgetLease::empty();
     let mut report = if is_dir {
         run_folder(
             options,
@@ -1655,6 +1730,7 @@ pub fn run(options: &Options) -> R<Value> {
             block_size,
             budget_config,
             &policy,
+            &mut report_lease,
             &mut warnings,
         )?
     } else {
@@ -1665,6 +1741,7 @@ pub fn run(options: &Options) -> R<Value> {
             block_size,
             budget_config,
             &policy,
+            &mut report_lease,
             &mut warnings,
         )?
     };
@@ -1691,6 +1768,7 @@ fn run_file(
     block_size: u64,
     budget_config: BudgetConfig,
     policy: &BudgetPolicy,
+    report_lease: &mut BudgetLease,
     warnings: &mut Vec<String>,
 ) -> R<Value> {
     let source_scan = scan_file_parallel(&options.source, block_size, workers, false, policy)
@@ -1701,14 +1779,13 @@ fn run_file(
             ),
             ScanError::Budget(msg) => msg,
         })?;
-    let source_len = source_scan.size;
     if source_scan.hashes.is_empty() {
         warnings.push("the source is empty; there is nothing to repair".into());
     }
 
-    let (scanned, candidate_leases) = scan_candidates(
+    let scanned = scan_candidates(
         &options.copies,
-        options.source.file_name().and_then(|name| name.to_str()),
+        SourceName::File(options.source.file_name().and_then(|name| name.to_str())),
         &source_scan.hashes,
         block_size,
         options.min_match_percent,
@@ -1717,27 +1794,15 @@ fn run_file(
         policy,
     )?;
     if scanned
+        .entries
         .iter()
-        .any(|candidate| candidate.resolved.is_some())
+        .any(|copy| copy.candidate.resolved.is_some())
     {
         warnings.push("a folder candidate was resolved to the file it is named after".into());
     }
 
-    let (verdicts, plan_sources, bytes_recovered) =
-        plan_verdicts(source_len, &source_scan.hashes, &scanned, block_size);
-    let plan = FilePlan {
-        size: source_len,
-        verdicts,
-        bytes_recovered,
-        copies: scanned,
-    };
-    // Release block hash tables before streaming I/O and MPEG-2 inspection.
-    drop(source_scan);
-    drop(candidate_leases);
-
-    let counts = plan.counts();
-    let matched = plan.copies.iter().any(|candidate| candidate.same_content);
-
+    let plan = plan_verdicts(source_scan, scanned, block_size, policy)?;
+    let matched = plan.matched();
     let media_source = inspect_media_file(&options.source, &options.source, policy)?;
     if !matched && options.action == Action::Repair {
         return Err(format!(
@@ -1745,13 +1810,21 @@ fn run_file(
             options.source.display()
         ));
     }
+    let mut report = plan_report(&plan, None, block_size, report_lease, policy)?;
+    let mut replacements = AccountedVec::new("copy_repair.replacements", policy.mode.is_yolo());
+    let name = Path::new(options.source.file_name().unwrap_or_default());
+    plan.append_replacements(options, name, &mut replacements)?;
+    let size = plan.size;
+    drop(plan);
+    let plan = StreamPlan {
+        size,
+        replacements: &replacements,
+    };
     let (written, media) = if options.action == Action::Repair {
         let written = write_repaired_file(
             output,
             &options.source,
-            source_len,
-            &plan_sources,
-            block_size,
+            &plan,
             options.overwrite,
             output == &options.source,
             policy,
@@ -1760,32 +1833,14 @@ fn run_file(
         media["written"] = json!(written);
         (written, media)
     } else {
-        let mut media = inspect_media_planned(
-            output,
-            &options.source,
-            source_len,
-            &plan_sources,
-            block_size,
-            policy,
-        )?;
+        let mut media = inspect_media_planned(output, &options.source, &plan, policy)?;
         media["written"] = json!(false);
         (false, media)
     };
 
-    let mut report = json!({
-        "written": written,
-        "copies": plan.copies.iter().map(candidate_report).collect::<Vec<_>>(),
-        "blocks": {
-            "total": counts[0] + counts[1] + counts[2],
-            "intact": counts[0],
-            "repaired": counts[1],
-            "unrecoverable": counts[2],
-        },
-        "bytes_recovered": plan.bytes_recovered,
-        "regions": merged_regions(source_len, &plan.verdicts, block_size),
-        "media": media,
-        "media_source": media_source,
-    });
+    report["written"] = json!(written);
+    report["media"] = media;
+    report["media_source"] = media_source;
     if !matched {
         report["note"] = json!(
             "no candidate copy carries the same source content; nothing can be matched, so nothing is written"
@@ -1795,10 +1850,18 @@ fn run_file(
 }
 
 struct PlannedFolderFile {
-    relative: PathBuf,
-    source_path: PathBuf,
-    source_len: u64,
-    plan_sources: Vec<BlockSource>,
+    size: u64,
+    replacements: std::ops::Range<usize>,
+    needs_write: bool,
+}
+
+impl PlannedFolderFile {
+    fn stream<'a>(&self, replacements: &'a [Replacement<'a>]) -> StreamPlan<'a> {
+        StreamPlan {
+            size: self.size,
+            replacements: &replacements[self.replacements.clone()],
+        }
+    }
 }
 
 /// The disc-folder repair path: every file of the folder is planned first so
@@ -1810,22 +1873,39 @@ fn run_folder(
     block_size: u64,
     budget_config: BudgetConfig,
     policy: &BudgetPolicy,
+    report_lease: &mut BudgetLease,
     warnings: &mut Vec<String>,
 ) -> R<Value> {
-    let files = folder_files(&options.source)
-        .map_err(|error| format!("The source folder cannot be listed: {error}"))?;
+    let inventory = folder_files(&options.source, policy)?;
+    let files = inventory.paths.as_slice();
     if files.is_empty() {
         warnings.push("the source folder holds no files".into());
     }
 
-    let mut file_reports = Vec::with_capacity(files.len());
-    let mut planned_files = Vec::with_capacity(files.len());
+    let yolo = policy.mode.is_yolo();
+    let array_bytes = files
+        .len()
+        .checked_mul(std::mem::size_of::<Value>())
+        .ok_or("folder report size overflow")?;
+    report_lease.resize("copy_repair.report", array_bytes as u64, yolo)?;
+    let mut file_reports = report_array(files.len())?;
+    let mut planned_files = AccountedVec::try_with_exact_capacity(
+        if options.action == Action::Repair {
+            files.len()
+        } else {
+            0
+        },
+        "copy_repair.folder_plans",
+        "folder plans",
+        yolo,
+    )?;
+    let mut replacements = AccountedVec::new("copy_repair.replacements", yolo);
     let mut totals = [0u64; 4];
     let mut bytes_recovered_total = 0u64;
     let mut files_repaired = 0u64;
     let mut any_same_content = false;
 
-    for file in &files {
+    for file in files {
         let source_path = options.source.join(file);
         let source_scan = scan_file_parallel(&source_path, block_size, workers, false, policy)
             .map_err(|err| match err {
@@ -1835,116 +1915,40 @@ fn run_folder(
                 ),
                 ScanError::Budget(msg) => msg,
             })?;
-        let source_len = source_scan.size;
-
-        // Resolve this file's copies, then hash every resolved file in
-        // parallel. A folder candidate supplies its same-named relative; a
-        // file candidate supplies only the file it is named after.
-        let mut resolved_paths = Vec::with_capacity(options.copies.len());
-        let mut named_paths = Vec::with_capacity(options.copies.len());
-        let mut to_scan = Vec::new();
-        let mut need_whole = Vec::new();
-        let mut sidecars = Vec::new();
-        for candidate in &options.copies {
-            named_paths.push(candidate.clone());
-            let resolved = resolve_copy_file(file, candidate);
-            if let Some(ref resolved_path) = resolved {
-                let sidecar = read_sidecar(resolved_path);
-                need_whole.push(sidecar.is_some());
-                sidecars.push(sidecar);
-                to_scan.push(resolved_path.clone());
-            }
-            resolved_paths.push(resolved);
-        }
-
-        let scans = parallel_scan_files(
-            &to_scan,
-            &need_whole,
+        let copies = scan_candidates(
+            &options.copies,
+            SourceName::Relative(file),
+            &source_scan.hashes,
             block_size,
+            options.min_match_percent,
             workers,
             budget_config,
             policy,
         )?;
-        let mut scan_iter = scans.into_iter();
-        let mut sidecar_iter = sidecars.into_iter();
-        let mut candidates = Vec::with_capacity(named_paths.len());
-        let mut candidate_leases = Vec::with_capacity(named_paths.len());
-        for (named, resolved) in named_paths.iter().zip(&resolved_paths) {
-            let (scanned, sidecar) = match resolved {
-                Some(_) => (
-                    scan_iter.next().flatten(),
-                    sidecar_iter.next().flatten(),
-                ),
-                None => (None, None),
-            };
-            let (mut candidate, lease) = judge_scan(
-                named.clone(),
-                resolved.clone(),
-                resolved.as_ref().is_some_and(|path| path.is_dir()),
-                scanned,
-                sidecar,
-                &source_scan.hashes,
-                options.min_match_percent,
-            );
-            if resolved.is_none() {
-                candidate.reason = if named.is_dir() {
-                    "the candidate folder does not hold this file".into()
-                } else if named.is_file() {
-                    "the candidate copy is named after a different file".into()
-                } else {
-                    "the candidate copy does not exist".into()
-                };
-            }
-            if candidate.same_content {
-                any_same_content = true;
-            }
-            candidates.push(candidate);
-            candidate_leases.push(lease);
+        let plan = plan_verdicts(source_scan, copies, block_size, policy)?;
+        any_same_content |= plan.matched();
+        for (total, count) in totals[..3].iter_mut().zip(plan.counts) {
+            *total += count;
         }
-
-        let (verdicts, plan_sources, bytes_recovered) =
-            plan_verdicts(source_len, &source_scan.hashes, &candidates, block_size);
-        let plan = FilePlan {
-            size: source_len,
-            verdicts,
-            bytes_recovered,
-            copies: candidates,
-        };
-        let block_count = source_scan.hashes.len() as u64;
-        // Release this file's hash tables before advancing to the next file.
-        drop(source_scan);
-        drop(candidate_leases);
-
-        let counts = plan.counts();
-        totals[0] += counts[0];
-        totals[1] += counts[1];
-        totals[2] += counts[2];
-        totals[3] += block_count;
-        bytes_recovered_total = bytes_recovered_total.saturating_add(bytes_recovered);
-        if counts[1] > 0 {
+        totals[3] += plan.counts.iter().sum::<u64>();
+        bytes_recovered_total = bytes_recovered_total.saturating_add(plan.bytes_recovered);
+        if plan.counts[1] > 0 {
             files_repaired += 1;
         }
-
-        file_reports.push(json!({
-            "path": file.to_string_lossy(),
-            "size": plan.size,
-            "blocks": {
-                "total": counts[0] + counts[1] + counts[2],
-                "intact": counts[0],
-                "repaired": counts[1],
-                "unrecoverable": counts[2],
-            },
-            "bytes_recovered": plan.bytes_recovered,
-            "copies": plan.copies.iter().map(candidate_report).collect::<Vec<_>>(),
-            "regions": merged_regions(source_len, &plan.verdicts, block_size),
-        }));
-
-        planned_files.push(PlannedFolderFile {
-            relative: file.clone(),
-            source_path,
-            source_len,
-            plan_sources,
-        });
+        file_reports.push(plan_report(
+            &plan,
+            Some(file),
+            block_size,
+            report_lease,
+            policy,
+        )?);
+        if options.action == Action::Repair {
+            planned_files.push(PlannedFolderFile {
+                size: plan.size,
+                replacements: plan.append_replacements(options, file, &mut replacements)?,
+                needs_write: false,
+            })?;
+        }
     }
 
     let mut written_any = false;
@@ -1975,35 +1979,30 @@ fn run_folder(
         }
 
         let in_place = output == &options.source;
-        let mut to_write = Vec::with_capacity(planned_files.len());
-        for planned in &planned_files {
-            let target = output.join(&planned.relative);
-            let needs_write = check_write_target(
-                &target,
-                &planned.source_path,
-                planned.source_len,
-                &planned.plan_sources,
-                block_size,
+        for (file, planned) in files.iter().zip(planned_files.iter_mut()) {
+            planned.needs_write = check_write_target(
+                &output.join(file),
+                &options.source.join(file),
+                &planned.stream(&replacements),
                 options.overwrite,
                 in_place,
                 policy,
             )?;
-            if needs_write {
-                to_write.push((target, planned));
+        }
+        for (file, planned) in files.iter().zip(planned_files.iter()) {
+            if planned.needs_write {
+                stream_write_planned(
+                    &output.join(file),
+                    &options.source.join(file),
+                    &planned.stream(&replacements),
+                    policy,
+                )?;
+                written_any = true;
             }
         }
-        for (target, planned) in to_write {
-            stream_write_planned(
-                &target,
-                &planned.source_path,
-                planned.source_len,
-                &planned.plan_sources,
-                block_size,
-                policy,
-            )?;
-            written_any = true;
-        }
     }
+    drop(planned_files);
+    drop(replacements);
 
     // Inspect the first MPEG-2 file of the folder, honestly naming it.
     let media = match files.iter().find(|file| is_mpeg2_path(file)) {
@@ -2028,7 +2027,6 @@ fn run_folder(
 
     let mut report = json!({
         "written": written_any,
-        "files": file_reports,
         "files_repaired": files_repaired,
         "blocks": {
             "total": totals[3],
@@ -2039,6 +2037,7 @@ fn run_folder(
         "bytes_recovered": bytes_recovered_total,
         "media": media,
     });
+    report["files"] = Value::Array(file_reports);
     if !any_same_content {
         report["note"] = json!(
             "no candidate copy carries the same source content; nothing can be matched, so nothing is written"
@@ -2048,9 +2047,8 @@ fn run_folder(
 }
 
 /// The JSON report of one scanned candidate.
-fn candidate_report(candidate: &Candidate) -> Value {
-    json!({
-        "path": candidate.path.to_string_lossy(),
+fn candidate_report(candidate: &Candidate) -> R<Value> {
+    let mut report = json!({
         "exists": candidate.exists,
         "kind": if candidate.is_dir { "folder" } else { "file" },
         "size": candidate.size,
@@ -2058,8 +2056,10 @@ fn candidate_report(candidate: &Candidate) -> Value {
         "agreement_percent": (candidate.agreement_percent * 10.0).round() / 10.0,
         "covered_blocks": candidate.covered_blocks,
         "sidecar_verified": candidate.sidecar,
-        "reason": candidate.reason,
-    })
+    });
+    report["path"] = report_text(&[&candidate.path.to_string_lossy()])?;
+    report["reason"] = report_text(&[&candidate.reason])?;
+    Ok(report)
 }
 
 fn is_mpeg2_path(path: &Path) -> bool {
@@ -2199,9 +2199,7 @@ fn inspect_media_file(ext_path: &Path, file_path: &Path, policy: &BudgetPolicy) 
 fn inspect_media_planned(
     ext_path: &Path,
     source_path: &Path,
-    source_len: u64,
-    plan_sources: &[BlockSource],
-    block_size: u64,
+    plan: &StreamPlan<'_>,
     policy: &BudgetPolicy,
 ) -> R<Value> {
     if !is_mpeg2_path(ext_path) {
@@ -2211,14 +2209,9 @@ fn inspect_media_planned(
     let (_lease, _, chunk_bytes) =
         reserve_io_buffers("copy_repair.inspect_buffer", policy, 1, preferred)?;
     let mut inspector = Mpeg2Inspector::new(policy.mode.is_yolo());
-    stream_planned_bytes(
-        source_path,
-        source_len,
-        plan_sources,
-        block_size,
-        chunk_bytes,
-        |slice| inspector.push_chunk(slice),
-    )?;
+    stream_planned_bytes(source_path, plan, chunk_bytes, |slice| {
+        inspector.push_chunk(slice)
+    })?;
     Ok(inspector.finish())
 }
 
