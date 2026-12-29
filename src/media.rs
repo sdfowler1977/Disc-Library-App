@@ -403,6 +403,24 @@ impl PreviewAudio {
 
 /// Decode the audio track of a preview source to 16-bit PCM, paced in real time, and record levels.
 pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
+    preview_audio_range(src, stats, 0, u64::MAX)
+}
+
+/// Decode the audio track of a preview source over a loop span, paced in real
+/// time from the span start and stopped at the span end.
+///
+/// The decode counter still starts at zero, so the media clock of every
+/// sample is the true clock of the source; samples that end before `from_ms`
+/// are dropped from the levels and from the pace, and the wall clock of the
+/// span start becomes the pacing origin. Decoding stops once the media clock
+/// passes `to_ms`, so a `to_ms` of `u64::MAX` bounds the span only by the
+/// source and the standing 30 s preview cap measured from `from_ms`.
+pub fn preview_audio_range(
+    src: &Path,
+    stats: &std::sync::Arc<PreviewAudio>,
+    from_ms: u64,
+    to_ms: u64,
+) -> R<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let _s = Session::new()?;
     let r = C::reader(src)?;
@@ -417,8 +435,8 @@ pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> 
     if bits != 16 {
         return Err(format!("Preview audio format unavailable ({bits}-bit)"));
     }
-    let start = std::time::Instant::now();
     let mut decoded = 0u64;
+    let mut origin: Option<std::time::Instant> = None;
     loop {
         let (sample, _ts, f) = r.read(A)?;
         if f & 2 != 0 {
@@ -436,16 +454,20 @@ pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> 
             Ok(((p.len() / 2 / channels) as u64, peak))
         })?;
         decoded += count;
+        let media_ms = decoded * 1000 / hz;
+        if media_ms > to_ms || media_ms > from_ms.saturating_add(30_000) {
+            break;
+        }
+        if media_ms <= from_ms {
+            continue;
+        }
+        let origin = *origin.get_or_insert_with(std::time::Instant::now);
         stats.samples.fetch_add(count * channels as u64, Relaxed);
         stats.peak.fetch_max(peak, Relaxed);
         stats.recent_peak.store(peak, Relaxed);
-        let media_ms = decoded * 1000 / hz;
-        if media_ms > 30000 {
-            break;
-        }
-        let elapsed = start.elapsed().as_millis() as u64;
-        if media_ms > elapsed {
-            std::thread::sleep(std::time::Duration::from_millis(media_ms - elapsed));
+        let elapsed = origin.elapsed().as_millis() as u64;
+        if media_ms - from_ms > elapsed {
+            std::thread::sleep(std::time::Duration::from_millis(media_ms - from_ms - elapsed));
         }
     }
     stats.done.store(true, Relaxed);

@@ -178,3 +178,16 @@ pub fn preview_audio(source: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<(
     stats.done.store(true, Relaxed);
     Ok(())
 }
+
+/// Read the audio track of a preview source over a loop span.
+///
+/// This platform carries no decoded preview sound, so the span bounds the
+/// video clock only; the probe still reports the length of the track.
+pub fn preview_audio_range(
+    source: &Path,
+    stats: &std::sync::Arc<PreviewAudio>,
+    _from_ms: u64,
+    _to_ms: u64,
+) -> R<()> {
+    preview_audio(source, stats)
+}

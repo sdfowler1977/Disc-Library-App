@@ -1743,6 +1743,36 @@ impl App {
                         if !self.preview_view.transport.scrubbing {
                             self.preview_view.transport.seek_ms(ms_u64);
                             self.ms = ms;
+                            // A frame at or past the loop end hands the
+                            // decision to the loop clock: the stream and the
+                            // audio restart inside the span, or the budget is
+                            // spent and the preview pauses at the loop end.
+                            if let Some(advance) = self.preview_view.transport.loop_wrap(ms_u64) {
+                                let (at_ms, finished) = match advance {
+                                    crate::playback_loops::LoopAdvance::Continue {
+                                        at_ms,
+                                    } => (at_ms, false),
+                                    crate::playback_loops::LoopAdvance::Finished {
+                                        at_ms,
+                                    } => (at_ms, true),
+                                };
+                                self.ms = at_ms as i64;
+                                if finished {
+                                    self.paused = true;
+                                    self.preview_view.message = "Loop finished.".into();
+                                    self.stream = None;
+                                } else {
+                                    let source =
+                                        self.preview_source.clone().unwrap_or_default();
+                                    let end = self
+                                        .preview_view
+                                        .transport
+                                        .loop_spec()
+                                        .map_or(at_ms, |(_, end, _)| end);
+                                    self.spawn_preview_stream(&source, at_ms, false);
+                                    self.spawn_preview_audio(&source, at_ms, end);
+                                }
+                            }
                         }
                         change = true
                     }
@@ -1828,12 +1858,54 @@ impl App {
             None => crate::preview_viewport::Picture::empty(),
         };
         self.preview_view.set_picture(picture);
+        // An item may carry an armed loop: the preview opens at the loop
+        // start and the transport repeats the span on the loop clock.
+        let active = crate::playback_loops::active_loop_for(&path);
+        let armed = active.as_ref().filter(|repeat| {
+            self.preview_view
+                .transport
+                .set_loop(repeat.start_ms, repeat.end_ms, repeat.repeats)
+                .is_ok()
+        });
+        let (from_ms, loop_end) = match armed {
+            Some(repeat) => {
+                self.preview_view.transport.seek_ms(repeat.start_ms);
+                (repeat.start_ms, repeat.end_ms)
+            }
+            None => (0, u64::MAX),
+        };
         self.preview_view.message = "Opening video…".into();
         self.preview_view.transport.play();
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
         self.viewport.configure_preview(&path, Self::display_targets());
+        self.page = Page::Preview;
+        self.spawn_preview_audio(&path, from_ms, loop_end);
+        self.spawn_preview_stream(&path, from_ms, true);
+    }
+
+    /// Open the preview audio of a source over a span. A span of
+    /// `(0, u64::MAX)` covers the whole source; a loop span starts the pace
+    /// at the loop start and stops the decode at the loop end, so the sound
+    /// and the picture share one clock across the wrap.
+    fn spawn_preview_audio(&mut self, path: &std::path::Path, from_ms: u64, to_ms: u64) {
+        let audio_path = path.to_path_buf();
+        let stats = std::sync::Arc::new(media::PreviewAudio::default());
+        self.preview_audio = stats.clone();
+        thread::spawn(move || {
+            if let Err(e) = media::preview_audio_range(&audio_path, &stats, from_ms, to_ms) {
+                eprintln!("Preview audio: {e}");
+            }
+        });
+    }
+
+    /// Open the preview video stream of a source. Frames that end before
+    /// `from_ms` are decoded and dropped, so resuming inside a loop keeps the
+    /// picture on the same timeline as the audio. The crop guide is measured
+    /// on the first picture only when `probe` is set.
+    fn spawn_preview_stream(&mut self, path: &std::path::Path, from_ms: u64, probe: bool) {
+        let path = path.to_path_buf();
         let (tx, rx) = mpsc::sync_channel(1);
         self.stream = Some(rx);
         // The framing is measured on the picture itself, so the guide is
@@ -1842,20 +1914,15 @@ impl App {
         // never waits for a peer.
         let (crop_tx, crop_rx) = mpsc::channel();
         self.crop = Some(crop_rx);
-        self.page = Page::Preview;
-        let stats = std::sync::Arc::new(media::PreviewAudio::default());
-        self.preview_audio = stats.clone();
-        let audio_path = path.clone();
+        let from = from_ms as i64;
         thread::spawn(move || {
-            if let Err(e) = media::preview_audio(&audio_path, &stats) {
-                eprintln!("Preview audio: {e}");
-            }
-        });
-        thread::spawn(move || {
-            let mut prev = 0;
+            let mut prev = from;
             let mut last = Instant::now();
-            let mut asked = false;
+            let mut asked = !probe;
             let result = media::preview(&path, |p, size, ms| {
+                if ms < from {
+                    return true;
+                }
                 let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
                 thread::sleep(target.saturating_sub(last.elapsed()));
                 prev = ms;
@@ -2394,6 +2461,10 @@ impl App {
                         self.paused = true;
                         self.sync_preview_frame_to_transport();
                     }
+                    crate::preview_viewport::Control::MarkA
+                    | crate::preview_viewport::Control::MarkB => {
+                        self.run_loop_mark(false, ctrl == crate::preview_viewport::Control::MarkA);
+                    }
                     _ => {}
                 }
                 return true;
@@ -2409,6 +2480,10 @@ impl App {
                     | crate::preview_viewport::Control::StepForward
                     | crate::preview_viewport::Control::Scrub => {
                         self.sync_operation_preview_frame();
+                    }
+                    crate::preview_viewport::Control::MarkA
+                    | crate::preview_viewport::Control::MarkB => {
+                        self.run_loop_mark(true, ctrl == crate::preview_viewport::Control::MarkA);
                     }
                     _ => {}
                 }
@@ -2592,7 +2667,68 @@ impl App {
                 }
                 true
             }
+            "pv:mark_a" => {
+                self.run_loop_mark(on_ops, true);
+                true
+            }
+            "pv:mark_b" => {
+                self.run_loop_mark(on_ops, false);
+                true
+            }
             _ => false,
+        }
+    }
+
+    /// Mark the start or the end of a loop at the playhead on the surface
+    /// that is showing. The marking grid and the repeat budget come from the
+    /// runtime settings, and the surface announces what the mark did.
+    fn run_loop_mark(&mut self, on_operations: bool, start: bool) {
+        let snap = self
+            .studio_settings
+            .get_u64(crate::playback_loops::SNAP_SETTING)
+            .unwrap_or(0);
+        let repeats = self
+            .studio_settings
+            .get_u64(crate::playback_loops::REPEATS_SETTING)
+            .unwrap_or(0);
+        let mark = if on_operations {
+            let transport = &mut self.operation.preview_view.transport;
+            if start {
+                transport.mark_start(snap, repeats)
+            } else {
+                transport.mark_end(snap, repeats)
+            }
+        } else {
+            let transport = &mut self.preview_view.transport;
+            if start {
+                transport.mark_start(snap, repeats)
+            } else {
+                transport.mark_end(snap, repeats)
+            }
+        };
+        let seconds = |ms: u64| format!("{:.1}s", ms as f64 / 1000.0);
+        let budget = match repeats {
+            0 => "repeating without end".to_string(),
+            1 => "repeating once".to_string(),
+            count => format!("repeating {count} times"),
+        };
+        let message = match &mark {
+            crate::playback_loops::LoopMark::Held { at_ms } => format!(
+                "Loop {} held at {}. Mark the other end to set the loop.",
+                if start { "start" } else { "end" },
+                seconds(*at_ms)
+            ),
+            crate::playback_loops::LoopMark::Set { start_ms, end_ms } => {
+                format!("Loop set: {} to {}, {}.", seconds(*start_ms), seconds(*end_ms), budget)
+            }
+            crate::playback_loops::LoopMark::Moved { start_ms, end_ms } => {
+                format!("Loop moved: {} to {}, {}.", seconds(*start_ms), seconds(*end_ms), budget)
+            }
+        };
+        if on_operations {
+            self.operation.preview_view.message = message;
+        } else {
+            self.preview_view.message = message;
         }
     }
     /// The displays the desktop is made of.

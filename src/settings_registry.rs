@@ -2080,6 +2080,30 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        // The A-B repeat loops of the player.
+        descriptor(
+            "playback_loops.default_repeats",
+            "Loop repeat budget",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::BoundedInt {
+                min: 0,
+                max: 1_000_000,
+            },
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "playback_loops.mark_snap_ms",
+            "Loop mark grid",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 5_000 },
+            BOTH_MODES,
+            2,
+        ),
         // The registry itself.
         descriptor(
             MODE_KEY,
@@ -6656,6 +6680,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "tga_sequence_export",
         "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
+        r#"{}"#,
+    ),
+    (
+        "playback_loops",
+        "A-B repeat loops for the player (set, list, delete, clear, activate, export). Save a named span of a media item, repeat it a whole number of times or without end, activate the loop an item plays, and export the span as a clip of its own",
         r#"{}"#,
     ),
 ];

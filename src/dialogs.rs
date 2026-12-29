@@ -309,6 +309,8 @@ impl App {
                     crate::preview_viewport::Control::Compare => "pv:compare",
                     crate::preview_viewport::Control::Scrub => "pv:scrub",
                     crate::preview_viewport::Control::Split => "pv:split",
+                    crate::preview_viewport::Control::MarkA => "pv:mark_a",
+                    crate::preview_viewport::Control::MarkB => "pv:mark_b",
                 };
                 self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
             }
@@ -3628,7 +3630,7 @@ impl App {
                     self.preview_view.transport.play();
                 }
             }
-            "pv:step_back" | "pv:step_forward" | "pv:compare" => {
+            "pv:step_back" | "pv:step_forward" | "pv:compare" | "pv:mark_a" | "pv:mark_b" => {
                 self.preview_view_command(key);
             }
             "pv:scrub" | "pv:split" => {}

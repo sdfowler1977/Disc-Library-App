@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:021ba1646ebdb2c416bb692ad2590a49bff2e6c3529af19fc3869d7ee2912116",
+  "content_digest": "sha256:8b4bc1af56428c471c23fdcf1121e99a59ed30fd87cc100f4bc97e5c0d4eb90d",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -3146,6 +3146,25 @@
         "background:text",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "playback_loops": {
+      "label": "Playback loops",
+      "actions": [
+        "set",
+        "list",
+        "delete",
+        "clear",
+        "activate",
+        "export"
+      ],
+      "fields": [
+        "source:path",
+        "name:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "repeats:uint",
+        "output:path"
       ]
     },
     "spherical_video": {

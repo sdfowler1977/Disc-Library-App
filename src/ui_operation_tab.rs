@@ -6393,6 +6393,84 @@ fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_playback_loops_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let span = |a: u64, b: u64| {
+        format!(
+            "{:.1}s to {:.1}s",
+            a as f64 / 1000.0,
+            b as f64 / 1000.0
+        )
+    };
+    let budget = |repeats: u64| match repeats {
+        0 => "without end".to_string(),
+        1 => "once".to_string(),
+        count => format!("{count} times"),
+    };
+    let name = response["name"].as_str().unwrap_or("");
+    match response["action"].as_str().unwrap_or("") {
+        "set" => lines.push(format!(
+            "Loop {name:?} saved: {} · repeating {}",
+            span(
+                response["start_ms"].as_u64().unwrap_or(0),
+                response["end_ms"].as_u64().unwrap_or(0),
+            ),
+            budget(response["repeats"].as_u64().unwrap_or(0)),
+        )),
+        "list" => {
+            lines.push(format!(
+                "{} saved loop(s)",
+                response["count"].as_u64().unwrap_or(0)
+            ));
+            if let Some(loops) = response["loops"].as_array() {
+                for entry in loops {
+                    let active = if entry["active"].as_bool().unwrap_or(false) {
+                        " · active"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "  {} · {} · repeating {}{active}",
+                        entry["name"].as_str().unwrap_or(""),
+                        span(
+                            entry["start_ms"].as_u64().unwrap_or(0),
+                            entry["end_ms"].as_u64().unwrap_or(0),
+                        ),
+                        budget(entry["repeats"].as_u64().unwrap_or(0)),
+                    ));
+                }
+            }
+        }
+        "delete" => lines.push(format!("Loop {name:?} deleted.")),
+        "clear" => lines.push(format!(
+            "{} loop(s) cleared for the source.",
+            response["cleared"].as_u64().unwrap_or(0)
+        )),
+        "activate" => lines.push(format!(
+            "Loop {name:?} is the one the item plays."
+        )),
+        "export" => {
+            lines.push(format!(
+                "Loop {name:?} exported: {} · {} track(s)",
+                span(
+                    response["start_ms"].as_u64().unwrap_or(0),
+                    response["end_ms"].as_u64().unwrap_or(0),
+                ),
+                response["tracks"].as_u64().unwrap_or(0),
+            ));
+            lines.push(format!(
+                "Clip length: {:.1}s",
+                response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0
+            ));
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        other => lines.push(format!("Loop action {other:?} completed.")),
+    }
+    lines
+}
+
 fn format_video_stabilizer_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -10475,6 +10553,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "playback_loops" {
+            let lines = format_playback_loops_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "legacy_intake" {
             let lines = format_legacy_intake_lines(resp);
             if !lines.is_empty() {
@@ -10824,6 +10908,7 @@ fn operation_result_lines(
                 | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
+                | "playback_loops"
                 | "halftone_print"
         ) {
             let mut lines = Vec::new();
@@ -13973,6 +14058,8 @@ impl App {
                     crate::preview_viewport::Control::Scrub => "op:ab:scrub",
                     crate::preview_viewport::Control::Split => "op:ab:split",
                     crate::preview_viewport::Control::Compare => "op:ab:compare",
+                    crate::preview_viewport::Control::MarkA => "op:ab:mark_a",
+                    crate::preview_viewport::Control::MarkB => "op:ab:mark_b",
                 };
                 self.hits.push(Hit { x: rect.x, y: rect.y, w: rect.w, h: rect.h, action: action.into() });
             }
@@ -14070,9 +14157,11 @@ impl App {
                     self.operation.fields.insert("split_ratio".into(), ratio.to_string());
                 }
                 "op:ab:compare" => { view.comparison.toggle(); }
+                "op:ab:mark_a" => { view.transport.mark_start(0, 0); }
+                "op:ab:mark_b" => { view.transport.mark_end(0, 0); }
                 _ => return Ok(()),
             }
-            if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub") {
+            if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub" | "op:ab:mark_a" | "op:ab:mark_b") {
                 return self.ab_preview_refresh();
             }
             return Ok(());
@@ -17337,6 +17426,8 @@ impl App {
                         crate::preview_viewport::Control::Compare => "pv:compare",
                         crate::preview_viewport::Control::Scrub => "pv:scrub",
                         crate::preview_viewport::Control::Split => "pv:split",
+                        crate::preview_viewport::Control::MarkA => "pv:mark_a",
+                        crate::preview_viewport::Control::MarkB => "pv:mark_b",
                     };
                     self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
                 }
@@ -19487,6 +19578,7 @@ impl App {
                                     | "audio_route"
                                     | "speech_boost"
                                     | "live_voice_chain"
+                                    | "playback_loops"
                             )
                         {
                             CYAN
