@@ -14199,6 +14199,8 @@ impl App {
             }
             if value == "jpeg_xl_sequence_export" {
                 self.operation.workers.clear();
+                self.operation.bool_defaults.insert("progressive".into(), false);
+                self.operation.bool_defaults.insert("yolo".into(), false);
             }
             if value == "midi_control" {
                 // The feedback switch belongs to the mapping. The panel
@@ -32942,6 +32944,38 @@ mod operation_tests {
                 .any(|h| h.action.starts_with("op:choice:bit_depth:")),
             "the JPEG XL sequence export panel exposes bit_depth choice"
         );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:encoding_mode:")),
+            "the JPEG XL sequence export panel exposes encoding_mode choice on page 1"
+        );
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:progressive"),
+            "the JPEG XL sequence export panel exposes progressive toggle on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:max_icc_profile_bytes"),
+            "the JPEG XL sequence export panel exposes max_icc_profile_bytes on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:memory_budget_bytes"),
+            "the JPEG XL sequence export panel exposes memory_budget_bytes on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:accelerator:")),
+            "the JPEG XL sequence export panel exposes accelerator choice on page 2"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
 
         let escaped_parent = data.path.join("escape-check");
         std::fs::create_dir_all(&escaped_parent).unwrap();
@@ -33001,6 +33035,39 @@ mod operation_tests {
                 "GUI export must write café_{idx:04}.jxl inside output without mojibake"
             );
         }
+
+        // Verify VarDCT, progressive, runtime-configurable max_icc_profile_bytes,
+        // and accelerator controls wire end to end through the GUI.
+        let vardct_output = escaped_parent.join("out-vardct");
+        app.operation.field_mut("output").unwrap().clear();
+        app.action("op:field:output").unwrap();
+        app.input(vardct_output.to_str().unwrap());
+        app.operation.field_mut("name").unwrap().clear();
+        app.action("op:field:name").unwrap();
+        app.input("prog_%04d");
+        app.action("op:choice:encoding_mode:vardct").unwrap();
+        app.action("op:toggle:progressive").unwrap();
+        app.action("op:field:quality").unwrap();
+        app.input("90");
+        app.action("op:field:max_icc_profile_bytes").unwrap();
+        app.input("0");
+        app.action("op:choice:accelerator:simd").unwrap();
+        let vardct_payload = app.operation.payload().unwrap();
+        let vardct_json: serde_json::Value = serde_json::from_str(&vardct_payload).unwrap();
+        assert_eq!(vardct_json["encoding_mode"], serde_json::json!("vardct"));
+        assert_eq!(vardct_json["progressive"], serde_json::json!(true));
+        assert_eq!(vardct_json["max_icc_profile_bytes"], serde_json::json!(0));
+        assert_eq!(vardct_json["accelerator"], serde_json::json!("simd"));
+        let vardct_receipt =
+            crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &vardct_payload)
+                .expect("GUI progressive VarDCT export succeeds");
+        assert_eq!(vardct_receipt["encoding_mode"], "vardct");
+        assert_eq!(vardct_receipt["progressive"], true);
+        assert_eq!(vardct_receipt["passes"], 3);
+        assert_eq!(vardct_receipt["icc_limit_uncapped"], true);
+        assert_eq!(vardct_receipt["memory_admitted"], true);
+        assert_eq!(vardct_receipt["frame_count"], 4);
+        assert!(vardct_output.join("prog_0000.jxl").is_file());
     }
 
     #[test]

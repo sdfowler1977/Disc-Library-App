@@ -1827,9 +1827,1120 @@ unsafe fn composite_over_opaque_bg_rgba16_sse42(
     }
 }
 
+// ---------------------------------------------------------------------------
+// JPEG XL SIMD kernels (scaling, Modular gradient residuals, XYB, 8x8 DCT)
+// ---------------------------------------------------------------------------
+
+/// Scale 16-bit interleaved RGB/RGBA samples to planar `u32` channels at
+/// `bit_depth` (with optional Modular `quant_step > 1`), returning the actual
+/// execution backend label.
+pub fn jxl_scale_deinterleave_rgb16(
+    pixels_rgb16: &[u16],
+    alpha16: Option<&[u16]>,
+    bit_depth: u32,
+    quant_step: u32,
+    planes: &mut [Vec<u32>],
+    allow_simd: bool,
+) -> &'static str {
+    let channels = if alpha16.is_some() { 4 } else { 3 };
+    if planes.len() < channels {
+        return "cpu_scalar";
+    }
+    let pixel_count = (pixels_rgb16.len() / 3).min(planes[0].len());
+    if pixel_count == 0 {
+        return active_vector_backend(allow_simd);
+    }
+
+    if allow_simd && bit_depth < 16 && quant_step <= 1 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; lengths checked above.
+                unsafe {
+                    jxl_scale_deinterleave_rgb16_avx2(
+                        pixels_rgb16,
+                        alpha16,
+                        pixel_count,
+                        bit_depth,
+                        planes,
+                    );
+                }
+                return "x86_64_avx2";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 detected at runtime; lengths checked above.
+                unsafe {
+                    jxl_scale_deinterleave_rgb16_sse42(
+                        pixels_rgb16,
+                        alpha16,
+                        pixel_count,
+                        bit_depth,
+                        planes,
+                    );
+                }
+                return "x86_64_sse4.2";
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON detected at runtime; lengths checked above.
+                unsafe {
+                    jxl_scale_deinterleave_rgb16_neon(
+                        pixels_rgb16,
+                        alpha16,
+                        pixel_count,
+                        bit_depth,
+                        planes,
+                    );
+                }
+                return "arm64_neon";
+            }
+        }
+    }
+
+    jxl_scale_deinterleave_rgb16_scalar(
+        pixels_rgb16,
+        alpha16,
+        pixel_count,
+        bit_depth,
+        quant_step,
+        planes,
+    );
+    "cpu_scalar"
+}
+
+fn jxl_scale_deinterleave_rgb16_scalar(
+    pixels_rgb16: &[u16],
+    alpha16: Option<&[u16]>,
+    pixel_count: usize,
+    bit_depth: u32,
+    quant_step: u32,
+    planes: &mut [Vec<u32>],
+) {
+    let span = (1u32 << bit_depth.min(24)).saturating_sub(1);
+    let scale = |sample: u16| -> u32 {
+        let mut v = if bit_depth >= 16 {
+            u32::from(sample)
+        } else {
+            (u32::from(sample) * span + 32_767) / 65_535
+        };
+        if quant_step > 1 {
+            v = ((v / quant_step) * quant_step + quant_step / 2).min(span);
+        }
+        v
+    };
+    let (p0, rest) = planes.split_at_mut(1);
+    let (p1, rest) = rest.split_at_mut(1);
+    let (p2, rest) = rest.split_at_mut(1);
+    let r_out = &mut p0[0];
+    let g_out = &mut p1[0];
+    let b_out = &mut p2[0];
+    if let Some(a_src) = alpha16 {
+        let a_out = &mut rest[0];
+        for i in 0..pixel_count {
+            let base = i * 3;
+            r_out[i] = scale(pixels_rgb16[base]);
+            g_out[i] = scale(pixels_rgb16[base + 1]);
+            b_out[i] = scale(pixels_rgb16[base + 2]);
+            a_out[i] = scale(a_src.get(i).copied().unwrap_or(0xffff));
+        }
+    } else {
+        for i in 0..pixel_count {
+            let base = i * 3;
+            r_out[i] = scale(pixels_rgb16[base]);
+            g_out[i] = scale(pixels_rgb16[base + 1]);
+            b_out[i] = scale(pixels_rgb16[base + 2]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn jxl_scale_deinterleave_rgb16_avx2(
+    pixels_rgb16: &[u16],
+    alpha16: Option<&[u16]>,
+    pixel_count: usize,
+    bit_depth: u32,
+    planes: &mut [Vec<u32>],
+) {
+    use std::arch::x86_64::*;
+    let span = ((1u32 << bit_depth) - 1) as i32;
+    let vspan = _mm256_set1_epi32(span);
+    let vround = _mm256_set1_epi32(32_767);
+    let vone = _mm256_set1_epi32(1);
+
+    let (p0, rest) = planes.split_at_mut(1);
+    let (p1, rest) = rest.split_at_mut(1);
+    let (p2, rest) = rest.split_at_mut(1);
+    let r_out = &mut p0[0];
+    let g_out = &mut p1[0];
+    let b_out = &mut p2[0];
+
+    let chunks = pixel_count / 8;
+    let mut r_tmp = [0i32; 8];
+    let mut g_tmp = [0i32; 8];
+    let mut b_tmp = [0i32; 8];
+    let mut a_tmp = [0i32; 8];
+    for c in 0..chunks {
+        let base_px = c * 8;
+        for lane in 0..8 {
+            let idx = (base_px + lane) * 3;
+            r_tmp[lane] = i32::from(*pixels_rgb16.get_unchecked(idx));
+            g_tmp[lane] = i32::from(*pixels_rgb16.get_unchecked(idx + 1));
+            b_tmp[lane] = i32::from(*pixels_rgb16.get_unchecked(idx + 2));
+        }
+        let vr = _mm256_loadu_si256(r_tmp.as_ptr() as *const __m256i);
+        let vg = _mm256_loadu_si256(g_tmp.as_ptr() as *const __m256i);
+        let vb = _mm256_loadu_si256(b_tmp.as_ptr() as *const __m256i);
+        let scale_vec = |v: __m256i| -> __m256i {
+            let num = _mm256_add_epi32(_mm256_mullo_epi32(v, vspan), vround);
+            let shifted = _mm256_srli_epi32(num, 16);
+            _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(num, vone), shifted), 16)
+        };
+        _mm256_storeu_si256(r_out.as_mut_ptr().add(base_px) as *mut __m256i, scale_vec(vr));
+        _mm256_storeu_si256(g_out.as_mut_ptr().add(base_px) as *mut __m256i, scale_vec(vg));
+        _mm256_storeu_si256(b_out.as_mut_ptr().add(base_px) as *mut __m256i, scale_vec(vb));
+        if let Some(a_src) = alpha16 {
+            for lane in 0..8 {
+                a_tmp[lane] = i32::from(a_src.get(base_px + lane).copied().unwrap_or(0xffff));
+            }
+            let va = _mm256_loadu_si256(a_tmp.as_ptr() as *const __m256i);
+            _mm256_storeu_si256(
+                rest[0].as_mut_ptr().add(base_px) as *mut __m256i,
+                scale_vec(va),
+            );
+        }
+    }
+    let tail = chunks * 8;
+    if tail < pixel_count {
+        let span_u = (1u32 << bit_depth) - 1;
+        for i in tail..pixel_count {
+            let base = i * 3;
+            r_out[i] = (u32::from(pixels_rgb16[base]) * span_u + 32_767) / 65_535;
+            g_out[i] = (u32::from(pixels_rgb16[base + 1]) * span_u + 32_767) / 65_535;
+            b_out[i] = (u32::from(pixels_rgb16[base + 2]) * span_u + 32_767) / 65_535;
+            if let Some(a_src) = alpha16 {
+                let av = a_src.get(i).copied().unwrap_or(0xffff);
+                rest[0][i] = (u32::from(av) * span_u + 32_767) / 65_535;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn jxl_scale_deinterleave_rgb16_sse42(
+    pixels_rgb16: &[u16],
+    alpha16: Option<&[u16]>,
+    pixel_count: usize,
+    bit_depth: u32,
+    planes: &mut [Vec<u32>],
+) {
+    use std::arch::x86_64::*;
+    let span = ((1u32 << bit_depth) - 1) as i32;
+    let vspan = _mm_set1_epi32(span);
+    let vround = _mm_set1_epi32(32_767);
+    let vone = _mm_set1_epi32(1);
+
+    let (p0, rest) = planes.split_at_mut(1);
+    let (p1, rest) = rest.split_at_mut(1);
+    let (p2, rest) = rest.split_at_mut(1);
+    let r_out = &mut p0[0];
+    let g_out = &mut p1[0];
+    let b_out = &mut p2[0];
+
+    let chunks = pixel_count / 4;
+    for c in 0..chunks {
+        let base_px = c * 4;
+        let idx = |l: usize, ch: usize| i32::from(*pixels_rgb16.get_unchecked((base_px + l) * 3 + ch));
+        let vr = _mm_setr_epi32(idx(0, 0), idx(1, 0), idx(2, 0), idx(3, 0));
+        let vg = _mm_setr_epi32(idx(0, 1), idx(1, 1), idx(2, 1), idx(3, 1));
+        let vb = _mm_setr_epi32(idx(0, 2), idx(1, 2), idx(2, 2), idx(3, 2));
+        let scale_vec = |v: __m128i| -> __m128i {
+            let num = _mm_add_epi32(_mm_mullo_epi32(v, vspan), vround);
+            let shifted = _mm_srli_epi32(num, 16);
+            _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(num, vone), shifted), 16)
+        };
+        _mm_storeu_si128(r_out.as_mut_ptr().add(base_px) as *mut __m128i, scale_vec(vr));
+        _mm_storeu_si128(g_out.as_mut_ptr().add(base_px) as *mut __m128i, scale_vec(vg));
+        _mm_storeu_si128(b_out.as_mut_ptr().add(base_px) as *mut __m128i, scale_vec(vb));
+        if let Some(a_src) = alpha16 {
+            let av = |l: usize| i32::from(a_src.get(base_px + l).copied().unwrap_or(0xffff));
+            let va = _mm_setr_epi32(av(0), av(1), av(2), av(3));
+            _mm_storeu_si128(rest[0].as_mut_ptr().add(base_px) as *mut __m128i, scale_vec(va));
+        }
+    }
+    let tail = chunks * 4;
+    if tail < pixel_count {
+        let span_u = (1u32 << bit_depth) - 1;
+        for i in tail..pixel_count {
+            let base = i * 3;
+            r_out[i] = (u32::from(pixels_rgb16[base]) * span_u + 32_767) / 65_535;
+            g_out[i] = (u32::from(pixels_rgb16[base + 1]) * span_u + 32_767) / 65_535;
+            b_out[i] = (u32::from(pixels_rgb16[base + 2]) * span_u + 32_767) / 65_535;
+            if let Some(a_src) = alpha16 {
+                let av = a_src.get(i).copied().unwrap_or(0xffff);
+                rest[0][i] = (u32::from(av) * span_u + 32_767) / 65_535;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn jxl_scale_deinterleave_rgb16_neon(
+    pixels_rgb16: &[u16],
+    alpha16: Option<&[u16]>,
+    pixel_count: usize,
+    bit_depth: u32,
+    planes: &mut [Vec<u32>],
+) {
+    use std::arch::aarch64::*;
+    let span = (1u32 << bit_depth) - 1;
+    let vspan = vdupq_n_u32(span);
+    let vround = vdupq_n_u32(32_767);
+    let vone = vdupq_n_u32(1);
+
+    let (p0, rest) = planes.split_at_mut(1);
+    let (p1, rest) = rest.split_at_mut(1);
+    let (p2, rest) = rest.split_at_mut(1);
+    let r_out = &mut p0[0];
+    let g_out = &mut p1[0];
+    let b_out = &mut p2[0];
+
+    let chunks = pixel_count / 4;
+    for c in 0..chunks {
+        let base_px = c * 4;
+        let ld = vld3_u16(pixels_rgb16.as_ptr().add(base_px * 3));
+        let scale_vec = |v16: uint16x4_t| -> uint32x4_t {
+            let v = vmovl_u16(v16);
+            let num = vmlaq_u32(vround, v, vspan);
+            let shifted = vshrq_n_u32::<16>(num);
+            vshrq_n_u32::<16>(vaddq_u32(vaddq_u32(num, vone), shifted))
+        };
+        vst1q_u32(r_out.as_mut_ptr().add(base_px), scale_vec(ld.0));
+        vst1q_u32(g_out.as_mut_ptr().add(base_px), scale_vec(ld.1));
+        vst1q_u32(b_out.as_mut_ptr().add(base_px), scale_vec(ld.2));
+        if let Some(a_src) = alpha16 {
+            let a_arr = [
+                a_src.get(base_px).copied().unwrap_or(0xffff),
+                a_src.get(base_px + 1).copied().unwrap_or(0xffff),
+                a_src.get(base_px + 2).copied().unwrap_or(0xffff),
+                a_src.get(base_px + 3).copied().unwrap_or(0xffff),
+            ];
+            let va = vld1_u16(a_arr.as_ptr());
+            vst1q_u32(rest[0].as_mut_ptr().add(base_px), scale_vec(va));
+        }
+    }
+    let tail = chunks * 4;
+    for i in tail..pixel_count {
+        let base = i * 3;
+        r_out[i] = (u32::from(pixels_rgb16[base]) * span + 32_767) / 65_535;
+        g_out[i] = (u32::from(pixels_rgb16[base + 1]) * span + 32_767) / 65_535;
+        b_out[i] = (u32::from(pixels_rgb16[base + 2]) * span + 32_767) / 65_535;
+        if let Some(a_src) = alpha16 {
+            let av = a_src.get(i).copied().unwrap_or(0xffff);
+            rest[0][i] = (u32::from(av) * span + 32_767) / 65_535;
+        }
+    }
+}
+
+/// Computes ISO/IEC 18181-1 Modular Gradient predictor residuals and zigzag-packed
+/// unsigned tokens for a rectangular tile `[x0..x0+tw, y0..y0+th)` across all planes.
+///
+/// Uses 4-channel parallel SIMD (`i32x4` across R/G/B/A simultaneously) on x86_64
+/// (SSE4.2 / AVX2) and Arm64 (NEON) for 3- or 4-channel images with bit-exact scalar
+/// fallback. Returns `(tokens, backend_label)`.
+pub fn jxl_modular_gradient_residuals_tile(
+    planes: &[Vec<u32>],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    bit_depth: u32,
+    allow_simd: bool,
+) -> (Vec<u32>, &'static str) {
+    let channels = planes.len();
+    let tile_pixels = tw.saturating_mul(th);
+    if channels == 0 || tile_pixels == 0 {
+        return (Vec::new(), active_vector_backend(allow_simd));
+    }
+
+    if allow_simd && (channels == 3 || channels == 4) && bit_depth <= 24 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 implies SSE4.2; bounds checked via tile coordinates.
+                let tokens = unsafe {
+                    jxl_modular_gradient_tile_sse42(planes, stride, x0, y0, tw, th)
+                };
+                return (tokens, "x86_64_avx2");
+            }
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 verified at runtime.
+                let tokens = unsafe {
+                    jxl_modular_gradient_tile_sse42(planes, stride, x0, y0, tw, th)
+                };
+                return (tokens, "x86_64_sse4.2");
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON verified at runtime.
+                let tokens = unsafe {
+                    jxl_modular_gradient_tile_neon(planes, stride, x0, y0, tw, th)
+                };
+                return (tokens, "arm64_neon");
+            }
+        }
+    }
+
+    (
+        jxl_modular_gradient_tile_scalar(planes, stride, x0, y0, tw, th),
+        "cpu_scalar",
+    )
+}
+
+#[inline]
+fn jxl_pack_signed_i64(value: i64) -> u32 {
+    if value < 0 {
+        ((-value) * 2 - 1) as u32
+    } else {
+        (value * 2) as u32
+    }
+}
+
+fn jxl_modular_gradient_tile_scalar(
+    planes: &[Vec<u32>],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+) -> Vec<u32> {
+    let tile_pixels = tw * th;
+    let mut tokens = Vec::with_capacity(planes.len() * tile_pixels);
+    for plane in planes {
+        let mut prev_row: Vec<u32> = vec![0u32; tw];
+        let mut cur_row: Vec<u32> = vec![0u32; tw];
+        let mut west = 0i64;
+        let mut north = 0i64;
+        let mut nw = 0i64;
+        for dy in 0..th {
+            let row = (y0 + dy) * stride + x0;
+            for dx in 0..tw {
+                let pred = (north + west - nw).clamp(west.min(north), west.max(north));
+                let sample = plane[row + dx];
+                let residual = sample as i64 - pred;
+                tokens.push(jxl_pack_signed_i64(residual));
+                cur_row[dx] = sample;
+                if dx + 1 >= tw {
+                    std::mem::swap(&mut prev_row, &mut cur_row);
+                    if prev_row.len() < tw {
+                        prev_row.resize(tw, 0);
+                    }
+                    let first = prev_row[0] as i64;
+                    north = first;
+                    west = first;
+                    nw = first;
+                } else {
+                    west = sample as i64;
+                    if dy == 0 {
+                        nw = sample as i64;
+                        north = sample as i64;
+                    } else {
+                        nw = north;
+                        north = prev_row[dx + 1] as i64;
+                    }
+                }
+            }
+        }
+    }
+    tokens
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn jxl_modular_gradient_tile_sse42(
+    planes: &[Vec<u32>],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+) -> Vec<u32> {
+    use std::arch::x86_64::*;
+    let channels = planes.len();
+    let tile_pixels = tw * th;
+    let mut tokens = vec![0u32; channels * tile_pixels];
+    let mut prev_row = vec![[0i32; 4]; tw];
+    let mut cur_row = vec![[0i32; 4]; tw];
+    let mut west = _mm_setzero_si128();
+    let mut north = _mm_setzero_si128();
+    let mut nw = _mm_setzero_si128();
+
+    let p0 = &planes[0];
+    let p1 = &planes[1];
+    let p2 = &planes[2];
+    let p3 = if channels == 4 { Some(&planes[3]) } else { None };
+
+    for dy in 0..th {
+        let row = (y0 + dy) * stride + x0;
+        let out_row = dy * tw;
+        for dx in 0..tw {
+            let s0 = p0[row + dx] as i32;
+            let s1 = p1[row + dx] as i32;
+            let s2 = p2[row + dx] as i32;
+            let s3 = p3.map_or(0, |p| p[row + dx] as i32);
+            let sample = _mm_setr_epi32(s0, s1, s2, s3);
+
+            // pred = clamp(north + west - nw, min(west, north), max(west, north))
+            let sum = _mm_sub_epi32(_mm_add_epi32(north, west), nw);
+            let lo = _mm_min_epi32(west, north);
+            let hi = _mm_max_epi32(west, north);
+            let pred = _mm_min_epi32(_mm_max_epi32(sum, lo), hi);
+
+            // residual = sample - pred; zigzag = (res << 1) ^ (res >> 31)
+            let res = _mm_sub_epi32(sample, pred);
+            let packed = _mm_xor_si128(_mm_slli_epi32(res, 1), _mm_srai_epi32(res, 31));
+            let mut lanes = [0u32; 4];
+            _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, packed);
+
+            let idx = out_row + dx;
+            tokens[idx] = lanes[0];
+            tokens[tile_pixels + idx] = lanes[1];
+            tokens[2 * tile_pixels + idx] = lanes[2];
+            if channels == 4 {
+                tokens[3 * tile_pixels + idx] = lanes[3];
+            }
+
+            cur_row[dx] = [s0, s1, s2, s3];
+            if dx + 1 >= tw {
+                std::mem::swap(&mut prev_row, &mut cur_row);
+                let first = _mm_loadu_si128(prev_row[0].as_ptr() as *const __m128i);
+                north = first;
+                west = first;
+                nw = first;
+            } else {
+                west = sample;
+                if dy == 0 {
+                    nw = sample;
+                    north = sample;
+                } else {
+                    nw = north;
+                    north = _mm_loadu_si128(prev_row[dx + 1].as_ptr() as *const __m128i);
+                }
+            }
+        }
+    }
+    tokens
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn jxl_modular_gradient_tile_neon(
+    planes: &[Vec<u32>],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+) -> Vec<u32> {
+    use std::arch::aarch64::*;
+    let channels = planes.len();
+    let tile_pixels = tw * th;
+    let mut tokens = vec![0u32; channels * tile_pixels];
+    let mut prev_row = vec![[0i32; 4]; tw];
+    let mut cur_row = vec![[0i32; 4]; tw];
+    let mut west = vdupq_n_s32(0);
+    let mut north = vdupq_n_s32(0);
+    let mut nw = vdupq_n_s32(0);
+
+    let p0 = &planes[0];
+    let p1 = &planes[1];
+    let p2 = &planes[2];
+    let p3 = if channels == 4 { Some(&planes[3]) } else { None };
+
+    for dy in 0..th {
+        let row = (y0 + dy) * stride + x0;
+        let out_row = dy * tw;
+        for dx in 0..tw {
+            let arr = [
+                p0[row + dx] as i32,
+                p1[row + dx] as i32,
+                p2[row + dx] as i32,
+                p3.map_or(0, |p| p[row + dx] as i32),
+            ];
+            let sample = vld1q_s32(arr.as_ptr());
+            let sum = vsubq_s32(vaddq_s32(north, west), nw);
+            let lo = vminq_s32(west, north);
+            let hi = vmaxq_s32(west, north);
+            let pred = vminq_s32(vmaxq_s32(sum, lo), hi);
+            let res = vsubq_s32(sample, pred);
+            let packed = veorq_s32(vshlq_n_s32::<1>(res), vshrq_n_s32::<31>(res));
+            let mut lanes = [0u32; 4];
+            vst1q_u32(lanes.as_mut_ptr(), vreinterpretq_u32_s32(packed));
+
+            let idx = out_row + dx;
+            tokens[idx] = lanes[0];
+            tokens[tile_pixels + idx] = lanes[1];
+            tokens[2 * tile_pixels + idx] = lanes[2];
+            if channels == 4 {
+                tokens[3 * tile_pixels + idx] = lanes[3];
+            }
+
+            cur_row[dx] = arr;
+            if dx + 1 >= tw {
+                std::mem::swap(&mut prev_row, &mut cur_row);
+                let first = vld1q_s32(prev_row[0].as_ptr());
+                north = first;
+                west = first;
+                nw = first;
+            } else {
+                west = sample;
+                if dy == 0 {
+                    nw = sample;
+                    north = sample;
+                } else {
+                    nw = north;
+                    north = vld1q_s32(prev_row[dx + 1].as_ptr());
+                }
+            }
+        }
+    }
+    tokens
+}
+
+/// Converts linear sRGB float32 planes `(r, g, b)` into ISO/IEC 18181-1 perceptual
+/// XYB planes `(out_x, out_y, out_b)` using runtime-dispatched SIMD (AVX2+FMA / NEON)
+/// with deterministic scalar fallback. Returns the actual backend label.
+pub fn jxl_linear_rgb_to_xyb(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    out_x: &mut [f32],
+    out_y: &mut [f32],
+    out_b: &mut [f32],
+    allow_simd: bool,
+) -> &'static str {
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(out_x.len())
+        .min(out_y.len())
+        .min(out_b.len());
+    if n == 0 {
+        return active_vector_backend(allow_simd);
+    }
+    if allow_simd {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA verified at runtime; slices bounded to `n`.
+                unsafe {
+                    jxl_linear_rgb_to_xyb_avx2_fma(
+                        &r[..n],
+                        &g[..n],
+                        &b[..n],
+                        &mut out_x[..n],
+                        &mut out_y[..n],
+                        &mut out_b[..n],
+                    );
+                }
+                return "x86_64_avx2_fma";
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON verified at runtime; slices bounded to `n`.
+                unsafe {
+                    jxl_linear_rgb_to_xyb_neon(
+                        &r[..n],
+                        &g[..n],
+                        &b[..n],
+                        &mut out_x[..n],
+                        &mut out_y[..n],
+                        &mut out_b[..n],
+                    );
+                }
+                return "arm64_neon";
+            }
+        }
+    }
+    jxl_linear_rgb_to_xyb_scalar(&r[..n], &g[..n], &b[..n], &mut out_x[..n], &mut out_y[..n], &mut out_b[..n]);
+    "cpu_scalar"
+}
+
+const JXL_OPSIN_M00: f32 = 0.30;
+const JXL_OPSIN_M01: f32 = 0.622;
+const JXL_OPSIN_M02: f32 = 0.078;
+const JXL_OPSIN_M10: f32 = 0.23;
+const JXL_OPSIN_M11: f32 = 0.692;
+const JXL_OPSIN_M12: f32 = 0.078;
+const JXL_OPSIN_M20: f32 = 0.243_422_69;
+const JXL_OPSIN_M21: f32 = 0.204_767_44;
+const JXL_OPSIN_M22: f32 = 0.551_809_9;
+const JXL_OPSIN_BIAS: f32 = 0.003_793_073_3;
+const JXL_OPSIN_CBRT_BIAS: f32 = 0.155_954_2;
+
+fn jxl_linear_rgb_to_xyb_scalar(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    out_x: &mut [f32],
+    out_y: &mut [f32],
+    out_b: &mut [f32],
+) {
+    for i in 0..r.len() {
+        let rv = r[i];
+        let gv = g[i];
+        let bv = b[i];
+        let l = (JXL_OPSIN_M00 * rv + JXL_OPSIN_M01 * gv + JXL_OPSIN_M02 * bv + JXL_OPSIN_BIAS)
+            .max(0.0);
+        let m = (JXL_OPSIN_M10 * rv + JXL_OPSIN_M11 * gv + JXL_OPSIN_M12 * bv + JXL_OPSIN_BIAS)
+            .max(0.0);
+        let s = (JXL_OPSIN_M20 * rv + JXL_OPSIN_M21 * gv + JXL_OPSIN_M22 * bv + JXL_OPSIN_BIAS)
+            .max(0.0);
+        let lc = l.cbrt() - JXL_OPSIN_CBRT_BIAS;
+        let mc = m.cbrt() - JXL_OPSIN_CBRT_BIAS;
+        let sc = s.cbrt() - JXL_OPSIN_CBRT_BIAS;
+        let x = 0.5 * (lc - mc);
+        let y = 0.5 * (lc + mc);
+        out_x[i] = x;
+        out_y[i] = y;
+        // ISO/IEC 18181-1 XYB defines B = S' - Y (chroma-from-luma decorrelated).
+        out_b[i] = sc - y;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn jxl_linear_rgb_to_xyb_avx2_fma(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    out_x: &mut [f32],
+    out_y: &mut [f32],
+    out_b: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let m00 = _mm256_set1_ps(JXL_OPSIN_M00);
+    let m01 = _mm256_set1_ps(JXL_OPSIN_M01);
+    let m02 = _mm256_set1_ps(JXL_OPSIN_M02);
+    let m10 = _mm256_set1_ps(JXL_OPSIN_M10);
+    let m11 = _mm256_set1_ps(JXL_OPSIN_M11);
+    let m12 = _mm256_set1_ps(JXL_OPSIN_M12);
+    let m20 = _mm256_set1_ps(JXL_OPSIN_M20);
+    let m21 = _mm256_set1_ps(JXL_OPSIN_M21);
+    let m22 = _mm256_set1_ps(JXL_OPSIN_M22);
+    let bias = _mm256_set1_ps(JXL_OPSIN_BIAS);
+    let cbrt_bias = _mm256_set1_ps(JXL_OPSIN_CBRT_BIAS);
+    let half = _mm256_set1_ps(0.5);
+    let zero = _mm256_setzero_ps();
+
+    let n = r.len();
+    let chunks = n / 8;
+    let mut l_buf = [0.0f32; 8];
+    let mut m_buf = [0.0f32; 8];
+    let mut s_buf = [0.0f32; 8];
+    for c in 0..chunks {
+        let off = c * 8;
+        let rv = _mm256_loadu_ps(r.as_ptr().add(off));
+        let gv = _mm256_loadu_ps(g.as_ptr().add(off));
+        let bv = _mm256_loadu_ps(b.as_ptr().add(off));
+
+        let lv = _mm256_max_ps(
+            _mm256_fmadd_ps(m00, rv, _mm256_fmadd_ps(m01, gv, _mm256_fmadd_ps(m02, bv, bias))),
+            zero,
+        );
+        let mv = _mm256_max_ps(
+            _mm256_fmadd_ps(m10, rv, _mm256_fmadd_ps(m11, gv, _mm256_fmadd_ps(m12, bv, bias))),
+            zero,
+        );
+        let sv = _mm256_max_ps(
+            _mm256_fmadd_ps(m20, rv, _mm256_fmadd_ps(m21, gv, _mm256_fmadd_ps(m22, bv, bias))),
+            zero,
+        );
+        _mm256_storeu_ps(l_buf.as_mut_ptr(), lv);
+        _mm256_storeu_ps(m_buf.as_mut_ptr(), mv);
+        _mm256_storeu_ps(s_buf.as_mut_ptr(), sv);
+        for k in 0..8 {
+            l_buf[k] = l_buf[k].cbrt();
+            m_buf[k] = m_buf[k].cbrt();
+            s_buf[k] = s_buf[k].cbrt();
+        }
+        let lc = _mm256_sub_ps(_mm256_loadu_ps(l_buf.as_ptr()), cbrt_bias);
+        let mc = _mm256_sub_ps(_mm256_loadu_ps(m_buf.as_ptr()), cbrt_bias);
+        let sc = _mm256_sub_ps(_mm256_loadu_ps(s_buf.as_ptr()), cbrt_bias);
+        let xv = _mm256_mul_ps(half, _mm256_sub_ps(lc, mc));
+        let yv = _mm256_mul_ps(half, _mm256_add_ps(lc, mc));
+        let bv_out = _mm256_sub_ps(sc, yv);
+        _mm256_storeu_ps(out_x.as_mut_ptr().add(off), xv);
+        _mm256_storeu_ps(out_y.as_mut_ptr().add(off), yv);
+        _mm256_storeu_ps(out_b.as_mut_ptr().add(off), bv_out);
+    }
+    let tail = chunks * 8;
+    if tail < n {
+        jxl_linear_rgb_to_xyb_scalar(
+            &r[tail..],
+            &g[tail..],
+            &b[tail..],
+            &mut out_x[tail..],
+            &mut out_y[tail..],
+            &mut out_b[tail..],
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn jxl_linear_rgb_to_xyb_neon(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    out_x: &mut [f32],
+    out_y: &mut [f32],
+    out_b: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let m00 = vdupq_n_f32(JXL_OPSIN_M00);
+    let m01 = vdupq_n_f32(JXL_OPSIN_M01);
+    let m02 = vdupq_n_f32(JXL_OPSIN_M02);
+    let m10 = vdupq_n_f32(JXL_OPSIN_M10);
+    let m11 = vdupq_n_f32(JXL_OPSIN_M11);
+    let m12 = vdupq_n_f32(JXL_OPSIN_M12);
+    let m20 = vdupq_n_f32(JXL_OPSIN_M20);
+    let m21 = vdupq_n_f32(JXL_OPSIN_M21);
+    let m22 = vdupq_n_f32(JXL_OPSIN_M22);
+    let bias = vdupq_n_f32(JXL_OPSIN_BIAS);
+    let cbrt_bias = vdupq_n_f32(JXL_OPSIN_CBRT_BIAS);
+    let half = vdupq_n_f32(0.5);
+    let zero = vdupq_n_f32(0.0);
+
+    let n = r.len();
+    let chunks = n / 4;
+    let mut l_buf = [0.0f32; 4];
+    let mut m_buf = [0.0f32; 4];
+    let mut s_buf = [0.0f32; 4];
+    for c in 0..chunks {
+        let off = c * 4;
+        let rv = vld1q_f32(r.as_ptr().add(off));
+        let gv = vld1q_f32(g.as_ptr().add(off));
+        let bv = vld1q_f32(b.as_ptr().add(off));
+        let lv = vmaxq_f32(
+            vfmaq_f32(vfmaq_f32(vfmaq_f32(bias, m02, bv), m01, gv), m00, rv),
+            zero,
+        );
+        let mv = vmaxq_f32(
+            vfmaq_f32(vfmaq_f32(vfmaq_f32(bias, m12, bv), m11, gv), m10, rv),
+            zero,
+        );
+        let sv = vmaxq_f32(
+            vfmaq_f32(vfmaq_f32(vfmaq_f32(bias, m22, bv), m21, gv), m20, rv),
+            zero,
+        );
+        vst1q_f32(l_buf.as_mut_ptr(), lv);
+        vst1q_f32(m_buf.as_mut_ptr(), mv);
+        vst1q_f32(s_buf.as_mut_ptr(), sv);
+        for k in 0..4 {
+            l_buf[k] = l_buf[k].cbrt();
+            m_buf[k] = m_buf[k].cbrt();
+            s_buf[k] = s_buf[k].cbrt();
+        }
+        let lc = vsubq_f32(vld1q_f32(l_buf.as_ptr()), cbrt_bias);
+        let mc = vsubq_f32(vld1q_f32(m_buf.as_ptr()), cbrt_bias);
+        let sc = vsubq_f32(vld1q_f32(s_buf.as_ptr()), cbrt_bias);
+        let xv = vmulq_f32(half, vsubq_f32(lc, mc));
+        let yv = vmulq_f32(half, vaddq_f32(lc, mc));
+        vst1q_f32(out_x.as_mut_ptr().add(off), xv);
+        vst1q_f32(out_y.as_mut_ptr().add(off), yv);
+        vst1q_f32(out_b.as_mut_ptr().add(off), vsubq_f32(sc, yv));
+    }
+    let tail = chunks * 4;
+    if tail < n {
+        jxl_linear_rgb_to_xyb_scalar(
+            &r[tail..],
+            &g[tail..],
+            &b[tail..],
+            &mut out_x[tail..],
+            &mut out_y[tail..],
+            &mut out_b[tail..],
+        );
+    }
+}
+
+/// Orthonormal 8x8 forward DCT-II matrix `D[u][x]` scaled by `1/8` in 2D
+/// (so 1D factor is `alpha(u) / sqrt(8) * cos((2x+1)*u*pi/16)`, matching
+/// ISO/IEC 18181-1 VarDCT where `DCT8x8` DC = mean of the 64 pixels!).
+///
+/// Wait: in ISO/IEC 18181-1 Clause G.3.1, the forward 1D DCT-II divides by `N`
+/// so DC(0, 0) equals the unweighted arithmetic mean of the 8x8 block, and
+/// `C[u][v] = sum_{y,x} D_jxl[u][y] * B[y][x] * D_jxl[v][x]` where
+/// `D_jxl[0][x] = 1/8` and `D_jxl[u][x] = (sqrt(2)/8) * cos((2x+1)*u*pi/16)` for `u > 0`.
+pub fn jxl_dct8_matrix() -> [[f32; 8]; 8] {
+    let mut m = [[0.0f32; 8]; 8];
+    let s0 = 1.0f64 / 8.0;
+    let s1 = 2.0f64.sqrt() / 8.0;
+    for u in 0..8 {
+        let scale = if u == 0 { s0 } else { s1 };
+        for x in 0..8 {
+            let angle = std::f64::consts::PI * (2.0 * x as f64 + 1.0) * (u as f64) / 16.0;
+            m[u][x] = (scale * angle.cos()) as f32;
+        }
+    }
+    m
+}
+
+/// Computes ISO/IEC 18181-1 forward 2D 8x8 DCT-II in-place over `blocks`
+/// (`blocks.len()` must be a multiple of 64) using runtime-dispatched AVX2+FMA /
+/// Arm64 NEON with deterministic scalar fallback. Returns the backend label.
+pub fn jxl_forward_dct8x8_batch(blocks: &mut [f32], allow_simd: bool) -> &'static str {
+    let num_blocks = blocks.len() / 64;
+    if num_blocks == 0 {
+        return active_vector_backend(allow_simd);
+    }
+    let mat = jxl_dct8_matrix();
+    if allow_simd {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA verified at runtime; `num_blocks * 64 <= blocks.len()`.
+                unsafe {
+                    jxl_forward_dct8x8_avx2_fma(&mut blocks[..num_blocks * 64], &mat);
+                }
+                return "x86_64_avx2_fma";
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON verified at runtime; `num_blocks * 64 <= blocks.len()`.
+                unsafe {
+                    jxl_forward_dct8x8_neon(&mut blocks[..num_blocks * 64], &mat);
+                }
+                return "arm64_neon";
+            }
+        }
+    }
+    jxl_forward_dct8x8_scalar(&mut blocks[..num_blocks * 64], &mat);
+    "cpu_scalar"
+}
+
+fn jxl_forward_dct8x8_scalar(blocks: &mut [f32], mat: &[[f32; 8]; 8]) {
+    let mut tmp = [0.0f32; 64];
+    for block in blocks.chunks_exact_mut(64) {
+        // Vertical pass: tmp[u][x] = sum_y mat[u][y] * block[y][x]
+        for u in 0..8 {
+            for x in 0..8 {
+                let mut acc = 0.0f32;
+                for y in 0..8 {
+                    acc += mat[u][y] * block[y * 8 + x];
+                }
+                tmp[u * 8 + x] = acc;
+            }
+        }
+        // Horizontal pass: out[u][v] = sum_x tmp[u][x] * mat[v][x]
+        for u in 0..8 {
+            for v in 0..8 {
+                let mut acc = 0.0f32;
+                for x in 0..8 {
+                    acc += tmp[u * 8 + x] * mat[v][x];
+                }
+                block[u * 8 + v] = acc;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn jxl_forward_dct8x8_avx2_fma(blocks: &mut [f32], mat: &[[f32; 8]; 8]) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn transpose_8x8(r: &mut [__m256; 8]) {
+        let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+        let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+        let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+        let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+        let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+        let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+        let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+        let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+
+        let s0 = _mm256_shuffle_ps(t0, t2, 0x44);
+        let s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+        let s2 = _mm256_shuffle_ps(t1, t3, 0x44);
+        let s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+        let s4 = _mm256_shuffle_ps(t4, t6, 0x44);
+        let s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+        let s6 = _mm256_shuffle_ps(t5, t7, 0x44);
+        let s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+
+        r[0] = _mm256_permute2f128_ps(s0, s4, 0x20);
+        r[1] = _mm256_permute2f128_ps(s1, s5, 0x20);
+        r[2] = _mm256_permute2f128_ps(s2, s6, 0x20);
+        r[3] = _mm256_permute2f128_ps(s3, s7, 0x20);
+        r[4] = _mm256_permute2f128_ps(s0, s4, 0x31);
+        r[5] = _mm256_permute2f128_ps(s1, s5, 0x31);
+        r[6] = _mm256_permute2f128_ps(s2, s6, 0x31);
+        r[7] = _mm256_permute2f128_ps(s3, s7, 0x31);
+    }
+
+    for block in blocks.chunks_exact_mut(64) {
+        let mut rows = [_mm256_setzero_ps(); 8];
+        for y in 0..8 {
+            rows[y] = _mm256_loadu_ps(block.as_ptr().add(y * 8));
+        }
+        // Pass 1 (vertical): tmp[u] = sum_y mat[u][y] * rows[y]
+        let mut tmp = [_mm256_setzero_ps(); 8];
+        for u in 0..8 {
+            let mut acc = _mm256_mul_ps(_mm256_set1_ps(mat[u][0]), rows[0]);
+            for y in 1..8 {
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(mat[u][y]), rows[y], acc);
+            }
+            tmp[u] = acc;
+        }
+        // Transpose so columns become rows.
+        transpose_8x8(&mut tmp);
+        // Pass 2 (horizontal): out_t[v] = sum_x mat[v][x] * tmp[x]
+        let mut out = [_mm256_setzero_ps(); 8];
+        for v in 0..8 {
+            let mut acc = _mm256_mul_ps(_mm256_set1_ps(mat[v][0]), tmp[0]);
+            for x in 1..8 {
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(mat[v][x]), tmp[x], acc);
+            }
+            out[v] = acc;
+        }
+        // Transpose back so out[u][v] is row-major.
+        transpose_8x8(&mut out);
+        for u in 0..8 {
+            _mm256_storeu_ps(block.as_mut_ptr().add(u * 8), out[u]);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn jxl_forward_dct8x8_neon(blocks: &mut [f32], mat: &[[f32; 8]; 8]) {
+    use std::arch::aarch64::*;
+    let mut tmp = [0.0f32; 64];
+    for block in blocks.chunks_exact_mut(64) {
+        // Vertical pass using 4-wide NEON FMA across two halves of each 8-element row.
+        for u in 0..8 {
+            let mut lo = vmulq_n_f32(vld1q_f32(block.as_ptr()), mat[u][0]);
+            let mut hi = vmulq_n_f32(vld1q_f32(block.as_ptr().add(4)), mat[u][0]);
+            for y in 1..8 {
+                let c = mat[u][y];
+                lo = vfmaq_n_f32(lo, vld1q_f32(block.as_ptr().add(y * 8)), c);
+                hi = vfmaq_n_f32(hi, vld1q_f32(block.as_ptr().add(y * 8 + 4)), c);
+            }
+            vst1q_f32(tmp.as_mut_ptr().add(u * 8), lo);
+            vst1q_f32(tmp.as_mut_ptr().add(u * 8 + 4), hi);
+        }
+        // Horizontal pass using 4-wide NEON dot products.
+        for u in 0..8 {
+            let t_lo = vld1q_f32(tmp.as_ptr().add(u * 8));
+            let t_hi = vld1q_f32(tmp.as_ptr().add(u * 8 + 4));
+            for v in 0..8 {
+                let m_lo = vld1q_f32(mat[v].as_ptr());
+                let m_hi = vld1q_f32(mat[v].as_ptr().add(4));
+                let prod = vfmaq_f32(vmulq_f32(t_lo, m_lo), t_hi, m_hi);
+                block[u * 8 + v] = vaddvq_f32(prod);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jxl_simd_kernels_match_scalar_reference() {
+        // 1. Scale & deinterleave across 8, 10, 12, 16 bits including edge values.
+        let rgb16: Vec<u16> = (0..39).map(|i| ((i * 5113 + 17) % 65_536) as u16).collect();
+        let alpha16: Vec<u16> = (0..13).map(|i| ((i * 5461) % 65_536) as u16).collect();
+        for bit_depth in [8u32, 10, 12, 16] {
+            let mut p_simd = vec![vec![0u32; 13]; 4];
+            let mut p_scalar = vec![vec![0u32; 13]; 4];
+            let _b = jxl_scale_deinterleave_rgb16(
+                &rgb16,
+                Some(&alpha16),
+                bit_depth,
+                1,
+                &mut p_simd,
+                true,
+            );
+            jxl_scale_deinterleave_rgb16(
+                &rgb16,
+                Some(&alpha16),
+                bit_depth,
+                1,
+                &mut p_scalar,
+                false,
+            );
+            assert_eq!(p_simd, p_scalar, "bit_depth={bit_depth} scaling mismatch");
+        }
+
+        // 2. Modular gradient residuals (3ch and 4ch, bit-exact).
+        for ch in [3usize, 4] {
+            let w = 11usize;
+            let h = 9usize;
+            let planes: Vec<Vec<u32>> = (0..ch)
+                .map(|c| {
+                    (0..w * h)
+                        .map(|i| ((i * 97 + c * 313 + 7) % 65_536) as u32)
+                        .collect()
+                })
+                .collect();
+            let (tok_simd, _) =
+                jxl_modular_gradient_residuals_tile(&planes, w, 1, 1, 9, 7, 16, true);
+            let (tok_scalar, _) =
+                jxl_modular_gradient_residuals_tile(&planes, w, 1, 1, 9, 7, 16, false);
+            assert_eq!(tok_simd, tok_scalar, "modular gradient mismatch ch={ch}");
+        }
+
+        // 3. Linear RGB -> XYB.
+        let r: Vec<f32> = (0..21).map(|i| i as f32 / 20.0).collect();
+        let g: Vec<f32> = (0..21).map(|i| (20 - i) as f32 / 20.0).collect();
+        let b: Vec<f32> = (0..21).map(|i| ((i * 7) % 21) as f32 / 20.0).collect();
+        let (mut xs, mut ys, mut bs) = (vec![0.0; 21], vec![0.0; 21], vec![0.0; 21]);
+        let (mut xr, mut yr, mut br) = (vec![0.0; 21], vec![0.0; 21], vec![0.0; 21]);
+        let _ = jxl_linear_rgb_to_xyb(&r, &g, &b, &mut xs, &mut ys, &mut bs, true);
+        let _ = jxl_linear_rgb_to_xyb(&r, &g, &b, &mut xr, &mut yr, &mut br, false);
+        for i in 0..21 {
+            assert!((xs[i] - xr[i]).abs() < 1e-6);
+            assert!((ys[i] - yr[i]).abs() < 1e-6);
+            assert!((bs[i] - br[i]).abs() < 1e-6);
+        }
+
+        // 4. 8x8 forward DCT-II.
+        let orig: Vec<f32> = (0..128)
+            .map(|i| ((i * 19 + 5) % 97) as f32 / 97.0 - 0.5)
+            .collect();
+        let mut d_simd = orig.clone();
+        let mut d_scalar = orig.clone();
+        let _ = jxl_forward_dct8x8_batch(&mut d_simd, true);
+        let _ = jxl_forward_dct8x8_batch(&mut d_scalar, false);
+        for i in 0..128 {
+            assert!(
+                (d_simd[i] - d_scalar[i]).abs() < 1e-5,
+                "dct[{i}]: {} vs {}",
+                d_simd[i],
+                d_scalar[i]
+            );
+        }
+    }
 
     #[test]
     fn simd_and_scalar_kernels_are_bit_equivalent() {

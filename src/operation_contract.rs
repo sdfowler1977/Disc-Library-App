@@ -180,6 +180,36 @@ fn properties(name: &str, props: &mut Value) {
                 "maximum": 65504,
                 "description": "Target peak luminance in nits (0 = automatic for the active transfer function)"
             });
+            props["encoding_mode"] = json!({
+                "type": "string",
+                "enum": ["auto", "modular", "vardct"],
+                "description": "JPEG XL coding mode (auto selects modular for lossless and vardct for lossy quality)"
+            });
+            props["progressive"] = json!({
+                "type": "boolean",
+                "description": "Enable progressive coding (multi-pass spectral in VarDCT, Haar Squeeze pyramid in Modular)"
+            });
+            props["passes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 11,
+                "description": "Progressive pass count (0 = automatic, 1..=11 per ISO/IEC 18181-1)"
+            });
+            props["max_icc_profile_bytes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum ICC profile size in bytes (default 67108864; 0 = uncapped; automatically uncapped in YOLO mode)"
+            });
+            props["memory_budget_bytes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional resident memory budget override in bytes (0 = follow active Standard/Performance/YOLO budget policy)"
+            });
+            props["accelerator"] = json!({
+                "type": "string",
+                "enum": ["auto", "gpu", "simd", "cpu"],
+                "description": "Hardware acceleration policy (auto probes GPU -> CPU SIMD -> multicore scalar CPU fallback)"
+            });
             props["workers"] = json!({"type":"integer","minimum":0});
             props["yolo"] = json!({"type":"boolean"});
         }

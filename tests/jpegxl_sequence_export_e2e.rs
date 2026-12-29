@@ -699,14 +699,26 @@ fn the_served_surface_publishes_and_runs_the_operation() {
         "frame_step",
         "bit_depth",
         "quality",
+        "encoding_mode",
+        "progressive",
+        "passes",
         "color_profile",
         "icc_profile",
+        "max_icc_profile_bytes",
+        "memory_budget_bytes",
         "intensity_target",
+        "accelerator",
         "workers",
         "yolo",
     ] {
         assert!(properties.get(field).is_some(), "the {field} field is published");
     }
+    assert_eq!(properties["encoding_mode"]["type"], json!("string"));
+    assert_eq!(properties["progressive"]["type"], json!("boolean"));
+    assert_eq!(properties["passes"]["type"], json!("integer"));
+    assert_eq!(properties["max_icc_profile_bytes"]["type"], json!("integer"));
+    assert_eq!(properties["memory_budget_bytes"]["type"], json!("integer"));
+    assert_eq!(properties["accelerator"]["type"], json!("string"));
     assert_eq!(properties["color_profile"]["type"], json!("string"));
     assert_eq!(properties["icc_profile"]["type"], json!("string"));
     assert_eq!(properties["intensity_target"]["type"], json!("number"));
@@ -858,9 +870,15 @@ fn the_operations_widget_carries_the_jpeg_xl_control_and_a_valid_digest() {
         "frame_step",
         "bit_depth",
         "quality",
+        "encoding_mode",
+        "progressive",
+        "passes",
         "color_profile",
         "icc_profile",
+        "max_icc_profile_bytes",
+        "memory_budget_bytes",
         "intensity_target",
+        "accelerator",
         "workers",
         "yolo",
     ] {
@@ -2076,4 +2094,347 @@ fn the_cli_and_served_rpc_preserve_source_hdr_cicp_and_icc_profiles() {
         rpc_icc_verified.tone_mapping,
         jpegxl::ToneMapping::with_intensity_target(4_000.0)
     );
+}
+
+#[test]
+fn the_cli_and_served_rpc_enforce_memory_admission_and_unclamped_explicit_workers() {
+    let scratch = Scratch::new("memory-admission");
+    let root = scratch.path();
+    let data = scratch.data();
+    seed_settings(&data);
+
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // 1. Standard mode with a resident memory ceiling below 1 frame refuses cleanly
+    //    before creating any output directory.
+    let refused_out = root.join("refused-mem");
+    let err = cli_fails(
+        &data,
+        &[
+            "--jpeg-xl-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": refused_out.to_string_lossy(),
+                "memory_budget_bytes": 1024,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("resident memory ceiling") || err.contains("memory"),
+        "expected R16 memory admission refusal, got: {err}"
+    );
+    assert!(
+        !refused_out.exists(),
+        "memory-refused export must not create output directory"
+    );
+
+    // 2. YOLO mode lifts the tight memory_budget_bytes cap and exports cleanly.
+    let yolo_out = root.join("yolo-mem");
+    let yolo_receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": yolo_out.to_string_lossy(),
+            "memory_budget_bytes": 1024,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(yolo_receipt["frame_count"], json!(FRAMES));
+    assert_eq!(yolo_receipt["yolo"], json!(true));
+    assert_eq!(yolo_receipt["memory_mode"], json!("yolo"));
+    assert_eq!(yolo_receipt["memory_admitted"], json!(true));
+    assert_eq!(yolo_receipt["resident_ceiling_bytes"], json!(u64::MAX));
+
+    // 3. Explicit user-requested workers are honored without clamping to host cores
+    //    (using a fixture with more frames than host CPU cores).
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let over_cores = host_cores + 2;
+    let many_pics: Vec<Picture> = (0..over_cores).map(fixture_picture).collect();
+    let many_src = root.join("many.mov");
+    write_uncompressed_rgba(&many_src, &many_pics);
+    let explicit_out = root.join("explicit-workers");
+    let explicit_receipt = jpegxl(
+        &data,
+        json!({
+            "source": many_src.to_string_lossy(),
+            "output": explicit_out.to_string_lossy(),
+            "workers": over_cores,
+        }),
+    );
+    assert_eq!(explicit_receipt["frame_count"], json!(over_cores));
+    assert_eq!(explicit_receipt["requested_workers"], json!(over_cores));
+    assert_eq!(explicit_receipt["workers"], json!(over_cores));
+    assert_eq!(explicit_receipt["memory_admitted"], json!(true));
+
+    // 4. Served RPC refuses memory-ceiling overflow locally without disrupting subsequent work.
+    let server = Server::start(&data);
+    let rpc_refused = root.join("rpc-refused");
+    let bad = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": rpc_refused.to_string_lossy(),
+            "memory_budget_bytes": 512,
+        }),
+    );
+    let bad_text = answer_text(&bad);
+    assert!(
+        bad_text.contains("memory") || bad_text.contains("ceiling"),
+        "RPC must report scoped memory admission failure: {bad_text}"
+    );
+    assert!(!rpc_refused.exists());
+
+    let rpc_ok = root.join("rpc-ok");
+    let good = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": rpc_ok.to_string_lossy(),
+        }),
+    );
+    let good_receipt: Value = serde_json::from_str(&answer_text(&good)).unwrap();
+    assert_eq!(good_receipt["frame_count"], json!(FRAMES));
+    assert_eq!(good_receipt["memory_admitted"], json!(true));
+}
+
+#[test]
+fn the_cli_and_served_rpc_honor_runtime_configurable_icc_limit_and_yolo_uncapped() {
+    let scratch = Scratch::new("icc-limit");
+    let root = scratch.path();
+    let data = scratch.data();
+    seed_settings(&data);
+
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &[fixture_picture(0)]);
+
+    // 1. Small valid ICC profile rejected when custom max_icc_profile_bytes is smaller,
+    //    and accepted when max_icc_profile_bytes is raised or set to 0 (uncapped).
+    let small_icc = build_e2e_icc_profile(b"APPL", "Runtime Configurable ICC");
+    let small_icc_path = root.join("small.icc");
+    fs::write(&small_icc_path, &small_icc).unwrap();
+
+    let too_small_out = root.join("out-tight-icc");
+    let err = cli_fails(
+        &data,
+        &[
+            "--jpeg-xl-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": too_small_out.to_string_lossy(),
+                "icc_profile": small_icc_path.to_string_lossy(),
+                "max_icc_profile_bytes": 140,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("ICC profile is too large"), "got: {err}");
+    assert!(!too_small_out.exists());
+
+    let uncapped_out = root.join("out-uncapped-icc");
+    let uncapped_receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": uncapped_out.to_string_lossy(),
+            "icc_profile": small_icc_path.to_string_lossy(),
+            "max_icc_profile_bytes": 0,
+        }),
+    );
+    assert_eq!(uncapped_receipt["icc_limit_uncapped"], json!(true));
+    assert_eq!(uncapped_receipt["has_icc_profile"], json!(true));
+
+    // 2. Real 65 MiB valid ICC.1 profile (> default 64 MiB):
+    //    - Refused under default 64 MiB limit (no output dir created).
+    //    - Accepted when YOLO is enabled (uncapped)!
+    let oversized_len = 65 * 1024 * 1024usize;
+    let mut big_icc = vec![0u8; oversized_len];
+    big_icc[0..4].copy_from_slice(&(oversized_len as u32).to_be_bytes());
+    big_icc[4..8].copy_from_slice(b"ADBE");
+    big_icc[8] = 4;
+    big_icc[12..16].copy_from_slice(b"mntr");
+    big_icc[16..20].copy_from_slice(b"RGB ");
+    big_icc[20..24].copy_from_slice(b"XYZ ");
+    big_icc[36..40].copy_from_slice(b"acsp");
+    big_icc[40..44].copy_from_slice(b"APPL");
+    big_icc[68..80].copy_from_slice(&[0, 0, 246, 214, 0, 1, 0, 0, 0, 0, 211, 45]);
+    let big_icc_path = root.join("oversized-65mib.icc");
+    fs::write(&big_icc_path, &big_icc).unwrap();
+    drop(big_icc);
+
+    let default_refused = root.join("out-big-default");
+    let big_err = cli_fails(
+        &data,
+        &[
+            "--jpeg-xl-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": default_refused.to_string_lossy(),
+                "icc_profile": big_icc_path.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        big_err.contains("ICC profile is too large") && big_err.contains("67108864"),
+        "default 64 MiB limit must reject 65 MiB ICC: {big_err}"
+    );
+    assert!(!default_refused.exists());
+
+    let yolo_big_out = root.join("out-big-yolo");
+    let yolo_big_receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": yolo_big_out.to_string_lossy(),
+            "icc_profile": big_icc_path.to_string_lossy(),
+            "yolo": true,
+        }),
+    );
+    assert_eq!(yolo_big_receipt["yolo"], json!(true));
+    assert_eq!(yolo_big_receipt["icc_limit_uncapped"], json!(true));
+    assert_eq!(yolo_big_receipt["icc_profile_bytes"], json!(oversized_len));
+    assert!(yolo_big_out.join("frame_0000.jxl").is_file());
+}
+
+#[test]
+fn the_cli_and_served_rpc_encode_vardct_progressive_and_acceleration_with_cpu_fallback() {
+    let scratch = Scratch::new("vardct-prog-accel");
+    let root = scratch.path();
+    let data = scratch.data();
+    seed_settings(&data);
+
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // 1. Progressive VarDCT via CLI (3 passes, quality 92, auto accelerator).
+    let vardct_out = root.join("out-vardct-prog");
+    let vardct_receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": vardct_out.to_string_lossy(),
+            "encoding_mode": "vardct",
+            "progressive": true,
+            "quality": 92,
+            "bit_depth": 8,
+        }),
+    );
+    assert_eq!(vardct_receipt["encoding_mode"], json!("vardct"));
+    assert_eq!(vardct_receipt["progressive"], json!(true));
+    assert_eq!(vardct_receipt["passes"], json!(3));
+    assert_eq!(vardct_receipt["lossless"], json!(false));
+    assert_eq!(vardct_receipt["frame_count"], json!(FRAMES));
+    assert_eq!(vardct_receipt["memory_admitted"], json!(true));
+    assert!(
+        vardct_receipt["detected_cpu_isa"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "receipt reports detected CPU ISA"
+    );
+
+    // 2. Progressive Modular (Haar Squeeze) via served RPC.
+    let server = Server::start(&data);
+    let mod_prog_out = root.join("out-mod-prog");
+    let mod_ans = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": mod_prog_out.to_string_lossy(),
+            "encoding_mode": "modular",
+            "progressive": true,
+            "bit_depth": 8,
+        }),
+    );
+    let mod_receipt: Value = serde_json::from_str(&answer_text(&mod_ans)).unwrap();
+    assert_eq!(mod_receipt["encoding_mode"], json!("modular"));
+    assert_eq!(mod_receipt["progressive"], json!(true));
+    assert_eq!(mod_receipt["lossless"], json!(true));
+    assert_eq!(mod_receipt["frame_count"], json!(FRAMES));
+
+    // 3. Explicit GPU request on CPU-only host truthfully falls back and completes,
+    //    while SIMD and deterministic scalar CPU produce byte-identical Modular output.
+    let gpu_out = root.join("out-gpu-fallback");
+    let gpu_receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": gpu_out.to_string_lossy(),
+            "encoding_mode": "vardct",
+            "quality": 90,
+            "accelerator": "gpu",
+        }),
+    );
+    assert_eq!(gpu_receipt["accelerator_requested"], json!("gpu"));
+    assert_eq!(gpu_receipt["frame_count"], json!(FRAMES));
+    if gpu_receipt["accelerator_engine"]
+        .as_str()
+        .is_some_and(|e| !e.starts_with("gpu"))
+    {
+        assert_eq!(gpu_receipt["fallback_used"], json!(true));
+        assert!(gpu_receipt["fallback_reason"].as_str().is_some());
+    }
+
+    let simd_out = root.join("out-simd");
+    let cpu_out = root.join("out-cpu");
+    let simd_receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": simd_out.to_string_lossy(),
+            "encoding_mode": "modular",
+            "accelerator": "simd",
+        }),
+    );
+    let cpu_receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": cpu_out.to_string_lossy(),
+            "encoding_mode": "modular",
+            "accelerator": "cpu",
+        }),
+    );
+    assert_eq!(cpu_receipt["accelerator_engine"], json!("cpu-multicore"));
+    assert_eq!(cpu_receipt["accelerated_bytes"], json!(0));
+    assert_eq!(
+        simd_receipt["frames"], cpu_receipt["frames"],
+        "SIMD and scalar multicore CPU must produce byte-identical Modular frames"
+    );
+
+    // 4. Independently verify progressive VarDCT and progressive Modular frames
+    //    with ffmpeg (libjxl) when available on the host.
+    if Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        for dir in [&vardct_out, &mod_prog_out, &gpu_out] {
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-framerate",
+                    "24",
+                    "-i",
+                    &dir.join("frame_%04d.jxl").to_string_lossy(),
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .status()
+                .expect("run ffmpeg libjxl verifier");
+            assert!(
+                status.success(),
+                "ffmpeg libjxl must decode exported sequence in {}",
+                dir.display()
+            );
+        }
+    }
 }

@@ -7759,6 +7759,66 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
+        "jpeg_xl_sequence_export.encoding_mode",
+        "Coding mode for JPEG XL sequence export (auto selects modular for lossless and vardct for lossy quality)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "modular", "vardct"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.progressive",
+        "Enable progressive coding for JPEG XL sequence export (multi-pass VarDCT or Haar Squeeze Modular)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.passes",
+        "Progressive pass count for JPEG XL sequence export (0 = automatic, 1..=11)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.max_icc_profile_bytes",
+        "Maximum embedded ICC profile size in bytes for JPEG XL sequence export (0 = uncapped; uncapped in YOLO)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(64 * 1024 * 1024),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.memory_budget_bytes",
+        "Optional resident memory budget override in bytes for JPEG XL sequence export (0 = active resource policy)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.accelerator",
+        "Hardware acceleration mode for JPEG XL sequence export (auto, gpu, simd, or cpu fallback)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "simd", "cpu"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
         "jpeg_xl_sequence_export.workers",
         "CPU worker count for JPEG XL sequence export (0 = automatic multicore)",
         ValueType::Int,

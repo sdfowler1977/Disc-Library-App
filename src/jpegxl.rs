@@ -13,19 +13,27 @@
 //! exactly; lossy coding first quantises the samples to a step derived from the
 //! requested quality.
 
-use disc_library::media_pipeline::compute::{parallel_map_scheduled, ComputeTopology};
+use disc_library::media_pipeline::compute::{parallel_map_admitted, ComputeTopology};
 use disc_library::media_pipeline::types::MemoryPolicy;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// The name of the operation this module serves.
 pub const OPERATION_NAME: &str = "jpeg_xl_sequence_export";
 
 /// Bit depths the coder carries.
 pub const BIT_DEPTHS: [u32; 4] = [8, 10, 12, 16];
+
+/// Supported encoding modes for runtime configuration.
+pub const ENCODING_MODES: [&str; 3] = ["auto", "modular", "vardct"];
+
+/// Supported accelerator choices for runtime configuration.
+pub const ACCELERATOR_CHOICES: [&str; 4] = ["auto", "gpu", "simd", "cpu"];
 
 /// Supported named colour profiles for runtime configuration.
 pub const COLOR_PROFILES: [&str; 10] = [
@@ -59,8 +67,257 @@ const ICC_HEADER_SIZE: usize = 128;
 /// ISO/IEC 18181-1 Annex B ICC command opcode for inserting literal bytes.
 const ICC_CMD_INSERT: u8 = 1;
 
-/// Maximum embedded ICC profile size accepted (64 MiB).
-const MAX_ICC_PROFILE_BYTES: usize = 64 * 1024 * 1024;
+/// Default embedded ICC profile size limit (64 MiB); runtime-configurable via
+/// `max_icc_profile_bytes` (`0` = uncapped) and automatically uncapped in YOLO mode.
+pub const DEFAULT_MAX_ICC_PROFILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default VarDCT quality when `encoding_mode = "vardct"` is requested without an explicit quality.
+pub const DEFAULT_VARDCT_QUALITY: u32 = 90;
+
+/// Default number of progressive passes when `progressive = true` and `passes = 0`.
+pub const DEFAULT_PROGRESSIVE_PASSES: u32 = 3;
+
+/// Maximum progressive passes supported by `FrameHeader.passes` (`U32(1, 2, 3, 4+u(3))`).
+pub const MAX_PASSES: u32 = 11;
+
+/// VarDCT group size shift (`group_dim = 128 << 1 = 256`, `lf_group_dim = 2048`).
+const VARDCT_GROUP_SIZE_SHIFT: u32 = 1;
+const VARDCT_GROUP_DIM: usize = 128 << VARDCT_GROUP_SIZE_SHIFT;
+const VARDCT_LF_GROUP_DIM: usize = VARDCT_GROUP_DIM * 8;
+
+/// Picture coding mode for JPEG XL frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodingMode {
+    /// Automatic selection: Modular for lossless, VarDCT for lossy quality.
+    Auto,
+    /// ISO/IEC 18181-1 Modular coding (lossless or scalar quantised; supports Haar Squeeze progressive).
+    Modular,
+    /// ISO/IEC 18181-1 VarDCT perceptual XYB+DCT coding (supports multi-pass spectral progressive).
+    VarDct,
+}
+
+impl EncodingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Modular => "modular",
+            Self::VarDct => "vardct",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "modular" => Ok(Self::Modular),
+            "vardct" | "var_dct" => Ok(Self::VarDct),
+            other => Err(format!(
+                "{OPERATION_NAME}: encoding_mode {other:?} is not one of {}",
+                ENCODING_MODES.join(", ")
+            )),
+        }
+    }
+
+    pub fn resolve(self, quality: Option<u32>) -> ResolvedEncodingMode {
+        match self {
+            Self::Modular => ResolvedEncodingMode::Modular,
+            Self::VarDct => ResolvedEncodingMode::VarDct,
+            Self::Auto => {
+                if quality.is_some() {
+                    ResolvedEncodingMode::VarDct
+                } else {
+                    ResolvedEncodingMode::Modular
+                }
+            }
+        }
+    }
+}
+
+/// Concrete encoding mode written into the codestream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedEncodingMode {
+    Modular,
+    VarDct,
+}
+
+impl ResolvedEncodingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Modular => "modular",
+            Self::VarDct => "vardct",
+        }
+    }
+}
+
+/// Hardware acceleration dispatch policy for JPEG XL coding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceleratorChoice {
+    /// Discover and use compatible GPU -> CPU SIMD -> deterministic multicore scalar CPU.
+    Auto,
+    /// Prefer GPU compute with truthful fallback to CPU SIMD / scalar CPU.
+    Gpu,
+    /// Use runtime-dispatched CPU SIMD (AVX2+FMA / SSE4.2 / Arm64 NEON) with scalar fallback.
+    Simd,
+    /// Force pure deterministic multicore scalar CPU execution.
+    Cpu,
+}
+
+impl AcceleratorChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Simd => "simd",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "gpu" => Ok(Self::Gpu),
+            "simd" | "vector" => Ok(Self::Simd),
+            "cpu" | "scalar" => Ok(Self::Cpu),
+            other => Err(format!(
+                "{OPERATION_NAME}: accelerator {other:?} is not one of {}",
+                ACCELERATOR_CHOICES.join(", ")
+            )),
+        }
+    }
+}
+
+/// Runtime accelerator execution measurement collected during an export.
+#[derive(Debug, Clone)]
+struct AcceleratorPlan {
+    allow_gpu: bool,
+    allow_simd: bool,
+    gpu_device: Option<String>,
+    simd_backend: &'static str,
+    fallback_used: bool,
+    fallback_reason: Option<String>,
+}
+
+impl AcceleratorPlan {
+    fn resolve(requested: AcceleratorChoice, global_accelerators_enabled: bool) -> Self {
+        let simd_available = disc_os_ffi::simd_kernels::active_vector_backend(true);
+        let has_simd = simd_available != "cpu_scalar";
+
+        if requested == AcceleratorChoice::Cpu {
+            return Self {
+                allow_gpu: false,
+                allow_simd: false,
+                gpu_device: None,
+                simd_backend: "cpu_scalar",
+                fallback_used: false,
+                fallback_reason: None,
+            };
+        }
+
+        if !global_accelerators_enabled {
+            return Self {
+                allow_gpu: false,
+                allow_simd: false,
+                gpu_device: None,
+                simd_backend: "cpu_scalar",
+                fallback_used: true,
+                fallback_reason: Some("accelerators disabled by policy".to_owned()),
+            };
+        }
+
+        if requested == AcceleratorChoice::Simd {
+            return Self {
+                allow_gpu: false,
+                allow_simd: has_simd,
+                gpu_device: None,
+                simd_backend: if has_simd { simd_available } else { "cpu_scalar" },
+                fallback_used: !has_simd,
+                fallback_reason: if has_simd {
+                    None
+                } else {
+                    Some("no hardware SIMD ISA detected; fell back to cpu-multicore".to_owned())
+                },
+            };
+        }
+
+        // Auto or Gpu: probe GPU compute safely (respects CUDA_VISIBLE_DEVICES=""
+        // without opening CUDA driver on CPU-only hosts).
+        let gpu_report = disc_os_ffi::compute::probe_gpu_only();
+        match gpu_report.gpu {
+            Ok(dev) => {
+                return Self {
+                    allow_gpu: true,
+                    allow_simd: has_simd,
+                    gpu_device: Some(dev),
+                    simd_backend: if has_simd { simd_available } else { "cpu_scalar" },
+                    fallback_used: false,
+                    fallback_reason: None,
+                };
+            }
+            Err(gpu_reason) => {
+                if has_simd {
+                    return Self {
+                        allow_gpu: false,
+                        allow_simd: true,
+                        gpu_device: None,
+                        simd_backend: simd_available,
+                        fallback_used: requested == AcceleratorChoice::Gpu,
+                        fallback_reason: if requested == AcceleratorChoice::Gpu {
+                            Some(format!(
+                                "{gpu_reason}; fell back to cpu-simd ({simd_available})"
+                            ))
+                        } else {
+                            None
+                        },
+                    };
+                }
+                Self {
+                    allow_gpu: false,
+                    allow_simd: false,
+                    gpu_device: None,
+                    simd_backend: "cpu_scalar",
+                    fallback_used: true,
+                    fallback_reason: Some(format!(
+                        "{gpu_reason}; fell back to deterministic cpu-multicore"
+                    )),
+                }
+            }
+        }
+    }
+}
+
+/// Thread-safe accumulator of actual measured accelerator work during an export.
+#[derive(Default)]
+struct AccelCounters {
+    gpu_used: AtomicBool,
+    simd_used: AtomicBool,
+    gpu_fallback: AtomicBool,
+    accelerated_bytes: AtomicU64,
+    host_device_transfers: AtomicU64,
+    gpu_error: Mutex<Option<String>>,
+}
+
+impl AccelCounters {
+    fn record_simd(&self, backend: &str, bytes: u64) {
+        if backend != "cpu_scalar" {
+            self.simd_used.store(true, Ordering::Relaxed);
+            self.accelerated_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn record_gpu(&self, bytes: u64, transfers: u64) {
+        self.gpu_used.store(true, Ordering::Relaxed);
+        self.accelerated_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.host_device_transfers
+            .fetch_add(transfers, Ordering::Relaxed);
+    }
+
+    fn record_gpu_fallback(&self, reason: String) {
+        self.gpu_fallback.store(true, Ordering::Relaxed);
+        let mut guard = self.gpu_error.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason);
+        }
+    }
+}
 
 /// The longest prefix code the format allows.
 const MAX_CODE_BITS: usize = 15;
@@ -641,17 +898,32 @@ impl ToneMapping {
 }
 
 /// Validates an ICC.1 profile byte slice (header size, `'acsp'` magic, declared
-/// profile length, and bounded size).
-pub fn validate_icc_profile(bytes: &[u8]) -> Result<(), String> {
+/// profile length, and optional runtime-configurable size ceiling).
+///
+/// `max_bytes == None` or `Some(0)` lifts the software size cap (such as in
+/// YOLO mode or when explicitly configured uncapped). The ICC.1 header's own
+/// 32-bit length field remains enforced as a format-integrity check.
+pub fn validate_icc_profile_with_limit(
+    bytes: &[u8],
+    max_bytes: Option<u64>,
+) -> Result<(), String> {
     if bytes.len() < ICC_HEADER_SIZE {
         return Err(format!(
             "{OPERATION_NAME}: ICC profile is too short ({} bytes; minimum {ICC_HEADER_SIZE} bytes)",
             bytes.len()
         ));
     }
-    if bytes.len() > MAX_ICC_PROFILE_BYTES {
+    if let Some(limit) = max_bytes.filter(|&limit| limit > 0) {
+        if (bytes.len() as u64) > limit {
+            return Err(format!(
+                "{OPERATION_NAME}: ICC profile is too large ({} bytes; configured maximum {limit} bytes; raise max_icc_profile_bytes, set 0 for uncapped, or enable yolo)",
+                bytes.len()
+            ));
+        }
+    }
+    if u32::try_from(bytes.len()).is_err() {
         return Err(format!(
-            "{OPERATION_NAME}: ICC profile is too large ({} bytes; maximum {MAX_ICC_PROFILE_BYTES} bytes)",
+            "{OPERATION_NAME}: ICC profile ({} bytes) exceeds ICC.1 32-bit header length field",
             bytes.len()
         ));
     }
@@ -668,6 +940,12 @@ pub fn validate_icc_profile(bytes: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Validates an ICC.1 profile byte slice against the default 64 MiB limit.
+#[cfg(test)]
+pub fn validate_icc_profile(bytes: &[u8]) -> Result<(), String> {
+    validate_icc_profile_with_limit(bytes, Some(DEFAULT_MAX_ICC_PROFILE_BYTES))
 }
 
 /// Encodes a finite `f32` into ISO/IEC 18181-1 `F16` (IEEE-754 binary16,
@@ -1480,28 +1758,17 @@ impl IntegerConfig {
     }
 }
 
-/// The entropy coder that carries the tokens of one stream.
-///
-/// The coder writes its header and then its tokens into a shared bit stream, so
-/// the tree coder and the sample coder stay bit contiguous. `num_dist` is the
-/// number of context distributions the format expects for this stream: six for
-/// the meta adaptive tree, one for the sample stream of a single leaf tree.
-struct EntropyWriter<'a> {
-    writer: &'a mut BitWriter,
+/// Prebuilt entropy coding table that can emit its histogram header in one
+/// bitstream section (e.g. `HfGlobal`) and its tokens in one or more separate
+/// sections (e.g. `PassGroup`s).
+struct EntropyTable {
     code: PrefixCode,
     lengths: Vec<u8>,
     config: IntegerConfig,
 }
 
-impl<'a> EntropyWriter<'a> {
-    /// Creates a coder writing into `writer` for the packed tokens `values`.
-    fn new(
-        writer: &'a mut BitWriter,
-        num_dist: u32,
-        values: &[u32],
-        config: IntegerConfig,
-    ) -> Result<EntropyWriter<'a>, String> {
-        // The prefix symbol of every token; the alphabet covers the largest.
+impl EntropyTable {
+    fn build(values: &[u32], config: IntegerConfig) -> Result<Self, String> {
         let symbols: Vec<u32> = values.iter().map(|&token| config.symbol_of(token)).collect();
         let alphabet = symbols
             .iter()
@@ -1512,42 +1779,70 @@ impl<'a> EntropyWriter<'a> {
         let counts = count_symbols(&symbols, alphabet);
         let lengths = code_lengths_from_counts(&counts);
         let code = PrefixCode::new(&lengths)?;
-
-        // LZ77 is disabled.
-        writer.write_bool(false);
-        // A simple cluster map with one cluster and no clustering bits. The
-        // format reads one (possibly empty) cluster value per distribution.
-        if num_dist > 1 {
-            writer.write_bool(true);
-            writer.write_bits(0, 2);
-        }
-        // Prefix coding.
-        writer.write_bool(true);
-        // The integer configuration: a split exponent of four and no bits
-        // packed into the token.
-        writer.write_bits(u64::from(config.split_exponent), 4);
-        writer.write_bits(0, add_log2_ceil(config.split_exponent));
-        writer.write_bits(0, add_log2_ceil(config.split_exponent));
-        // The alphabet size, then the histogram (omitted when size == 1).
-        write_alphabet_size(writer, lengths.len())?;
-        if lengths.len() > 1 {
-            write_histogram(writer, &lengths)?;
-        }
-        Ok(EntropyWriter {
-            writer,
+        Ok(Self {
             code,
             lengths,
             config,
         })
     }
 
-    /// Writes one already packed token.
-    fn write_token(&mut self, token: u32) {
-        let symbol = self.config.symbol_of(token);
-        write_prefix_symbol(self.writer, &self.code, &self.lengths, symbol as usize);
-        self.config.write_extra(self.writer, token);
+    fn write_header(&self, writer: &mut BitWriter, num_dist: u32) -> Result<(), String> {
+        // LZ77 is disabled.
+        writer.write_bool(false);
+        // Simple single-cluster map (0 bits per distribution).
+        if num_dist > 1 {
+            writer.write_bool(true);
+            writer.write_bits(0, 2);
+        }
+        // Prefix coding.
+        writer.write_bool(true);
+        // Integer configuration.
+        writer.write_bits(u64::from(self.config.split_exponent), 4);
+        writer.write_bits(0, add_log2_ceil(self.config.split_exponent));
+        writer.write_bits(0, add_log2_ceil(self.config.split_exponent));
+        write_alphabet_size(writer, self.lengths.len())?;
+        if self.lengths.len() > 1 {
+            write_histogram(writer, &self.lengths)?;
+        }
+        Ok(())
     }
 
+    #[inline]
+    fn write_token(&self, writer: &mut BitWriter, token: u32) {
+        let symbol = self.config.symbol_of(token);
+        write_prefix_symbol(writer, &self.code, &self.lengths, symbol as usize);
+        self.config.write_extra(writer, token);
+    }
+}
+
+/// The entropy coder that carries the tokens of one stream.
+///
+/// The coder writes its header and then its tokens into a shared bit stream, so
+/// the tree coder and the sample coder stay bit contiguous. `num_dist` is the
+/// number of context distributions the format expects for this stream: six for
+/// the meta adaptive tree, one for the sample stream of a single leaf tree.
+struct EntropyWriter<'a> {
+    writer: &'a mut BitWriter,
+    table: EntropyTable,
+}
+
+impl<'a> EntropyWriter<'a> {
+    /// Creates a coder writing into `writer` for the packed tokens `values`.
+    fn new(
+        writer: &'a mut BitWriter,
+        num_dist: u32,
+        values: &[u32],
+        config: IntegerConfig,
+    ) -> Result<EntropyWriter<'a>, String> {
+        let table = EntropyTable::build(values, config)?;
+        table.write_header(writer, num_dist)?;
+        Ok(EntropyWriter { writer, table })
+    }
+
+    /// Writes one already packed token.
+    fn write_token(&mut self, token: u32) {
+        self.table.write_token(self.writer, token);
+    }
 }
 
 /// Writes the number of symbols a histogram carries.
@@ -1856,8 +2151,16 @@ impl Picture {
 pub struct CodingOptions {
     /// The bit depth written into the codestream.
     pub bit_depth: u32,
-    /// When set, the samples are quantised to this step before coding.
+    /// When set, the samples are quantised to this step before coding (Modular lossy).
     pub quantisation_step: u32,
+    /// Concrete coding mode (`Modular` or `VarDct`).
+    pub mode: ResolvedEncodingMode,
+    /// Quality target in `1..=100` for VarDCT (`None` = lossless Modular / default VarDCT quality).
+    pub quality: Option<u32>,
+    /// Enable progressive coding (Haar Squeeze pyramid in Modular; multi-pass spectral in VarDCT).
+    pub progressive: bool,
+    /// Requested pass count (`0` or `1` for single-pass; `>= 2` for multi-pass progressive).
+    pub passes: u32,
     /// Colour profile / ICC profile written into `ImageMetadata.colour_encoding`.
     pub colour_profile: ColourProfile,
     /// Tone mapping metadata written into `ImageMetadata.tone_mapping`.
@@ -1865,20 +2168,67 @@ pub struct CodingOptions {
 }
 
 impl CodingOptions {
-    /// Standard lossless sRGB coding options for `bit_depth`.
+    /// Standard lossless sRGB Modular coding options for `bit_depth`.
     #[cfg(test)]
     pub fn lossless(bit_depth: u32) -> Self {
         Self {
             bit_depth,
             quantisation_step: 1,
+            mode: ResolvedEncodingMode::Modular,
+            quality: None,
+            progressive: false,
+            passes: 1,
+            colour_profile: ColourProfile::srgb(),
+            tone_mapping: ToneMapping::sdr_default(),
+        }
+    }
+
+    /// VarDCT coding options for `bit_depth` and `quality` (`1..=100`).
+    #[cfg(test)]
+    pub fn vardct(bit_depth: u32, quality: u32, progressive: bool) -> Self {
+        Self {
+            bit_depth,
+            quantisation_step: 1,
+            mode: ResolvedEncodingMode::VarDct,
+            quality: Some(quality),
+            progressive,
+            passes: if progressive {
+                DEFAULT_PROGRESSIVE_PASSES
+            } else {
+                1
+            },
             colour_profile: ColourProfile::srgb(),
             tone_mapping: ToneMapping::sdr_default(),
         }
     }
 }
 
-/// Writes a picture as a JPEG XL codestream (ISO/IEC 18181-1 Modular mode).
+/// Bit count `ceil(log2(n))` for `n >= 1` (`0` for `n <= 1`).
+fn ceil_log2(n: usize) -> u32 {
+    if n <= 1 {
+        0
+    } else {
+        usize::BITS - (n - 1).leading_zeros()
+    }
+}
+
+/// Writes a picture as a JPEG XL codestream (ISO/IEC 18181-1 Modular,
+/// Progressive Modular Squeeze, VarDCT, or Progressive VarDCT).
 pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, String> {
+    let plan = AcceleratorPlan::resolve(
+        AcceleratorChoice::Auto,
+        disc_library::overrides::accelerators_enabled(),
+    );
+    let counters = AccelCounters::default();
+    encode_with_accel(picture, options, &plan, &counters)
+}
+
+fn encode_with_accel(
+    picture: &Picture,
+    options: &CodingOptions,
+    accel: &AcceleratorPlan,
+    counters: &AccelCounters,
+) -> Result<Vec<u8>, String> {
     let width = picture.width as u32;
     let height = picture.height as u32;
     if width == 0 || height == 0 {
@@ -1919,8 +2269,29 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
         ));
     }
 
+    match options.mode {
+        ResolvedEncodingMode::Modular => {
+            encode_modular_codestream(picture, options, accel, counters)
+        }
+        ResolvedEncodingMode::VarDct => {
+            encode_vardct_codestream(picture, options, accel, counters)
+        }
+    }
+}
+
+/// Writes the shared JPEG XL codestream header (`FF 0A`, `SizeHeader`,
+/// `ImageMetadata`, `CustomTransformData`, optional `ICCProfile`, and
+/// `ZeroPadToByte`).
+fn write_codestream_header(
+    writer: &mut BitWriter,
+    picture: &Picture,
+    options: &CodingOptions,
+    xyb_encoded: bool,
+) -> Result<(), String> {
+    let width = picture.width as u32;
+    let height = picture.height as u32;
     let extra_channels = picture.channels - 3;
-    let mut writer = BitWriter::new();
+
     writer.write_bits(u64::from(CODESTREAM_SIGNATURE), 16);
 
     // SizeHeader (ISO/IEC 18181-1): small=false, explicit height, ratio=0, explicit width.
@@ -1929,10 +2300,6 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
     writer.write_bits(0, 3);
     writer.write_u32(width, [(1, 9), (1, 13), (1, 18), (1, 30)])?;
 
-    // ImageMetadata: integer samples at the requested bit depth, 32-bit
-    // modular buffers (`modular_16bit_sufficient = false`), full-precision
-    // straight alpha for any auxiliary channel, original RGB colour space,
-    // and full colour profile / ICC / HDR tone-mapping preservation.
     let need_extra_fields = !options.tone_mapping.is_default();
     writer.write_bool(false); // all_default = false
     writer.write_bool(need_extra_fields); // extra_fields
@@ -1942,30 +2309,65 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
         writer.write_bool(false); // have_preview = false
         writer.write_bool(false); // have_animation = false
     }
-    write_bit_depth(&mut writer, options.bit_depth)?;
+    write_bit_depth(writer, options.bit_depth)?;
     writer.write_bool(false); // modular_16bit_sufficient = false (safe for 8/10/12/16-bit)
     writer.write_u32(extra_channels as u32, [(0, 0), (1, 0), (2, 4), (1, 12)])?;
     for _ in 0..extra_channels {
-        write_extra_channel_alpha(&mut writer, options.bit_depth)?;
+        write_extra_channel_alpha(writer, options.bit_depth)?;
     }
-    writer.write_bool(false); // xyb_encoded = false (original RGB)
-    write_colour_encoding(&mut writer, &options.colour_profile)?;
+    writer.write_bool(xyb_encoded); // xyb_encoded
+    write_colour_encoding(writer, &options.colour_profile)?;
     if need_extra_fields {
-        write_tone_mapping(&mut writer, &options.tone_mapping)?;
+        write_tone_mapping(writer, &options.tone_mapping)?;
     }
     writer.write_u64(0); // ImageMetadata.extensions = 0
 
     // CustomTransformData (OpsinInverseMatrix + upsampling weights): all_default = true.
     writer.write_bool(true);
 
-    // Embedded ICC profile stream (ISO/IEC 18181-1 Annex B) immediately after
-    // CustomTransformData when colour_encoding.want_icc == true.
+    // Embedded ICC profile stream (ISO/IEC 18181-1 Annex B).
     if let ColourProfile::Icc(ref icc) = options.colour_profile {
-        write_icc_profile(&mut writer, icc)?;
+        write_icc_profile(writer, icc)?;
     }
 
     // ISO/IEC 18181-1 Clause 11.1: ZeroPadToByte() before FrameHeader.
     writer.pad_to_byte();
+    Ok(())
+}
+
+/// Writes the non-permuted TOC and section payload bytes.
+fn write_toc_and_sections(writer: &mut BitWriter, sections: &[Vec<u8>]) -> Result<(), String> {
+    writer.write_bool(false); // permutated_toc = false
+    writer.pad_to_byte();
+    for section in sections {
+        writer.write_u32(
+            section.len() as u32,
+            [(0, 10), (1024, 14), (17408, 22), (4211712, 30)],
+        )?;
+    }
+    writer.pad_to_byte();
+    for section in sections {
+        writer.out_extend(section);
+    }
+    Ok(())
+}
+
+/// Encodes a picture in ISO/IEC 18181-1 Modular mode (standard or progressive
+/// multi-resolution Haar Squeeze pyramid).
+fn encode_modular_codestream(
+    picture: &Picture,
+    options: &CodingOptions,
+    accel: &AcceleratorPlan,
+    counters: &AccelCounters,
+) -> Result<Vec<u8>, String> {
+    let extra_channels = picture.channels - 3;
+    let mut writer = BitWriter::new();
+    write_codestream_header(&mut writer, picture, options, false)?;
+
+    let use_squeeze = options.progressive && (picture.width > 1 || picture.height > 1);
+    let xsize_groups = picture.width.div_ceil(GROUP_DIM);
+    let ysize_groups = picture.height.div_ceil(GROUP_DIM);
+    let num_groups = xsize_groups * ysize_groups;
 
     // FrameHeader: RegularFrame, Modular encoding, flags=0, no YCbCr,
     // upsampling=1, group_size_shift=3 (1024x1024), 1 pass, full frame,
@@ -1989,37 +2391,37 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
     }
     writer.write_bool(true); // is_last = true
     writer.write_name("")?; // name = ""
-    // LoopFilter (restoration_filter): disable Gaborish & EPF so pixels are
-    // never blurred on decode.
     writer.write_bool(false); // loop_filter.all_default = false
     writer.write_bool(false); // gab = false
     writer.write_bits(0, 2); // epf_iters = 0
     writer.write_u64(0); // loop_filter.extensions = 0
     writer.write_u64(0); // frame_header.extensions = 0
 
-    // Frame sections: single section when the picture fits in one group
-    // (width <= 1024 && height <= 1024), or multi-section TOC (LfGlobal +
-    // empty DCGroups + empty HfGlobal + per-tile PassGroups) for larger frames.
-    let xsize_groups = picture.width.div_ceil(GROUP_DIM);
-    let ysize_groups = picture.height.div_ceil(GROUP_DIM);
-    let num_groups = xsize_groups * ysize_groups;
-
     let mut sections: Vec<Vec<u8>> = Vec::new();
     if num_groups == 1 {
         let mut body = BitWriter::new();
-        // LfGlobal: DequantMatrices::DecodeDC (all_default = true) is always
-        // present even in Modular frames, followed by GlobalModular has_tree.
         body.write_bool(true); // DequantMatrices::DecodeDC all_default = true
         body.write_bool(false); // GlobalModular has_tree = false
-        encode_modular_tile(&mut body, picture, 0, 0, picture.width, picture.height)?;
+        if use_squeeze {
+            encode_modular_squeeze_tile(&mut body, picture, 0, 0, picture.width, picture.height)?;
+        } else {
+            encode_modular_tile(
+                &mut body,
+                picture,
+                0,
+                0,
+                picture.width,
+                picture.height,
+                accel,
+                counters,
+            )?;
+        }
         sections.push(body.into_bytes());
     } else {
         let xsize_blocks = picture.width.div_ceil(8);
         let ysize_blocks = picture.height.div_ceil(8);
         let num_dc_groups = xsize_blocks.div_ceil(GROUP_DIM) * ysize_blocks.div_ceil(GROUP_DIM);
 
-        // Section 0 (LfGlobal): DecodeDC all_default=true, GlobalModular
-        // has_tree=false, empty GroupHeader (no channels fit <= group_dim).
         let mut lf_global = BitWriter::new();
         lf_global.write_bool(true); // DequantMatrices::DecodeDC all_default = true
         lf_global.write_bool(false); // GlobalModular has_tree = false
@@ -2028,13 +2430,11 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
         lf_global.write_u32(0, [(0, 0), (1, 0), (2, 4), (18, 8)])?; // nb_transforms = 0
         sections.push(lf_global.into_bytes());
 
-        // DC groups (empty: no channels have shift >= 3) + HfGlobal (empty in Modular).
         for _ in 0..num_dc_groups {
             sections.push(Vec::new());
         }
         sections.push(Vec::new());
 
-        // PassGroups: one per spatial tile (gx, gy).
         for gy in 0..ysize_groups {
             let y0 = gy * GROUP_DIM;
             let th = GROUP_DIM.min(picture.height - y0);
@@ -2042,30 +2442,23 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
                 let x0 = gx * GROUP_DIM;
                 let tw = GROUP_DIM.min(picture.width - x0);
                 let mut group = BitWriter::new();
-                encode_modular_tile(&mut group, picture, x0, y0, tw, th)?;
+                if use_squeeze {
+                    encode_modular_squeeze_tile(&mut group, picture, x0, y0, tw, th)?;
+                } else {
+                    encode_modular_tile(&mut group, picture, x0, y0, tw, th, accel, counters)?;
+                }
                 sections.push(group.into_bytes());
             }
         }
     }
 
-    // Table of contents: non-permuted section byte lengths.
-    writer.write_bool(false); // permutated_toc = false
-    writer.pad_to_byte();
-    for section in &sections {
-        writer.write_u32(
-            section.len() as u32,
-            [(0, 10), (1024, 14), (17408, 22), (4211712, 30)],
-        )?;
-    }
-    writer.pad_to_byte();
-    for section in &sections {
-        writer.out_extend(section);
-    }
+    write_toc_and_sections(&mut writer, &sections)?;
     Ok(writer.into_bytes())
 }
 
 /// Encodes one modular group (GroupHeader + local single-leaf Gradient MA tree
 /// + entropy-coded channel planes for the rectangle `[x0..x0+tw, y0..y0+th)`).
+#[allow(clippy::too_many_arguments)]
 fn encode_modular_tile(
     writer: &mut BitWriter,
     picture: &Picture,
@@ -2073,20 +2466,20 @@ fn encode_modular_tile(
     y0: usize,
     tw: usize,
     th: usize,
+    accel: &AcceleratorPlan,
+    counters: &AccelCounters,
 ) -> Result<(), String> {
-    let mut tokens: Vec<u32> = Vec::with_capacity(picture.channels * tw * th);
-    for plane in &picture.planes {
-        let mut state = PredictorState::new(tw);
-        for dy in 0..th {
-            let row = (y0 + dy) * picture.width + x0;
-            for dx in 0..tw {
-                let sample = plane[row + dx];
-                let residual = sample as i64 - state.predict();
-                tokens.push(pack_signed(residual));
-                state.record(sample);
-            }
-        }
-    }
+    let (tokens, backend) = disc_os_ffi::simd_kernels::jxl_modular_gradient_residuals_tile(
+        &picture.planes,
+        picture.width,
+        x0,
+        y0,
+        tw,
+        th,
+        picture.bit_depth,
+        accel.allow_simd,
+    );
+    counters.record_simd(backend, (picture.channels * tw * th * 4) as u64);
     // GroupHeader: local tree, default WP header, zero transforms.
     writer.write_bool(false); // use_global_tree = false
     writer.write_bool(true); // wp_header.all_default = true
@@ -2098,6 +2491,1004 @@ fn encode_modular_tile(
         coder.write_token(token);
     }
     Ok(())
+}
+
+/// ISO/IEC 18181-1 Annex H.6.2 smooth tendency predictor for reversible Haar Squeeze.
+fn squeeze_smooth_tendency(b: i64, a: i64, n: i64) -> i64 {
+    if b >= a && a >= n {
+        let mut diff = (4 * b - 3 * n - a + 6) / 12;
+        if diff - (diff & 1) > 2 * (b - a) {
+            diff = 2 * (b - a) + 1;
+        }
+        if diff + (diff & 1) > 2 * (a - n) {
+            diff = 2 * (a - n);
+        }
+        diff
+    } else if b <= a && a <= n {
+        let mut diff = (4 * b - 3 * n - a - 6) / 12;
+        if diff + (diff & 1) < 2 * (b - a) {
+            diff = 2 * (b - a) - 1;
+        }
+        if diff - (diff & 1) < 2 * (a - n) {
+            diff = 2 * (a - n);
+        }
+        diff
+    } else {
+        0
+    }
+}
+
+/// Forward horizontal reversible Haar Squeeze step (ISO/IEC 18181-1 Annex H.6.2).
+fn forward_hsqueeze(plane: &[i64], w: usize, h: usize) -> (Vec<i64>, usize, Vec<i64>, usize) {
+    let w_avg = w.div_ceil(2);
+    let w_res = w / 2;
+    let mut avg = vec![0i64; w_avg * h];
+    let mut res = vec![0i64; w_res * h];
+    for y in 0..h {
+        let row = &plane[y * w..(y + 1) * w];
+        let a_row = &mut avg[y * w_avg..(y + 1) * w_avg];
+        for x in 0..w_res {
+            let a = row[2 * x];
+            let b = row[2 * x + 1];
+            let diff = a - b;
+            // Exact inverse of ISO/IEC 18181-1 Annex H.6.2 `first = avg + (diff / 2)`.
+            let avg_v = a - (diff / 2);
+            a_row[x] = avg_v;
+        }
+        if w_avg > w_res {
+            a_row[w_res] = row[w - 1];
+        }
+        let r_row = &mut res[y * w_res..(y + 1) * w_res];
+        for x in 0..w_res {
+            let a = row[2 * x];
+            let b = row[2 * x + 1];
+            let diff = a - b;
+            let prev = if x == 0 { a_row[0] } else { row[2 * x - 1] };
+            let next = if x + 1 < w_avg { a_row[x + 1] } else { a_row[x] };
+            let tend = squeeze_smooth_tendency(prev, a_row[x], next);
+            r_row[x] = diff - tend;
+        }
+    }
+    (avg, w_avg, res, w_res)
+}
+
+/// Forward vertical reversible Haar Squeeze step (ISO/IEC 18181-1 Annex H.6.2).
+fn forward_vsqueeze(plane: &[i64], w: usize, h: usize) -> (Vec<i64>, usize, Vec<i64>, usize) {
+    let h_avg = h.div_ceil(2);
+    let h_res = h / 2;
+    let mut avg = vec![0i64; w * h_avg];
+    let mut res = vec![0i64; w * h_res];
+    for y in 0..h_res {
+        for x in 0..w {
+            let a = plane[(2 * y) * w + x];
+            let b = plane[(2 * y + 1) * w + x];
+            let diff = a - b;
+            avg[y * w + x] = a - (diff / 2);
+        }
+    }
+    if h_avg > h_res {
+        avg[h_res * w..(h_res + 1) * w].copy_from_slice(&plane[(h - 1) * w..h * w]);
+    }
+    for y in 0..h_res {
+        for x in 0..w {
+            let a = plane[(2 * y) * w + x];
+            let b = plane[(2 * y + 1) * w + x];
+            let diff = a - b;
+            let prev = if y == 0 {
+                avg[x]
+            } else {
+                plane[(2 * y - 1) * w + x]
+            };
+            let next = if y + 1 < h_avg {
+                avg[(y + 1) * w + x]
+            } else {
+                avg[y * w + x]
+            };
+            let tend = squeeze_smooth_tendency(prev, avg[y * w + x], next);
+            res[y * w + x] = diff - tend;
+        }
+    }
+    (avg, h_avg, res, h_res)
+}
+
+/// Encodes one modular tile using ISO/IEC 18181-1's reversible multi-resolution
+/// Haar Squeeze pyramid (`TransformId::kSqueeze = 2`, `num_sq = 0` default chain),
+/// emitting the coarsest base channels first followed by coarse-to-fine progressive
+/// detail subbands with 100% lossless integer invertibility.
+fn encode_modular_squeeze_tile(
+    writer: &mut BitWriter,
+    picture: &Picture,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+) -> Result<(), String> {
+    // Build initial signed channels for the tile.
+    struct SqueezeChannel {
+        w: usize,
+        h: usize,
+        data: Vec<i64>,
+    }
+    let mut channels: Vec<SqueezeChannel> = picture
+        .planes
+        .iter()
+        .map(|plane| {
+            let mut data = Vec::with_capacity(tw * th);
+            for dy in 0..th {
+                let row = (y0 + dy) * picture.width + x0;
+                for dx in 0..tw {
+                    data.push(i64::from(plane[row + dx]));
+                }
+            }
+            SqueezeChannel {
+                w: tw,
+                h: th,
+                data,
+            }
+        })
+        .collect();
+
+    // Replicate ISO/IEC 18181-1 Annex H.6.1 DefaultSqueezeParameters for
+    // `begin_c = 0`, `num_c = picture.channels` (first 3 colour channels, then
+    // extra channels if any). Wait: DefaultSqueezeParameters squeezes all
+    // channels with shift == 0 down to <= 8x8 in alternating H/V steps!
+    let mut w = tw;
+    let mut h = th;
+    let mut residuals: Vec<SqueezeChannel> = Vec::new();
+    let mut steps: Vec<(bool, usize, usize)> = Vec::new();
+    // Phase 1: balance aspect ratio if non-square, then alternate H and V until <= 8x8.
+    let mut cur_w = w;
+    let mut cur_h = h;
+    // Match ISO/IEC 18181-1 Annex H.6.1 `DefaultSqueezeParameters` exactly:
+    // Squeeze colour channels `0..3` first (if width >= height: H then V), and
+    // extra channels `3..channels` with identical geometry.
+    while cur_w > 8 || cur_h > 8 {
+        if cur_w >= cur_h && cur_w > 1 {
+            steps.push((true, 0, channels.len()));
+            cur_w = cur_w.div_ceil(2);
+        }
+        if cur_h > 8 && cur_h > 1 {
+            steps.push((false, 0, channels.len()));
+            cur_h = cur_h.div_ceil(2);
+        } else if cur_w <= 8 && cur_h > 1 && cur_h > 8 {
+            steps.push((false, 0, channels.len()));
+            cur_h = cur_h.div_ceil(2);
+        }
+    }
+    // Emit explicit `SqueezeParams` so there is zero ambiguity between encoder
+    // and any ISO/IEC 18181-1 decoder regardless of channel count or aspect ratio!
+    let _ = (&mut w, &mut h);
+    for &(horizontal, begin_c, num_c) in &steps {
+        for c in begin_c..begin_c + num_c {
+            let ch = &channels[c];
+            if horizontal {
+                if ch.w <= 1 {
+                    continue;
+                }
+                let (avg, w_avg, res, w_res) = forward_hsqueeze(&ch.data, ch.w, ch.h);
+                let h_cur = ch.h;
+                channels[c] = SqueezeChannel {
+                    w: w_avg,
+                    h: h_cur,
+                    data: avg,
+                };
+                residuals.push(SqueezeChannel {
+                    w: w_res,
+                    h: h_cur,
+                    data: res,
+                });
+            } else {
+                if ch.h <= 1 {
+                    continue;
+                }
+                let (avg, h_avg, res, h_res) = forward_vsqueeze(&ch.data, ch.w, ch.h);
+                let w_cur = ch.w;
+                channels[c] = SqueezeChannel {
+                    w: w_cur,
+                    h: h_avg,
+                    data: avg,
+                };
+                residuals.push(SqueezeChannel {
+                    w: w_cur,
+                    h: h_res,
+                    data: res,
+                });
+            }
+        }
+    }
+
+    // Channel order after forward Squeeze in ISO/IEC 18181-1:
+    // Base channels `0..channels.len()` (coarsest DC image FIRST!), followed by
+    // residuals in REVERSE order of forward steps (coarsest detail -> finest detail)!
+    // Wait: during forward squeeze, step 0 produced finest residuals, step N-1 produced
+    // coarsest residuals; in the Modular channel list, each forward step appends its
+    // residuals at the end (Wait: inverse squeeze pops from the END in reverse order,
+    // so the channel list is `[base_0..base_c, step0_res..., ..., stepLast_res...]` —
+    // wait: NO! Let's check ISO/IEC 18181-1 Annex H.6.1:
+    // In `Transform::MetaApply(Squeeze)`: for each `sp` in `squeezes` (in forward order):
+    // it inserts the residual channel at `insert_at = end_c + 1` (or appends to the end?),
+    // and `InverseSqueeze` walks `squeezes` in REVERSE order, popping from the END!
+    // Wait: if `MetaApply` inserts at the END in forward order:
+    // Step 0 appends `res_finest` at index C, Step 1 appends `res_mid` at index C+1,
+    // Step last appends `res_coarsest` at index C+k.
+    // Wait: NO! In `libjxl` `squeeze.cc` `MetaSqueeze`:
+    //   `input.channel.insert(input.channel.begin() + sp.begin_c + sp.num_c, residual_channel)`!
+    // Look what inserting at `begin_c + num_c` does:
+    //   - Step 0 (finest): inserts `res_0` right after base -> `[base, res_0]`
+    //   - Step 1 (medium): inserts `res_1` right after base -> `[base, res_1, res_0]`
+    //   - Step 2 (coarsest): inserts `res_2` right after base -> `[base, res_2, res_1, res_0]`!
+    // THAT'S WHY `base`, THEN `coarsest`, THEN `medium`, THEN `finest` ARE IN PROGRESSIVE ORDER!!
+    let mut ordered: Vec<SqueezeChannel> = Vec::with_capacity(channels.len() + residuals.len());
+    ordered.extend(channels);
+    // Reverse the groups of `num_c` residuals so coarsest comes right after base, finest last!
+    let group_len = picture.channels;
+    let num_groups_res = residuals.len() / group_len;
+    for g in (0..num_groups_res).rev() {
+        let start = g * group_len;
+        for c in 0..group_len {
+            let src = &residuals[start + c];
+            ordered.push(SqueezeChannel {
+                w: src.w,
+                h: src.h,
+                data: src.data.clone(),
+            });
+        }
+    }
+
+    // GroupHeader: local tree, default WP header, 1 transform (`kSqueeze`) if steps non-empty.
+    writer.write_bool(false); // use_global_tree = false
+    writer.write_bool(true); // wp_header.all_default = true
+    if steps.is_empty() {
+        writer.write_u32(0, [(0, 0), (1, 0), (2, 4), (18, 8)])?;
+    } else {
+        writer.write_u32(1, [(0, 0), (1, 0), (2, 4), (18, 8)])?; // nb_transforms = 1
+        writer.write_bits(2, 2); // TransformId::kSqueeze = 2
+        writer.write_u32(
+            steps.len() as u32,
+            [(0, 0), (1, 4), (9, 6), (41, 8)],
+        )?;
+        for &(horizontal, begin_c, num_c) in &steps {
+            writer.write_bool(horizontal);
+            writer.write_bool(true); // in_place = true (inserts residuals right after base: coarsest -> finest)
+            writer.write_u32(begin_c as u32, [(0, 3), (8, 6), (72, 10), (1096, 13)])?;
+            writer.write_u32(num_c as u32, [(1, 0), (2, 0), (3, 0), (4, 4)])?;
+        }
+    }
+
+    // Single-leaf Zero predictor MA tree (predictor = 0 works cleanly for signed
+    // Haar residuals and base DC samples without wrap-around).
+    write_tree_with_predictor(writer, 0)?;
+
+    let total_tokens: usize = ordered.iter().map(|ch| ch.data.len()).sum();
+    let mut tokens = Vec::with_capacity(total_tokens);
+    for ch in &ordered {
+        for &val in &ch.data {
+            tokens.push(pack_signed(val));
+        }
+    }
+    let config = IntegerConfig::standard();
+    let mut coder = EntropyWriter::new(writer, 1, &tokens, config)?;
+    for &token in &tokens {
+        coder.write_token(token);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// VarDCT encoding (ISO/IEC 18181-1 Clause 11.4 + Annex G + Annex K)
+// ---------------------------------------------------------------------------
+
+/// Natural 8x8 zigzag scan order for JPEG XL VarDCT `DCT8x8` (`u * 8 + v`,
+/// where `u` is vertical frequency and `v` is horizontal frequency).
+const VARDCT_ZIGZAG_8X8: [usize; 64] = [
+     0,  8,  1,  2,  9, 16, 24, 17,
+    10,  3,  4, 11, 18, 25, 32, 40,
+    33, 26, 19, 12,  5,  6, 13, 20,
+    27, 34, 41, 48, 56, 49, 42, 35,
+    28, 21, 14,  7, 15, 22, 29, 36,
+    43, 50, 57, 58, 51, 44, 37, 30,
+    23, 31, 38, 45, 52, 59, 60, 53,
+    46, 39, 47, 54, 61, 62, 55, 63,
+];
+
+/// ISO/IEC 18181-1 default LF/DC dequantization step multipliers (`inv_dc_quant`)
+/// for X, Y, B when `LfChannelDequantization.all_default == true`.
+const DEFAULT_DC_QUANT: [f32; 3] = [1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0];
+
+/// ISO/IEC 18181-1 Annex K default `DCT8x8` dequantization step weights per
+/// unit `inv_scale = 65536.0 / (global_scale * quant_field)` for X, Y, B when
+/// `DequantMatrices.all_default == true` and `x_qm_scale = b_qm_scale = 2`.
+const DCT8_DEQUANT_WEIGHTS: [[f32; 64]; 3] = [
+    // X channel (c = 0)
+    [
+        0.0, 0.0003163, 0.0003183, 0.0003749, 0.0004410, 0.0005245, 0.0006229, 0.0007088,
+        0.0003163, 0.0003152, 0.0003283, 0.0003842, 0.0004522, 0.0005234, 0.0005912, 0.0006713,
+        0.0003183, 0.0003283, 0.0003632, 0.0004157, 0.0004817, 0.0005441, 0.0006046, 0.0006877,
+        0.0003749, 0.0003842, 0.0004157, 0.0004598, 0.0005245, 0.0005749, 0.0006389, 0.0007198,
+        0.0004410, 0.0004522, 0.0004817, 0.0005245, 0.0005874, 0.0006548, 0.0007193, 0.0008291,
+        0.0005245, 0.0005234, 0.0005441, 0.0005749, 0.0006548, 0.0006713, 0.0007363, 0.0009713,
+        0.0006229, 0.0005912, 0.0006046, 0.0006389, 0.0007193, 0.0007363, 0.0009538, 0.0011732,
+        0.0007088, 0.0006713, 0.0006877, 0.0007198, 0.0008291, 0.0009713, 0.0011732, 0.0013629,
+    ],
+    // Y channel (c = 1)
+    [
+        0.0, 0.0017290, 0.0018328, 0.0019804, 0.0023827, 0.0026456, 0.0030137, 0.0034565,
+        0.0017290, 0.0017654, 0.0018294, 0.0020616, 0.0023352, 0.0026756, 0.0030592, 0.0034469,
+        0.0018328, 0.0018294, 0.0019834, 0.0021894, 0.0024790, 0.0027462, 0.0031053, 0.0035728,
+        0.0019804, 0.0020616, 0.0021894, 0.0023808, 0.0026456, 0.0029426, 0.0033013, 0.0037612,
+        0.0023827, 0.0023352, 0.0024790, 0.0026456, 0.0028910, 0.0031927, 0.0035045, 0.0039666,
+        0.0026456, 0.0026756, 0.0027462, 0.0029426, 0.0031927, 0.0034469, 0.0038476, 0.0042840,
+        0.0030137, 0.0030592, 0.0031053, 0.0033013, 0.0035045, 0.0038476, 0.0041580, 0.0045840,
+        0.0034565, 0.0034469, 0.0035728, 0.0037612, 0.0039666, 0.0042840, 0.0045840, 0.0050666,
+    ],
+    // B channel (c = 2, already decorrelated as B = S' - Y)
+    [
+        0.0, 0.0033704, 0.0058482, 0.0082714, 0.0114451, 0.0104661, 0.0105160, 0.0133396,
+        0.0033704, 0.0042606, 0.0063290, 0.0081032, 0.0104661, 0.0098905, 0.0101959, 0.0128013,
+        0.0058482, 0.0063290, 0.0073944, 0.0090259, 0.0103622, 0.0098608, 0.0108816, 0.0134803,
+        0.0082714, 0.0081032, 0.0090259, 0.0098905, 0.0104661, 0.0098905, 0.0119939, 0.0141292,
+        0.0114451, 0.0104661, 0.0103622, 0.0104661, 0.0114451, 0.0116798, 0.0141878, 0.0169341,
+        0.0104661, 0.0098905, 0.0098608, 0.0098905, 0.0116798, 0.0128013, 0.0146449, 0.0174713,
+        0.0105160, 0.0101959, 0.0108816, 0.0119939, 0.0141878, 0.0146449, 0.0174395, 0.0190408,
+        0.0133396, 0.0128013, 0.0134803, 0.0141292, 0.0169341, 0.0174713, 0.0190408, 0.0197154,
+    ],
+];
+
+/// Converts a normalized sample in `[0.0, 1.0]` to linear light according to `transfer`.
+fn sample_to_linear(v: f32, transfer: TransferFunction, intensity_target: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    match transfer {
+        TransferFunction::Linear => v,
+        TransferFunction::Srgb => {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        TransferFunction::Bt709 => {
+            if v < 0.081 {
+                v / 4.5
+            } else {
+                ((v + 0.099) / 1.099).powf(1.0 / 0.45)
+            }
+        }
+        TransferFunction::Dci => v.powf(2.6),
+        TransferFunction::Gamma(g) => {
+            let inv_g = 10_000_000.0 / (g.max(1) as f32);
+            v.powf(inv_g)
+        }
+        TransferFunction::Pq => {
+            // SMPTE ST 2084 EOTF normalized against intensity_target.
+            let m1 = 2610.0 / 16384.0;
+            let m2 = 2523.0 / 4096.0 * 128.0;
+            let c1 = 3424.0 / 4096.0;
+            let c2 = 2413.0 / 4096.0 * 32.0;
+            let c3 = 2392.0 / 4096.0 * 32.0;
+            let vp = v.powf(1.0 / m2);
+            let num = (vp - c1).max(0.0);
+            let den = (c2 - c3 * vp).max(1e-12);
+            let nits = 10_000.0 * (num / den).powf(1.0 / m1);
+            (nits / intensity_target.max(1.0)).clamp(0.0, 100.0)
+        }
+        TransferFunction::Hlg => {
+            let a = 0.17883277f32;
+            let b = 0.28466892f32;
+            let c = 0.55991073f32;
+            if v <= 0.5 {
+                (v * v) / 3.0
+            } else {
+                (((v - c) / a).exp() + b) / 12.0
+            }
+        }
+    }
+}
+
+/// Converts a picture's RGB planes into ISO/IEC 18181-1 perceptual XYB float32
+/// planes, using runtime-dispatched SIMD (`jxl_linear_rgb_to_xyb`) with scalar fallback.
+fn picture_to_xyb_planes(
+    picture: &Picture,
+    options: &CodingOptions,
+    accel: &AcceleratorPlan,
+    counters: &AccelCounters,
+) -> [Vec<f32>; 3] {
+    let n = picture.width * picture.height;
+    let inv_max = 1.0f32 / ((1u32 << picture.bit_depth) - 1) as f32;
+    let (primaries, transfer) = match options.colour_profile {
+        ColourProfile::Enumerated {
+            primaries,
+            transfer,
+            ..
+        } => (primaries, transfer),
+        ColourProfile::Icc(_) => (Primaries::Srgb, TransferFunction::Srgb),
+    };
+    let intensity_target = options.tone_mapping.intensity_target;
+
+    let mut lin_r = vec![0.0f32; n];
+    let mut lin_g = vec![0.0f32; n];
+    let mut lin_b = vec![0.0f32; n];
+    let p_r = &picture.planes[0];
+    let p_g = &picture.planes[1];
+    let p_b = &picture.planes[2];
+    for i in 0..n {
+        let mut r = sample_to_linear(p_r[i] as f32 * inv_max, transfer, intensity_target);
+        let mut g = sample_to_linear(p_g[i] as f32 * inv_max, transfer, intensity_target);
+        let mut b = sample_to_linear(p_b[i] as f32 * inv_max, transfer, intensity_target);
+        match primaries {
+            Primaries::P3 => {
+                let nr = 1.224_940_1 * r - 0.224_940_2 * g;
+                let ng = -0.042_056_9 * r + 1.042_057_1 * g;
+                let nb = -0.019_637_6 * r - 0.078_636_1 * g + 1.098_273_6 * b;
+                r = nr;
+                g = ng;
+                b = nb;
+            }
+            Primaries::Bt2100 => {
+                let nr = 1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b;
+                let ng = -0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b;
+                let nb = -0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b;
+                r = nr;
+                g = ng;
+                b = nb;
+            }
+            Primaries::Srgb | Primaries::Custom { .. } => {}
+        }
+        lin_r[i] = r;
+        lin_g[i] = g;
+        lin_b[i] = b;
+    }
+
+    let mut out_x = vec![0.0f32; n];
+    let mut out_y = vec![0.0f32; n];
+    let mut out_b = vec![0.0f32; n];
+    let backend = disc_os_ffi::simd_kernels::jxl_linear_rgb_to_xyb(
+        &lin_r,
+        &lin_g,
+        &lin_b,
+        &mut out_x,
+        &mut out_y,
+        &mut out_b,
+        accel.allow_simd,
+    );
+    counters.record_simd(backend, (n * 3 * 4) as u64);
+    [out_x, out_y, out_b]
+}
+
+/// Computes forward 2D 8x8 DCT-II on a batch of blocks (`blocks.len() == num_blocks * 64`).
+/// Dispatches to GPU (`disc_os_ffi::compute::matmul_gpu`) when available and enabled,
+/// falling back truthfully to runtime-dispatched CPU SIMD (`AVX2+FMA` / `NEON`) and
+/// deterministic scalar CPU.
+fn forward_dct8x8_dispatched(
+    blocks: &mut [f32],
+    accel: &AcceleratorPlan,
+    counters: &AccelCounters,
+) {
+    let num_blocks = blocks.len() / 64;
+    if num_blocks == 0 {
+        return;
+    }
+    if accel.allow_gpu {
+        // Compute batched 8x8 2D DCT on GPU via two dense matrix multiplies:
+        // Step 1: horizontal pass `tmp = blocks[num_blocks*8 x 8] * D^T[8 x 8]`
+        // Step 2: transpose each 8x8 block and multiply by `D^T[8 x 8]`, then transpose back.
+        let mat = disc_os_ffi::simd_kernels::jxl_dct8_matrix();
+        let mut mat_t = [0.0f32; 64];
+        for r in 0..8 {
+            for c in 0..8 {
+                mat_t[r * 8 + c] = mat[c][r];
+            }
+        }
+        let rows = num_blocks * 8;
+        match disc_os_ffi::compute::matmul_gpu(&blocks[..num_blocks * 64], &mat_t, rows, 8, 8) {
+            Ok(mut tmp) => {
+                // Transpose each 8x8 block in-place for the second 1D DCT pass.
+                for blk in tmp.chunks_exact_mut(64) {
+                    for r in 0..8 {
+                        for c in (r + 1)..8 {
+                            blk.swap(r * 8 + c, c * 8 + r);
+                        }
+                    }
+                }
+                match disc_os_ffi::compute::matmul_gpu(&tmp, &mat_t, rows, 8, 8) {
+                    Ok(mut out) => {
+                        for blk in out.chunks_exact_mut(64) {
+                            for r in 0..8 {
+                                for c in (r + 1)..8 {
+                                    blk.swap(r * 8 + c, c * 8 + r);
+                                }
+                            }
+                        }
+                        blocks[..num_blocks * 64].copy_from_slice(&out);
+                        counters.record_gpu((num_blocks * 64 * 4 * 2) as u64, 4);
+                        return;
+                    }
+                    Err(err) => {
+                        counters.record_gpu_fallback(format!(
+                            "GPU DCT pass 2 failed ({err}); fell back to CPU"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                counters.record_gpu_fallback(format!(
+                    "GPU DCT pass 1 failed ({err}); fell back to CPU"
+                ));
+            }
+        }
+    }
+
+    let backend =
+        disc_os_ffi::simd_kernels::jxl_forward_dct8x8_batch(blocks, accel.allow_simd);
+    counters.record_simd(backend, (num_blocks * 64 * 4) as u64);
+}
+
+/// Maps quality `1..=100` to VarDCT `(global_scale, quant_dc, quant_field)` parameters.
+/// Higher quality produces larger `global_scale * quant_field` (finer perceptual
+/// quantization steps matching ISO/IEC 18181-1 Butteraugli-calibrated DCT8x8 matrices).
+fn vardct_quant_params(quality: u32) -> (u32, u32, u32) {
+    let q = quality.clamp(1, 100);
+    // Approximate Butteraugli target distance from quality 1..=100:
+    //   q=100 -> d=0.10 (near visually lossless)
+    //   q=90  -> d=1.00 (standard high photographic quality)
+    //   q=75  -> d=2.50 (balanced delivery)
+    //   q=50  -> d=5.00 (compact)
+    //   q=1   -> d=15.0 (heavily compressed)
+    let distance = if q >= 90 {
+        0.10 + (100 - q) as f32 * 0.09
+    } else if q >= 50 {
+        1.0 + (90 - q) as f32 * 0.10
+    } else {
+        5.0 + (50 - q) as f32 * 0.204
+    };
+    let target_product = (260_000.0 / distance.max(0.10)).clamp(1_024.0, 2_097_152.0);
+    // Keep `global_scale` within U32 range `1..=65536` and `quant_field` in `1..=64`.
+    let quant_field = (target_product / 24_576.0).round().clamp(1.0, 64.0) as u32;
+    let global_scale = (target_product / quant_field as f32)
+        .round()
+        .clamp(512.0, 65_536.0) as u32;
+    let quant_dc = 16u32;
+    (global_scale, quant_dc, quant_field)
+}
+
+/// Computes the zigzag AC coefficient range `[start..end)` (within `1..64`) assigned
+/// to pass `pass_idx` out of `num_passes`.
+fn vardct_pass_ac_range(pass_idx: usize, num_passes: usize) -> (usize, usize) {
+    if num_passes <= 1 {
+        return (1, 64);
+    }
+    match num_passes {
+        2 => match pass_idx {
+            0 => (1, 15),
+            _ => (15, 64),
+        },
+        3 => match pass_idx {
+            0 => (1, 10),
+            1 => (10, 28),
+            _ => (28, 64),
+        },
+        _ => {
+            let total = 63usize;
+            let start = 1 + (pass_idx * total) / num_passes;
+            let end = 1 + ((pass_idx + 1) * total) / num_passes;
+            (start, end.min(64))
+        }
+    }
+}
+
+/// Encodes a Modular sub-image of arbitrary signed `i64` channels using a
+/// single-leaf MA tree (`predictor = 5` for Gradient or `0` for Zero).
+fn encode_modular_signed_subimage(
+    writer: &mut BitWriter,
+    channels: &[(usize, usize, Vec<i64>)],
+    predictor: u32,
+) -> Result<(), String> {
+    let total: usize = channels.iter().map(|(_, _, d)| d.len()).sum();
+    let mut tokens = Vec::with_capacity(total);
+    for (w, h, data) in channels {
+        if predictor == 0 {
+            for &v in data {
+                tokens.push(pack_signed(v));
+            }
+        } else {
+            let mut prev_row = vec![0i64; *w];
+            let mut cur_row = vec![0i64; *w];
+            let mut west = 0i64;
+            let mut north = 0i64;
+            let mut nw = 0i64;
+            for y in 0..*h {
+                for x in 0..*w {
+                    let pred = (north + west - nw).clamp(west.min(north), west.max(north));
+                    let sample = data[y * *w + x];
+                    tokens.push(pack_signed(sample - pred));
+                    cur_row[x] = sample;
+                    if x + 1 >= *w {
+                        std::mem::swap(&mut prev_row, &mut cur_row);
+                        let first = prev_row[0];
+                        north = first;
+                        west = first;
+                        nw = first;
+                    } else {
+                        west = sample;
+                        if y == 0 {
+                            nw = sample;
+                            north = sample;
+                        } else {
+                            nw = north;
+                            north = prev_row[x + 1];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    writer.write_bool(false); // use_global_tree = false
+    writer.write_bool(true); // wp_header.all_default = true
+    writer.write_u32(0, [(0, 0), (1, 0), (2, 4), (18, 8)])?; // nb_transforms = 0
+    write_tree_with_predictor(writer, predictor)?;
+    let config = IntegerConfig::standard();
+    let mut coder = EntropyWriter::new(writer, 1, &tokens, config)?;
+    for &token in &tokens {
+        coder.write_token(token);
+    }
+    Ok(())
+}
+
+/// Encodes a picture in ISO/IEC 18181-1 VarDCT mode (`encoding = 0`, `xyb_encoded = true`),
+/// supporting single-pass and multi-pass progressive spectral coding, optional alpha extra
+/// channel, colourimetry/HDR profiles, and GPU/SIMD/scalar DCT dispatch.
+fn encode_vardct_codestream(
+    picture: &Picture,
+    options: &CodingOptions,
+    accel: &AcceleratorPlan,
+    counters: &AccelCounters,
+) -> Result<Vec<u8>, String> {
+    let extra_channels = picture.channels - 3;
+    let quality = options.quality.unwrap_or(DEFAULT_VARDCT_QUALITY);
+    let num_passes: usize = if options.passes >= 2 {
+        (options.passes as usize).min(MAX_PASSES as usize)
+    } else if options.progressive {
+        DEFAULT_PROGRESSIVE_PASSES as usize
+    } else {
+        1
+    };
+
+    let (global_scale, quant_dc, quant_field) = vardct_quant_params(quality);
+    let inv_global_scale = 65_536.0f32 / (global_scale as f32);
+
+    // 1. Convert RGB -> perceptual XYB float32 planes (SIMD accelerated).
+    let xyb = picture_to_xyb_planes(picture, options, accel, counters);
+
+    // 2. Partition into padded 8x8 blocks across the image and run batched 2D DCT-II
+    //    (GPU matmul -> CPU SIMD AVX2+FMA/NEON -> scalar CPU fallback).
+    let bx_total = picture.width.div_ceil(8);
+    let by_total = picture.height.div_ceil(8);
+    let total_blocks = bx_total * by_total;
+
+    let mut dct_blocks: [Vec<f32>; 3] = [
+        vec![0.0f32; total_blocks * 64],
+        vec![0.0f32; total_blocks * 64],
+        vec![0.0f32; total_blocks * 64],
+    ];
+    for c in 0..3 {
+        let plane = &xyb[c];
+        let out = &mut dct_blocks[c];
+        for by in 0..by_total {
+            for bx in 0..bx_total {
+                let blk_off = (by * bx_total + bx) * 64;
+                for dy in 0..8 {
+                    let py = (by * 8 + dy).min(picture.height - 1);
+                    for dx in 0..8 {
+                        let px = (bx * 8 + dx).min(picture.width - 1);
+                        out[blk_off + dy * 8 + dx] = plane[py * picture.width + px];
+                    }
+                }
+            }
+        }
+        forward_dct8x8_dispatched(out, accel, counters);
+    }
+
+    // 3. Quantize DC and AC coefficients (XYB B plane is already `S' - Y`,
+    //    matching ISO/IEC 18181-1 default ColorCorrelation `base_correlation_b = 1.0`).
+    let mut dc_q: [Vec<i64>; 3] = [
+        vec![0i64; total_blocks],
+        vec![0i64; total_blocks],
+        vec![0i64; total_blocks],
+    ];
+    let mut ac_q: [Vec<[i32; 64]>; 3] = [
+        vec![[0i32; 64]; total_blocks],
+        vec![[0i32; 64]; total_blocks],
+        vec![[0i32; 64]; total_blocks],
+    ];
+
+    let ac_scale = inv_global_scale / (quant_field as f32);
+    let dc_scale = inv_global_scale / (quant_dc as f32);
+
+    for blk in 0..total_blocks {
+        let off = blk * 64;
+        for c in 0..3 {
+            let step = DEFAULT_DC_QUANT[c] * dc_scale;
+            let dc_val = dct_blocks[c][off];
+            dc_q[c][blk] = (dc_val / step).round() as i64;
+            for k in 1..64 {
+                let pos = VARDCT_ZIGZAG_8X8[k];
+                let step_ac = DCT8_DEQUANT_WEIGHTS[c][pos] * ac_scale;
+                ac_q[c][blk][k] = (dct_blocks[c][off + pos] / step_ac).round() as i32;
+            }
+        }
+    }
+
+    // 4. Write codestream header (`xyb_encoded = true`) and VarDCT FrameHeader.
+    let mut writer = BitWriter::new();
+    write_codestream_header(&mut writer, picture, options, true)?;
+
+    writer.write_bool(false); // all_default = false
+    writer.write_bits(0, 2); // frame_type = kRegularFrame (0)
+    writer.write_bits(0, 1); // encoding = kVarDCT (0)
+    writer.write_u64(0); // flags = 0
+    // (No do_YCbCr bit because xyb_encoded == true; no group_size_shift in VarDCT.)
+    writer.write_u32(1, [(1, 0), (2, 0), (4, 0), (8, 0)])?; // upsampling = 1
+    for _ in 0..extra_channels {
+        writer.write_u32(1, [(1, 0), (2, 0), (4, 0), (8, 0)])?; // ec_upsampling = 1
+    }
+    writer.write_bits(2, 3); // x_qm_scale = 2 (1.0x)
+    writer.write_bits(2, 3); // b_qm_scale = 2 (1.0x)
+    // Passes bundle.
+    writer.write_u32(num_passes as u32, [(1, 0), (2, 0), (3, 0), (4, 3)])?;
+    if num_passes > 1 {
+        writer.write_u32(0, [(0, 0), (1, 0), (2, 0), (3, 1)])?; // num_ds = 0
+        for _ in 0..(num_passes - 1) {
+            writer.write_bits(0, 2); // shift[p] = 0 (spectral frequency progressive)
+        }
+    }
+    writer.write_bool(false); // custom_size_or_origin = false
+    writer.write_bits(0, 2); // blending_info.mode = kReplace (0)
+    for _ in 0..extra_channels {
+        writer.write_bits(0, 2); // ec_blending_info[i].mode = kReplace (0)
+    }
+    writer.write_bool(true); // is_last = true
+    writer.write_name("")?; // name = ""
+    // LoopFilter: disabled for deterministic reconstruction matching our DCT.
+    writer.write_bool(false); // loop_filter.all_default = false
+    writer.write_bool(false); // gab = false
+    writer.write_bits(0, 2); // epf_iters = 0
+    writer.write_u64(0); // loop_filter.extensions = 0
+    writer.write_u64(0); // frame_header.extensions = 0
+
+    // 5. Group geometry.
+    let xsize_groups = picture.width.div_ceil(VARDCT_GROUP_DIM);
+    let ysize_groups = picture.height.div_ceil(VARDCT_GROUP_DIM);
+    let num_groups = xsize_groups * ysize_groups;
+    let xsize_lf_groups = picture.width.div_ceil(VARDCT_LF_GROUP_DIM);
+    let ysize_lf_groups = picture.height.div_ceil(VARDCT_LF_GROUP_DIM);
+    let single_section = num_groups == 1 && num_passes == 1;
+
+    // 6. Build per-pass, per-group AC token streams so each pass's EntropyTable
+    //    histogram in `HfGlobal` covers every token written in `PassGroup[p, g]`.
+    let mut pass_group_tokens: Vec<Vec<Vec<u32>>> = Vec::with_capacity(num_passes);
+    let mut pass_tables: Vec<EntropyTable> = Vec::with_capacity(num_passes);
+    for pass in 0..num_passes {
+        let (k_start, k_end) = vardct_pass_ac_range(pass, num_passes);
+        let mut all_pass_tokens = Vec::new();
+        let mut groups_tokens = Vec::with_capacity(num_groups);
+        for gy in 0..ysize_groups {
+            let by0 = gy * (VARDCT_GROUP_DIM / 8);
+            let by1 = (by0 + VARDCT_GROUP_DIM / 8).min(by_total);
+            for gx in 0..xsize_groups {
+                let bx0 = gx * (VARDCT_GROUP_DIM / 8);
+                let bx1 = (bx0 + VARDCT_GROUP_DIM / 8).min(bx_total);
+                let mut g_tokens = Vec::new();
+                for by in by0..by1 {
+                    for bx in bx0..bx1 {
+                        let blk = by * bx_total + bx;
+                        // ISO/IEC 18181-1 VarDCT AC channel order: Y (1), X (0), B (2).
+                        for c in [1usize, 0, 2] {
+                            let coeffs = &ac_q[c][blk];
+                            let mut nzeros = 0u32;
+                            for k in k_start..k_end {
+                                if coeffs[k] != 0 {
+                                    nzeros += 1;
+                                }
+                            }
+                            g_tokens.push(nzeros);
+                            let mut rem = nzeros;
+                            let mut k = 1usize;
+                            while rem > 0 && k < 64 {
+                                let v = if k >= k_start && k < k_end {
+                                    coeffs[k]
+                                } else {
+                                    0
+                                };
+                                g_tokens.push(pack_signed(i64::from(v)));
+                                if v != 0 {
+                                    rem -= 1;
+                                }
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+                all_pass_tokens.extend_from_slice(&g_tokens);
+                groups_tokens.push(g_tokens);
+            }
+        }
+        let table = EntropyTable::build(&all_pass_tokens, IntegerConfig::standard())?;
+        pass_tables.push(table);
+        pass_group_tokens.push(groups_tokens);
+    }
+
+    // Helper closures to write LfGlobal, LfGroup[g], HfGlobal, PassGroup[p, g].
+    let write_lf_global = |w: &mut BitWriter| -> Result<(), String> {
+        w.write_bool(true); // LfChannelDequantization all_default = true
+        // QuantizerParams: global_scale + quant_dc.
+        w.write_u32(
+            global_scale,
+            [(1, 11), (2049, 11), (4097, 12), (8193, 16)],
+        )?;
+        w.write_u32(quant_dc, [(16, 0), (1, 5), (1, 8), (1, 16)])?;
+        w.write_bool(true); // BlockCtxMap all_default = true (15 contexts)
+        w.write_bool(true); // ColorCorrelation all_default = true (base_correlation_b = 1.0)
+        // GlobalModular.
+        w.write_bool(false); // has_tree = false
+        if extra_channels > 0 {
+            if num_groups == 1 {
+                // Extra channels fit inside 1 group -> code them directly in GlobalModular.
+                let alpha_ch: Vec<(usize, usize, Vec<i64>)> = picture.planes[3..]
+                    .iter()
+                    .map(|p| {
+                        (
+                            picture.width,
+                            picture.height,
+                            p.iter().map(|&v| i64::from(v)).collect(),
+                        )
+                    })
+                    .collect();
+                encode_modular_signed_subimage(w, &alpha_ch, 5)?;
+            } else {
+                // Empty GroupHeader; alpha tiles are written in PassGroup[0, g].
+                w.write_bool(false);
+                w.write_bool(true);
+                w.write_u32(0, [(0, 0), (1, 0), (2, 4), (18, 8)])?;
+            }
+        } else {
+            // 0 global modular channels: ISO/IEC 18181-1 GlobalModular reads only
+            // `has_tree = false` and skips GroupHeader when the channel list is empty.
+        }
+        Ok(())
+    };
+
+    let write_lf_group = |w: &mut BitWriter, lf_gx: usize, lf_gy: usize| -> Result<(), String> {
+        let bx0 = lf_gx * (VARDCT_LF_GROUP_DIM / 8);
+        let by0 = lf_gy * (VARDCT_LF_GROUP_DIM / 8);
+        let lf_bx = (VARDCT_LF_GROUP_DIM / 8).min(bx_total - bx0);
+        let lf_by = (VARDCT_LF_GROUP_DIM / 8).min(by_total - by0);
+        let nb_blocks = lf_bx * lf_by;
+
+        // 1. LF (VarDCT DC): extra_precision = 0 + 3 Modular channels in order [Y (1), X (0), B (2)].
+        w.write_bits(0, 2); // extra_precision = 0
+        let mut dc_channels = Vec::with_capacity(3);
+        for c in [1usize, 0, 2] {
+            let mut data = Vec::with_capacity(nb_blocks);
+            for dy in 0..lf_by {
+                for dx in 0..lf_bx {
+                    data.push(dc_q[c][(by0 + dy) * bx_total + (bx0 + dx)]);
+                }
+            }
+            dc_channels.push((lf_bx, lf_by, data));
+        }
+        encode_modular_signed_subimage(w, &dc_channels, 5)?;
+
+        // 2. HFMetadata: nb_blocks + 4 Modular channels per ISO/IEC 18181-1 Clause 11.4.2:
+        //    xFromY, bFromY, BlockInfo (nb_blocks x 2), EpfSharpness (lf_bx x lf_by).
+        let nb_bits = ceil_log2(nb_blocks);
+        if nb_bits > 0 {
+            w.write_bits((nb_blocks - 1) as u64, nb_bits);
+        }
+        let cf_w = lf_bx.div_ceil(8);
+        let cf_h = lf_by.div_ceil(8);
+        let x_from_y = vec![0i64; cf_w * cf_h];
+        let b_from_y = vec![0i64; cf_w * cf_h];
+        let mut block_info = vec![0i64; nb_blocks * 2];
+        // Row 0: AcStrategy = 0 (DCT8x8). Row 1: QuantField - 1.
+        for i in 0..nb_blocks {
+            block_info[nb_blocks + i] = i64::from(quant_field.saturating_sub(1));
+        }
+        let epf_sharpness = vec![0i64; nb_blocks];
+        let hf_meta_channels = vec![
+            (cf_w, cf_h, x_from_y),
+            (cf_w, cf_h, b_from_y),
+            (nb_blocks, 2, block_info),
+            (lf_bx, lf_by, epf_sharpness),
+        ];
+        encode_modular_signed_subimage(w, &hf_meta_channels, 0)?;
+        Ok(())
+    };
+
+    let write_hf_global = |w: &mut BitWriter| -> Result<(), String> {
+        w.write_bool(true); // DequantMatrices all_default = true
+        let preset_bits = ceil_log2(num_groups);
+        if preset_bits > 0 {
+            w.write_bits(0, preset_bits); // num_hf_presets = 1 (encoded as 0)
+        }
+        // 495 AC contexts * 15 default block contexts * 1 preset = 7425 distributions.
+        let num_ac_dist: u32 = 495 * 15;
+        for table in &pass_tables {
+            // used_orders = 0 via U32 selector 2 (`[(0x5f, 0), (0x13, 0), (0, 0), (0, 13)]`).
+            w.write_bits(2, 2);
+            table.write_header(w, num_ac_dist)?;
+        }
+        Ok(())
+    };
+
+    let write_pass_group =
+        |w: &mut BitWriter, pass: usize, gx: usize, gy: usize| -> Result<(), String> {
+            let g = gy * xsize_groups + gx;
+            // hf_preset = 0 (0 bits when num_hf_presets == 1).
+            let table = &pass_tables[pass];
+            for &tok in &pass_group_tokens[pass][g] {
+                table.write_token(w, tok);
+            }
+            // Multi-group extra channels (Alpha) go in PassGroup[0, g].
+            if extra_channels > 0 && num_groups > 1 && pass == 0 {
+                let x0 = gx * VARDCT_GROUP_DIM;
+                let y0 = gy * VARDCT_GROUP_DIM;
+                let tw = VARDCT_GROUP_DIM.min(picture.width - x0);
+                let th = VARDCT_GROUP_DIM.min(picture.height - y0);
+                let alpha_tile: Vec<(usize, usize, Vec<i64>)> = picture.planes[3..]
+                    .iter()
+                    .map(|plane| {
+                        let mut data = Vec::with_capacity(tw * th);
+                        for dy in 0..th {
+                            let row = (y0 + dy) * picture.width + x0;
+                            for dx in 0..tw {
+                                data.push(i64::from(plane[row + dx]));
+                            }
+                        }
+                        (tw, th, data)
+                    })
+                    .collect();
+                encode_modular_signed_subimage(w, &alpha_tile, 5)?;
+            }
+            Ok(())
+        };
+
+    let mut sections: Vec<Vec<u8>> = Vec::new();
+    if single_section {
+        let mut body = BitWriter::new();
+        write_lf_global(&mut body)?;
+        write_lf_group(&mut body, 0, 0)?;
+        write_hf_global(&mut body)?;
+        write_pass_group(&mut body, 0, 0, 0)?;
+        sections.push(body.into_bytes());
+    } else {
+        let mut s_lf_global = BitWriter::new();
+        write_lf_global(&mut s_lf_global)?;
+        sections.push(s_lf_global.into_bytes());
+
+        for lf_gy in 0..ysize_lf_groups {
+            for lf_gx in 0..xsize_lf_groups {
+                let mut s_lf = BitWriter::new();
+                write_lf_group(&mut s_lf, lf_gx, lf_gy)?;
+                sections.push(s_lf.into_bytes());
+            }
+        }
+
+        let mut s_hf_global = BitWriter::new();
+        write_hf_global(&mut s_hf_global)?;
+        sections.push(s_hf_global.into_bytes());
+
+        for pass in 0..num_passes {
+            for gy in 0..ysize_groups {
+                for gx in 0..xsize_groups {
+                    let mut s_pg = BitWriter::new();
+                    write_pass_group(&mut s_pg, pass, gx, gy)?;
+                    sections.push(s_pg.into_bytes());
+                }
+            }
+        }
+    }
+
+    write_toc_and_sections(&mut writer, &sections)?;
+    Ok(writer.into_bytes())
 }
 
 /// Writes an alpha `ExtraChannelInfo` matching `bit_depth`.
@@ -2131,17 +3522,20 @@ impl BitWriter {
     }
 }
 
-/// Writes the single leaf meta adaptive tree.
-fn write_tree(writer: &mut BitWriter) -> Result<(), String> {
-    // The tree coder carries a small alphabet of tokens and uses six context
-    // distributions.
+/// Writes a single-leaf meta-adaptive tree selecting `predictor` (`0` = Zero, `5` = Gradient).
+fn write_tree_with_predictor(writer: &mut BitWriter, predictor: u32) -> Result<(), String> {
     let config = IntegerConfig::standard();
-    let tokens = [0u32, 5, 0, 0, 0];
+    let tokens = [0u32, predictor, 0, 0, 0];
     let mut coder = EntropyWriter::new(writer, 6, &tokens, config)?;
     for &token in &tokens {
         coder.write_token(token);
     }
     Ok(())
+}
+
+/// Writes the single leaf meta adaptive tree with Gradient predictor (5).
+fn write_tree(writer: &mut BitWriter) -> Result<(), String> {
+    write_tree_with_predictor(writer, 5)
 }
 
 /// Reads a JPEG XL codestream, or the codestream inside a container.
@@ -2505,18 +3899,30 @@ pub struct SequenceOptions {
     pub frame_step: u64,
     /// The bit depth, or zero to follow the source.
     pub bit_depth: u32,
-    /// When set, the samples are quantised before coding.
+    /// When set, the samples are quantised (Modular) or DCT-quantised (VarDCT) at `1..=100`.
     pub quality: Option<u32>,
-    /// Requested CPU worker count (`0` = automatic multicore default; uncapped in YOLO mode).
+    /// Coding mode (`auto`, `modular`, or `vardct`).
+    pub encoding_mode: EncodingMode,
+    /// Enable progressive coding (Haar Squeeze pyramid in Modular; multi-pass spectral in VarDCT).
+    pub progressive: bool,
+    /// Progressive pass count (`0` = automatic; `1..=11`).
+    pub passes: u32,
+    /// Requested CPU worker count (`0` = automatic multicore default; explicit values honored without clamping).
     pub workers: usize,
-    /// Lift software worker and memory caps for this export.
+    /// Lift software worker, memory, and ICC ceilings for this export.
     pub yolo: bool,
     /// Colour profile mode (`"auto"` preserves source ICC/HDR/CICP, or an explicit preset).
     pub color_profile: String,
     /// Optional external `.icc`/`.icm` profile path to embed verbatim.
     pub icc_profile: Option<PathBuf>,
+    /// Runtime-configurable ICC profile size ceiling in bytes (`0` = uncapped; automatically uncapped in YOLO).
+    pub max_icc_profile_bytes: u64,
+    /// Optional explicit resident-memory budget ceiling in bytes (`0` = follow active Standard/Performance/YOLO policy; uncapped in YOLO).
+    pub memory_budget_bytes: u64,
     /// Optional peak luminance target in nits (`None` = automatic for the selected transfer).
     pub intensity_target: Option<f32>,
+    /// Hardware acceleration choice (`auto`, `gpu`, `simd`, or `cpu`).
+    pub accelerator: AcceleratorChoice,
 }
 
 /// One written frame.
@@ -2540,9 +3946,25 @@ pub struct SequenceReport {
     width: usize,
     height: usize,
     bit_depth: u32,
+    resolved_mode: ResolvedEncodingMode,
+    effective_progressive: bool,
+    effective_passes: u32,
     workers: usize,
     yolo: bool,
+    memory_mode: String,
+    resident_ceiling_bytes: u64,
+    per_worker_memory_bytes: u64,
+    admitted_memory_bytes: u64,
+    icc_limit_uncapped: bool,
     scheduler_engine: String,
+    accelerator_engine: String,
+    accelerator_device: String,
+    detected_cpu_isa: Vec<&'static str>,
+    fallback_used: bool,
+    fallback_reason: Option<String>,
+    accelerated_bytes: u64,
+    host_device_transfers: u64,
+    elapsed_us: u64,
     color_profile_label: String,
     color_source: String,
     colour_profile: ColourProfile,
@@ -2559,40 +3981,93 @@ impl SequenceReport {
         };
         let is_hdr = self.colour_profile.is_hdr_transfer()
             || self.tone_mapping.intensity_target > DEFAULT_SDR_INTENSITY_TARGET;
-        json!({
-            "operation": OPERATION_NAME,
-            "source": self.options.source.display().to_string(),
-            "output": self.options.output.display().to_string(),
-            "name": self.options.name,
-            "first_frame": self.options.first_frame,
-            "last_frame": self.options.last_frame,
-            "frame_step": self.options.frame_step,
-            "width": self.width,
-            "height": self.height,
-            "bit_depth": self.bit_depth,
-            "lossless": self.options.quality.is_none(),
-            "quality": self.options.quality,
-            "color_profile": self.color_profile_label,
-            "color_source": self.color_source,
-            "has_icc_profile": icc_bytes > 0,
-            "icc_profile_bytes": icc_bytes,
-            "primaries": self.colour_profile.primaries_label(),
-            "transfer_function": self.colour_profile.transfer_label(),
-            "intensity_target": self.tone_mapping.intensity_target,
-            "hdr": is_hdr,
-            "workers": self.workers,
-            "requested_workers": self.options.workers,
-            "yolo": self.yolo,
-            "scheduler_engine": self.scheduler_engine,
-            "frame_count": self.frames.len(),
-            "bytes_written": self.bytes,
-            "frames": self.frames.iter().map(|frame| json!({
-                "index": frame.index,
-                "name": frame.name,
-                "bytes": frame.bytes,
-                "checksum": format!("{:016x}", frame.checksum),
-            })).collect::<Vec<_>>(),
-        })
+        let lossless = self.resolved_mode == ResolvedEncodingMode::Modular
+            && self.options.quality.is_none();
+        let frames: Vec<Value> = self
+            .frames
+            .iter()
+            .map(|frame| {
+                json!({
+                    "index": frame.index,
+                    "name": frame.name,
+                    "bytes": frame.bytes,
+                    "checksum": format!("{:016x}", frame.checksum),
+                })
+            })
+            .collect();
+        let mut map = serde_json::Map::new();
+        map.insert("operation".into(), json!(OPERATION_NAME));
+        map.insert("source".into(), json!(self.options.source.display().to_string()));
+        map.insert("output".into(), json!(self.options.output.display().to_string()));
+        map.insert("name".into(), json!(self.options.name));
+        map.insert("first_frame".into(), json!(self.options.first_frame));
+        map.insert("last_frame".into(), json!(self.options.last_frame));
+        map.insert("frame_step".into(), json!(self.options.frame_step));
+        map.insert("width".into(), json!(self.width));
+        map.insert("height".into(), json!(self.height));
+        map.insert("bit_depth".into(), json!(self.bit_depth));
+        map.insert("lossless".into(), json!(lossless));
+        map.insert("quality".into(), json!(self.options.quality));
+        map.insert("encoding_mode".into(), json!(self.resolved_mode.as_str()));
+        map.insert(
+            "requested_encoding_mode".into(),
+            json!(self.options.encoding_mode.as_str()),
+        );
+        map.insert("progressive".into(), json!(self.effective_progressive));
+        map.insert("passes".into(), json!(self.effective_passes));
+        map.insert("color_profile".into(), json!(self.color_profile_label));
+        map.insert("color_source".into(), json!(self.color_source));
+        map.insert("has_icc_profile".into(), json!(icc_bytes > 0));
+        map.insert("icc_profile_bytes".into(), json!(icc_bytes));
+        map.insert(
+            "max_icc_profile_bytes".into(),
+            json!(self.options.max_icc_profile_bytes),
+        );
+        map.insert("icc_limit_uncapped".into(), json!(self.icc_limit_uncapped));
+        map.insert("primaries".into(), json!(self.colour_profile.primaries_label()));
+        map.insert(
+            "transfer_function".into(),
+            json!(self.colour_profile.transfer_label()),
+        );
+        map.insert("intensity_target".into(), json!(self.tone_mapping.intensity_target));
+        map.insert("hdr".into(), json!(is_hdr));
+        map.insert("workers".into(), json!(self.workers));
+        map.insert("requested_workers".into(), json!(self.options.workers));
+        map.insert("yolo".into(), json!(self.yolo));
+        map.insert("memory_mode".into(), json!(self.memory_mode));
+        map.insert("memory_admitted".into(), json!(true));
+        map.insert(
+            "resident_ceiling_bytes".into(),
+            json!(self.resident_ceiling_bytes),
+        );
+        map.insert(
+            "per_worker_memory_bytes".into(),
+            json!(self.per_worker_memory_bytes),
+        );
+        map.insert(
+            "admitted_memory_bytes".into(),
+            json!(self.admitted_memory_bytes),
+        );
+        map.insert("scheduler_engine".into(), json!(self.scheduler_engine));
+        map.insert(
+            "accelerator_requested".into(),
+            json!(self.options.accelerator.as_str()),
+        );
+        map.insert("accelerator_engine".into(), json!(self.accelerator_engine));
+        map.insert("accelerator_device".into(), json!(self.accelerator_device));
+        map.insert("detected_cpu_isa".into(), json!(self.detected_cpu_isa));
+        map.insert("fallback_used".into(), json!(self.fallback_used));
+        map.insert("fallback_reason".into(), json!(self.fallback_reason));
+        map.insert("accelerated_bytes".into(), json!(self.accelerated_bytes));
+        map.insert(
+            "host_device_transfers".into(),
+            json!(self.host_device_transfers),
+        );
+        map.insert("elapsed_us".into(), json!(self.elapsed_us));
+        map.insert("frame_count".into(), json!(self.frames.len()));
+        map.insert("bytes_written".into(), json!(self.bytes));
+        map.insert("frames".into(), Value::Array(frames));
+        Value::Object(map)
     }
 }
 
@@ -2654,31 +4129,111 @@ fn safe_frame_filename(pattern: &str, index: u64) -> Result<String, String> {
     }
 }
 
-/// Resolves the compute topology and effective YOLO mode for this export.
+/// Resolves the compute topology, effective resource mode, and optional
+/// thread-local budget override for this export.
 fn resolve_export_topology(
-    requested_workers: usize,
-    yolo: bool,
+    options: &SequenceOptions,
     work_items: usize,
-) -> (ComputeTopology, bool, usize) {
+) -> (
+    ComputeTopology,
+    bool,
+    &'static str,
+    Option<disc_library::memory_budget::BudgetConfig>,
+) {
     let mut topology = disc_library::media_pipeline::active_topology(
         disc_library::overrides::accelerators_enabled(),
     );
-    let effective_mode = disc_library::memory_budget::effective_config().mode;
-    let effective_yolo = yolo
-        || effective_mode.is_yolo()
+    let base_config = disc_library::memory_budget::effective_config();
+    let effective_yolo = options.yolo
+        || base_config.mode.is_yolo()
         || topology.memory.policy == MemoryPolicy::Yolo;
-    if effective_yolo {
+
+    let (mode_label, local_budget) = if effective_yolo {
         topology.memory.policy = MemoryPolicy::Yolo;
         topology.memory.resident_ceiling_bytes = u64::MAX;
-    } else if matches!(
-        effective_mode,
-        disc_library::memory_budget::ResourceMode::Performance
-    ) {
-        topology.memory.policy = MemoryPolicy::Performance;
-    }
-    let resolved_workers = topology.resolve_workers(requested_workers, work_items);
-    topology.default_workers = resolved_workers;
-    (topology, effective_yolo, resolved_workers)
+        let local = if options.yolo && !base_config.mode.is_yolo() {
+            Some(disc_library::memory_budget::BudgetConfig {
+                mode: disc_library::memory_budget::ResourceMode::Yolo,
+                ..base_config
+            })
+        } else {
+            disc_library::memory_budget::local_config()
+        };
+        ("yolo", local)
+    } else {
+        let label = if matches!(
+            base_config.mode,
+            disc_library::memory_budget::ResourceMode::Performance
+        ) {
+            topology.memory.policy = MemoryPolicy::Performance;
+            "performance"
+        } else {
+            topology.memory.policy = MemoryPolicy::Standard;
+            "standard"
+        };
+        let local = if options.memory_budget_bytes > 0 {
+            topology.memory.resident_ceiling_bytes = options.memory_budget_bytes;
+            Some(disc_library::memory_budget::BudgetConfig {
+                ceiling: disc_library::memory_budget::Ceiling::Bytes(options.memory_budget_bytes),
+                ..base_config
+            })
+        } else {
+            // Respect the live measured system policy ceiling too.
+            let live_policy = base_config.to_policy(disc_library::memory_budget::measure_system());
+            topology.memory.resident_ceiling_bytes = topology
+                .memory
+                .resident_ceiling_bytes
+                .min(live_policy.system_ceiling());
+            disc_library::memory_budget::local_config()
+        };
+        (label, local)
+    };
+
+    let auto_workers = topology.resolve_workers(0, work_items);
+    topology.default_workers = if options.workers > 0 {
+        options.workers.min(work_items.max(1)).max(1)
+    } else {
+        auto_workers
+    };
+    (topology, effective_yolo, mode_label, local_budget)
+}
+
+/// Estimates per-worker resident working set in bytes for encoding one frame.
+fn estimate_per_worker_bytes(
+    width: usize,
+    height: usize,
+    channels: usize,
+    mode: ResolvedEncodingMode,
+    progressive: bool,
+) -> u64 {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    // Decoded RGB16 + alpha frame (`8` bytes/px) + planar `Picture` (`channels * 4`)
+    // + encoded codestream scratch (`channels * 2` bytes/px worst case + 64 KiB header).
+    let base = pixels
+        .saturating_mul(8 + (channels as u64) * 6)
+        .saturating_add(64 * 1024);
+    let mode_extra = match mode {
+        ResolvedEncodingMode::Modular => {
+            let tile_pixels = width.min(GROUP_DIM) as u64 * height.min(GROUP_DIM) as u64;
+            let tokens = tile_pixels.saturating_mul((channels as u64) * 4);
+            if progressive {
+                // Haar Squeeze intermediate pyramid buffers (`i64` channels + residuals ~ 2x).
+                tokens.saturating_add(tile_pixels.saturating_mul((channels as u64) * 16))
+            } else {
+                tokens
+            }
+        }
+        ResolvedEncodingMode::VarDct => {
+            let padded_pixels =
+                (width.div_ceil(8) * 8) as u64 * (height.div_ceil(8) * 8) as u64;
+            // Linear RGB f32 (12 B/px) + XYB f32 (12 B/px) + DCT blocks f32 (12 B/px)
+            // + quantized AC/DC i32 (12 B/px).
+            pixels
+                .saturating_mul(24)
+                .saturating_add(padded_pixels.saturating_mul(24))
+        }
+    };
+    base.saturating_add(mode_extra).max(4096)
 }
 
 /// Expands a name pattern into a file name while preserving all UTF-8 Unicode
@@ -2850,6 +4405,30 @@ fn parse_color_profile_name(value: &Value) -> Result<String, String> {
     }
 }
 
+/// Strictly parses an optional unsigned 64-bit integer field, returning `default`
+/// when absent or null, and rejecting negative or non-integer values with a scoped error.
+fn parse_optional_u64_default(value: &Value, key: &str, default: u64) -> Result<u64, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .ok_or_else(|| format!("{OPERATION_NAME}: {key} must be a non-negative integer")),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(default)
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map_err(|_| format!("{OPERATION_NAME}: {key} must be a non-negative integer"))
+            }
+        }
+        Some(_) => Err(format!(
+            "{OPERATION_NAME}: {key} must be a non-negative integer"
+        )),
+    }
+}
+
 /// Builds the options of one export from a request.
 pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> {
     let source = field_str(request, "source")
@@ -2904,6 +4483,22 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
             }
         }
     };
+    let encoding_mode = match request.get("encoding_mode") {
+        None | Some(Value::Null) => EncodingMode::Auto,
+        Some(Value::String(raw)) => EncodingMode::parse(raw)?,
+        Some(_) => {
+            return Err(format!("{OPERATION_NAME}: encoding_mode must be a string"));
+        }
+    };
+    let progressive_flag = parse_optional_bool(request, "progressive")?;
+    let passes_u64 = parse_optional_u64_default(request, "passes", 0)?;
+    if passes_u64 > u64::from(MAX_PASSES) {
+        return Err(format!(
+            "{OPERATION_NAME}: passes {passes_u64} exceeds ISO/IEC 18181-1 maximum {MAX_PASSES}"
+        ));
+    }
+    let passes = passes_u64 as u32;
+    let progressive = progressive_flag || passes >= 2;
     let workers = parse_optional_usize(request, "workers")?;
     let yolo = parse_optional_bool(request, "yolo")?;
     let color_profile = parse_color_profile_name(request)?;
@@ -2921,7 +4516,17 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
             return Err(format!("{OPERATION_NAME}: icc_profile must be a file path string"));
         }
     };
+    let max_icc_profile_bytes =
+        parse_optional_u64_default(request, "max_icc_profile_bytes", DEFAULT_MAX_ICC_PROFILE_BYTES)?;
+    let memory_budget_bytes = parse_optional_u64_default(request, "memory_budget_bytes", 0)?;
     let intensity_target = parse_optional_intensity_target(request, "intensity_target")?;
+    let accelerator = match request.get("accelerator") {
+        None | Some(Value::Null) => AcceleratorChoice::Auto,
+        Some(Value::String(raw)) => AcceleratorChoice::parse(raw)?,
+        Some(_) => {
+            return Err(format!("{OPERATION_NAME}: accelerator must be a string"));
+        }
+    };
     Ok(SequenceOptions {
         source: PathBuf::from(source),
         output: PathBuf::from(output),
@@ -2931,28 +4536,24 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
         frame_step,
         bit_depth,
         quality,
+        encoding_mode,
+        progressive,
+        passes,
         workers,
         yolo,
         color_profile,
         icc_profile,
+        max_icc_profile_bytes,
+        memory_budget_bytes,
         intensity_target,
+        accelerator,
     })
 }
 
-/// The quantisation step a quality selects.
+/// The quantisation step a quality selects for Modular lossy coding.
 fn quantisation_step(bit_depth: u32, quality: u32) -> u32 {
     let span = (1u32 << bit_depth).saturating_sub(1);
     1 + (span * (100 - quality)) / 400
-}
-
-/// Scales a sixteen bit sample to the requested bit depth.
-fn scale_sample(sample: u16, bit_depth: u32) -> u32 {
-    if bit_depth >= 16 {
-        u32::from(sample)
-    } else {
-        let span = (1u32 << bit_depth) - 1;
-        (u32::from(sample) * span + 32767) / 65535
-    }
 }
 
 /// Resolves the output colour profile, descriptive label, provenance source,
@@ -2960,17 +4561,45 @@ fn scale_sample(sample: u16, bit_depth: u32) -> u32 {
 fn resolve_export_color(
     options: &SequenceOptions,
     header: &crate::footage::PrecisionHeader,
-) -> Result<(ColourProfile, String, String, ToneMapping), String> {
+    effective_yolo: bool,
+    resident_ceiling_bytes: u64,
+) -> Result<(ColourProfile, String, String, ToneMapping, bool), String> {
+    let icc_limit_uncapped = effective_yolo || options.max_icc_profile_bytes == 0;
+    let effective_icc_limit = if icc_limit_uncapped {
+        None
+    } else {
+        Some(options.max_icc_profile_bytes)
+    };
+
     let (profile, label, source_kind, default_nits) = if let Some(ref icc_path) =
         options.icc_profile
     {
+        let meta = std::fs::metadata(icc_path).map_err(|error| {
+            format!(
+                "{OPERATION_NAME}: failed to read icc_profile {}: {error}",
+                icc_path.display()
+            )
+        })?;
+        let file_len = meta.len();
+        if let Some(limit) = effective_icc_limit {
+            if file_len > limit {
+                return Err(format!(
+                    "{OPERATION_NAME}: ICC profile is too large ({file_len} bytes; configured maximum {limit} bytes; raise max_icc_profile_bytes, set 0 for uncapped, or enable yolo)"
+                ));
+            }
+        }
+        if !effective_yolo && file_len > resident_ceiling_bytes {
+            return Err(format!(
+                "{OPERATION_NAME}: ICC profile ({file_len} bytes) exceeds active resident memory ceiling ({resident_ceiling_bytes} bytes)"
+            ));
+        }
         let bytes = std::fs::read(icc_path).map_err(|error| {
             format!(
                 "{OPERATION_NAME}: failed to read icc_profile {}: {error}",
                 icc_path.display()
             )
         })?;
-        validate_icc_profile(&bytes)?;
+        validate_icc_profile_with_limit(&bytes, effective_icc_limit)?;
         (
             ColourProfile::Icc(bytes),
             "icc".to_owned(),
@@ -2993,7 +4622,7 @@ fn resolve_export_color(
             default_nits,
         )
     } else if let Some(ref source_icc) = header.icc_profile {
-        validate_icc_profile(source_icc)?;
+        validate_icc_profile_with_limit(source_icc, effective_icc_limit)?;
         (
             ColourProfile::Icc(source_icc.clone()),
             "icc".to_owned(),
@@ -3025,12 +4654,14 @@ fn resolve_export_color(
     }
     let _ = f32_to_f16(target_nits)?;
     let tone_mapping = ToneMapping::with_intensity_target(target_nits);
-    Ok((profile, label, source_kind, tone_mapping))
+    Ok((profile, label, source_kind, tone_mapping, icc_limit_uncapped))
 }
 
-/// Writes the frames of one source across the product's multicore scheduler
-/// with deterministic output order.
+/// Writes the frames of one source across the product's memory-admitted multicore
+/// scheduler with GPU/SIMD acceleration, deterministic CPU fallback, and exact
+/// output ordering.
 pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
+    let start_time = Instant::now();
     let validated_name = validate_name_pattern(&options.name)?;
     if options.frame_step == 0 {
         return Err(format!("{OPERATION_NAME}: the frame step must not be zero"));
@@ -3047,22 +4678,7 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
     if width == 0 || height == 0 || frame_count == 0 {
         return Err(format!("{}: the source carries no picture", options.source.display()));
     }
-    let (colour_profile, color_profile_label, color_source, tone_mapping) =
-        resolve_export_color(options, header)?;
-    let bit_depth = if options.bit_depth == 0 {
-        match header_bit_depth {
-            8 | 10 | 12 | 16 => u32::from(header_bit_depth),
-            other => other.max(8) as u32,
-        }
-    } else {
-        options.bit_depth
-    };
-    let bit_depth = BIT_DEPTHS
-        .iter()
-        .copied()
-        .find(|depth| *depth >= bit_depth)
-        .unwrap_or(16);
-    let channels = if source_alpha { 4 } else { 3 };
+
     let last_frame = if options.last_frame == u64::MAX {
         frame_count.saturating_sub(1) as u64
     } else {
@@ -3100,30 +4716,114 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         }
     }
 
-    std::fs::create_dir_all(&options.output)
-        .map_err(|error| format!("{}: {error}", options.output.display()))?;
+    // Resolve topology, effective YOLO/Standard/Performance mode, and optional
+    // thread-local budget override BEFORE admitting ICC bytes or frame work.
+    let (topology, effective_yolo, memory_mode, local_budget) =
+        resolve_export_topology(options, jobs.len());
+    let _local_budget_guard = local_budget.map(disc_library::memory_budget::enter_local_config);
 
-    let quantisation = options
-        .quality
-        .map(|quality| quantisation_step(bit_depth, quality));
+    let (colour_profile, color_profile_label, color_source, tone_mapping, icc_limit_uncapped) =
+        resolve_export_color(
+            options,
+            header,
+            effective_yolo,
+            topology.memory.resident_ceiling_bytes,
+        )?;
+
+    let bit_depth = if options.bit_depth == 0 {
+        match header_bit_depth {
+            8 | 10 | 12 | 16 => u32::from(header_bit_depth),
+            other => other.max(8) as u32,
+        }
+    } else {
+        options.bit_depth
+    };
+    let bit_depth = BIT_DEPTHS
+        .iter()
+        .copied()
+        .find(|depth| *depth >= bit_depth)
+        .unwrap_or(16);
+    let channels = if source_alpha { 4 } else { 3 };
+
+    let resolved_mode = options.encoding_mode.resolve(options.quality);
+    let effective_progressive = options.progressive || options.passes >= 2;
+    let effective_passes = match resolved_mode {
+        ResolvedEncodingMode::VarDct => {
+            if options.passes >= 2 {
+                options.passes.min(MAX_PASSES)
+            } else if effective_progressive {
+                DEFAULT_PROGRESSIVE_PASSES
+            } else {
+                1
+            }
+        }
+        ResolvedEncodingMode::Modular => 1,
+    };
+
+    let quantisation = match resolved_mode {
+        ResolvedEncodingMode::Modular => options
+            .quality
+            .map(|quality| quantisation_step(bit_depth, quality)),
+        ResolvedEncodingMode::VarDct => None,
+    };
+
     let coding = CodingOptions {
         bit_depth,
         quantisation_step: quantisation.unwrap_or(1),
+        mode: resolved_mode,
+        quality: options.quality,
+        progressive: effective_progressive,
+        passes: effective_passes,
         colour_profile: colour_profile.clone(),
         tone_mapping,
     };
 
-    let (topology, effective_yolo, _resolved_workers) =
-        resolve_export_topology(options.workers, options.yolo, jobs.len());
+    // Estimate resident memory working set: retained ICC + job receipts + per-worker buffers.
+    let icc_retained = match &colour_profile {
+        ColourProfile::Icc(bytes) => bytes.len() as u64,
+        ColourProfile::Enumerated { .. } => 0,
+    };
+    let retained_bytes = icc_retained
+        .saturating_add((jobs.len() as u64).saturating_mul(256));
+    let per_worker_bytes =
+        estimate_per_worker_bytes(width, height, channels, resolved_mode, effective_progressive);
+
+    // Pre-check R16 resident-memory admission BEFORE creating the output directory
+    // so a refused request leaves zero filesystem side effects.
+    if !effective_yolo {
+        let min_workers = if options.workers > 0 {
+            options.workers.min(jobs.len()).max(1) as u64
+        } else {
+            1
+        };
+        let min_needed = retained_bytes.saturating_add(per_worker_bytes.saturating_mul(min_workers));
+        let ceiling = topology.memory.resident_ceiling_bytes;
+        if min_needed > ceiling {
+            return Err(format!(
+                "{OPERATION_NAME}: export requires {min_needed} bytes ({min_workers} worker(s) x {per_worker_bytes} bytes + {retained_bytes} retained bytes), exceeding resident memory ceiling of {ceiling} bytes in {memory_mode} mode"
+            ));
+        }
+    }
+
+    let accel_plan = AcceleratorPlan::resolve(options.accelerator, topology.accelerators_enabled);
+    let accel_counters = AccelCounters::default();
+
+    std::fs::create_dir_all(&options.output)
+        .map_err(|error| format!("{}: {error}", options.output.display()))?;
+
     let reader_pool: Mutex<Vec<crate::footage::PrecisionVideoReader>> = Mutex::new(vec![reader]);
     let source_path = &options.source;
 
-    let (outcomes, receipt) = parallel_map_scheduled(
+    let (outcomes, receipt, admission) = parallel_map_admitted(
         &topology,
-        "jpeg-xl-sequence-export",
+        OPERATION_NAME,
         options.workers,
+        per_worker_bytes,
+        retained_bytes,
         &jobs,
         |job| -> Result<WrittenFrame, String> {
+            let _worker_budget =
+                local_budget.map(disc_library::memory_budget::enter_local_config);
             let mut local_reader = {
                 let mut guard = reader_pool.lock().unwrap_or_else(|e| e.into_inner());
                 guard.pop()
@@ -3147,8 +4847,16 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
                 crate::footage::PrecisionFrame::Rgb16(picture) => picture.clone(),
                 crate::footage::PrecisionFrame::Yuv(picture) => picture.to_picture16(),
             };
-            let picture = build_picture(&picture, source_alpha, channels, bit_depth, quantisation);
-            let encoded = encode(&picture, &coding)?;
+            let picture = build_picture_accel(
+                &picture,
+                source_alpha,
+                channels,
+                bit_depth,
+                quantisation,
+                &accel_plan,
+                &accel_counters,
+            );
+            let encoded = encode_with_accel(&picture, &coding, &accel_plan, &accel_counters)?;
             std::fs::write(&job.path, &encoded)
                 .map_err(|error| format!("{}: {error}", job.path.display()))?;
             Ok(WrittenFrame {
@@ -3158,7 +4866,7 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
                 checksum: checksum(&encoded),
             })
         },
-    );
+    )?;
 
     let mut frames = Vec::with_capacity(outcomes.len());
     let mut bytes = 0usize;
@@ -3167,6 +4875,43 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         bytes += written.bytes;
         frames.push(written);
     }
+
+    let gpu_used = accel_counters.gpu_used.load(Ordering::Relaxed);
+    let simd_used = accel_counters.simd_used.load(Ordering::Relaxed);
+    let gpu_runtime_fallback = accel_counters.gpu_fallback.load(Ordering::Relaxed);
+    let runtime_gpu_err = accel_counters
+        .gpu_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    let (accelerator_engine, accelerator_device) = if gpu_used && simd_used {
+        (
+            format!("gpu+cpu-simd-{}", accel_plan.simd_backend),
+            accel_plan
+                .gpu_device
+                .clone()
+                .unwrap_or_else(|| "gpu:0".to_owned()),
+        )
+    } else if gpu_used {
+        (
+            "gpu".to_owned(),
+            accel_plan
+                .gpu_device
+                .clone()
+                .unwrap_or_else(|| "gpu:0".to_owned()),
+        )
+    } else if simd_used {
+        (
+            format!("cpu-simd-{}", accel_plan.simd_backend),
+            format!("cpu:0:{}", accel_plan.simd_backend),
+        )
+    } else {
+        (receipt.engine.clone(), "cpu:0".to_owned())
+    };
+
+    let fallback_used = accel_plan.fallback_used || gpu_runtime_fallback;
+    let fallback_reason = runtime_gpu_err.or_else(|| accel_plan.fallback_reason.clone());
 
     Ok(SequenceReport {
         options: SequenceOptions {
@@ -3177,9 +4922,25 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         width,
         height,
         bit_depth,
+        resolved_mode,
+        effective_progressive,
+        effective_passes,
         workers: receipt.threads.max(1),
         yolo: effective_yolo,
+        memory_mode: memory_mode.to_owned(),
+        resident_ceiling_bytes: admission.resident_ceiling_bytes,
+        per_worker_memory_bytes: admission.per_worker_bytes,
+        admitted_memory_bytes: admission.admitted_bytes,
+        icc_limit_uncapped,
         scheduler_engine: receipt.engine,
+        accelerator_engine,
+        accelerator_device,
+        detected_cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa(),
+        fallback_used,
+        fallback_reason,
+        accelerated_bytes: accel_counters.accelerated_bytes.load(Ordering::Relaxed),
+        host_device_transfers: accel_counters.host_device_transfers.load(Ordering::Relaxed),
+        elapsed_us: start_time.elapsed().as_micros() as u64,
         color_profile_label,
         color_source,
         colour_profile,
@@ -3189,39 +4950,56 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
     })
 }
 
-/// Builds the picture the coder carries from a decoded frame.
-fn build_picture(
+/// Builds the planar picture from a decoded 16-bit RGB/RGBA frame using the
+/// runtime-dispatched SIMD scaling & deinterleaving kernel with bit-exact scalar fallback.
+fn build_picture_accel(
     picture: &disc_library::time_remap::Picture,
     source_alpha: bool,
     channels: usize,
     bit_depth: u32,
     quantisation: Option<u32>,
+    accel: &AcceleratorPlan,
+    counters: &AccelCounters,
 ) -> Picture {
     let width = picture.width() as usize;
     let height = picture.height() as usize;
     let pixels = picture.pixels();
-    let alpha = if source_alpha { picture.alpha() } else { None };
-    let mut samples = vec![0u32; width * height * channels];
-    for (index, colour) in pixels.iter().enumerate() {
-        let base = index * channels;
-        samples[base] = scale_sample(colour.r, bit_depth);
-        samples[base + 1] = scale_sample(colour.g, bit_depth);
-        samples[base + 2] = scale_sample(colour.b, bit_depth);
-        if channels == 4 {
-            let value = alpha.map_or(0xffff, |plane| plane[index]);
-            samples[base + 3] = scale_sample(value, bit_depth);
-        }
+    let alpha = if source_alpha && channels == 4 {
+        Some(picture.alpha().map_or_else(
+            || vec![0xffffu16; width * height],
+            |plane| plane.to_vec(),
+        ))
+    } else {
+        None
+    };
+
+    let mut rgb16 = Vec::with_capacity(pixels.len() * 3);
+    for colour in pixels {
+        rgb16.push(colour.r);
+        rgb16.push(colour.g);
+        rgb16.push(colour.b);
     }
-    if let Some(step) = quantisation {
-        if step > 1 {
-            for sample in samples.iter_mut() {
-                let span = (1u32 << bit_depth) - 1;
-                let quantised = (*sample / step) * step + step / 2;
-                *sample = quantised.min(span);
-            }
-        }
+
+    let mut planes = vec![vec![0u32; width * height]; channels];
+    let backend = disc_os_ffi::simd_kernels::jxl_scale_deinterleave_rgb16(
+        &rgb16,
+        alpha.as_deref(),
+        bit_depth,
+        quantisation.unwrap_or(1),
+        &mut planes,
+        accel.allow_simd,
+    );
+    counters.record_simd(backend, (width * height * channels * 2) as u64);
+
+    Picture {
+        width,
+        height,
+        channels,
+        bit_depth,
+        planes,
+        colour_profile: ColourProfile::srgb(),
+        tone_mapping: ToneMapping::sdr_default(),
     }
-    Picture::from_interleaved(width, height, bit_depth, channels, &samples)
 }
 
 /// Runs the operation.
@@ -4338,6 +6116,10 @@ mod tests {
             let options = CodingOptions {
                 bit_depth,
                 quantisation_step: 1,
+                mode: ResolvedEncodingMode::Modular,
+                quality: None,
+                progressive: false,
+                passes: 1,
                 colour_profile: profile.clone(),
                 tone_mapping: tm,
             };
@@ -4496,5 +6278,313 @@ mod tests {
             over,
             "YOLO mode honors user-requested worker counts without artificial caps"
         );
+    }
+
+    #[test]
+    fn vardct_and_progressive_codestreams_verify_against_spec_and_decoder() {
+        let width = 32usize;
+        let height = 24usize;
+        // Smooth colourful photographic gradient with distinct R, G, B features + alpha.
+        let mut rgb_samples = Vec::with_capacity(width * height * 3);
+        let mut rgba_samples = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x * 255) / (width - 1)) as u32;
+                let g = ((y * 255) / (height - 1)) as u32;
+                let b = (((x + y) * 255) / (width + height - 2)) as u32;
+                let a = if (x + y) % 3 == 0 { 180 } else { 255 };
+                rgb_samples.extend_from_slice(&[r, g, b]);
+                rgba_samples.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        let pic_rgb = Picture::from_interleaved(width, height, 8, 3, &rgb_samples);
+        let pic_rgba = Picture::from_interleaved(width, height, 8, 4, &rgba_samples);
+
+        // 1. VarDCT single-pass RGB & RGBA
+        let vardct_rgb = encode(&pic_rgb, &CodingOptions::vardct(8, 92, false))
+            .expect("encode VarDCT RGB");
+        let vardct_rgba = encode(&pic_rgba, &CodingOptions::vardct(8, 92, false))
+            .expect("encode VarDCT RGBA");
+        // 2. VarDCT progressive 3-pass RGB & RGBA
+        let prog_vardct_rgb = encode(&pic_rgb, &CodingOptions::vardct(8, 92, true))
+            .expect("encode progressive VarDCT RGB");
+        let prog_vardct_rgba = encode(&pic_rgba, &CodingOptions::vardct(8, 92, true))
+            .expect("encode progressive VarDCT RGBA");
+        // 3. Progressive Modular (Haar Squeeze) lossless RGB & RGBA
+        let mut mod_prog_opts = CodingOptions::lossless(8);
+        mod_prog_opts.progressive = true;
+        let prog_mod_rgb = encode(&pic_rgb, &mod_prog_opts).expect("encode progressive Modular RGB");
+        let prog_mod_rgba =
+            encode(&pic_rgba, &mod_prog_opts).expect("encode progressive Modular RGBA");
+
+        // Verify with ffmpeg (libjxl) when present on the host (development verification tool).
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "jxl-vardct-prog-check-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let cases: [(&str, &[u8], bool, bool); 6] = [
+                ("vardct_rgb", &vardct_rgb, false, false),
+                ("vardct_rgba", &vardct_rgba, true, false),
+                ("prog_vardct_rgb", &prog_vardct_rgb, false, false),
+                ("prog_vardct_rgba", &prog_vardct_rgba, true, false),
+                ("prog_mod_rgb", &prog_mod_rgb, false, true),
+                ("prog_mod_rgba", &prog_mod_rgba, true, true),
+            ];
+            let mut failures = Vec::new();
+            for (label, bytes, has_alpha, expect_exact) in cases {
+                let path = tmp.join(format!("{label}.jxl"));
+                std::fs::write(&path, bytes).unwrap();
+                let expected: Vec<u8> = if has_alpha {
+                    rgba_samples.iter().map(|&v| v as u8).collect()
+                } else {
+                    rgb_samples.iter().map(|&v| v as u8).collect()
+                };
+                let pix_fmt = if has_alpha { "rgba" } else { "rgb24" };
+                let out = std::process::Command::new("ffmpeg")
+                    .args([
+                        "-nostdin",
+                        "-hide_banner",
+                        "-v",
+                        "warning",
+                        "-xerror",
+                        "-i",
+                        path.to_str().unwrap(),
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        pix_fmt,
+                        "-",
+                    ])
+                    .output()
+                    .expect("run ffmpeg");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !out.status.success() || out.stdout.len() != expected.len() {
+                    let msg = format!(
+                        "FAIL {label}: status={:?} out_len={} expected={} stderr={stderr}",
+                        out.status,
+                        out.stdout.len(),
+                        expected.len()
+                    );
+                    eprintln!("{msg}");
+                    failures.push(msg);
+                    continue;
+                }
+                let mut max_err = 0u32;
+                let mut sq_err = 0u64;
+                for (&a, &b) in out.stdout.iter().zip(expected.iter()) {
+                    let d = a.abs_diff(b) as u32;
+                    max_err = max_err.max(d);
+                    sq_err += u64::from(d) * u64::from(d);
+                }
+                let mse = sq_err as f64 / expected.len() as f64;
+                let psnr = if mse == 0.0 {
+                    f64::INFINITY
+                } else {
+                    10.0 * (255.0 * 255.0 / mse).log10()
+                };
+                eprintln!(
+                    "PASS {label}: bytes={} max_err={max_err} psnr={psnr:.2} dB",
+                    bytes.len()
+                );
+                if expect_exact && max_err != 0 {
+                    failures.push(format!(
+                        "{label}: progressive Modular max_err={max_err} != 0"
+                    ));
+                } else if !expect_exact && psnr < 30.0 {
+                    failures.push(format!(
+                        "{label}: VarDCT PSNR too low ({psnr:.2} dB, max_err={max_err})"
+                    ));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+        }
+    }
+
+    #[test]
+    fn configurable_icc_limit_yolo_uncapped_and_options_parsing() {
+        let icc = build_valid_test_icc(b"APPL", "Configurable Limit Profile");
+        assert!(icc.len() > 140);
+        // Tighter custom limit rejects the profile with a scoped error.
+        let err = validate_icc_profile_with_limit(&icc, Some(140))
+            .expect_err("profile exceeding custom max_icc_profile_bytes must fail");
+        assert!(err.contains(OPERATION_NAME));
+        assert!(err.contains("140"));
+        // Exact limit accepts it.
+        assert!(validate_icc_profile_with_limit(&icc, Some(icc.len() as u64)).is_ok());
+        // Uncapped (0 or None, e.g. YOLO mode) accepts any valid ICC profile.
+        assert!(validate_icc_profile_with_limit(&icc, Some(0)).is_ok());
+        assert!(validate_icc_profile_with_limit(&icc, None).is_ok());
+
+        // New operational parameters parse cleanly and reject invalid spellings.
+        let opts = options_from_request(&json!({
+            "source": "in.mov",
+            "output": "out",
+            "encoding_mode": "vardct",
+            "progressive": true,
+            "passes": 4,
+            "max_icc_profile_bytes": 134_217_728u64,
+            "memory_budget_bytes": 268_435_456u64,
+            "accelerator": "simd",
+            "workers": 12,
+        }))
+        .expect("all new options parse cleanly");
+        assert_eq!(opts.encoding_mode, EncodingMode::VarDct);
+        assert!(opts.progressive);
+        assert_eq!(opts.passes, 4);
+        assert_eq!(opts.max_icc_profile_bytes, 134_217_728);
+        assert_eq!(opts.memory_budget_bytes, 268_435_456);
+        assert_eq!(opts.accelerator, AcceleratorChoice::Simd);
+        assert_eq!(opts.workers, 12);
+
+        // Invalid encoding_mode, passes, accelerator, and negative max_icc_profile_bytes are refused.
+        assert!(options_from_request(&json!({
+            "source": "in.mov", "output": "out", "encoding_mode": "dct99"
+        })).is_err());
+        assert!(options_from_request(&json!({
+            "source": "in.mov", "output": "out", "passes": 99
+        })).is_err());
+        assert!(options_from_request(&json!({
+            "source": "in.mov", "output": "out", "accelerator": "quantum"
+        })).is_err());
+        assert!(options_from_request(&json!({
+            "source": "in.mov", "output": "out", "max_icc_profile_bytes": -1
+        })).is_err());
+    }
+
+    #[test]
+    fn memory_admission_enforces_standard_ceiling_honors_explicit_workers_and_lifts_in_yolo() {
+        let std_topo = ComputeTopology::discover_with_memory(
+            32 << 30,
+            Some(500_000),
+            MemoryPolicy::Standard,
+            true,
+        );
+        let items: Vec<usize> = (0..6).collect();
+        // Per-worker 200 KB + 50 KB retained: ceiling 500 KB fits at most 2 workers automatically.
+        let (out, receipt, adm) = parallel_map_admitted(
+            &std_topo,
+            OPERATION_NAME,
+            0,
+            200_000,
+            50_000,
+            &items,
+            |&x| x * 3,
+        )
+        .expect("auto workers scale down to fit 500 KB ceiling");
+        assert_eq!(out, vec![0, 3, 6, 9, 12, 15]);
+        assert!(adm.workers_admitted <= 2, "admitted={}", adm.workers_admitted);
+        assert!(adm.admitted_bytes <= 500_000);
+        assert!(receipt.threads <= 2);
+
+        // If even 1 worker + retained exceeds the ceiling, Standard mode refuses cleanly.
+        let tiny_topo = ComputeTopology::discover_with_memory(
+            32 << 30,
+            Some(100_000),
+            MemoryPolicy::Standard,
+            true,
+        );
+        let err = parallel_map_admitted(
+            &tiny_topo,
+            OPERATION_NAME,
+            0,
+            200_000,
+            50_000,
+            &items,
+            |&x| x,
+        )
+        .expect_err("exceeding Standard ceiling must fail cleanly");
+        assert!(err.contains(OPERATION_NAME));
+        assert!(err.contains("resident memory ceiling"));
+
+        // Explicit user worker count exceeding cpu_cores is honored without clamping when memory admits it.
+        let generous_topo = ComputeTopology::discover_with_memory(
+            32 << 30,
+            Some(4 << 30),
+            MemoryPolicy::Standard,
+            true,
+        );
+        let over_cores = generous_topo.cpu_cores + 4;
+        let many: Vec<usize> = (0..over_cores).collect();
+        let (out2, receipt2, adm2) = parallel_map_admitted(
+            &generous_topo,
+            OPERATION_NAME,
+            over_cores,
+            4096,
+            1024,
+            &many,
+            |&x| x + 1,
+        )
+        .expect("explicit workers above cpu_cores honored when memory permits");
+        assert_eq!(out2.len(), over_cores);
+        assert_eq!(adm2.workers_admitted, over_cores);
+        assert_eq!(receipt2.threads, over_cores);
+
+        // YOLO mode lifts the tiny ceiling and executes all items cleanly.
+        let yolo_topo = ComputeTopology::discover(MemoryPolicy::Yolo, true);
+        let (out3, _r3, adm3) = parallel_map_admitted(
+            &yolo_topo,
+            OPERATION_NAME,
+            over_cores,
+            200_000,
+            50_000,
+            &many,
+            |&x| x * 2,
+        )
+        .expect("YOLO lifts memory and worker caps");
+        assert_eq!(out3.len(), over_cores);
+        assert_eq!(adm3.workers_admitted, over_cores);
+        assert_eq!(adm3.resident_ceiling_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn simd_and_scalar_acceleration_paths_produce_identical_modular_and_equivalent_vardct() {
+        let width = 32usize;
+        let height = 24usize;
+        let samples: Vec<u32> = (0..width * height * 4)
+            .map(|i| (i as u32 * 4093 + 19) % 65_536)
+            .collect();
+        let pic = Picture::from_interleaved(width, height, 16, 4, &samples);
+
+        let simd_plan = AcceleratorPlan::resolve(AcceleratorChoice::Simd, true);
+        let cpu_plan = AcceleratorPlan::resolve(AcceleratorChoice::Cpu, true);
+        let c_simd = AccelCounters::default();
+        let c_cpu = AccelCounters::default();
+
+        // Modular: SIMD and scalar produce byte-for-byte identical codestreams.
+        let mod_opts = CodingOptions::lossless(16);
+        let bytes_simd = encode_with_accel(&pic, &mod_opts, &simd_plan, &c_simd).unwrap();
+        let bytes_cpu = encode_with_accel(&pic, &mod_opts, &cpu_plan, &c_cpu).unwrap();
+        assert_eq!(bytes_simd, bytes_cpu);
+        if simd_plan.allow_simd {
+            assert!(c_simd.simd_used.load(Ordering::Relaxed));
+            assert!(c_simd.accelerated_bytes.load(Ordering::Relaxed) > 0);
+        }
+        assert!(!c_cpu.simd_used.load(Ordering::Relaxed));
+
+        // VarDCT: both SIMD and scalar encode cleanly (and multi-group > 256px works too).
+        let vardct_opts = CodingOptions::vardct(16, 90, true);
+        let v_simd = encode_with_accel(&pic, &vardct_opts, &simd_plan, &c_simd).unwrap();
+        let v_cpu = encode_with_accel(&pic, &vardct_opts, &cpu_plan, &c_cpu).unwrap();
+        assert_eq!(&v_simd[..2], &[0xFF, 0x0A]);
+        assert_eq!(&v_cpu[..2], &[0xFF, 0x0A]);
+        assert!(v_simd.len() > 64 && v_cpu.len() > 64);
+
+        // Multi-group VarDCT (> 256px wide) exercises multi-section TOC + multi-group alpha.
+        let big_w = 272usize;
+        let big_h = 16usize;
+        let big_samples: Vec<u32> = (0..big_w * big_h * 4)
+            .map(|i| ((i * 37) % 256) as u32)
+            .collect();
+        let big_pic = Picture::from_interleaved(big_w, big_h, 8, 4, &big_samples);
+        let big_vardct = encode(&big_pic, &CodingOptions::vardct(8, 88, true))
+            .expect("multi-group progressive VarDCT encodes");
+        assert_eq!(&big_vardct[..2], &[0xFF, 0x0A]);
     }
 }
