@@ -1833,9 +1833,22 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
 
     match action.command.as_str() {
         "capture_start" => {
-            check_allowed_keys(&["name", "scene"])?;
+            check_allowed_keys(&["name", "scene", "ad_skip_enter_frames", "ad_skip_resume_frames"])?;
             if let Some(name) = find("name").filter(|n| !n.is_empty() && !has_template_placeholder(n)) {
                 sanitize_name(name).map_err(|e| format!("line {}: {e}", action.line))?;
+            }
+            for key in ["ad_skip_enter_frames", "ad_skip_resume_frames"] {
+                if let Some(val) = find(key).filter(|v| !v.is_empty() && !has_template_placeholder(v)) {
+                    let n = val.parse::<u64>().map_err(|_| {
+                        format!("line {}: 'capture_start' {key} must be a positive whole number", action.line)
+                    })?;
+                    if n == 0 {
+                        return Err(format!(
+                            "line {}: 'capture_start' {key} must be a positive whole number",
+                            action.line
+                        ));
+                    }
+                }
             }
             Ok(())
         }
@@ -2924,6 +2937,10 @@ impl Studio {
         let mut st = self.lock();
         let limits = st.limits.clone();
         crate::screen_capture::settings::apply_studio(&mut st.settings, &limits)?;
+        crate::screen_capture::settings::apply_overrides(&mut st.settings);
+        st.settings.studio.ad_skip_enter_frames_explicit = false;
+        st.settings.studio.ad_skip_resume_frames_explicit = false;
+        st.settings.studio.ad_skip_analysis_explicit = false;
         if let Ok((crate::settings_registry::SettingValue::Text(v), origin)) =
             limits.get_with_origin("output.video_encoder")
         {
@@ -3402,6 +3419,11 @@ impl Studio {
                 "constant_frame_rate": !st.settings.studio.timing.eq_ignore_ascii_case("vfr"),
                 "multi_track_audio": st.settings.studio.audio_tracks.len() > 1 || st.application_inputs.iter().any(|s| s.isolated),
                 "transition": st.transition,
+                "auto_skip_ads": st.limits.get_bool("capture.auto_skip_ads").unwrap_or(false),
+                "ad_skip_enter_frames": crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(&st.settings.studio, Some(&st.limits)).enter_frames,
+                "ad_skip_resume_frames": crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(&st.settings.studio, Some(&st.limits)).resume_frames,
+                "ad_skip_thresholds": crate::screen_capture::analysis::FrameAnalysisConfig::resolve(&st.settings.studio, Some(&st.limits)).to_json(),
+                "ad_skip_offline_thresholds": crate::ad_breaks::thresholds_from_registry(Some(&st.limits)),
                 "window_method": cap_window_method.as_str(),
                 "effective_window_method": effective_window_method.as_str(),
                 "window_method_fallback_reason": window_method_fallback_reason,
@@ -3647,7 +3669,80 @@ impl Studio {
         self.start_recording(name, scene, None)
     }
 
-    fn start_recording(&self, name: Option<&str>, scene: Option<&str>, desktop: Option<(&EngineSettings, &Path)>) -> R<V> {
+    fn start_recording(
+        &self,
+        name: Option<&str>,
+        scene: Option<&str>,
+        desktop: Option<(&EngineSettings, &Path)>,
+    ) -> R<V> {
+        self.start_recording_with_ad_skip(name, scene, desktop, None, None, None)
+    }
+
+    fn capture_start_with_debounce(
+        &self,
+        name: Option<&str>,
+        scene: Option<&str>,
+        ad_skip_enter_frames: Option<u64>,
+        ad_skip_resume_frames: Option<u64>,
+    ) -> R<V> {
+        self.capture_start_with_ad_skip(
+            name,
+            scene,
+            ad_skip_enter_frames,
+            ad_skip_resume_frames,
+            None,
+        )
+    }
+
+    fn capture_start_with_ad_skip(
+        &self,
+        name: Option<&str>,
+        scene: Option<&str>,
+        ad_skip_enter_frames: Option<u64>,
+        ad_skip_resume_frames: Option<u64>,
+        ad_skip_thresholds: Option<&serde_json::Map<String, V>>,
+    ) -> R<V> {
+        self.start_recording_with_ad_skip(
+            name,
+            scene,
+            None,
+            ad_skip_enter_frames,
+            ad_skip_resume_frames,
+            ad_skip_thresholds,
+        )
+    }
+
+    fn start_recording_with_ad_skip(
+        &self,
+        name: Option<&str>,
+        scene: Option<&str>,
+        desktop: Option<(&EngineSettings, &Path)>,
+        ad_skip_enter_frames: Option<u64>,
+        ad_skip_resume_frames: Option<u64>,
+        ad_skip_thresholds: Option<&serde_json::Map<String, V>>,
+    ) -> R<V> {
+        if ad_skip_enter_frames == Some(0) {
+            return Err("ad_skip_enter_frames must be a positive whole number".into());
+        }
+        if ad_skip_resume_frames == Some(0) {
+            return Err("ad_skip_resume_frames must be a positive whole number".into());
+        }
+        let mut parsed_thresholds: Vec<(String, i64)> = Vec::new();
+        if let Some(map) = ad_skip_thresholds {
+            for (raw_k, raw_v) in map {
+                let setting_key = if raw_k.starts_with("capture.") {
+                    raw_k.clone()
+                } else {
+                    format!("capture.{raw_k}")
+                };
+                let n = raw_v
+                    .as_i64()
+                    .ok_or_else(|| format!("ad_skip_thresholds.{raw_k} must be an integer"))?;
+                let mut probe = crate::screen_capture::analysis::FrameAnalysisConfig::default();
+                probe.set_field(&setting_key, n)?;
+                parsed_thresholds.push((setting_key, n));
+            }
+        }
         let (result, event) = {
             let mut st = self.lock();
             self.reap_finished_capture(&mut st);
@@ -3705,13 +3800,45 @@ impl Studio {
             if let Some((configured, _)) = desktop {
                 settings = configured.clone();
             }
+            if let Some(enter) = ad_skip_enter_frames {
+                settings.studio.ad_skip_enter_frames = enter;
+                settings.studio.ad_skip_enter_frames_explicit = true;
+            }
+            if let Some(resume) = ad_skip_resume_frames {
+                settings.studio.ad_skip_resume_frames = resume;
+                settings.studio.ad_skip_resume_frames_explicit = true;
+            }
+            let ad_skip_debounce =
+                crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(
+                    &settings.studio,
+                    Some(&st.limits),
+                );
+            let mut ad_skip_analysis =
+                crate::screen_capture::analysis::FrameAnalysisConfig::resolve(
+                    &settings.studio,
+                    Some(&st.limits),
+                );
+            if !parsed_thresholds.is_empty() {
+                for (setting_key, n) in &parsed_thresholds {
+                    ad_skip_analysis.set_field(setting_key, *n)?;
+                }
+                settings.studio.ad_skip_analysis = ad_skip_analysis;
+                settings.studio.ad_skip_analysis_explicit = true;
+            }
+            let ad_skip_offline = crate::ad_breaks::thresholds_from_registry(Some(&st.limits));
             st.settings.studio.fps = settings.studio.fps;
             st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
+            st.settings.studio.ad_skip_enter_frames = ad_skip_debounce.enter_frames;
+            st.settings.studio.ad_skip_resume_frames = ad_skip_debounce.resume_frames;
+            st.settings.studio.ad_skip_analysis = ad_skip_analysis;
             // Scene changes made before start are already in the saved scene set.
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
                 if scene.is_some() { ctrl.publish_scenes(st.scene_set()?, None); }
                 ctrl.transition_error = None;
+                ctrl.ad_skip_debounce = Some(ad_skip_debounce);
+                ctrl.ad_skip_analysis = Some(ad_skip_analysis);
+                ctrl.ad_skip_offline_thresholds = Some(ad_skip_offline);
                 ctrl.solo_tracks = st
                     .audio
                     .iter()
@@ -3781,12 +3908,38 @@ impl Studio {
                     "mode": "Studio",
                     "scene": scene_name,
                     "output_directory": out_dir.display().to_string(),
+                    "ad_skip_enter_frames": ad_skip_debounce.enter_frames,
+                    "ad_skip_resume_frames": ad_skip_debounce.resume_frames,
+                    "ad_skip_thresholds": ad_skip_analysis.to_json(),
                 }),
                 event,
             )
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
+    }
+
+    fn update_live_ad_skip_debounce(&self, reg: &crate::settings_registry::SettingsRegistry) {
+        let mut st = self.lock();
+        st.settings.studio.ad_skip_enter_frames_explicit = false;
+        st.settings.studio.ad_skip_resume_frames_explicit = false;
+        st.settings.studio.ad_skip_analysis_explicit = false;
+        let resolved = crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(
+            &st.settings.studio,
+            Some(reg),
+        );
+        let resolved_analysis = crate::screen_capture::analysis::FrameAnalysisConfig::resolve(
+            &st.settings.studio,
+            Some(reg),
+        );
+        let resolved_offline = crate::ad_breaks::thresholds_from_registry(Some(reg));
+        st.settings.studio.ad_skip_enter_frames = resolved.enter_frames;
+        st.settings.studio.ad_skip_resume_frames = resolved.resume_frames;
+        st.settings.studio.ad_skip_analysis = resolved_analysis;
+        let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+        ctrl.ad_skip_debounce = Some(resolved);
+        ctrl.ad_skip_analysis = Some(resolved_analysis);
+        ctrl.ad_skip_offline_thresholds = Some(resolved_offline);
     }
 
     fn capture_pause_action(
@@ -3997,7 +4150,21 @@ impl Studio {
     fn capture_stop(&self) -> R<V> {
         match self.stop_active_capture()? {
             CaptureStopOutcome::NoCapture => Err("No capture is running".into()),
-            CaptureStopOutcome::Stopped { receipt, .. } => Ok(receipt),
+            CaptureStopOutcome::Stopped { mut receipt, .. } => {
+                let clean_copy = self
+                    .lock()
+                    .limits
+                    .get_bool("capture.clean_copy")
+                    .unwrap_or(false);
+                if clean_copy {
+                    let path = PathBuf::from(
+                        receipt["output"].as_str().ok_or("Missing capture path")?,
+                    );
+                    receipt["clean_copy"] = crate::ad_breaks::capture_copy(&path)
+                        .unwrap_or_else(|error| json!({"error": error}));
+                }
+                Ok(receipt)
+            }
         }
     }
 
@@ -6912,7 +7079,26 @@ impl Studio {
                 .ok_or_else(|| format!("Provide {key}"))
         };
         match name {
-            "capture_start" => self.capture_start(find("name"), find("scene")),
+            "capture_start" => {
+                let parse_opt_pos = |key: &str| -> R<Option<u64>> {
+                    match find(key).filter(|v| !v.is_empty()) {
+                        None => Ok(None),
+                        Some(raw) => raw
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .map(Some)
+                            .ok_or_else(|| format!("{key} must be a positive whole number")),
+                    }
+                };
+                self.capture_start_with_debounce(
+                    find("name"),
+                    find("scene"),
+                    parse_opt_pos("ad_skip_enter_frames")?,
+                    parse_opt_pos("ad_skip_resume_frames")?,
+                )
+            }
             "capture_pause" => self.capture_pause(),
             "capture_resume" => self.capture_resume(),
             "capture_stop" => self.capture_stop(),
@@ -7806,6 +7992,17 @@ impl State {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.export()
     }
+    pub(crate) fn studio_update_ad_skip_debounce(&self, reg: &crate::settings_registry::SettingsRegistry) {
+        self.shared.studio.update_live_ad_skip_debounce(reg);
+    }
+    #[cfg(test)]
+    pub(crate) fn studio_ad_skip_analysis_snapshot(
+        &self,
+    ) -> Option<crate::screen_capture::analysis::FrameAnalysisConfig> {
+        let st = self.shared.studio.lock();
+        let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+        ctrl.ad_skip_analysis
+    }
     /// Drop a chapter marker on the recording running in this process.
     pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -8591,14 +8788,14 @@ impl Desktop {
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("guided_start","Save a DVD or tape, or arm a local screen recording. Use capture_stop to finish live inputs.","workflow:digitize|record source? directory?"),
- tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
+ tool("capture_start","Start a studio capture. Optional name for the recording, scene to make live, live ad-skip debounce frame counts, and ad-skip classifier thresholds.","name? scene? ad_skip_enter_frames?:n ad_skip_resume_frames?:n ad_skip_thresholds?:o"),
  tool("stream_start","Start Studio streaming to the supplied or configured destination.","endpoint?"),
  tool("stream_stop","Stop Studio streaming.",""),
  tool("studio_hotkey","Dispatch a configured Studio key through the live shortcut engine.","stroke pressed?:b focused?:b"),
  tool("studio_camera","Configure the virtual camera enabled state, source feed (program, preview, scene), pinned scene, preview scene, or read device status.","enabled?:b source?:s scene?:s preview_scene?:s"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("radio_capture","Capture dozens or 100+ internet radio streams simultaneously with automatic ICY/acoustic song segmentation, wanted-song wishlist matching, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n max_parallel_stations?:n write_tags?:b write_track_sheet?:b wishlist_only?:b wishlist_path?"),
- tool("radio_catalog","Search, add, import (M3U, PLS, XSPF, Icecast XML, JSON), and favorite stations in the 100k+ radio station directory.","action?:search|add|import|favorite query? genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b limit?:n offset?:n file? url? text? id? name? bitrate_kbps?:n favorite?:b catalog_path?"),
+ tool("radio_catalog","Search, add, import (M3U, PLS, XSPF, directory XML, JSON, OPML, RSS, Atom, HLS), discover, resolve, favorite, subscribe, refresh, and schedule/record stations, feeds, and episodes in the unified radio and podcast catalog.","action?:search|add|import|discover|list|resolve|favorite|subscribe|refresh|schedule|record|jobs|run_due|cancel|retry source? query? kind?:station|feed|episode|favorite|subscription|recent genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b title? name? file? url? text? id? favorite?:b enabled?:b bitrate_kbps?:n homepage? start?:n duration?:n repeat_seconds?:n timeout_ms?:n folder? offset?:n limit?:n online?:b catalog_path?"),
  tool("radio_wishlist","List, add, or remove wanted-song radio wishlist rules with cross-station deduplication.","action?:list|add|remove id? artist? title? genre? query? match_mode?:contains|exact|prefix max_captures?:n wishlist_path?"),
  tool("podcast_subscriptions","Subscribe to RSS/Atom podcast feeds, refresh new episodes, download and tag episodes, and search across subscribed shows.","action?:list|subscribe|unsubscribe|refresh|download|search url? id? feed? output_dir? query? show? max_episodes?:n write_tags?:b auto_download?:b limit?:n store_path?"),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
@@ -8659,6 +8856,12 @@ impl Desktop {
                 entry["inputSchema"]["properties"]["value"] =
                     json!({"type":["string","boolean","number","object"],"minLength":0});
             }
+            if entry["name"] == "radio_catalog" {
+                entry["inputSchema"]["properties"]["id"] =
+                    json!({"type":["integer","string"]});
+                entry["inputSchema"]["properties"]["timeout_ms"] =
+                    json!({"type":"integer","minimum":1});
+            }
             if entry["name"] == "hotkey_profile_load" {
                 entry["inputSchema"]["properties"]["profile"] = json!({"type":["object","string"]});
             }
@@ -8706,6 +8909,12 @@ impl Desktop {
             if entry["name"] == "settings_set" {
                 entry["inputSchema"]["properties"]["value"] =
                     json!({"type":["string","boolean","number","object"],"minLength":0});
+            }
+            if entry["name"] == "radio_catalog" {
+                entry["inputSchema"]["properties"]["id"] =
+                    json!({"type":["integer","string"]});
+                entry["inputSchema"]["properties"]["timeout_ms"] =
+                    json!({"type":"integer","minimum":1});
             }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 if !home().join("worker.peer").is_file() {
@@ -10094,6 +10303,208 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "surround_upmix" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output", "output_directory", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "layout".into(),
+                    json!({"type": "string", "enum": [
+                        "5.1",
+                        "7.1",
+                        "2.0",
+                        "3.0",
+                        "4.0",
+                        "5.0",
+                        "6.0",
+                        "6.1",
+                        "7.0",
+                        "2.1",
+                        "4.1",
+                        "5.1.2",
+                        "5.1.4",
+                        "5.1.6",
+                        "7.1.2",
+                        "7.1.4",
+                        "7.1.6"
+                    ]}),
+                );
+                props.insert(
+                    "mode".into(),
+                    json!({"type": "string", "enum": ["dpl", "matrix", "passthrough"]}),
+                );
+                props.insert(
+                    "lfe_source".into(),
+                    json!({"type": "string", "enum": ["extract", "off", "synthesize"]}),
+                );
+                props.insert(
+                    "center_extract".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "center_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 12}),
+                );
+                props.insert(
+                    "correlation_window_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 1000}),
+                );
+                props.insert(
+                    "correlation_smooth_ms".into(),
+                    json!({"type": "number", "minimum": 0.1, "maximum": 1000}),
+                );
+                props.insert(
+                    "surround_level".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "surround_width".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "surround_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 120}),
+                );
+                props.insert(
+                    "surround_side_gain".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 4}),
+                );
+                props.insert(
+                    "surround_crossfeed".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "ambience".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "modulation_depth_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "modulation_hz".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 20}),
+                );
+                props.insert(
+                    "surround_side_offset_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "back_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 250}),
+                );
+                props.insert(
+                    "back_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 250}),
+                );
+                props.insert(
+                    "height_corner_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 20000}),
+                );
+                props.insert(
+                    "height_front_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_middle_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_rear_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "crossover_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                props.insert(
+                    "lfe_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 12}),
+                );
+                props.insert(
+                    "sub_amount".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "sub_fundamental_min_hz".into(),
+                    json!({"type": "number", "minimum": 15, "maximum": 500}),
+                );
+                props.insert(
+                    "sub_fundamental_max_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                props.insert(
+                    "sub_envelope_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 1000}),
+                );
+                props.insert(
+                    "bass_rolloff_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                for gain_key in [
+                    "front_left_gain_db",
+                    "front_right_gain_db",
+                    "front_center_gain_db",
+                    "surround_left_gain_db",
+                    "surround_right_gain_db",
+                    "back_gain_db",
+                    "height_gain_db",
+                ] {
+                    props.insert(
+                        gain_key.into(),
+                        json!({"type": "number", "minimum": -60, "maximum": 12}),
+                    );
+                }
+                props.insert(
+                    "binaural_distance".into(),
+                    json!({"type": "number", "minimum": 0.25, "maximum": 2}),
+                );
+                props.insert(
+                    "binaural_notch_depth".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "peak_ceiling_db".into(),
+                    json!({"type": "number", "minimum": -24, "maximum": 0}),
+                );
+                props.insert(
+                    "limiter_lookahead_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "limiter_release_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 5000}),
+                );
+                for flag_key in ["bass_management", "binaural", "limiter", "overwrite", "strip_metadata"] {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "resource_mode".into(),
+                    json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "clip_color_match" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -10752,6 +11163,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] =
                     crate::disc_mastering::mcp_input_properties();
+            } else if name == "ad_breaks" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::ad_breaks::properties();
             } else if name == crate::iso_archive::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
@@ -11745,6 +12159,11 @@ impl App for Desktop {
                     }
                 }
                 if let Some(key) = x.get("key").and_then(V::as_str) {
+                    if key.starts_with("capture.ad_skip_") || key.starts_with("ad_breaks.") {
+                        if let Ok(reg) = crate::engine_cli::runtime_settings() {
+                            self.studio.update_live_ad_skip_debounce(&reg);
+                        }
+                    }
                     if crate::engine_cli::is_daemon_endpoint_setting(key) {
                         let refreshed = Config::load();
                         let mut guard = self.cfg.lock().unwrap();
@@ -12235,6 +12654,9 @@ impl App for Desktop {
                             .store(max_cmd, Ordering::Release);
                     }
                 }
+                if key.starts_with("capture.ad_skip_") || key.starts_with("ad_breaks.") {
+                    self.studio.update_live_ad_skip_debounce(&reg);
+                }
                 if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {
                     let (retention_ms, _) = configured_replay_retention_ms(&reg)?;
                     self.studio.set_replay_retention_ms(retention_ms)?;
@@ -12470,10 +12892,39 @@ impl App for Desktop {
             }
             "stream_start" => self.studio.stream_start(x["endpoint"].as_str()),
             "stream_stop" => self.studio.stream_stop(),
-            "capture_start" => self.studio.capture_start(
-                x["name"].as_str().filter(|v| !v.is_empty()),
-                x["scene"].as_str().filter(|v| !v.is_empty()),
-            ),
+            "capture_start" => {
+                let parse_debounce = |field_name: &str| -> R<Option<u64>> {
+                    match x.get(field_name) {
+                        None | Some(V::Null) => Ok(None),
+                        Some(V::Number(n)) => n
+                            .as_u64()
+                            .filter(|&v| v >= 1)
+                            .map(Some)
+                            .ok_or_else(|| format!("{field_name} must be a positive whole number")),
+                        Some(V::String(s)) if s.trim().is_empty() => Ok(None),
+                        Some(V::String(s)) => s
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&v| v >= 1)
+                            .map(Some)
+                            .ok_or_else(|| format!("{field_name} must be a positive whole number")),
+                        Some(_) => Err(format!("{field_name} must be a positive whole number")),
+                    }
+                };
+                let ad_skip_thresholds = match x.get("ad_skip_thresholds") {
+                    None | Some(V::Null) => None,
+                    Some(V::Object(map)) => Some(map),
+                    Some(_) => return Err("ad_skip_thresholds must be an object".into()),
+                };
+                self.studio.capture_start_with_ad_skip(
+                    x["name"].as_str().filter(|v| !v.is_empty()),
+                    x["scene"].as_str().filter(|v| !v.is_empty()),
+                    parse_debounce("ad_skip_enter_frames")?,
+                    parse_debounce("ad_skip_resume_frames")?,
+                    ad_skip_thresholds,
+                )
+            }
             "capture_pause" | "capture_resume" => {
                 if let Some(object) = x.as_object() {
                     if let Some(key) = object.keys().next() {
@@ -12510,7 +12961,11 @@ impl App for Desktop {
                 let reg = crate::engine_cli::runtime_settings()?;
                 crate::stream_ingest::radio_capture_operation_with_settings(x, &reg)
             }
-            "radio_catalog" => crate::stream_ingest::radio_catalog_operation(x),
+            "radio_catalog" => {
+                crate::engine_cli::sync_memory_budget_settings()?;
+                let reg = crate::engine_cli::runtime_settings()?;
+                crate::stream_ingest::radio_catalog_operation_with_settings(x, &reg)
+            }
             "radio_wishlist" => crate::stream_ingest::radio_wishlist_operation(x),
             "podcast_subscriptions" => {
                 let reg = crate::engine_cli::runtime_settings()?;
@@ -13142,7 +13597,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
     s.finish_studio()
 }
 
-fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+pub(crate) fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = unix_secs.div_euclid(86_400);
     let sec_of_day = unix_secs.rem_euclid(86_400) as u32;
     let z = days + 719_468;
@@ -13498,6 +13953,90 @@ fn finalize_recording_deliverables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ad_breaks_rpc_review_export_and_local_error_isolation() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("break-rpc");
+        let source = data.path.join("program.wav");
+        crate::recorded_break::recording(&source, true);
+        let backend = Desktop::default();
+        let call = |method: &str, params: V| {
+            net::rpc(&backend, &json!({"jsonrpc":"2.0","id":17,"method":method,"params":params})).unwrap()
+        };
+        let schema = backend.tools_for_command("ad_breaks", &json!({})).into_iter()
+            .find(|v| v["name"] == "ad_breaks").unwrap();
+        assert_eq!(schema["inputSchema"]["properties"]["score"]["maximum"], 100);
+        for (field, default_val, min_val) in [
+            ("silence_ms", 600, 100),
+            ("black_ms", 300, 100),
+            ("repeat_ms", 2500, 500),
+            ("snap_ms", 2000, 0),
+            ("stream_chunk_bytes", 0, 0),
+            ("audio_working_bytes", 0, 0),
+        ] {
+            let prop = &schema["inputSchema"]["properties"][field];
+            assert_eq!(prop["default"], default_val, "{field} default in MCP schema");
+            assert_eq!(prop["minimum"], min_val, "{field} minimum in MCP schema");
+            assert!(
+                prop.get("maximum").is_none(),
+                "{field} MCP schema must not carry a fixed maximum: {prop}"
+            );
+        }
+        let uncapped = call(
+            "tools/call",
+            json!({
+                "name": "ad_breaks",
+                "arguments": {
+                    "action": "analyze",
+                    "source": source,
+                    "silence_ms": 75000,
+                    "black_ms": 75000,
+                    "repeat_ms": 45000,
+                    "snap_ms": 45000,
+                    "stream_chunk_bytes": 16777216,
+                    "audio_working_bytes": 4194304
+                }
+            }),
+        );
+        assert_eq!(uncapped["result"]["isError"], false, "{uncapped}");
+        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["silence_ms"], 75000);
+        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["black_ms"], 75000);
+        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["repeat_ms"], 45000);
+        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["snap_ms"], 45000);
+        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["stream_chunk_bytes"], 16777216);
+        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["audio_working_bytes"], 4194304);
+        assert_eq!(uncapped["result"]["structuredContent"]["effective_stream_chunk_bytes"], 16777216);
+        assert_eq!(uncapped["result"]["structuredContent"]["effective_audio_working_bytes"], 4194304);
+        let bad_chunk = call(
+            "tools/call",
+            json!({
+                "name": "ad_breaks",
+                "arguments": {
+                    "action": "analyze",
+                    "source": source,
+                    "stream_chunk_bytes": -1
+                }
+            }),
+        );
+        assert_eq!(bad_chunk["result"]["isError"], true, "negative stream_chunk_bytes must fail locally: {bad_chunk}");
+        assert_eq!(call("ping", json!({}))["result"], json!({}));
+        let first = call("ad_breaks", json!({"action":"analyze","source":source}));
+        assert_eq!(first["result"]["breaks"][0]["start_ms"], 5500, "{first}");
+        let output = data.path.join("rpc.wav");
+        let invalid = call("ad_breaks", json!({"action":"export","source":source,"output":output,
+            "cuts":[{"start_ms":80,"end_ms":20}]}));
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert!(!output.exists());
+        assert_eq!(call("ping", json!({}))["result"], json!({}));
+        assert!(call("live_chapter_markers", json!({"action":"status"})).get("result").is_some());
+        let result = call("tools/call", json!({"name":"ad_breaks","arguments":{"input":{
+            "action":"export","source":source,"output":output,"cuts":[],
+            "markers":[{"at_ms":4200,"label":"Intro"}]}}}));
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert_eq!(result["result"]["structuredContent"]["markers"][1]["label"], "Intro");
+        assert_eq!(fs::read(output).unwrap(),fs::read(source).unwrap());
+    }
 
     #[test]
     fn the_iso_archive_tool_carries_a_closed_schema() {
@@ -15355,6 +15894,170 @@ mod tests {
     }
 
     #[test]
+    fn radio_catalog_rpc_import_failure_isolation_and_recording() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radio-rpc");
+        let desktop = Arc::new(Desktop::default());
+        let mut config = Config::load();
+        config.mcp = true;
+        *desktop.cfg.lock().unwrap() = Some(config);
+        let key = net::random();
+        let server = net::listen(desktop, &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+        let tools = client.rpc("tools/list", json!({})).unwrap();
+        assert!(tools["tools"].as_array().unwrap().iter().any(|t| t["name"] == "radio_catalog"));
+        let call = |input| client.call("radio_catalog", input);
+        let list = data.path.join("station.m3u");
+        fs::write(&list, "#EXTM3U\n#EXTINF:-1,Workshop\nclip.wav\n").unwrap();
+        let bytes = b"RIFF&\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+        fs::write(data.path.join("clip.wav"), bytes).unwrap();
+        let entries = call(json!({"action":"import","source":list})).unwrap();
+        let id = &entries["entries"][0]["id"];
+        assert!(call(json!({"action":"resolve","id":9999})).is_err());
+        assert_eq!(call(json!({"action":"search","query":"workshop"})).unwrap()["total"], 1);
+        let inline_rss = call(json!({
+            "action": "import",
+            "text": "<rss version=\"2.0\"><channel><title>RPC Cast</title><item><guid>rpc-ep-1</guid><title>Studio Dispatch</title><pubDate>2026-08-22</pubDate><enclosure url=\"http://127.0.0.1:18130/rpc-ep1.mp3\" type=\"audio/mpeg\"/></item></channel></rss>"
+        })).unwrap();
+        assert_eq!(inline_rss["format"], "rss");
+        let rpc_feed_id = inline_rss["entries"][0]["id"].as_u64().unwrap();
+        let scoped = call(json!({
+            "action": "search",
+            "kind": "episode",
+            "id": rpc_feed_id,
+            "query": "2026-08-22 rpc-ep1.mp3"
+        })).unwrap();
+        assert_eq!(scoped["total"], 1);
+        assert_eq!(scoped["total_matches"], 1);
+        assert_eq!(scoped["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["results"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["results"][0]["url"], "http://127.0.0.1:18130/rpc-ep1.mp3");
+        let result = call(json!({"action":"record","id":id,"duration":30})).unwrap();
+        assert_eq!(result["job"]["state"], "completed");
+        let output_path = Path::new(result["job"]["output"]["path"].as_str().unwrap());
+        assert_eq!(fs::read(output_path).unwrap(), bytes);
+        assert!(client.rpc("tools/list", json!({})).is_ok());
+    }
+
+    #[test]
+    fn radio_catalog_rpc_honors_configured_timeout_and_parses_itunes_rss() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radio-rpc-timeout");
+        let desktop = Arc::new(Desktop::default());
+        let mut config = Config::load();
+        config.mcp = true;
+        *desktop.cfg.lock().unwrap() = Some(config);
+        let key = net::random();
+        let server = net::listen(desktop, &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+
+        // Confirm tool metadata exposes timeout_ms and avoids third-party streaming brand labels.
+        let tools = client.rpc("tools/list", json!({})).unwrap();
+        let radio_tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "radio_catalog")
+            .expect("radio_catalog tool registered");
+        let desc = radio_tool["description"].as_str().unwrap().to_ascii_lowercase();
+        assert!(!desc.contains("icecast"), "tool description must stay brand-neutral: {desc}");
+        assert!(!desc.contains("shoutcast"), "tool description must stay brand-neutral: {desc}");
+        assert!(
+            radio_tool["inputSchema"]["properties"].get("timeout_ms").is_some(),
+            "radio_catalog RPC schema must expose timeout_ms"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/rpc-slow.rss", listener.local_addr().unwrap());
+        let feed_body = concat!(
+            r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">"#,
+            r#"<channel><title>RPC Podcast</title>"#,
+            r#"<item><guid>rpc-it-1</guid><title>Signal Lab</title>"#,
+            r#"<itunes:duration>12:34</itunes:duration>"#,
+            r#"<enclosure url="http://127.0.0.1:18141/signal-lab.mp3" type="audio/mpeg"/></item>"#,
+            r#"</channel></rss>"#
+        );
+        let http = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    break;
+                };
+                workers.push(std::thread::spawn(move || {
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req = [0u8; 1024];
+                    let _ = socket.read(&mut req);
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\n\r\n{}",
+                        feed_body.len(),
+                        feed_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes());
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        // 1. Short RPC timeout_ms times out promptly instead of waiting 15 s.
+        let start = Instant::now();
+        let err = client.call(
+            "radio_catalog",
+            json!({"action": "import", "source": url, "timeout_ms": 200}),
+        );
+        assert!(err.is_err(), "expected 200 ms RPC request to time out");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected RPC timeout_ms=200 to fail promptly, took {:?}",
+            start.elapsed()
+        );
+
+        // 2. Longer RPC timeout_ms succeeds and parses standard itunes:duration.
+        let ok = client
+            .call(
+                "radio_catalog",
+                json!({"action": "import", "source": url, "timeout_ms": 5000}),
+            )
+            .unwrap();
+        assert_eq!(ok["format"], "rss");
+        assert_eq!(ok["entries"][1]["title"], "Signal Lab");
+        assert_eq!(ok["entries"][1]["duration"], "12:34");
+
+        // 3. RPC respects radio.transport_timeout_ms from settings when timeout_ms is omitted.
+        client
+            .call(
+                "settings_set",
+                json!({"key": "radio.transport_timeout_ms", "value": 200}),
+            )
+            .unwrap();
+        let start = Instant::now();
+        let err_from_settings = client.call(
+            "radio_catalog",
+            json!({"action": "resolve", "source": url}),
+        );
+        assert!(err_from_settings.is_err(), "expected settings timeout to apply on RPC");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected settings 200 ms timeout on RPC, took {:?}",
+            start.elapsed()
+        );
+
+        // Connection remains healthy after scoped failures.
+        assert!(client.rpc("tools/list", json!({})).is_ok());
+        http.join().unwrap();
+    }
+
+    #[test]
     fn guided_rpc_failure_then_archive_on_the_same_connection() {
         let _guard = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("guided-rpc");
@@ -16164,6 +16867,262 @@ audio_mute track=1 mute=false
         assert!(single_ppm.is_file());
 
         drop(server);
+    }
+
+    #[test]
+    fn mcp_ad_skip_debounce_settings_status_and_capture_start_validation() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let data = crate::overrides::TestDataDir::new("mcp-ad-skip-debounce");
+        let desktop = Arc::new(Desktop::default());
+        let cfg = Config { mcp: true, ..Config::load() };
+        fs::write(data.path.join("settings"), cfg.data()).unwrap();
+        *desktop.cfg.lock().unwrap() = Some(cfg);
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+
+        // 1. tools/list exposes ad_skip_enter_frames and ad_skip_resume_frames on capture_start.
+        let list = client.rpc("tools/list", json!({})).expect("tools/list");
+        let tools = list["tools"].as_array().expect("tools array");
+        let cap_start_tool = tools
+            .iter()
+            .find(|t| t["name"] == "capture_start")
+            .expect("capture_start tool");
+        let props = &cap_start_tool["inputSchema"]["properties"];
+        assert!(props.get("ad_skip_enter_frames").is_some());
+        assert!(props.get("ad_skip_resume_frames").is_some());
+
+        let call = |name: &str, args: V| -> V {
+            client
+                .rpc("tools/call", json!({"name": name, "arguments": args}))
+                .unwrap_or_else(|e| panic!("rpc {name} failed: {e}"))
+        };
+
+        // 2. Default settings_get and studio_status report 6 and 4.
+        let enter_def = call("settings_get", json!({"key": "capture.ad_skip_enter_frames"}));
+        let resume_def = call("settings_get", json!({"key": "capture.ad_skip_resume_frames"}));
+        assert_eq!(enter_def["structuredContent"]["value"], 6);
+        assert_eq!(resume_def["structuredContent"]["value"], 4);
+
+        let st0 = call("studio_status", json!({}));
+        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 6);
+        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 4);
+
+        // 3. settings_set accepts custom and uncapped counts and updates live control + studio_status.
+        let set_enter = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_enter_frames", "value": 25_000}),
+        );
+        assert_eq!(set_enter["isError"], false);
+        assert_eq!(set_enter["structuredContent"]["value"], 25_000);
+        let set_resume = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_resume_frames", "value": 12_000}),
+        );
+        assert_eq!(set_resume["isError"], false);
+        assert_eq!(set_resume["structuredContent"]["value"], 12_000);
+
+        let st1 = call("studio_status", json!({}));
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 12_000);
+        {
+            let st_lock = desktop.studio.lock();
+            let ctrl = st_lock.control.lock().unwrap();
+            assert_eq!(
+                ctrl.ad_skip_debounce,
+                Some(crate::screen_capture::studio::recorder::AdSkipDebounceConfig::new(
+                    25_000, 12_000
+                ))
+            );
+        }
+
+        // 4. Scoped failure on invalid counts (0 or negative) does not break studio_status or prior values.
+        let bad_set = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_enter_frames", "value": 0}),
+        );
+        assert_eq!(bad_set["isError"], true);
+        let bad_cap = call(
+            "capture_start",
+            json!({"name": "bad-debounce", "ad_skip_enter_frames": 0}),
+        );
+        assert_eq!(bad_cap["isError"], true);
+        let st2 = call("studio_status", json!({}));
+        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
+        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 12_000);
+    }
+
+    #[test]
+    fn mcp_ad_skip_live_settings_update_preserves_cli_override_precedence() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        std::env::remove_var("DISC_CAPTURE_AD_SKIP_ENTER_FRAMES");
+        std::env::remove_var("DISC_CAPTURE_AD_SKIP_RESUME_FRAMES");
+        let data = crate::overrides::TestDataDir::new("mcp-ad-skip-cli-precedence");
+        let desktop = Arc::new(Desktop::default());
+        let cfg = Config { mcp: true, ..Config::load() };
+        fs::write(data.path.join("settings"), cfg.data()).unwrap();
+        *desktop.cfg.lock().unwrap() = Some(cfg);
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+
+        let call = |name: &str, args: V| -> V {
+            client
+                .rpc("tools/call", json!({"name": name, "arguments": args}))
+                .unwrap_or_else(|e| panic!("rpc {name} failed: {e}"))
+        };
+
+        // Start with CLI override active for enter_frames (25,000) while resume_frames is unset on CLI.
+        crate::overrides::set_cli_override(
+            "capture_ad_skip_enter_frames",
+            "--capture-ad-skip-enter-frames",
+            "25000",
+        );
+
+        let st0 = call("studio_status", json!({}));
+        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
+        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 4);
+
+        // Live RPC settings_set to non-default values (11 and 7) must NOT clobber the CLI enter override,
+        // while still applying the non-CLI-overridden resume setting (7).
+        let set_enter = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_enter_frames", "value": 11}),
+        );
+        assert_eq!(set_enter["isError"], false);
+        let set_resume = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_resume_frames", "value": 7}),
+        );
+        assert_eq!(set_resume["isError"], false);
+
+        let st1 = call("studio_status", json!({}));
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 7);
+        {
+            let st_lock = desktop.studio.lock();
+            let ctrl = st_lock.control.lock().unwrap();
+            assert_eq!(
+                ctrl.ad_skip_debounce,
+                Some(crate::screen_capture::studio::recorder::AdSkipDebounceConfig::new(
+                    25_000, 7
+                ))
+            );
+        }
+
+        // Now add CLI override for resume_frames (15,000) and trigger a live GUI/registry update
+        // with non-default values (9 and 5); both CLI overrides must win.
+        crate::overrides::set_cli_override(
+            "capture_ad_skip_resume_frames",
+            "--capture-ad-skip-resume-frames",
+            "15000",
+        );
+        let mut reg = crate::engine_cli::runtime_settings().unwrap();
+        reg.set_user(
+            "capture.ad_skip_enter_frames",
+            crate::settings_registry::SettingValue::Int(9),
+        )
+        .unwrap();
+        reg.set_user(
+            "capture.ad_skip_resume_frames",
+            crate::settings_registry::SettingValue::Int(5),
+        )
+        .unwrap();
+        desktop.studio.update_live_ad_skip_debounce(&reg);
+
+        let st2 = call("studio_status", json!({}));
+        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
+        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 15_000);
+        {
+            let st_lock = desktop.studio.lock();
+            let ctrl = st_lock.control.lock().unwrap();
+            assert_eq!(
+                ctrl.ad_skip_debounce,
+                Some(crate::screen_capture::studio::recorder::AdSkipDebounceConfig::new(
+                    25_000, 15_000
+                ))
+            );
+        }
+
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn mcp_ad_skip_classifier_thresholds_propagate_to_live_control_and_capture_start() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let data = crate::overrides::TestDataDir::new("mcp-ad-skip-thresholds");
+        let desktop = Arc::new(Desktop::default());
+        let cfg = Config { mcp: true, ..Config::load() };
+        fs::write(data.path.join("settings"), cfg.data()).unwrap();
+        *desktop.cfg.lock().unwrap() = Some(cfg);
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+        let call = |name: &str, args: V| -> V {
+            client
+                .rpc("tools/call", json!({"name": name, "arguments": args}))
+                .unwrap_or_else(|e| panic!("rpc {name} failed: {e}"))
+        };
+
+        // 1. studio_status exposes live classifier thresholds and offline cue thresholds.
+        let st0 = call("studio_status", json!({}));
+        let cs0 = &st0["structuredContent"]["capture_settings"];
+        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_chroma_min"], 125);
+        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_audio_loud_dbfs_tenths"], -100);
+        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_dark_scene_luma_max"], 72);
+        assert_eq!(cs0["ad_skip_offline_thresholds"]["score"], 65);
+
+        // 2. Updating capture.ad_skip_* and ad_breaks.* via settings_set immediately updates
+        //    studio_status and live capture control.
+        let r1 = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_chroma_min", "value": 95}),
+        );
+        assert_ne!(r1["isError"], json!(true), "{r1}");
+        let r2 = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_audio_loud_dbfs_tenths", "value": -140}),
+        );
+        assert_ne!(r2["isError"], json!(true), "{r2}");
+        let r3 = call(
+            "settings_set",
+            json!({"key": "ad_breaks.level_db", "value": 8}),
+        );
+        assert_ne!(r3["isError"], json!(true), "{r3}");
+
+        let st1 = call("studio_status", json!({}));
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_chroma_min"], 95);
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_audio_loud_dbfs_tenths"], -140);
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_offline_thresholds"]["level_db"], 8);
+        {
+            let st_lock = desktop.studio.lock();
+            let ctrl = st_lock.control.lock().unwrap();
+            let analysis = ctrl.ad_skip_analysis.expect("live control holds updated analysis config");
+            assert_eq!(analysis.ad_chroma_min, 95);
+            assert_eq!(analysis.audio_loud_dbfs_tenths, -140);
+            let offline = ctrl.ad_skip_offline_thresholds.as_ref().expect("live control holds offline thresholds");
+            assert_eq!(offline.level_db, 8);
+        }
+
+        // 3. Invalid ad_skip_thresholds on capture_start are rejected locally without disrupting status.
+        let bad = call(
+            "capture_start",
+            json!({"name": "bad-thresh", "ad_skip_thresholds": {"ad_skip_chroma_min": 999}}),
+        );
+        assert_eq!(bad["isError"], json!(true), "out-of-range capture_start threshold must fail locally: {bad}");
+        let st2 = call("studio_status", json!({}));
+        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_chroma_min"], 95);
+
+        crate::overrides::clear_cli_overrides();
     }
 
     #[test]

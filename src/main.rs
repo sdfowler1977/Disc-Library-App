@@ -41,6 +41,7 @@ mod halftone_print;
 mod motion_tracking_masks;
 mod loudness_normalizer;
 mod audio_reverb;
+mod surround_upmix;
 mod clip_color_match;
 mod command;
 pub use disc_library::content_match;
@@ -70,6 +71,10 @@ mod game_capture;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;
+mod ad_breaks;
+#[cfg(test)]
+#[path = "../tests/support/recorded_break.rs"]
+mod recorded_break;
 mod scene_cut;
 mod scene_qc;
 mod smart_crop;
@@ -142,6 +147,9 @@ mod jpeg_sequence;
 mod qoi_sequence;
 mod bmp_sequence;
 mod psd_sequence;
+mod farbfeld_sequence;
+mod dds_bc;
+mod dds_sequence;
 mod pcx_sequence;
 mod png_sequence;
 mod tga_sequence;
@@ -279,7 +287,21 @@ fn main() {
         return;
     }
     if a.get(1).is_some_and(|s| s == "--radio-catalog") {
-        match disc_library::radio_podcast::cli_radio_catalog(&a) {
+        // Keep both command forms. The earlier flag-style commands that use the
+        // older handler options (--out, --name, --favorites, --min-bitrate) keep
+        // that handler; every other request, including flag-style search against
+        // the shared catalog store, uses the catalog dispatcher.
+        let legacy_flags = ["--out", "--name", "--favorites", "--min-bitrate"];
+        let legacy_request = a
+            .iter()
+            .skip(2)
+            .any(|s| legacy_flags.contains(&s.as_str()));
+        let result = if legacy_request {
+            disc_library::radio_podcast::cli_radio_catalog(&a)
+        } else {
+            disc_library::stream_ingest::cli_radio_catalog(&a)
+        };
+        match result {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");
