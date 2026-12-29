@@ -11,8 +11,9 @@
 //! transparency of that picture, so the frames that are handed to a layered
 //! editor carry the layers and the transparency of the source. On import,
 //! every supported colour mode and sample depth is decoded at full 16-bit
-//! precision with alpha preserved end to end into a lossless 16-bit ARGB
-//! (`b64a`) movie.
+//! precision; callers choose either lossless 16-bit ARGB (`b64a`, default)
+//! preserving 16-bit precision and alpha end to end, or bitrate-controlled
+//! H.264 (`h264`) honoring `bitrate_kbps`.
 //!
 //! A file is only written again when this operation wrote it before. The
 //! names of the files the operation wrote are kept beside them in a small
@@ -39,8 +40,12 @@ use disc_library::psd::{self, ColorMode, Compression, Depth};
 use disc_library::timeline_edl::{Rational, Timeline, TrackKind};
 
 use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionVideoReader};
-use crate::media_pipeline::mp4::Mp4Writer;
-use crate::media_pipeline::types::MediaTags;
+use crate::media_pipeline::{
+    color,
+    h264::{H264EncoderConfig, RealH264Encoder},
+    mp4::{Mp4Brand, Mp4Writer},
+    types::MediaTags,
+};
 use crate::memory_budget::{
     self, reserve_host_memory, HostMemoryLease, MemoryCapacity, ResourceMode, UNBOUNDED_CEILING,
 };
@@ -83,7 +88,15 @@ pub const SOURCE_FIELDS: &[&str] = &["source", "output"];
 pub const TIMELINE_FIELDS: &[&str] = &["timeline", "timeline_text", "sources", "source", "output"];
 
 /// The fields the import reads.
-pub const IMPORT_FIELDS: &[&str] = &["source", "output", "bitrate_kbps", "fps", "denominator", "yolo"];
+pub const IMPORT_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "codec",
+    "bitrate_kbps",
+    "fps",
+    "denominator",
+    "yolo",
+];
 
 /// The name of the list that holds the files the operation wrote.
 const WRITTEN_LIST: &str = "written-files.json";
@@ -116,6 +129,39 @@ impl AlphaMode {
             AlphaMode::Source => "source",
             AlphaMode::Opaque => "opaque",
         }
+    }
+}
+
+/// The video encoding written by the import action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportCodec {
+    /// Lossless 16-bit ARGB (`b64a`) preserving 16-bit precision and alpha.
+    Lossless,
+    /// Bitrate-controlled H.264 (`avc1`) honoring `bitrate_kbps`.
+    H264,
+}
+
+impl ImportCodec {
+    /// The import codec that carries the given name.
+    pub fn from_name(name: &str) -> Option<ImportCodec> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "lossless" | "b64a" => Some(ImportCodec::Lossless),
+            "h264" | "avc1" | "h.264" => Some(ImportCodec::H264),
+            _ => None,
+        }
+    }
+
+    /// The canonical name of this import codec.
+    pub fn name(self) -> &'static str {
+        match self {
+            ImportCodec::Lossless => "lossless",
+            ImportCodec::H264 => "h264",
+        }
+    }
+
+    /// All canonical import codec names.
+    pub fn names() -> &'static [&'static str] {
+        &["lossless", "h264"]
     }
 }
 
@@ -155,8 +201,14 @@ pub struct SequenceConfig {
     pub queue_depth: usize,
     /// Whether the run is uncapped.
     pub yolo: bool,
-    /// The bit rate setting retained for compatibility and reporting.
+    /// The video encoding written by the import action (`lossless` or `h264`).
+    pub import_codec: ImportCodec,
+    /// Whether `codec` was explicitly provided in the request or user settings.
+    pub import_codec_explicit: bool,
+    /// The target bit rate in kilobits per second for bitrate-controlled import.
     pub bitrate_kbps: u32,
+    /// Whether `bitrate_kbps` was explicitly provided in the request or user settings.
+    pub bitrate_explicit: bool,
 }
 
 impl Default for SequenceConfig {
@@ -178,7 +230,10 @@ impl Default for SequenceConfig {
             read_cache_frames: 0,
             queue_depth: 0,
             yolo: false,
+            import_codec: ImportCodec::Lossless,
+            import_codec_explicit: false,
             bitrate_kbps: 8000,
+            bitrate_explicit: false,
         }
     }
 }
@@ -187,6 +242,20 @@ impl SequenceConfig {
     /// The frame rate of the sequence as a numerator and a denominator.
     pub fn rate(&self) -> (u32, u32) {
         (self.fps_num, self.fps_den)
+    }
+
+    /// Resolves the active import codec: an explicit `codec` always wins;
+    /// when `codec` is omitted and `bitrate_kbps` is explicitly supplied,
+    /// bitrate-controlled H.264 is selected so the requested bitrate takes
+    /// effect; otherwise the lossless 16-bit ARGB (`b64a`) path is used.
+    pub fn effective_import_codec(&self) -> ImportCodec {
+        if self.import_codec_explicit {
+            self.import_codec
+        } else if self.bitrate_explicit {
+            ImportCodec::H264
+        } else {
+            self.import_codec
+        }
     }
 }
 
@@ -374,6 +443,7 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<&'static str>, Stri
         "status" => {
             let mut all = vec!["action"];
             all.extend_from_slice(CONFIG_FIELDS);
+            all.push("codec");
             all.push("bitrate_kbps");
             all
         }
@@ -551,6 +621,18 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
     if let Some(value) = fields.get("yolo") {
         config.yolo = value.as_bool().ok_or("yolo must say whether the run is uncapped")?;
     }
+    if let Some(value) = fields.get("codec") {
+        let name = value
+            .as_str()
+            .ok_or("codec must name the video encoding of the written movie")?;
+        config.import_codec = ImportCodec::from_name(name).ok_or_else(|| {
+            format!(
+                "codec {name} is not an import codec; use one of {}",
+                ImportCodec::names().join(", ")
+            )
+        })?;
+        config.import_codec_explicit = true;
+    }
     if let Some(value) = fields.get("bitrate_kbps") {
         let bitrate = value
             .as_u64()
@@ -562,6 +644,7 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
             return Err(format!("bitrate_kbps {bitrate} is larger than the rate can carry"));
         }
         config.bitrate_kbps = bitrate as u32;
+        config.bitrate_explicit = true;
     }
     check_prefix(&config.prefix)?;
     Ok(config)
@@ -1042,18 +1125,14 @@ fn frame_range(config: &SequenceConfig, available: u64) -> Result<(u64, u64), St
     Ok((config.frame_start, last))
 }
 
-/// The number of threads that write the frames. A worker count above the
-/// number of cores of the host is bounded to the host outside YOLO mode, and
-/// honors the user's requested worker count in YOLO mode.
+/// The number of threads that write the frames. When `config.workers == 0`,
+/// uses every available host core; an explicit non-zero user-requested worker
+/// count is always honored without clamping.
 fn worker_count(config: &SequenceConfig) -> usize {
-    let host = thread::available_parallelism().map_or(1, |count| count.get());
-    let uncapped = config.yolo || memory_budget::shared_mode().is_yolo();
     if config.workers == 0 {
-        host
-    } else if uncapped {
-        config.workers
+        thread::available_parallelism().map_or(1, |count| count.get())
     } else {
-        config.workers.min(host)
+        config.workers
     }
 }
 
@@ -1947,12 +2026,38 @@ fn import_staging_path(output: &Path) -> PathBuf {
     ))
 }
 
-/// Reads a folder of documents, or one document, back into a lossless 16-bit
-/// ARGB (`b64a`) source movie preserving 16-bit precision and alpha end to end.
+/// Downscales 16-bit RGB samples to 8-bit RGB24 with rounding for H.264 import.
+fn rgb16_to_rgb24(rgb16: &[u16], name: &str) -> Result<Vec<u8>, String> {
+    let mut rgb24 = Vec::new();
+    rgb24
+        .try_reserve_exact(rgb16.len())
+        .map_err(|e| format!("reading {name}: cannot allocate RGB24 conversion buffer: {e}"))?;
+    for &sample in rgb16 {
+        rgb24.push(((u32::from(sample) * 255 + 32_768) / 65_535) as u8);
+    }
+    Ok(rgb24)
+}
+
+/// Active container + encoder sink for streaming PSD sequence import.
+enum ImportSink {
+    Lossless {
+        writer: Mp4Writer,
+    },
+    H264 {
+        writer: Mp4Writer,
+        encoder: Box<RealH264Encoder>,
+        topology: crate::media_pipeline::compute::ComputeTopology,
+        frame_index: u64,
+        encoded_video_bytes: u64,
+    },
+}
+
+/// Reads a folder of documents, or one document, back into a movie.
 ///
-/// Streams one decoded document at a time while reserving host memory for the
-/// file buffer, the decoded composite + every expanded layer channel, the
-/// 16-bit RGBA conversion buffer, and the encoded `b64a` sample buffer.
+/// Supports lossless 16-bit ARGB (`b64a`, default) preserving 16-bit precision
+/// and alpha end to end, and bitrate-controlled H.264 (`h264`) honoring
+/// `bitrate_kbps`. Streams one decoded document at a time while reserving host
+/// memory against the active R16 budget.
 fn import_sequence(
     config: &SequenceConfig,
     source: &Path,
@@ -1966,10 +2071,13 @@ fn import_sequence(
             output.display()
         ));
     }
-    let ext_ok = output.extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov")
-    });
-    if !ext_ok {
+    let is_mov = output
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"));
+    let is_mp4 = output
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+    if !is_mp4 && !is_mov {
         return Err("Video output must be MP4 or MOV".to_owned());
     }
     let rate = if config.fps_num == 0 {
@@ -1978,11 +2086,12 @@ fn import_sequence(
         config.rate()
     };
     let effective_mode = effective_resource_mode(config);
+    let active_codec = config.effective_import_codec();
 
     let staging = import_staging_path(output);
     let mut staging_guard = StagingGuard(Some(staging.clone()));
     let mut _writer_lease = HostMemoryLease::empty();
-    let mut writer: Option<Mp4Writer> = None;
+    let mut sink: Option<ImportSink> = None;
 
     let mut width = 0u32;
     let mut height = 0u32;
@@ -2027,55 +2136,153 @@ fn import_sequence(
         drop(document);
         drop(doc_lease);
 
-        if writer.is_none() {
-            let writer_work = rgba16_bytes;
-            _writer_lease = reserve_work_memory(writer_work, config.yolo)
-                .map_err(|e| format!("writing {}: {e}", output.display()))?;
-            let mut created = Mp4Writer::create(
-                &staging,
-                doc_w,
-                doc_h,
-                rate.0.max(1),
-                &MediaTags::default(),
-                &[],
-            )
-            .map_err(|e| format!("writing {}: {e}", output.display()))?;
-            created
-                .set_picture_rate(rate.0, rate.1)
-                .map_err(|e| format!("writing {}: {e}", output.display()))?;
-            created.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        if sink.is_none() {
+            match active_codec {
+                ImportCodec::Lossless => {
+                    _writer_lease = reserve_work_memory(rgba16_bytes, config.yolo)
+                        .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                    let mut created = Mp4Writer::create(
+                        &staging,
+                        doc_w,
+                        doc_h,
+                        rate.0.max(1),
+                        &MediaTags::default(),
+                        &[],
+                    )
+                    .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                    created
+                        .set_picture_rate(rate.0, rate.1)
+                        .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                    created.set_video_codec(*b"b64a", [0; 4], Vec::new());
+                    sink = Some(ImportSink::Lossless { writer: created });
+                }
+                ImportCodec::H264 => {
+                    if doc_w < 16 || doc_h < 16 || doc_w % 2 != 0 || doc_h % 2 != 0 {
+                        return Err(format!(
+                            "H.264 import requires even picture dimensions of at least 16x16 pixels (got {doc_w}x{doc_h}); use codec \"lossless\" for arbitrary dimensions"
+                        ));
+                    }
+                    let topology = crate::media_pipeline::active_topology(
+                        crate::overrides::accelerators_enabled(),
+                    );
+                    let h264_cfg = H264EncoderConfig::new_rational(
+                        doc_w as usize,
+                        doc_h as usize,
+                        rate.0,
+                        rate.1,
+                        config.bitrate_kbps,
+                    );
+                    let encoder_work = RealH264Encoder::streaming_working_bytes(&h264_cfg, &topology)
+                        .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                    _writer_lease = reserve_work_memory(encoder_work, config.yolo)
+                        .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                    let rounded_fps = h264_cfg.fps.max(1);
+                    let encoder = Box::new(RealH264Encoder::with_config(h264_cfg));
+                    let mut created = Mp4Writer::create(
+                        &staging,
+                        doc_w,
+                        doc_h,
+                        rounded_fps,
+                        &MediaTags::default(),
+                        &[],
+                    )
+                    .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                    if is_mov {
+                        created.set_brand(Mp4Brand::QuickTime);
+                    }
+                    created
+                        .set_picture_rate(rate.0, rate.1)
+                        .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                    created.set_video_config(encoder.avcc_record());
+                    sink = Some(ImportSink::H264 {
+                        writer: created,
+                        encoder,
+                        topology,
+                        frame_index: 0,
+                        encoded_video_bytes: 0,
+                    });
+                }
+            }
             width = doc_w;
             height = doc_h;
-            writer = Some(created);
         } else if doc_w != width || doc_h != height {
             return Err(format!(
                 "{name} carries a picture of {doc_w} by {doc_h} pixels where the first document carries {width} by {height}"
             ));
         }
 
-        let sample_lease = reserve_work_memory(rgba16_bytes, config.yolo)
-            .map_err(|e| format!("writing {}: {e}", output.display()))?;
-        let sample = pack_b64a_samples(doc_w, doc_h, &rgb16, alpha16.as_deref(), &name)?;
-        drop(rgb16);
-        drop(alpha16);
-        drop(convert_lease);
+        match sink.as_mut().expect("sink initialized on first frame") {
+            ImportSink::Lossless { writer } => {
+                let sample_lease = reserve_work_memory(rgba16_bytes, config.yolo)
+                    .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                let sample = pack_b64a_samples(doc_w, doc_h, &rgb16, alpha16.as_deref(), &name)?;
+                drop(rgb16);
+                drop(alpha16);
+                drop(convert_lease);
 
-        carries_alpha = carries_alpha || carries;
-        writer
-            .as_mut()
-            .expect("writer initialized on first frame")
-            .write_video_sample(&sample, true)
-            .map_err(|e| format!("writing {}: {e}", output.display()))?;
-        drop(sample);
-        drop(sample_lease);
+                carries_alpha = carries_alpha || carries;
+                writer
+                    .write_video_sample(&sample, true)
+                    .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                drop(sample);
+                drop(sample_lease);
+            }
+            ImportSink::H264 {
+                writer,
+                encoder,
+                topology,
+                frame_index,
+                encoded_video_bytes,
+            } => {
+                let rgb24_bytes = u64::from(doc_w)
+                    .checked_mul(u64::from(doc_h))
+                    .and_then(|px| px.checked_mul(3))
+                    .ok_or_else(|| format!("{name} carries dimensions that overflow"))?;
+                let sample_lease = reserve_work_memory(rgb24_bytes, config.yolo)
+                    .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                let rgb24 = rgb16_to_rgb24(&rgb16, &name)?;
+                drop(rgb16);
+                drop(alpha16);
+                drop(convert_lease);
+
+                let (y, u, v) = color::rgb24_to_yuv420p(&rgb24, doc_w as usize, doc_h as usize)
+                    .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                drop(rgb24);
+                let pts = (u128::from(*frame_index) * 1_000_000 * u128::from(rate.1)
+                    / u128::from(rate.0.max(1))) as u64;
+                let (sample, _) =
+                    encoder.encode_yuv420p(topology, &y, &u, &v, pts, *frame_index == 0);
+                *encoded_video_bytes = encoded_video_bytes.saturating_add(sample.avcc_sample.len() as u64);
+                writer
+                    .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                    .map_err(|e| format!("writing {}: {e}", output.display()))?;
+                *frame_index += 1;
+                drop(sample_lease);
+            }
+        }
         read.push(name);
     }
 
-    let writer =
-        writer.ok_or_else(|| format!("{} holds no document of this format", source.display()))?;
-    writer
-        .finish()
-        .map_err(|e| format!("writing {}: {e}", output.display()))?;
+    let sink =
+        sink.ok_or_else(|| format!("{} holds no document of this format", source.display()))?;
+    let encoded_video_bytes = match sink {
+        ImportSink::Lossless { writer } => {
+            writer
+                .finish()
+                .map_err(|e| format!("writing {}: {e}", output.display()))?;
+            None
+        }
+        ImportSink::H264 {
+            writer,
+            encoded_video_bytes,
+            ..
+        } => {
+            writer
+                .finish()
+                .map_err(|e| format!("writing {}: {e}", output.display()))?;
+            Some(encoded_video_bytes)
+        }
+    };
     drop(_writer_lease);
 
     if output.exists() {
@@ -2090,7 +2297,24 @@ fn import_sequence(
     let bytes = fs::metadata(output)
         .map_err(|e| format!("reading {}: {e}", output.display()))?
         .len();
-    Ok(json!({
+    let (reported_codec, reported_bit_depth, reported_alpha, reported_bitrate, bitrate_applied) =
+        match active_codec {
+            ImportCodec::Lossless => (
+                "b64a",
+                16u16,
+                if carries_alpha { "preserved" } else { "none" },
+                Value::Null,
+                false,
+            ),
+            ImportCodec::H264 => (
+                "h264",
+                8u16,
+                "none",
+                json!(config.bitrate_kbps),
+                true,
+            ),
+        };
+    let mut answer = json!({
         "operation": "psd_sequence",
         "action": "import",
         "source": source.to_string_lossy(),
@@ -2108,14 +2332,20 @@ fn import_sequence(
         "width": width,
         "height": height,
         "fps": format!("{}/{}", rate.0, rate.1),
-        "bitrate_kbps": config.bitrate_kbps,
-        "bit_depth": 16,
+        "codec": reported_codec,
+        "import_codec": active_codec.name(),
+        "bitrate_kbps": reported_bitrate,
+        "bitrate_applied": bitrate_applied,
+        "bit_depth": reported_bit_depth,
         "source_bit_depth": max_source_depth,
-        "codec": "b64a",
-        "alpha": if carries_alpha { "preserved" } else { "none" },
+        "alpha": reported_alpha,
         "memory_mode": effective_mode.key(),
         "yolo": effective_mode.is_yolo(),
-    }))
+    });
+    if let Some(video_bytes) = encoded_video_bytes {
+        answer["encoded_video_bytes"] = json!(video_bytes);
+    }
+    Ok(answer)
 }
 
 /// The answer of the status action.
@@ -2147,6 +2377,8 @@ fn status(config: &SequenceConfig) -> Value {
         "queue_depth": config.queue_depth,
         "memory_mode": effective_mode.key(),
         "yolo": effective_mode.is_yolo(),
+        "codec": config.import_codec.name(),
+        "codecs": ImportCodec::names(),
         "bitrate_kbps": config.bitrate_kbps,
         "written_list": WRITTEN_LIST,
     })
@@ -2351,7 +2583,7 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_count_is_bounded_to_the_host_outside_yolo_mode() {
+    fn explicit_worker_counts_are_honored_without_clamping() {
         let mut standard = memory_budget::effective_config();
         standard.mode = ResourceMode::Standard;
         let _guard = memory_budget::enter_local_config(standard);
@@ -2360,8 +2592,8 @@ mod tests {
         config.workers = host + 4;
         assert_eq!(
             worker_count(&config),
-            host,
-            "the host bounds the writers of the frames"
+            host + 4,
+            "explicit user-requested worker counts must be honored without clamping"
         );
         config.yolo = true;
         assert_eq!(
@@ -2371,6 +2603,42 @@ mod tests {
         );
         config.workers = 0;
         assert_eq!(worker_count(&config), host, "no count means every core");
+    }
+
+    #[test]
+    fn import_codec_parsing_and_bitrate_auto_selection() {
+        // Default uses lossless when neither codec nor bitrate_kbps is specified.
+        let default_cfg = config_from_request(&Map::new()).unwrap();
+        assert_eq!(default_cfg.import_codec, ImportCodec::Lossless);
+        assert_eq!(default_cfg.effective_import_codec(), ImportCodec::Lossless);
+
+        // Explicit bitrate_kbps without codec selects bitrate-controlled H.264.
+        let mut br_only = Map::new();
+        br_only.insert("bitrate_kbps".into(), json!(450));
+        let br_cfg = config_from_request(&br_only).unwrap();
+        assert_eq!(br_cfg.effective_import_codec(), ImportCodec::H264);
+        assert_eq!(br_cfg.bitrate_kbps, 450);
+
+        // Explicit codec=lossless wins even when a bitrate_kbps is present.
+        let mut lossless = Map::new();
+        lossless.insert("codec".into(), json!("lossless"));
+        lossless.insert("bitrate_kbps".into(), json!(450));
+        let lossless_cfg = config_from_request(&lossless).unwrap();
+        assert_eq!(lossless_cfg.effective_import_codec(), ImportCodec::Lossless);
+
+        // Explicit codec=h264 (and avc1 alias) selects H.264.
+        for name in ["h264", "avc1"] {
+            let mut h264 = Map::new();
+            h264.insert("codec".into(), json!(name));
+            let cfg = config_from_request(&h264).unwrap();
+            assert_eq!(cfg.effective_import_codec(), ImportCodec::H264);
+        }
+
+        // Unknown codec is refused.
+        let mut bad = Map::new();
+        bad.insert("codec".into(), json!("vp9"));
+        let err = config_from_request(&bad).expect_err("unknown codec refused");
+        assert!(err.contains("codec vp9"), "{err}");
     }
 
     #[test]

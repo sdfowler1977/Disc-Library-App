@@ -6191,8 +6191,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "psd_sequence",
-        "Layered document image sequence export and import (source, timeline, sources, output, compression, color_mode, alpha, bit_depth, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, read_cache_frames, queue_depth, bitrate_kbps)",
-        r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"bitrate_kbps":8000}"#,
+        "Layered document image sequence export and import (source, timeline, sources, output, compression, color_mode, alpha, bit_depth, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, read_cache_frames, queue_depth, codec, bitrate_kbps)",
+        r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"codec":"lossless","bitrate_kbps":8000}"#,
     ),
     (
         "keyframe_motion",
@@ -7772,7 +7772,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
-        "psd_sequence.bitrate_kbps", "Bit rate of the movie the import writes", ValueType::Int, Unit::None,
+        "psd_sequence.codec", "Video encoding written by the import (lossless or h264)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("lossless".into()), Rule::Choice(&["lossless", "h264"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.bitrate_kbps", "Target bit rate in kbps for bitrate-controlled H.264 import", ValueType::Int, Unit::None,
         SettingValue::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
     ));
     for (key, label) in [

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8dbe838c4038b7d19c4dd731fac8ed36d70dec10b865328212fd583bb25adaa0",
+  "content_digest": "sha256:d5d2d3d6b2ea425738a97ce67d9b29beb2ad18bf7a2e740e5d23a79217a6972d",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -622,6 +622,7 @@
         "read_cache_frames:uint",
         "queue_depth:uint",
         "yolo:bool",
+        "codec:choice:lossless|h264",
         "bitrate_kbps:uint"
       ]
     },

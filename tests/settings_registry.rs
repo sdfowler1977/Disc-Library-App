@@ -2404,6 +2404,19 @@ fn psd_sequence_settings_validate_all_depths_color_modes_and_runtime_tuning() {
     reg.set_user("psd_sequence.queue_depth", SettingValue::Int(0)).unwrap();
     reg.set_user("psd_sequence.queue_depth", SettingValue::Int(16)).unwrap();
     assert!(reg.set_user("psd_sequence.queue_depth", SettingValue::Int(-1)).is_err());
+    for codec in ["lossless", "h264"] {
+        reg.set_user("psd_sequence.codec", SettingValue::Text(codec.into()))
+            .unwrap_or_else(|e| panic!("psd_sequence.codec={codec} rejected: {e}"));
+    }
+    assert!(
+        reg.set_user("psd_sequence.codec", SettingValue::Text("vp9".into()))
+            .is_err(),
+        "unknown psd_sequence.codec must be refused"
+    );
+    reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(150)).unwrap();
+    reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(12000)).unwrap();
+    assert!(reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(0)).is_err());
+    assert!(reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(-5)).is_err());
 }
 
 /// The PNG sequence reader cache is a count, and a count the user chose

@@ -149,6 +149,7 @@ fn properties(name: &str, props: &mut Value) {
             });
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            props["codec"] = json!({"type":"string","enum":["lossless","h264"]});
             props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
             props["read_cache_frames"] = json!({"type":"integer","minimum":0});
             props["queue_depth"] = json!({"type":"integer","minimum":0});

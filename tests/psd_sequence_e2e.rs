@@ -126,7 +126,9 @@ fn fixture_pictures() -> Vec<Picture> {
 /// The uncompressed format keeps every sample exactly, so a test that
 /// measures a colour conversion measures the conversion and nothing else.
 fn write_uncompressed_rgba(path: &Path, pictures: &[Picture]) {
-    let mut writer = Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
+    let width = pictures.first().map_or(WIDTH, Picture::width);
+    let height = pictures.first().map_or(HEIGHT, Picture::height);
+    let mut writer = Mp4Writer::create(path, width, height, FPS, &MediaTags::default(), &[])
         .expect("the uncompressed writer starts");
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
@@ -1454,10 +1456,16 @@ fn the_operation_is_served_and_writes_the_documents() {
         "workers",
         "read_cache_frames",
         "queue_depth",
+        "codec",
         "bitrate_kbps",
     ] {
         assert!(properties.get(key).is_some(), "the served operation takes {key}");
     }
+    assert_eq!(
+        properties["codec"]["enum"],
+        json!(["lossless", "h264"]),
+        "the served operation names every import codec"
+    );
     assert_eq!(
         properties["compression"]["enum"],
         json!(["raw", "rle", "zip", "zip_prediction"]),
@@ -2179,7 +2187,8 @@ fn export_reserves_host_memory_and_honors_configurable_cache_and_queue_and_yolo(
     assert_eq!(yolo_ans["queue_uncapped"], json!(true));
     assert_eq!(yolo_ans["workers"], json!(host_cores + 2));
 
-    // 3. Reset ceiling to automatic and verify explicit read_cache_frames & queue_depth.
+    // 3. Reset ceiling to automatic and verify explicit read_cache_frames,
+    // queue_depth, and unclamped explicit workers in Standard mode.
     cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=0"]);
     let configured_dir = root.join("configured-export");
     let cfg_ans = export(
@@ -2189,10 +2198,272 @@ fn export_reserves_host_memory_and_honors_configurable_cache_and_queue_and_yolo(
             "output": configured_dir.to_string_lossy(),
             "read_cache_frames": 6,
             "queue_depth": 5,
+            "workers": host_cores + 3,
         }),
     );
     assert_eq!(cfg_ans["frames"], json!(FRAMES as u64));
     assert_eq!(cfg_ans["read_cache_frames"], json!(6));
     assert_eq!(cfg_ans["queue_depth"], json!(5));
     assert_eq!(cfg_ans["queue_uncapped"], json!(false));
+    assert_eq!(cfg_ans["workers"], json!(host_cores + 3));
+}
+
+/// Builds a high-detail textured multi-frame sequence (128x96, 12 frames) so
+/// bitrate-controlled H.264 VBR encoding has real spatial/temporal complexity
+/// to quantize differently at low vs high `bitrate_kbps`.
+fn textured_pictures(width: u32, height: u32, count: usize) -> Vec<Picture> {
+    let mut out = Vec::with_capacity(count);
+    for frame in 0..count {
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        let mut alpha = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                // Deterministic pseudo-random spatial texture + per-frame motion
+                // so P-frames carry real residual energy.
+                let hash = ((x.wrapping_mul(374_761_393))
+                    ^ (y.wrapping_mul(668_265_263))
+                    ^ ((frame as u32).wrapping_mul(2_246_822_519)))
+                    .wrapping_mul(1_274_126_177);
+                let r = (((hash & 0xFF) * 257) ^ ((x * 513 + (frame as u32) * 4096) & 0xFFFF)) as u16;
+                let g = ((((hash >> 8) & 0xFF) * 257) ^ ((y * 641 + (frame as u32) * 3072) & 0xFFFF)) as u16;
+                let b = ((((hash >> 16) & 0xFF) * 257) ^ (((x ^ y) * 389 + (frame as u32) * 2048) & 0xFFFF)) as u16;
+                pixels.push(Colour::new(r, g, b));
+                alpha.push(if (x + y) % 3 == 0 { 65_535 } else { 42_000 });
+            }
+        }
+        out.push(Picture::with_alpha(width, height, pixels, Some(alpha)).expect("textured picture"));
+    }
+    out
+}
+
+#[test]
+fn import_h264_bitrate_kbps_controls_encoded_output_while_preserving_lossless() {
+    let scratch = Scratch::new("import-bitrate-controlled");
+    let root = scratch.path();
+    let data = scratch.data();
+    let w = 64u32;
+    let h = 48u32;
+    let frame_count = 8usize;
+
+    let source = root.join("textured-source.mov");
+    write_uncompressed_rgba(&source, &textured_pictures(w, h, frame_count));
+
+    let psd_dir = root.join("psd-frames");
+    let exp = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": psd_dir.to_string_lossy(),
+            "bit_depth": 16,
+            "compression": "rle",
+        }),
+    );
+    assert_eq!(exp["frames"], json!(frame_count as u64));
+
+    // 1. Default import preserves lossless 16-bit ARGB (b64a) and reports
+    // bitrate_kbps=null / bitrate_applied=false rather than a misleading echo.
+    let lossless_mov = root.join("lossless.mov");
+    let lossless_ans = import(
+        &data,
+        json!({
+            "action": "import",
+            "source": psd_dir.to_string_lossy(),
+            "output": lossless_mov.to_string_lossy(),
+        }),
+    );
+    assert_eq!(lossless_ans["codec"], json!("b64a"));
+    assert_eq!(lossless_ans["import_codec"], json!("lossless"));
+    assert_eq!(lossless_ans["bitrate_kbps"], json!(null));
+    assert_eq!(lossless_ans["bitrate_applied"], json!(false));
+    assert_eq!(lossless_ans["bit_depth"], json!(16));
+    assert_eq!(lossless_ans["alpha"], json!("preserved"));
+    assert!(lossless_mov.is_file());
+
+    // 2. Explicit codec="h264" with low vs high bitrate_kbps genuinely changes
+    // the encoded video stream size and bytes.
+    let low_mp4 = root.join("h264-low.mp4");
+    let low_ans = import(
+        &data,
+        json!({
+            "action": "import",
+            "source": psd_dir.to_string_lossy(),
+            "output": low_mp4.to_string_lossy(),
+            "codec": "h264",
+            "bitrate_kbps": 100,
+            "fps": 24,
+        }),
+    );
+    assert_eq!(low_ans["codec"], json!("h264"));
+    assert_eq!(low_ans["import_codec"], json!("h264"));
+    assert_eq!(low_ans["bitrate_kbps"], json!(100));
+    assert_eq!(low_ans["bitrate_applied"], json!(true));
+    assert_eq!(low_ans["bit_depth"], json!(8));
+    assert_eq!(low_ans["alpha"], json!("none"));
+    assert_eq!(low_ans["frames"], json!(frame_count as u64));
+    assert!(low_mp4.is_file());
+
+    let high_mp4 = root.join("h264-high.mp4");
+    let high_ans = import(
+        &data,
+        json!({
+            "action": "import",
+            "source": psd_dir.to_string_lossy(),
+            "output": high_mp4.to_string_lossy(),
+            "codec": "h264",
+            "bitrate_kbps": 8000,
+            "fps": 24,
+        }),
+    );
+    assert_eq!(high_ans["codec"], json!("h264"));
+    assert_eq!(high_ans["import_codec"], json!("h264"));
+    assert_eq!(high_ans["bitrate_kbps"], json!(8000));
+    assert_eq!(high_ans["bitrate_applied"], json!(true));
+    assert_eq!(high_ans["frames"], json!(frame_count as u64));
+    assert!(high_mp4.is_file());
+
+    let low_bytes = fs::read(&low_mp4).expect("low mp4 readable");
+    let high_bytes = fs::read(&high_mp4).expect("high mp4 readable");
+    let low_video_bytes = low_ans["encoded_video_bytes"].as_u64().expect("low video bytes");
+    let high_video_bytes = high_ans["encoded_video_bytes"].as_u64().expect("high video bytes");
+    assert!(
+        high_bytes.len() > low_bytes.len(),
+        "8000 kbps H.264 MP4 ({} bytes) must be larger than 100 kbps H.264 MP4 ({} bytes)",
+        high_bytes.len(),
+        low_bytes.len()
+    );
+    assert!(
+        high_video_bytes > low_video_bytes,
+        "8000 kbps encoded video payload ({high_video_bytes} B) must exceed 100 kbps ({low_video_bytes} B)"
+    );
+    assert_ne!(low_bytes, high_bytes, "different bitrates must produce different encoded output");
+
+    // Confirm both H.264 outputs are real decodable movies via the product's own reader.
+    let decoded_check = root.join("reexport-h264");
+    let re = export(
+        &data,
+        json!({
+            "source": high_mp4.to_string_lossy(),
+            "output": decoded_check.to_string_lossy(),
+        }),
+    );
+    assert_eq!(re["frames"], json!(frame_count as u64));
+    assert_eq!(re["width"], json!(w));
+    assert_eq!(re["height"], json!(h));
+
+    // 3. Supplying bitrate_kbps without naming codec auto-selects H.264 so the
+    // bitrate control always takes effect when specified.
+    let auto_mp4 = root.join("auto-bitrate.mp4");
+    let auto_ans = import(
+        &data,
+        json!({
+            "action": "import",
+            "source": psd_dir.to_string_lossy(),
+            "output": auto_mp4.to_string_lossy(),
+            "bitrate_kbps": 100,
+            "fps": 24,
+        }),
+    );
+    assert_eq!(auto_ans["codec"], json!("h264"));
+    assert_eq!(auto_ans["bitrate_kbps"], json!(100));
+    assert_eq!(auto_ans["bitrate_applied"], json!(true));
+    assert_eq!(
+        auto_ans["encoded_video_bytes"],
+        low_ans["encoded_video_bytes"],
+        "implicit H.264 from bitrate_kbps=100 must produce the same bitrate-controlled stream"
+    );
+
+    // 4. H.264 import also supports QuickTime .mov container output.
+    let h264_mov = root.join("h264.mov");
+    let mov_ans = import(
+        &data,
+        json!({
+            "action": "import",
+            "source": psd_dir.to_string_lossy(),
+            "output": h264_mov.to_string_lossy(),
+            "codec": "h264",
+            "bitrate_kbps": 2000,
+            "fps": 24,
+        }),
+    );
+    assert_eq!(mov_ans["codec"], json!("h264"));
+    assert_eq!(mov_ans["bitrate_kbps"], json!(2000));
+    assert!(h264_mov.is_file());
+
+    // 5. Scoped failure: invalid codec and undersized H.264 dimensions fail cleanly
+    // with no output file or staging temp left behind.
+    let bad_codec_out = root.join("bad-codec.mp4");
+    let bad_err = cli_fails(
+        &data,
+        &[
+            "--psd-sequence",
+            &json!({
+                "action": "import",
+                "source": psd_dir.to_string_lossy(),
+                "output": bad_codec_out.to_string_lossy(),
+                "codec": "vp9",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        bad_err.contains("codec") && bad_err.contains("vp9"),
+        "expected invalid codec refusal naming vp9, got: {bad_err}"
+    );
+    assert!(!bad_codec_out.exists());
+
+    // 6. Served JSON-RPC /mcp surface also wires codec + bitrate_kbps end to end
+    // and produces bitrate-dependent output, plus handles scoped failure without
+    // impairing unrelated operations.
+    let server = Server::start(&data);
+    let _ = server.handshake();
+    let srv_low = root.join("served-low.mp4");
+    let srv_high = root.join("served-high.mp4");
+    let srv_low_ans = server.call(
+        "psd_sequence",
+        json!({
+            "action": "import",
+            "source": psd_dir.to_string_lossy(),
+            "output": srv_low.to_string_lossy(),
+            "codec": "h264",
+            "bitrate_kbps": 100,
+            "fps": 24,
+        }),
+    );
+    let srv_high_ans = server.call(
+        "psd_sequence",
+        json!({
+            "action": "import",
+            "source": psd_dir.to_string_lossy(),
+            "output": srv_high.to_string_lossy(),
+            "codec": "h264",
+            "bitrate_kbps": 8000,
+            "fps": 24,
+        }),
+    );
+    assert_eq!(srv_low_ans["codec"], json!("h264"));
+    assert_eq!(srv_high_ans["codec"], json!("h264"));
+    assert!(
+        srv_high_ans["bytes"].as_u64().unwrap() > srv_low_ans["bytes"].as_u64().unwrap(),
+        "served H.264 import must produce larger output at 8000 kbps ({}) than at 100 kbps ({})",
+        srv_high_ans["bytes"],
+        srv_low_ans["bytes"]
+    );
+
+    let srv_bad = root.join("served-bad-codec.mp4");
+    let srv_err = server.rpc(
+        "tools/call",
+        json!({
+            "name": "psd_sequence",
+            "arguments": {
+                "action": "import",
+                "source": psd_dir.to_string_lossy(),
+                "output": srv_bad.to_string_lossy(),
+                "codec": "not_a_codec",
+            }
+        }),
+    );
+    assert_eq!(srv_err["isError"], json!(true));
+    assert!(!srv_bad.exists());
+    let health = server.call("memory_budget", json!({ "action": "status" }));
+    assert!(health.get("mode").is_some(), "unrelated op remains healthy: {health}");
 }

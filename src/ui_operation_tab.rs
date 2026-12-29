@@ -2311,19 +2311,30 @@ fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
                 ),
             );
         }
+        if let Some(codec) = response["codec"].as_str() {
+            if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+                push_wrapped(&mut lines, format!("Import {codec}  ·  {kbps} kbps"));
+            } else {
+                push_wrapped(&mut lines, format!("Import {codec}"));
+            }
+        }
         return lines;
     }
     let frames = response["frames"].as_u64().unwrap_or(0);
     let width = response["width"].as_u64().unwrap_or(0);
     let height = response["height"].as_u64().unwrap_or(0);
     if response["action"].as_str() == Some("import") {
+        let codec = response["codec"].as_str().unwrap_or("b64a");
         push_wrapped(
             &mut lines,
             format!(
-                "{frames} document{} read  ·  {width} × {height}  ·  {depth} bit  ·  alpha {alpha}",
+                "{frames} document{} read  ·  {width} × {height}  ·  {codec}  ·  {depth} bit  ·  alpha {alpha}",
                 if frames == 1 { "" } else { "s" }
             ),
         );
+        if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+            push_wrapped(&mut lines, format!("Bit rate {kbps} kbps"));
+        }
     } else {
         push_wrapped(
             &mut lines,
@@ -32539,8 +32550,8 @@ mod operation_tests {
         {
             let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
                 &source,
-                8,
-                4,
+                16,
+                16,
                 24,
                 &crate::media_pipeline::MediaTags::default(),
                 &[],
@@ -32550,8 +32561,8 @@ mod operation_tests {
             writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
             writer.set_video_sample_depth(0x0028);
             for frame in 0..3u16 {
-                let mut rgba = Vec::with_capacity(8 * 4 * 4);
-                for pixel in 0..32usize {
+                let mut rgba = Vec::with_capacity(16 * 16 * 4);
+                for pixel in 0..256usize {
                     rgba.extend_from_slice(&[
                         24_000u16 + frame * 256,
                         12_000,
@@ -32561,8 +32572,8 @@ mod operation_tests {
                 }
                 let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
                     &rgba,
-                    8,
-                    4,
+                    16,
+                    16,
                     true,
                     disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
                     1,
@@ -32683,8 +32694,8 @@ mod operation_tests {
         {
             let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
                 &source,
-                8,
-                4,
+                16,
+                16,
                 24,
                 &crate::media_pipeline::MediaTags::default(),
                 &[],
@@ -32694,8 +32705,8 @@ mod operation_tests {
             writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
             writer.set_video_sample_depth(0x0028);
             for frame in 0..3u16 {
-                let mut rgba = Vec::with_capacity(8 * 4 * 4);
-                for pixel in 0..32usize {
+                let mut rgba = Vec::with_capacity(16 * 16 * 4);
+                for pixel in 0..256usize {
                     rgba.extend_from_slice(&[
                         24_000u16 + frame * 256,
                         12_000,
@@ -32705,8 +32716,8 @@ mod operation_tests {
                 }
                 let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
                     &rgba,
-                    8,
-                    4,
+                    16,
+                    16,
                     true,
                     disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
                     1,
@@ -32824,8 +32835,8 @@ mod operation_tests {
             .expect(&app.operation.result);
         assert_eq!(response["action"], "export");
         assert_eq!(response["frames"], 3);
-        assert_eq!(response["width"], 8);
-        assert_eq!(response["height"], 4);
+        assert_eq!(response["width"], 16);
+        assert_eq!(response["height"], 16);
         assert_eq!(response["compression"], "rle");
         assert_eq!(response["alpha"], "source");
         assert!(
@@ -32842,6 +32853,51 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+
+        // Switch to import: codec selector and bitrate_kbps control are exposed
+        // and wired end to end into the H.264 encoder.
+        app.action("op:action:import").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:codec:lossless"),
+            "the import action offers the lossless codec option"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:codec:h264"),
+            "the import action offers the bitrate-controlled h264 codec option"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"),
+            "the import action exposes the bitrate_kbps control"
+        );
+
+        let gui_movie = data.path.join("gui-h264-import.mp4");
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.operation.bitrate.clear();
+        app.action("op:field:source").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(gui_movie.to_str().unwrap());
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:field:bitrate_kbps").unwrap();
+        app.input("350");
+        execute(&mut app, &mut canvas);
+        let imp_response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(imp_response["action"], "import");
+        assert_eq!(imp_response["codec"], "h264");
+        assert_eq!(imp_response["bitrate_kbps"], 350);
+        assert_eq!(imp_response["bitrate_applied"], true);
+        assert_eq!(imp_response["frames"], 3);
+        assert!(gui_movie.is_file(), "the GUI H.264 import must write the movie");
+        let (imp_lines, _) = operation_result_lines("psd_sequence", Some(imp_response), "")
+            .expect("the import details format");
+        assert!(imp_lines[0].contains("h264"), "{imp_lines:?}");
+        assert!(imp_lines.iter().any(|l| l.contains("350 kbps")), "{imp_lines:?}");
     }
 
     #[test]

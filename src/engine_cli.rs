@@ -8520,16 +8520,21 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     // The layered document sequence reads a different set of fields for each
     // action, so a saved setting that the action does not read is left out
     // rather than carried into a request the action would refuse.
-    let psd_sequence_allowed = if name == "psd_sequence" {
+    let (psd_sequence_allowed, psd_sequence_is_import) = if name == "psd_sequence" {
         let action = explicit
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("export");
+        let is_import = action == "import";
         let allowed = crate::psd_sequence::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
-        Some(allowed)
+        if is_import {
+            fields.remove("codec");
+            fields.remove("bitrate_kbps");
+        }
+        (Some(allowed), is_import)
     } else {
-        None
+        (None, false)
     };
     // A Targa sequence reads one picture source or one timeline edit, so a
     // saved path of the kind the request does not name is dropped rather than
@@ -9087,10 +9092,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 None if name == "psd_sequence"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset)
                     && ((field == "bit_depth" && explicit.contains_key("color_mode"))
-                        || (field == "color_mode" && explicit.contains_key("bit_depth"))) =>
+                        || (field == "color_mode" && explicit.contains_key("bit_depth"))
+                        || (psd_sequence_is_import
+                            && matches!(field, "codec" | "bitrate_kbps"))) =>
                 {
-                    // Allow explicit color_mode ("bitmap") or bit_depth (1) to
-                    // auto-pair without a built-in default conflicting with it.
+                    // Allow explicit color_mode/bit_depth auto-pairing, and on
+                    // import let built-in codec/bitrate defaults stay implicit
+                    // so explicit bitrate_kbps selects H.264 while default
+                    // imports preserve the lossless b64a path.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
