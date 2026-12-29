@@ -10342,6 +10342,10 @@ fn run_operation_inner(
             register_scope_codecs();
             caption_burn_in_operation(&x, caption_runtime)
         }
+        "teleprompter_overlay" => {
+            sync_memory_budget_settings()?;
+            crate::teleprompter_overlay::operation(&x)
+        }
         "spherical_video" => {
             sync_memory_budget_settings()?;
             crate::spherical_video::operation(&x)

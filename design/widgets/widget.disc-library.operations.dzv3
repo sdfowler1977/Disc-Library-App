@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:563fde4059d55fce9ad5c6381b8355464666e1f815d70c267351f68ef4f4efe9",
+  "content_digest": "sha256:b144c285f0218bed696bd23dd7d1169c20faa94bf7feb298a3cb56dd971e2307",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2675,6 +2675,51 @@
         "start_utc:text",
         "now_utc:text",
         "recurrence:choice:once|daily|weekly|weekdays|weekends"
+      ]
+    },
+    "teleprompter_overlay": {
+      "label": "Teleprompter overlay",
+      "actions": [
+        "report",
+        "preview",
+        "render",
+        "start",
+        "pause",
+        "resume",
+        "restart",
+        "status",
+        "stop"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "script:path",
+        "session:text",
+        "text:text",
+        "font_size:uint",
+        "line_spacing:float",
+        "speed:float",
+        "text_color:text",
+        "background_color:text",
+        "text_opacity:float",
+        "background_opacity:float",
+        "margin_left:uint",
+        "margin_right:uint",
+        "margin_top:uint",
+        "margin_bottom:uint",
+        "alignment:choice:left|center|right",
+        "mirror:bool",
+        "start_delay_ms:uint",
+        "loop_script:bool",
+        "at_ms:uint",
+        "width:uint",
+        "height:uint",
+        "bitrate_kbps:uint",
+        "quality:uint",
+        "duration_ms:uint",
+        "workers:uint",
+        "overwrite:bool",
+        "yolo:bool"
       ]
     },
     "clip_color_match": {

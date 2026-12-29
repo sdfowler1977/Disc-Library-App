@@ -18086,6 +18086,15 @@ impl App {
                 ("caption_burn_in", "live_ingest") => "Live Ingest",
                 ("caption_burn_in", "live_status") => "Live Status",
                 ("caption_burn_in", "live_stop") => "Live Stop",
+                ("teleprompter_overlay", "report") => "Report",
+                ("teleprompter_overlay", "preview") => "Preview",
+                ("teleprompter_overlay", "render") => "Render",
+                ("teleprompter_overlay", "start") => "Start",
+                ("teleprompter_overlay", "pause") => "Pause",
+                ("teleprompter_overlay", "resume") => "Resume",
+                ("teleprompter_overlay", "restart") => "Restart",
+                ("teleprompter_overlay", "status") => "Status",
+                ("teleprompter_overlay", "stop") => "Stop",
                 ("clip_color_match", "analyze") => "Analyse",
                 ("clip_color_match", "preview") => "Preview",
                 ("clip_color_match", "match") => "Match",
@@ -32699,6 +32708,68 @@ mod operation_tests {
                 && l.contains("GOP: 2 frames")),
             "GUI details must render encoder parameters: {lines:?}"
         );
+    }
+
+    #[test]
+    fn teleprompter_overlay_gui_panel_exposes_the_prompter_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("teleprompter-overlay-gui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:teleprompter_overlay").unwrap();
+        app.action("op:action:render").unwrap();
+        app.draw(&mut canvas);
+
+        let keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|field| field.split(':').next().unwrap_or(""))
+            .collect();
+        for key in [
+            "source",
+            "output",
+            "text",
+            "script",
+            "session",
+            "font_size",
+            "line_spacing",
+            "speed",
+            "text_color",
+            "background_color",
+            "text_opacity",
+            "background_opacity",
+            "margin_left",
+            "margin_right",
+            "margin_top",
+            "margin_bottom",
+            "alignment",
+            "mirror",
+            "start_delay_ms",
+            "loop_script",
+            "at_ms",
+            "width",
+            "height",
+            "bitrate_kbps",
+            "quality",
+            "duration_ms",
+            "workers",
+            "overwrite",
+            "yolo",
+        ] {
+            assert!(
+                keys.contains(&key),
+                "the teleprompter panel must expose {key}: {keys:?}"
+            );
+        }
+
+        // The live session actions are reachable from the same panel.
+        for action in ["start", "pause", "resume", "restart", "status", "stop"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+        }
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.action, "stop");
     }
 
     #[test]

@@ -615,6 +615,11 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
             }
+            "teleprompter_overlay" => {
+                // The script spans lines, so the prompter text is a multiline
+                // string rather than a single one.
+                props["text"] = json!({"type":"string","format":"multiline","minLength":0});
+            }
             "nested_sequences" => {
                 props["source_path"] = json!({"type":"string"});
                 props["sources"] = json!({"type":["object","array"]});
