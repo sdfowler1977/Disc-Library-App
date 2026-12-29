@@ -491,6 +491,20 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
                 format!("Added wishlist rule: {query} [{id}]  ·  Total rules: {total}"),
             );
         }
+        "wishlist_remove" | "schedule_remove" if response["removed"].is_boolean() => {
+            let item = if action == "wishlist_remove" {
+                "wishlist rule"
+            } else {
+                "radio schedule"
+            };
+            let id = &response["id"];
+            let message = if response["removed"] == true {
+                format!("Removed legacy {item} [{id}]")
+            } else {
+                format!("Legacy {item} [{id}] was not found")
+            };
+            push_wrapped(&mut lines, message);
+        }
         "wishlist_remove" => {
             let id = response["removed_id"].as_str().unwrap_or("");
             let total = response["count"].as_u64().unwrap_or(0);
@@ -12032,8 +12046,8 @@ impl OperationPanel {
                     "status" | "schedule_list" | "wishlist_list" | "history" => false,
                     "stations_list" => matches!(key, "query" | "genre" | "country"),
                     "station_add" => matches!(key, "id" | "name" | "url" | "genre" | "country"),
-                    "station_remove" | "schedule_remove" => matches!(key, "id" | "station_id"),
-                    "wishlist_remove" => key == "id",
+                    "station_remove" => matches!(key, "id" | "station_id"),
+                    "wishlist_remove" | "schedule_remove" => matches!(key, "id" | "legacy_store"),
                     "record_multi" => matches!(
                         key,
                         "station_ids"
@@ -12072,7 +12086,7 @@ impl OperationPanel {
                     ),
                     "schedule_run_due" => matches!(key, "now_utc" | "duration_seconds"),
                     "wishlist_add" => matches!(key, "id" | "query" | "artist" | "title"),
-                    _ => true,
+                    _ => key != "legacy_store",
                 }
             });
         } else if self.kind == "podcast_manager" {
@@ -13389,17 +13403,14 @@ impl OperationPanel {
                     }
                     OperationValue::Array(ids)
                 }
-                "text" if self.kind == "radio_recorder" && key == "id" => {
-                    if matches!(self.action, "wishlist_remove" | "schedule_remove") {
-                        if let Ok(num) = raw.parse::<u64>() {
-                            OperationValue::from(num)
-                        } else {
-                            OperationValue::String(raw.to_owned())
-                        }
-                    } else {
-                        OperationValue::String(raw.to_owned())
-                    }
-                }
+                // Dispatch uses the JSON type to select the store. A slug can be all digits.
+                "bool" if self.kind == "radio_recorder" && key == "legacy_store" => continue,
+                "text" if self.kind == "radio_recorder"
+                    && key == "id"
+                    && matches!(self.action, "wishlist_remove" | "schedule_remove")
+                    && self.effective_bool("legacy_store") => OperationValue::from(
+                        raw.parse::<u64>().map_err(|_| "Enter a numeric ID for the legacy store.")?,
+                    ),
                 "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
                 ),
@@ -16334,6 +16345,9 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "radio_recorder" && self.operation.action != value {
+                self.operation.fields.remove("legacy_store");
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -18457,7 +18471,7 @@ impl App {
                 ("radio_recorder", "schedule_run_due") => "Run due",
                 ("radio_recorder", "wishlist_list") => "Wishlist",
                 ("radio_recorder", "wishlist_add") => "Add wish",
-                ("radio_recorder", "wishlist_remove") => "Remove wish",
+                ("radio_recorder", "wishlist_remove") => "Del wish",
                 ("radio_recorder", "history") => "History",
                 ("podcast_manager", "list_subscriptions") => "Feeds",
                 ("podcast_manager", "subscribe") => "Subscribe",
@@ -18700,6 +18714,8 @@ impl App {
                 let enabled = self.operation.effective_bool(key);
                 let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "radio_recorder" && key == "legacy_store" {
+                    format!("Legacy store   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
                         "downmix" => "Downmix",
@@ -19348,6 +19364,12 @@ impl App {
                         _ => key,
                     }
                     .replace('_', " ")
+                } else if self.operation.kind == "radio_recorder" && key == "id" {
+                    match self.operation.action {
+                        "schedule_remove" => "Schedule ID",
+                        "wishlist_remove" => "Wishlist ID",
+                        _ => "ID",
+                    }.to_owned()
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -37757,9 +37779,62 @@ mod operation_tests {
     }
 
     #[test]
+    fn radio_recorder_removes_decimal_slugs_from_the_displayed_store() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("radio-removal");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radio_recorder").unwrap();
+
+        for (kind, key, id) in [("schedule", "schedule", "42"), ("wishlist", "item", "0042")] {
+            app.action(&format!("op:action:{kind}_add")).unwrap();
+            app.operation.id.clear();
+            app.action("op:field:id").unwrap();
+            app.input(id);
+            if kind == "schedule" {
+                for (field, text) in [
+                    ("name", "Morning show"),
+                    ("url", "http://127.0.0.1:9/stream"),
+                    ("start_utc", "2040-01-01T00:00:00Z"),
+                ] {
+                    app.action(&format!("op:field:{field}")).unwrap();
+                    app.input(text);
+                }
+            } else {
+                app.action("op:field:query").unwrap();
+                app.input("Morning show");
+            }
+            execute(&mut app, &mut canvas);
+            let added = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(added[key]["id"], id, "{added}");
+
+            app.action(&format!("op:action:{kind}_remove")).unwrap();
+            execute(&mut app, &mut canvas);
+            let removed = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(removed["removed_id"], id, "{removed}");
+            assert_eq!(removed["count"], 0);
+            app.draw(&mut canvas);
+            assert!(app.hits.iter().any(|hit| hit.action == "op:toggle:legacy_store"));
+            if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(
+                    dir.join(format!("radio-{kind}-removal.png")),
+                    crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+                ).unwrap();
+            }
+            app.action(&format!("op:action:{kind}_list")).unwrap();
+            execute(&mut app, &mut canvas);
+            let listed = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(listed["count"], 0, "{listed}");
+        }
+    }
+
+    #[test]
     fn radio_recorder_gui_payload_supports_slug_and_numeric_ids() {
         let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("radio-id-payloads");
+        let data = crate::overrides::TestDataDir::new("radio-id-payloads");
         let mut app = App::new(start(true));
         app.action("operations_page").unwrap();
         app.action("op:kind:radio_recorder").unwrap();
@@ -37781,18 +37856,38 @@ mod operation_tests {
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(numeric_slug["id"], serde_json::json!("42"));
 
-        // wishlist_remove & schedule_remove accept both numeric store IDs and string slugs.
+        // The same digits can identify different records in the two stores.
         for action in ["wishlist_remove", "schedule_remove"] {
             app.action(&format!("op:action:{action}")).unwrap();
-            *app.operation.field_mut("id").unwrap() = "7".into();
+            assert!(!app.operation.effective_bool("legacy_store"));
+            for slug in ["7", "0042", "wl-jazz"] {
+                *app.operation.field_mut("id").unwrap() = slug.into();
+                let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+                assert_eq!(payload, json!({"action": action, "id": slug}));
+            }
+            app.action("op:toggle:legacy_store").unwrap();
+            assert!(app.operation.payload().is_err());
+            let added = if action == "schedule_remove" {
+                crate::radio_recorder::operation(&json!({
+                    "action": "schedule_add", "stream_url": "http://127.0.0.1:9/stream",
+                    "output_dir": data.path, "enabled": false,
+                })).unwrap()["schedule"].clone()
+            } else {
+                crate::radio_recorder::operation(&json!({
+                    "action": "wishlist_add", "title": "Evening show",
+                })).unwrap()["entry"].clone()
+            };
+            let id = added["id"].as_u64().unwrap();
+            app.operation.id = id.to_string();
             let num_payload: OperationValue =
                 serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-            assert_eq!(num_payload["id"], serde_json::json!(7), "{action} numeric id");
-
-            *app.operation.field_mut("id").unwrap() = "wl-jazz".into();
-            let str_payload: OperationValue =
-                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-            assert_eq!(str_payload["id"], serde_json::json!("wl-jazz"), "{action} slug id");
+            assert_eq!(num_payload, json!({"action": action, "id": id}));
+            let payload = num_payload.to_string();
+            let removed = crate::engine_cli::gui_operation("radio_recorder", &payload).unwrap();
+            assert_eq!(removed["removed"], true);
+            let missing = crate::engine_cli::gui_operation("radio_recorder", &payload).unwrap();
+            assert_eq!(missing["removed"], false);
+            assert!(format_radio_recorder_lines(&missing)[0].contains(&format!("[{id}] was not found")));
         }
     }
 }
