@@ -12,9 +12,10 @@
 //! contact sheet already owns are reused as they are, so both surfaces
 //! compose and write pictures the same way.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -204,6 +205,35 @@ struct Options {
     position_ms: u64,
 }
 
+/// Reads one non-negative 64-bit whole number field from the request.
+fn field_u64(input: &Value, key: &str, default: u64) -> R<u64> {
+    match input.get(key) {
+        Some(Value::Number(value)) => {
+            if let Some(unsigned) = value.as_u64() {
+                Ok(unsigned)
+            } else if let Some(signed) = value.as_i64() {
+                u64::try_from(signed).map_err(|_| format!("The {key} must not be negative"))
+            } else if let Some(number) = value.as_f64() {
+                if !number.is_finite() {
+                    Err(format!("The {key} must be a whole number"))
+                } else if number < 0.0 {
+                    Err(format!("The {key} must not be negative"))
+                } else if number.fract() != 0.0 {
+                    Err(format!("The {key} must be a whole number"))
+                } else if number >= 18_446_744_073_709_551_616.0 {
+                    Err(format!("The {key} is out of range"))
+                } else {
+                    Ok(number as u64)
+                }
+            } else {
+                Err(format!("The {key} must be a whole number"))
+            }
+        }
+        Some(Value::Null) | None => Ok(default),
+        Some(_) => Err(format!("The {key} must be a whole number")),
+    }
+}
+
 fn parse_options(request: &Value) -> R<Options> {
     // The action is read first: a request that names no action at all is a
     // request for a generation, and a request that names a wrong one is
@@ -295,11 +325,11 @@ fn parse_options(request: &Value) -> R<Options> {
         sheet_name_pattern,
         index_name,
         sheet_index_name,
-        start_ms: field_uint(request, "start_ms", 0)? as u64,
-        end_ms: field_uint(request, "end_ms", 0)? as u64,
+        start_ms: field_u64(request, "start_ms", 0)?,
+        end_ms: field_u64(request, "end_ms", 0)?,
         workers: field_uint(request, "workers", 0)?,
         force: field_bool(request, "force", false)?,
-        position_ms: field_uint(request, "position_ms", 0)? as u64,
+        position_ms: field_u64(request, "position_ms", 0)?,
     })
 }
 
@@ -354,10 +384,22 @@ struct Index {
     format: String,
     width: u32,
     height: u32,
+    complete: bool,
+    cancelled: bool,
+    planned_previews: usize,
     entries: Vec<PreviewEntry>,
 }
 
 impl Index {
+    /// Whether the index records a complete, uncanceled build covering every
+    /// planned preview.
+    fn is_complete(&self) -> bool {
+        self.complete
+            && !self.cancelled
+            && self.planned_previews > 0
+            && self.entries.len() == self.planned_previews
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "operation": OPERATION,
@@ -370,6 +412,9 @@ impl Index {
             "format": self.format,
             "width": self.width,
             "height": self.height,
+            "complete": self.complete,
+            "cancelled": self.cancelled,
+            "planned_previews": self.planned_previews,
             "previews": self.entries.iter().map(PreviewEntry::to_json).collect::<Vec<_>>(),
         })
     }
@@ -381,6 +426,18 @@ impl Index {
             .iter()
             .map(PreviewEntry::from_json)
             .collect::<R<Vec<_>>>()?;
+        let cancelled = value["cancelled"].as_bool().unwrap_or(false);
+        let planned_previews = value["planned_previews"]
+            .as_u64()
+            .map(|count| count as usize)
+            .unwrap_or(entries.len());
+        let complete = value
+            .get("complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && !cancelled
+            && planned_previews > 0
+            && entries.len() == planned_previews;
         Ok(Self {
             source: PathBuf::from(value["source"].as_str().unwrap_or_default().to_owned()),
             source_size: value["source_size"].as_u64().unwrap_or(0),
@@ -394,6 +451,9 @@ impl Index {
             format: value["format"].as_str().unwrap_or("png").to_owned(),
             width: value["width"].as_u64().unwrap_or(0) as u32,
             height: value["height"].as_u64().unwrap_or(0) as u32,
+            complete,
+            cancelled,
+            planned_previews,
             entries,
         })
     }
@@ -444,6 +504,18 @@ fn index_matches_source(
         && !index.source_fingerprint.is_empty()
         && index.source_fingerprint == current_fingerprint
         && index.source_size == source_size
+}
+
+/// Whether an index is complete and matches the requested source file's path,
+/// size, and structural fingerprint.
+fn index_is_current(
+    index: &Index,
+    source: &Path,
+    source_size: u64,
+    current_fingerprint: &str,
+) -> bool {
+    index.is_complete()
+        && index_matches_source(index, source, source_size, current_fingerprint)
 }
 
 /// Validates that a preview index belongs to the requested source file and
@@ -652,9 +724,9 @@ fn interval_frames(
         let time = frame_time_ms(header, index as u64);
         if time >= next_sample {
             picked.push(index as u64);
-            next_sample = time + step;
-            if next_sample > end_ms {
-                break;
+            match time.checked_add(step) {
+                Some(next) if next <= end_ms => next_sample = next,
+                _ => break,
             }
         }
     }
@@ -795,20 +867,131 @@ fn clear_state(directory: &Path) {
     let _ = fs::remove_file(state_path(directory));
 }
 
-/// Removes the preview images a previous run left behind, so a regenerated set
-/// holds exactly the images it names.
-fn clear_previous_images(directory: &Path, extension: &str) {
-    let Ok(read) = fs::read_dir(directory) else {
-        return;
+/// Whether `name` is a single plain filename with no directory traversal.
+fn is_plain_file_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+/// Whether `name` matches a generated preview image file name
+/// (`chapter_<digits>.<ext>` or `preview_<digits>.<ext>`).
+fn is_preview_image_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
     };
-    for entry in read.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let stale = (name.starts_with("chapter_") || name.starts_with("preview_"))
-            && name.ends_with(&format!(".{extension}"));
-        if stale {
-            let _ = fs::remove_file(entry.path());
+    if !matches!(ext, "png" | "jpg" | "jpeg" | "webp") {
+        return false;
+    }
+    let digits = stem
+        .strip_prefix("chapter_")
+        .or_else(|| stem.strip_prefix("preview_"));
+    digits.is_some_and(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Creates a unique staging directory beside the existing preview files on the
+/// same filesystem so the replacement set can be built and swapped atomically.
+fn create_staging_dir(directory: &Path) -> R<PathBuf> {
+    let nonce = getrandom::u64().map_err(|e| format!("{OPERATION}: staging name: {e}"))?;
+    let staging = directory.join(format!(".preview-staging-{nonce:016x}"));
+    fs::create_dir(&staging).map_err(|e| {
+        format!(
+            "{OPERATION}: cannot create staging directory {}: {e}",
+            staging.display()
+        )
+    })?;
+    Ok(staging)
+}
+
+/// Restores any backed-up prior images after a failed swap, removing any newly
+/// installed files first so the directory never holds a mixed set.
+fn rollback_swap(
+    directory: &Path,
+    backup: &Path,
+    installed: &[String],
+    backed_up: &[String],
+) {
+    for name in installed {
+        let _ = fs::remove_file(directory.join(name));
+    }
+    for name in backed_up {
+        let _ = fs::rename(backup.join(name), directory.join(name));
+    }
+    let _ = fs::remove_dir_all(backup);
+}
+
+/// Replaces the preview image set and index transactionally from `staging`.
+///
+/// Old preview images are moved into a temporary backup directory first, new
+/// staged images are moved into place, and the index is published atomically.
+/// If any step fails, the previous image set and index are restored intact.
+fn swap_staged_set(
+    directory: &Path,
+    staging: &Path,
+    existing_files: &[String],
+    new_files: &[String],
+    index_file: &Path,
+    index_bytes: &[u8],
+) -> R<()> {
+    let nonce = getrandom::u64().map_err(|e| format!("{OPERATION}: backup name: {e}"))?;
+    let backup = directory.join(format!(".preview-backup-{nonce:016x}"));
+    fs::create_dir(&backup).map_err(|e| {
+        format!(
+            "{OPERATION}: cannot create backup directory {}: {e}",
+            backup.display()
+        )
+    })?;
+
+    let mut old_files = BTreeSet::new();
+    if let Ok(read) = fs::read_dir(directory) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_preview_image_name(&name) && entry.path().is_file() {
+                old_files.insert(name);
+            }
         }
     }
+    for name in existing_files.iter().chain(new_files.iter()) {
+        if is_plain_file_name(name) && directory.join(name).is_file() {
+            old_files.insert(name.clone());
+        }
+    }
+
+    let mut backed_up = Vec::with_capacity(old_files.len());
+    for name in &old_files {
+        if let Err(error) = fs::rename(directory.join(name), backup.join(name)) {
+            rollback_swap(directory, &backup, &[], &backed_up);
+            return Err(format!(
+                "{OPERATION}: cannot preserve previous preview {}: {error}",
+                directory.join(name).display()
+            ));
+        }
+        backed_up.push(name.clone());
+    }
+
+    let mut installed = Vec::with_capacity(new_files.len());
+    for name in new_files {
+        if !is_plain_file_name(name) {
+            rollback_swap(directory, &backup, &installed, &backed_up);
+            return Err(format!("{OPERATION}: invalid preview file name '{name}'"));
+        }
+        if let Err(error) = fs::rename(staging.join(name), directory.join(name)) {
+            rollback_swap(directory, &backup, &installed, &backed_up);
+            return Err(format!(
+                "{OPERATION}: cannot publish preview {}: {error}",
+                directory.join(name).display()
+            ));
+        }
+        installed.push(name.clone());
+    }
+
+    if let Err(error) = publish(index_file, index_bytes) {
+        rollback_swap(directory, &backup, &installed, &backed_up);
+        return Err(error);
+    }
+
+    let _ = fs::remove_dir_all(&backup);
+    let _ = fs::remove_dir_all(staging);
+    Ok(())
 }
 
 /// The picture settings one worker renders a preview with.
@@ -833,7 +1016,8 @@ struct RenderSettings {
 fn build_chunk(
     chunk: &[PreviewJob],
     source: &Path,
-    directory: &Path,
+    write_dir: &Path,
+    cancel_dir: &Path,
     cancel: Option<&AtomicBool>,
     settings: RenderSettings,
     extension: &str,
@@ -856,7 +1040,7 @@ fn build_chunk(
     let mut bytes = 0u64;
     let mut cancelled = false;
     for job in chunk {
-        if cancel_requested(directory, cancel) {
+        if cancel_requested(cancel_dir, cancel) {
             cancelled = true;
             break;
         }
@@ -904,7 +1088,7 @@ fn build_chunk(
         let encoded = encode_canvas(format, cell_w, cell_h, &cell)
             .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
         let file = preview_file(job.timestamp_ms, job.chapter, extension);
-        publish(&directory.join(&file), &encoded)
+        publish(&write_dir.join(&file), &encoded)
             .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
         bytes += encoded.len() as u64;
         entries.push(PreviewEntry {
@@ -927,15 +1111,16 @@ fn build_chunk(
     })
 }
 
-/// Builds every preview image of the set. A cancelled run keeps the images it
-/// had already written and says so.
+/// Builds every preview image of the set into `write_dir` while watching
+/// `cancel_dir` for cancellation requests.
 fn build_set(
     options: &Options,
     header: &PrecisionHeader,
     jobs: &[PreviewJob],
     cell_w: usize,
     cell_h: usize,
-    directory: &Path,
+    write_dir: &Path,
+    cancel_dir: &Path,
     cancel: Option<&AtomicBool>,
 ) -> R<(Vec<PreviewEntry>, u64, bool, usize)> {
     let extension = options.format.extension();
@@ -956,7 +1141,8 @@ fn build_set(
         label_px: options.label_px,
         label_color: options.label_color,
     };
-    let directory = directory.to_path_buf();
+    let write_dir = write_dir.to_path_buf();
+    let cancel_dir = cancel_dir.to_path_buf();
 
     let (results, receipt) = compute::parallel_map_scheduled(
         &topology,
@@ -964,7 +1150,15 @@ fn build_set(
         plan.scheduled_workers,
         &chunks,
         |chunk: &Vec<PreviewJob>| {
-            match build_chunk(chunk, &source, &directory, cancel, settings, extension) {
+            match build_chunk(
+                chunk,
+                &source,
+                &write_dir,
+                &cancel_dir,
+                cancel,
+                settings,
+                extension,
+            ) {
                 Ok(out) => out,
                 Err(error) => ChunkOut {
                     entries: Vec::new(),
@@ -1059,7 +1253,8 @@ fn resolve_thumbnail_height(options: &Options, header: &PrecisionHeader) -> u32 
     ((u64::from(options.thumbnail_width) * height) / width).max(1) as u32
 }
 
-/// Generates the preview set and writes its index.
+/// Generates the preview set in a staging folder beside any existing files and
+/// swaps the images and index into place atomically.
 fn generate(
     options: &Options,
     header: &PrecisionHeader,
@@ -1088,30 +1283,110 @@ fn generate(
             }),
         })
         .collect();
+    let planned_previews = jobs.len();
     let cell_h = resolve_thumbnail_height(options, header);
     let cell_w = options.thumbnail_width as usize;
-    let (entries, bytes, cancelled, threads) =
-        build_set(options, header, &jobs, cell_w, cell_h as usize, directory, cancel)?;
+    let duration_ms =
+        frame_time_ms(header, (header.frame_count - 1) as u64) + frame_duration_ms(header);
+    let index_file = index_path(directory, &options.index_name);
+    let staging = create_staging_dir(directory)?;
+    let built = build_set(
+        options,
+        header,
+        &jobs,
+        cell_w,
+        cell_h as usize,
+        &staging,
+        directory,
+        cancel,
+    );
+    let (entries, bytes, cancelled, threads) = match built {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+    let complete = !cancelled && entries.len() == planned_previews;
+
+    // A cancelled or partial regeneration must leave the previous working set
+    // completely intact rather than swapping in an incomplete replacement.
+    if options.action == Action::Regenerate && !complete {
+        let _ = fs::remove_dir_all(&staging);
+        return Ok(json!({
+            "operation": OPERATION,
+            "action": options.action.name(),
+            "source": options.source.display().to_string(),
+            "output_dir": directory.display().to_string(),
+            "index": index_file.display().to_string(),
+            "duration_ms": duration_ms,
+            "interval_ms": options.interval_ms,
+            "format": options.format.extension(),
+            "thumbnail_width": options.thumbnail_width,
+            "thumbnail_height": cell_h,
+            "chapters": chapters.len(),
+            "previews": 0,
+            "planned_previews": planned_previews,
+            "chapter_previews": 0,
+            "interval_previews": 0,
+            "bytes": 0,
+            "threads": threads,
+            "complete": false,
+            "cancelled": cancelled,
+            "files": [],
+            "entries": [],
+        }));
+    }
+
     let source_size = fs::metadata(&options.source)
         .map(|meta| meta.len())
         .unwrap_or(0);
+    let source_fp = match source_fingerprint(&options.source, source_size) {
+        Ok(fp) => fp,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
     let index = Index {
         source: options.source.clone(),
         source_size,
-        source_fingerprint: source_fingerprint(&options.source, source_size)?,
+        source_fingerprint: source_fp,
         generated_at_ms: now_ms(),
-        duration_ms: frame_time_ms(header, (header.frame_count - 1) as u64)
-            + frame_duration_ms(header),
+        duration_ms,
         interval_ms: options.interval_ms,
         format: options.format.extension().to_string(),
         width: options.thumbnail_width,
         height: cell_h,
+        complete,
+        cancelled,
+        planned_previews,
         entries: entries.clone(),
     };
-    let index_file = index_path(directory, &options.index_name);
-    let body = serde_json::to_vec_pretty(&index.to_json())
-        .map_err(|e| format!("{OPERATION}: cannot write the preview index: {e}"))?;
-    publish(&index_file, &body)?;
+    let body = match serde_json::to_vec_pretty(&index.to_json()) {
+        Ok(body) => body,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "{OPERATION}: cannot write the preview index: {error}"
+            ));
+        }
+    };
+    let existing_files: Vec<String> = read_index(directory, &options.index_name)
+        .map(|old| old.entries.into_iter().map(|entry| entry.file).collect())
+        .unwrap_or_default();
+    let new_files: Vec<String> = entries.iter().map(|entry| entry.file.clone()).collect();
+    if let Err(error) = swap_staged_set(
+        directory,
+        &staging,
+        &existing_files,
+        &new_files,
+        &index_file,
+        &body,
+    ) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
     Ok(json!({
         "operation": OPERATION,
         "action": options.action.name(),
@@ -1125,17 +1400,21 @@ fn generate(
         "thumbnail_height": cell_h,
         "chapters": chapters.len(),
         "previews": entries.len(),
+        "planned_previews": planned_previews,
         "chapter_previews": entries.iter().filter(|entry| entry.kind == PreviewKind::Chapter).count(),
         "interval_previews": entries.iter().filter(|entry| entry.kind == PreviewKind::Interval).count(),
         "bytes": bytes,
         "threads": threads,
+        "complete": complete,
         "cancelled": cancelled,
         "files": entries.iter().map(|entry| entry.file.clone()).collect::<Vec<_>>(),
         "entries": entries.iter().map(PreviewEntry::to_json).collect::<Vec<_>>(),
     }))
 }
 
-/// Builds the preview set again, but only when the source has changed.
+/// Builds the preview set again when the source changed, the existing set is
+/// incomplete, or `force` is set. The replacement set is built beside the old
+/// one and swapped atomically only on complete success.
 fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) -> R<Value> {
     let source_size = fs::metadata(&options.source)
         .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
@@ -1144,7 +1423,7 @@ fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) 
     let existing = read_index(directory, &options.index_name);
     let up_to_date = existing
         .as_ref()
-        .is_some_and(|index| index_matches_source(index, &options.source, source_size, &current));
+        .is_some_and(|index| index_is_current(index, &options.source, source_size, &current));
     if up_to_date && !options.force {
         let index = existing.expect("the index was read");
         return Ok(json!({
@@ -1154,9 +1433,12 @@ fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) 
             "output_dir": directory.display().to_string(),
             "regenerated": false,
             "up_to_date": true,
+            "complete": true,
+            "cancelled": false,
             "reason": "the source has not changed",
             "source_fingerprint": current,
             "previews": index.entries.len(),
+            "planned_previews": index.planned_previews,
             "chapters": index.entries.iter().filter(|entry| entry.kind == PreviewKind::Chapter).count(),
             "generated_at_ms": index.generated_at_ms,
         }));
@@ -1164,14 +1446,29 @@ fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) 
     let different_source = existing
         .as_ref()
         .is_some_and(|index| !same_source_path(&options.source, &index.source));
+    let incomplete_existing = existing
+        .as_ref()
+        .is_some_and(|index| !index.is_complete());
     let (header, chapters) = read_source(options)?;
-    clear_previous_images(directory, options.format.extension());
-    let mut answer = generate(options, &header, &chapters, directory, cancel)?;
+    let _lease = reserve_source(options)?;
+    fs::create_dir_all(directory)
+        .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
+    write_state(directory, &options.source, now_ms())?;
+    let answer = generate(options, &header, &chapters, directory, cancel);
+    let _ = fs::remove_file(cancel_path(directory));
+    clear_state(directory);
+    let mut answer = answer?;
+    let committed = answer["complete"].as_bool().unwrap_or(false)
+        && !answer["cancelled"].as_bool().unwrap_or(false);
     answer["action"] = json!("regenerate");
-    answer["regenerated"] = json!(true);
+    answer["regenerated"] = json!(committed);
     answer["up_to_date"] = json!(false);
-    answer["reason"] = json!(if different_source {
+    answer["reason"] = json!(if !committed {
+        "regeneration was cancelled"
+    } else if different_source {
         "the preview set belonged to another source"
+    } else if incomplete_existing {
+        "the previous preview set was incomplete"
     } else {
         "the source changed"
     });
@@ -1445,9 +1742,11 @@ fn status(options: &Options, directory: &Path) -> R<Value> {
     let index = read_index(directory, &options.index_name);
     let running = read_state(directory)
         .is_some_and(|state| state["state"].as_str() == Some("running"));
+    let complete = index.as_ref().is_some_and(Index::is_complete);
+    let cancelled = index.as_ref().is_some_and(|index| index.cancelled);
     let up_to_date = index
         .as_ref()
-        .is_some_and(|index| index_matches_source(index, &options.source, source_size, &current));
+        .is_some_and(|index| index_is_current(index, &options.source, source_size, &current));
     Ok(json!({
         "operation": OPERATION,
         "action": "status",
@@ -1455,9 +1754,12 @@ fn status(options: &Options, directory: &Path) -> R<Value> {
         "output_dir": directory.display().to_string(),
         "exists": index.is_some(),
         "running": running,
+        "complete": complete,
+        "cancelled": cancelled,
         "up_to_date": up_to_date,
         "source_fingerprint": current,
         "previews": index.as_ref().map(|index| index.entries.len()).unwrap_or(0),
+        "planned_previews": index.as_ref().map(|index| index.planned_previews).unwrap_or(0),
         "chapters": index
             .as_ref()
             .map(|index| index
@@ -1479,29 +1781,19 @@ fn run(options: &Options, cancel: Option<&AtomicBool>) -> R<Value> {
     let directory = preview_directory(&options.source, &options.output_dir);
     let mut answer = match options.action {
         Action::Generate => {
-            // The source is read before the folder is made, so a refused run
-            // leaves nothing behind at all.
+            // The source is read and memory reserved before the folder is made,
+            // so a refused run leaves nothing behind at all.
             let (header, chapters) = read_source(options)?;
+            let _lease = reserve_source(options)?;
             fs::create_dir_all(&directory)
                 .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
-            clear_previous_images(&directory, options.format.extension());
-            let _lease = reserve_source(options)?;
             write_state(&directory, &options.source, now_ms())?;
             let answer = generate(options, &header, &chapters, &directory, cancel);
             let _ = fs::remove_file(cancel_path(&directory));
             clear_state(&directory);
             answer?
         }
-        Action::Regenerate => {
-            fs::create_dir_all(&directory)
-                .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
-            let _lease = reserve_source(options)?;
-            write_state(&directory, &options.source, now_ms())?;
-            let answer = regenerate(options, &directory, cancel);
-            let _ = fs::remove_file(cancel_path(&directory));
-            clear_state(&directory);
-            answer?
-        }
+        Action::Regenerate => regenerate(options, &directory, cancel)?,
         Action::Cancel => cancel_generation(options, &directory)?,
         Action::Export => export(options, &directory)?,
         Action::Lookup => lookup(options, &directory)?,
@@ -1653,6 +1945,9 @@ mod tests {
             format: "png".to_string(),
             width: 48,
             height: 32,
+            complete: true,
+            cancelled: false,
+            planned_previews: 1,
             entries: vec![PreviewEntry {
                 timestamp_ms: 0,
                 kind: PreviewKind::Chapter,
@@ -1718,6 +2013,270 @@ mod tests {
         }))
         .unwrap_err();
         assert!(stale_export.contains("fingerprint mismatch"), "{stale_export}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incomplete_and_cancelled_indices_are_never_reported_up_to_date() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp"))
+            .join(format!("ppt-unit-complete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let source = base.join("source.mov");
+        fs::write(&source, b"source-payload-for-completion-check").unwrap();
+        let size = fs::metadata(&source).unwrap().len();
+        let fp = source_fingerprint(&source, size).unwrap();
+        let out_dir = base.join("previews");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let write_index_json = |doc: Value| {
+            fs::write(
+                index_path(&out_dir, DEFAULT_INDEX_NAME),
+                serde_json::to_vec_pretty(&doc).unwrap(),
+            )
+            .unwrap();
+        };
+        let status_req = json!({
+            "action": "status",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+        });
+
+        // Zero-entry cancelled index is never up_to_date.
+        let cancelled_zero = Index {
+            source: source.clone(),
+            source_size: size,
+            source_fingerprint: fp.clone(),
+            generated_at_ms: 1_000,
+            duration_ms: 500,
+            interval_ms: 150,
+            format: "png".to_string(),
+            width: 48,
+            height: 32,
+            complete: false,
+            cancelled: true,
+            planned_previews: 4,
+            entries: Vec::new(),
+        };
+        assert!(!cancelled_zero.is_complete());
+        write_index_json(cancelled_zero.to_json());
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["exists"], json!(true));
+        assert_eq!(st["complete"], json!(false));
+        assert_eq!(st["cancelled"], json!(true));
+        assert_eq!(st["up_to_date"], json!(false));
+        assert_eq!(st["planned_previews"], json!(4));
+
+        // Partial cancelled index is never up_to_date.
+        let cancelled_partial = Index {
+            entries: vec![PreviewEntry {
+                timestamp_ms: 0,
+                kind: PreviewKind::Chapter,
+                chapter: Some(0),
+                title: Some("Opening".to_string()),
+                file: "chapter_000.png".to_string(),
+            }],
+            ..cancelled_zero
+        };
+        assert!(!cancelled_partial.is_complete());
+        write_index_json(cancelled_partial.to_json());
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["complete"], json!(false));
+        assert_eq!(st["cancelled"], json!(true));
+        assert_eq!(st["up_to_date"], json!(false));
+
+        // Index missing the completion flag is treated as incomplete.
+        let mut legacy_doc = cancelled_partial.to_json();
+        legacy_doc.as_object_mut().unwrap().remove("complete");
+        legacy_doc.as_object_mut().unwrap().remove("cancelled");
+        legacy_doc.as_object_mut().unwrap().remove("planned_previews");
+        write_index_json(legacy_doc);
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["complete"], json!(false));
+        assert_eq!(st["up_to_date"], json!(false));
+
+        // Index claiming complete=true while entries < planned_previews is treated as incomplete.
+        let mut mismatch_doc = cancelled_partial.to_json();
+        mismatch_doc["complete"] = json!(true);
+        mismatch_doc["cancelled"] = json!(false);
+        mismatch_doc["planned_previews"] = json!(4);
+        write_index_json(mismatch_doc);
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["complete"], json!(false));
+        assert_eq!(st["up_to_date"], json!(false));
+
+        // Fully complete index with matching source is up_to_date.
+        let full = Index {
+            source: source.clone(),
+            source_size: size,
+            source_fingerprint: fp,
+            generated_at_ms: 1_000,
+            duration_ms: 500,
+            interval_ms: 150,
+            format: "png".to_string(),
+            width: 48,
+            height: 32,
+            complete: true,
+            cancelled: false,
+            planned_previews: 1,
+            entries: vec![PreviewEntry {
+                timestamp_ms: 0,
+                kind: PreviewKind::Chapter,
+                chapter: Some(0),
+                title: Some("Opening".to_string()),
+                file: "chapter_000.png".to_string(),
+            }],
+        };
+        assert!(full.is_complete());
+        write_index_json(full.to_json());
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["complete"], json!(true));
+        assert_eq!(st["cancelled"], json!(false));
+        assert_eq!(st["up_to_date"], json!(true));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn swap_staged_set_replaces_atomically_and_rolls_back_on_failure() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp"))
+            .join(format!("ppt-unit-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("previews");
+        fs::create_dir_all(&dir).unwrap();
+
+        let old_ch = dir.join("chapter_000.png");
+        let old_iv = dir.join("preview_000000000166.png");
+        let old_idx = dir.join(DEFAULT_INDEX_NAME);
+        let sheet = dir.join("preview_preview_sheet_01.png");
+        fs::write(&old_ch, b"old-chapter").unwrap();
+        fs::write(&old_iv, b"old-interval").unwrap();
+        fs::write(&old_idx, b"old-index").unwrap();
+        fs::write(&sheet, b"exported-sheet").unwrap();
+
+        let existing = vec![
+            "chapter_000.png".to_string(),
+            "preview_000000000166.png".to_string(),
+        ];
+
+        // 1. Mid-swap failure (missing second staged image) rolls back completely.
+        let staging_fail = create_staging_dir(&dir).unwrap();
+        fs::write(staging_fail.join("chapter_000.png"), b"new-chapter").unwrap();
+        let err = swap_staged_set(
+            &dir,
+            &staging_fail,
+            &existing,
+            &["chapter_000.png".to_string(), "chapter_001.png".to_string()],
+            &old_idx,
+            b"new-index",
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot publish preview"), "{err}");
+        let _ = fs::remove_dir_all(&staging_fail);
+        assert_eq!(fs::read(&old_ch).unwrap(), b"old-chapter");
+        assert_eq!(fs::read(&old_iv).unwrap(), b"old-interval");
+        assert_eq!(fs::read(&old_idx).unwrap(), b"old-index");
+        assert_eq!(fs::read(&sheet).unwrap(), b"exported-sheet");
+        assert!(!dir.join("chapter_001.png").exists());
+
+        // 2. Index publish failure (target index path is a directory) rolls back completely.
+        let staging_idx_fail = create_staging_dir(&dir).unwrap();
+        fs::write(staging_idx_fail.join("chapter_000.webp"), b"new-webp").unwrap();
+        let bad_index = dir.join("dir_as_index");
+        fs::create_dir_all(&bad_index).unwrap();
+        let err = swap_staged_set(
+            &dir,
+            &staging_idx_fail,
+            &existing,
+            &["chapter_000.webp".to_string()],
+            &bad_index,
+            b"new-index",
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot write"), "{err}");
+        let _ = fs::remove_dir_all(&staging_idx_fail);
+        let _ = fs::remove_dir_all(&bad_index);
+        assert_eq!(fs::read(&old_ch).unwrap(), b"old-chapter");
+        assert_eq!(fs::read(&old_iv).unwrap(), b"old-interval");
+        assert_eq!(fs::read(&old_idx).unwrap(), b"old-index");
+        assert!(!dir.join("chapter_000.webp").exists());
+
+        // 3. Complete swap across format change removes old preview images,
+        //    preserves unrelated exported sheets, and removes staging/backup dirs.
+        let staging_ok = create_staging_dir(&dir).unwrap();
+        fs::write(staging_ok.join("chapter_000.webp"), b"new-webp").unwrap();
+        swap_staged_set(
+            &dir,
+            &staging_ok,
+            &existing,
+            &["chapter_000.webp".to_string()],
+            &old_idx,
+            b"new-index",
+        )
+        .unwrap();
+        assert_eq!(fs::read(dir.join("chapter_000.webp")).unwrap(), b"new-webp");
+        assert_eq!(fs::read(&old_idx).unwrap(), b"new-index");
+        assert_eq!(fs::read(&sheet).unwrap(), b"exported-sheet");
+        assert!(!old_ch.exists());
+        assert!(!old_iv.exists());
+        assert!(!staging_ok.exists());
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".preview-staging-") && !name.starts_with(".preview-backup-"),
+                "leftover temp dir: {name}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn millisecond_fields_parse_and_validate_full_u64_range() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp"))
+            .join(format!("ppt-unit-u64-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("source.mov");
+        fs::write(&source, b"placeholder").unwrap();
+
+        let over_u32: u64 = u64::from(u32::MAX) + 1;
+        let over_i64: u64 = (i64::MAX as u64) + 1;
+        let opts = parse_options(&json!({
+            "source": source.to_string_lossy(),
+            "start_ms": over_u32,
+            "end_ms": u64::MAX,
+            "position_ms": over_i64,
+        }))
+        .unwrap();
+        assert_eq!(opts.start_ms, over_u32);
+        assert_eq!(opts.end_ms, u64::MAX);
+        assert_eq!(opts.position_ms, over_i64);
+
+        for field in ["start_ms", "end_ms", "position_ms"] {
+            for bad in [
+                json!(-1),
+                json!(1.5),
+                json!(true),
+                json!("5000000000"),
+                serde_json::from_str::<Value>("18446744073709551616").unwrap(),
+            ] {
+                let mut req = json!({ "source": source.to_string_lossy() });
+                req[field] = bad.clone();
+                assert!(
+                    parse_options(&req).is_err(),
+                    "{field}={bad} must be rejected"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

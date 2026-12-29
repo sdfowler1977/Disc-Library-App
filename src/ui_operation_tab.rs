@@ -6272,8 +6272,11 @@ fn format_playback_preview_thumbnails_lines(response: &OperationValue) -> Vec<St
             let chapters = response["chapters"].as_u64().unwrap_or(0);
             let exists = response["exists"].as_bool().unwrap_or(false);
             let running = response["running"].as_bool().unwrap_or(false);
+            let complete = response["complete"].as_bool().unwrap_or(true);
             let state = if running {
                 "generating"
+            } else if exists && !complete {
+                "incomplete"
             } else if exists {
                 "ready"
             } else {
@@ -6283,6 +6286,8 @@ fn format_playback_preview_thumbnails_lines(response: &OperationValue) -> Vec<St
             if let Some(up_to_date) = response["up_to_date"].as_bool() {
                 lines.push(if up_to_date {
                     "The source has not changed".to_string()
+                } else if exists && !complete {
+                    "The preview set is incomplete".to_string()
                 } else {
                     "The source has changed".to_string()
                 });
@@ -36739,5 +36744,84 @@ mod operation_tests {
             serde_json::json!("frame_0000000000001.sgi")
         );
         assert!(gui_out13.join("frame_0000000000001.sgi").is_file());
+    }
+
+    #[test]
+    fn playback_preview_thumbnails_ui_accepts_u64_milliseconds_and_formats_incomplete_status() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("ppt-u64-ui");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        // Operations panel builds exact u64 JSON values > u32::MAX for start_ms, end_ms, and position_ms.
+        app.action("op:kind:playback_preview_thumbnails").unwrap();
+        app.action("op:action:generate").unwrap();
+        app.action("op:field:start_ms").unwrap();
+        app.input("5000000000");
+        app.action("op:field:end_ms").unwrap();
+        app.input(&u64::MAX.to_string());
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["start_ms"], serde_json::json!(5_000_000_000u64));
+        assert_eq!(payload["end_ms"], serde_json::json!(u64::MAX));
+
+        app.action("op:action:lookup").unwrap();
+        app.action("op:field:position_ms").unwrap();
+        app.input("5000000000");
+        let lookup_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            lookup_payload["position_ms"],
+            serde_json::json!(5_000_000_000u64)
+        );
+
+        // Values outside u64 are rejected cleanly in the UI payload builder.
+        app.operation
+            .fields
+            .insert("position_ms".into(), "-1".into());
+        assert!(app.operation.payload().is_err());
+        app.operation
+            .fields
+            .insert("position_ms".into(), "18446744073709551616".into());
+        assert!(app.operation.payload().is_err());
+
+        // Settings UI accepts and persists u64 millisecond values > u32::MAX and u64::MAX,
+        // and rejects values outside u64.
+        app.action("settings_page").unwrap();
+        for (key, raw, expected) in [
+            ("playback_preview_thumbnails.start_ms", "5000000000", 5_000_000_000u64),
+            ("playback_preview_thumbnails.end_ms", "18446744073709551615", u64::MAX),
+            ("playback_preview_thumbnails.position_ms", "5000000000", 5_000_000_000u64),
+        ] {
+            app.action(&format!("cfg:edit:{key}")).unwrap();
+            app.input(raw);
+            app.action(&format!("cfg:edit:{key}")).unwrap();
+            assert_eq!(app.studio_settings.get_u64(key).unwrap(), expected);
+        }
+        for bad in ["-1", "18446744073709551616"] {
+            app.action("cfg:edit:playback_preview_thumbnails.position_ms").unwrap();
+            app.input(bad);
+            assert!(
+                app.action("cfg:edit:playback_preview_thumbnails.position_ms").is_err(),
+                "Settings UI must reject {bad} for playback_preview_thumbnails.position_ms"
+            );
+            app.settings_editing = None;
+        }
+
+        // Status formatter truthfully labels an incomplete/cancelled set as incomplete.
+        let incomplete_lines = format_playback_preview_thumbnails_lines(&serde_json::json!({
+            "action": "status",
+            "exists": true,
+            "running": false,
+            "complete": false,
+            "cancelled": true,
+            "up_to_date": false,
+            "previews": 2,
+            "chapters": 1,
+        }));
+        assert!(
+            incomplete_lines.iter().any(|l| l.contains("incomplete")),
+            "expected incomplete status text, got {incomplete_lines:?}"
+        );
     }
 }

@@ -1584,3 +1584,368 @@ fn more_than_sixteen_chapters_generate_and_lookup_cleanly() {
     assert_eq!(found["preview"]["chapter"], json!(chapter_count - 1));
     assert_eq!(found["preview"]["title"], json!("Chapter 25"));
 }
+
+#[test]
+fn a_cancelled_build_is_never_up_to_date_and_regenerate_rebuilds_it() {
+    let scratch = Scratch::new("cancel-completion");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+    fs::create_dir_all(&out).expect("the preview folder is made");
+
+    // 1. Zero-preview cancelled generate writes an index marked incomplete.
+    fs::write(
+        out.join(CANCEL_FILE),
+        b"{\"operation\":\"playback_preview_thumbnails\"}",
+    )
+    .expect("cancel request written");
+    let cancelled = preview(&data, &base_request(&source, &out));
+    assert_eq!(cancelled["cancelled"], json!(true));
+    assert_eq!(cancelled["complete"], json!(false));
+    assert_eq!(cancelled["previews"], json!(0));
+    assert_eq!(cancelled["planned_previews"], json!(4));
+
+    let index_doc: Value = serde_json::from_slice(
+        &fs::read(out.join("preview_index.json")).expect("index reads"),
+    )
+    .expect("index parses");
+    assert_eq!(index_doc["complete"], json!(false));
+    assert_eq!(index_doc["cancelled"], json!(true));
+    assert_eq!(index_doc["planned_previews"], json!(4));
+
+    // Status must NOT report up_to_date after a cancelled build.
+    let mut status_req = base_request(&source, &out);
+    status_req["action"] = json!("status");
+    let st = preview(&data, &status_req);
+    assert_eq!(st["exists"], json!(true));
+    assert_eq!(st["complete"], json!(false));
+    assert_eq!(st["cancelled"], json!(true));
+    assert_eq!(st["up_to_date"], json!(false));
+    assert_eq!(st["planned_previews"], json!(4));
+
+    // Regenerate (without force) must rebuild the complete set.
+    let mut regen_req = base_request(&source, &out);
+    regen_req["action"] = json!("regenerate");
+    let rebuilt = preview(&data, &regen_req);
+    assert_eq!(rebuilt["regenerated"], json!(true));
+    assert_eq!(rebuilt["complete"], json!(true));
+    assert_eq!(rebuilt["cancelled"], json!(false));
+    assert_eq!(rebuilt["previews"], json!(4));
+    assert_eq!(
+        rebuilt["reason"],
+        json!("the previous preview set was incomplete")
+    );
+    let image = readback(&out.join(entry_file(&rebuilt, 0)), "png");
+    assert_colour(
+        &image.2,
+        image.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(0, 0),
+        0,
+        "rebuilt preview after cancellation",
+    );
+
+    // Status now reports complete and up_to_date.
+    let st = preview(&data, &status_req);
+    assert_eq!(st["complete"], json!(true));
+    assert_eq!(st["cancelled"], json!(false));
+    assert_eq!(st["up_to_date"], json!(true));
+
+    // 2. Partial mid-run cancellation on a long movie is also never up_to_date,
+    //    and regenerate (without force) rebuilds the full set.
+    let long_source = root.join("long.mov");
+    write_frames(&long_source, &fixture_chapters(), 0, 240);
+    let long_out = root.join("long_previews");
+    let mut long_req = base_request(&long_source, &long_out);
+    long_req["interval_seconds"] = json!(0.05);
+    long_req["thumbnail_width"] = json!(320);
+    long_req["thumbnail_height"] = json!(240);
+    let child = spawn_preview(&data, &long_req);
+    let state = long_out.join(STATE_FILE);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !state.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(state.exists(), "long generation announced itself");
+    fs::write(
+        long_out.join(CANCEL_FILE),
+        b"{\"operation\":\"playback_preview_thumbnails\"}",
+    )
+    .expect("cancel request written");
+    let output = child.wait_with_output().expect("long generation ended");
+    let partial: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(partial["cancelled"], json!(true));
+    assert_eq!(partial["complete"], json!(false));
+
+    let mut long_status = long_req.clone();
+    long_status["action"] = json!("status");
+    let st = preview(&data, &long_status);
+    assert_eq!(st["exists"], json!(true));
+    assert_eq!(st["complete"], json!(false));
+    assert_eq!(st["cancelled"], json!(true));
+    assert_eq!(st["up_to_date"], json!(false));
+
+    let mut long_regen = base_request(&long_source, &long_out);
+    long_regen["action"] = json!("regenerate");
+    long_regen["interval_seconds"] = json!(1.0);
+    let rebuilt_long = preview(&data, &long_regen);
+    assert_eq!(rebuilt_long["regenerated"], json!(true));
+    assert_eq!(rebuilt_long["complete"], json!(true));
+    assert_eq!(rebuilt_long["cancelled"], json!(false));
+    let st = preview(&data, &long_status);
+    assert_eq!(st["complete"], json!(true));
+    assert_eq!(st["up_to_date"], json!(true));
+}
+
+#[test]
+fn regeneration_preserves_previous_working_set_on_failure_and_cancellation() {
+    let scratch = Scratch::new("regen-atomic");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    let initial = preview(&data, &base_request(&source, &out));
+    assert_eq!(initial["complete"], json!(true));
+    assert_eq!(initial["previews"], json!(4));
+    let orig_files: Vec<String> = initial["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let orig_index_bytes = fs::read(out.join("preview_index.json")).unwrap();
+    let orig_image_bytes: Vec<(String, Vec<u8>)> = orig_files
+        .iter()
+        .map(|name| (name.clone(), fs::read(out.join(name)).unwrap()))
+        .collect();
+
+    let assert_working_set_intact = |stage: &str| {
+        assert_eq!(
+            fs::read(out.join("preview_index.json")).unwrap(),
+            orig_index_bytes,
+            "{stage}: previous index must remain intact"
+        );
+        for (name, expected) in &orig_image_bytes {
+            let got = fs::read(out.join(name))
+                .unwrap_or_else(|e| panic!("{stage}: previous image {name} missing: {e}"));
+            assert_eq!(&got, expected, "{stage}: previous image {name} bytes changed");
+        }
+        let img = readback(&out.join("chapter_000.png"), "png");
+        assert_colour(
+            &img.2,
+            img.0,
+            THUMB_W / 2,
+            THUMB_H / 2,
+            expected_colour(0, 0),
+            0,
+            &format!("{stage}: chapter_000 still holds original tint"),
+        );
+        for entry in fs::read_dir(&out).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".preview-staging-") && !name.starts_with(".preview-backup-"),
+                "{stage}: leftover temp dir {name}"
+            );
+        }
+    };
+
+    // Mutate the source so regeneration is triggered.
+    write_source(&source, &fixture_chapters(), 4_000);
+
+    // 1. Failure inside generate after read_source/reserve_source (range beyond duration).
+    let mut bad_range = base_request(&source, &out);
+    bad_range["action"] = json!("regenerate");
+    bad_range["start_ms"] = json!(5_000_000_000u64);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &bad_range.to_string()],
+    );
+    assert!(err.contains("lies beyond the end"), "{err}");
+    assert_working_set_intact("range-error");
+
+    // 2. Resource budget refusal during worker planning inside build_set preserves the previous set.
+    let mut regen = base_request(&source, &out);
+    regen["action"] = json!("regenerate");
+    let mut oom_regen = regen.clone();
+    oom_regen["thumbnail_width"] = json!(1_000_000_000u32);
+    oom_regen["thumbnail_height"] = json!(1_000_000_000u32);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &oom_regen.to_string()],
+    );
+    assert!(err.contains("playback_preview_thumbnails"), "{err}");
+    assert_working_set_intact("worker-budget-error");
+
+    // 3. Corrupt source failure during regeneration preserves the previous set.
+    let broken_copy = root.join("broken_source.mov");
+    fs::write(&broken_copy, b"not a valid mov").unwrap();
+    let mut broken_regen = base_request(&broken_copy, &out);
+    broken_regen["action"] = json!("regenerate");
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &broken_regen.to_string()],
+    );
+    assert!(err.contains("playback_preview_thumbnails"), "{err}");
+    assert_working_set_intact("corrupt-source-error");
+
+    // 4. Cancelled regeneration discards staged work and preserves the previous set.
+    fs::write(
+        out.join(CANCEL_FILE),
+        b"{\"operation\":\"playback_preview_thumbnails\"}",
+    )
+    .unwrap();
+    let cancelled = preview(&data, &regen);
+    assert_eq!(cancelled["action"], json!("regenerate"));
+    assert_eq!(cancelled["regenerated"], json!(false));
+    assert_eq!(cancelled["cancelled"], json!(true));
+    assert_eq!(cancelled["complete"], json!(false));
+    assert_working_set_intact("cancelled-regeneration");
+
+    // 5. Successful regeneration swaps atomically (including across format change png -> webp).
+    let mut swap_webp = regen.clone();
+    swap_webp["format"] = json!("webp");
+    let rebuilt = preview(&data, &swap_webp);
+    assert_eq!(rebuilt["regenerated"], json!(true));
+    assert_eq!(rebuilt["complete"], json!(true));
+    assert_eq!(rebuilt["cancelled"], json!(false));
+    assert_eq!(rebuilt["format"], json!("webp"));
+    assert_eq!(rebuilt["previews"], json!(4));
+    assert!(
+        !out.join("chapter_000.png").exists(),
+        "old format preview image must be retired on successful swap"
+    );
+    let img = readback(&out.join("chapter_000.webp"), "webp");
+    assert_colour(
+        &img.2,
+        img.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(0, 4_000),
+        0,
+        "atomically swapped webp preview",
+    );
+}
+
+#[test]
+fn millisecond_fields_exceeding_u32_max_work_across_cli_settings_and_served_rpc() {
+    let scratch = Scratch::new("u64-ms");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    let over_u32: u64 = 5_000_000_000;
+    assert!(over_u32 > u64::from(u32::MAX));
+
+    // CLI generate accepts end_ms > u32::MAX.
+    let mut gen_req = base_request(&source, &out);
+    gen_req["end_ms"] = json!(over_u32);
+    let generated = preview(&data, &gen_req);
+    assert_eq!(generated["complete"], json!(true));
+    assert_eq!(generated["previews"], json!(4));
+
+    // CLI generate accepts start_ms > u32::MAX as a valid u64 (reports range error, not u32 parse error).
+    let mut high_start = base_request(&source, &root.join("high-start"));
+    high_start["start_ms"] = json!(over_u32);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &high_start.to_string()],
+    );
+    assert!(err.contains("lies beyond the end"), "{err}");
+
+    // CLI lookup accepts position_ms > u32::MAX and u64::MAX.
+    let mut lookup_req = base_request(&source, &out);
+    lookup_req["action"] = json!("lookup");
+    lookup_req["position_ms"] = json!(over_u32);
+    let found = preview(&data, &lookup_req);
+    assert_eq!(found["position_ms"], json!(over_u32));
+    assert_eq!(found["preview"]["timestamp_ms"], json!(333));
+
+    lookup_req["position_ms"] = json!(u64::MAX);
+    let found_max = preview(&data, &lookup_req);
+    assert_eq!(found_max["position_ms"], json!(u64::MAX));
+    assert_eq!(found_max["preview"]["timestamp_ms"], json!(333));
+
+    // CLI rejects negative millisecond values.
+    let mut neg_req = base_request(&source, &out);
+    neg_req["action"] = json!("lookup");
+    neg_req["position_ms"] = json!(-1);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &neg_req.to_string()],
+    );
+    assert!(
+        err.contains("negative") || err.contains("out of range"),
+        "{err}"
+    );
+
+    // Settings CLI accepts u64 values above u32::MAX and drives lookup.
+    for (key, value) in [
+        ("playback_preview_thumbnails.start_ms", over_u32),
+        ("playback_preview_thumbnails.end_ms", u64::MAX),
+        ("playback_preview_thumbnails.position_ms", over_u32),
+    ] {
+        let set_ans = cli_ok(&data, &["--settings-set", &format!("{key}={value}")]);
+        assert_eq!(set_ans["key"], json!(key));
+        assert_eq!(set_ans["value"], json!(value));
+        let get_ans = cli_ok(&data, &["--settings-get", key]);
+        assert_eq!(get_ans["value"], json!(value));
+    }
+    let mut saved_lookup = base_request(&source, &out);
+    saved_lookup["action"] = json!("lookup");
+    let found_from_setting = preview(&data, &saved_lookup);
+    assert_eq!(found_from_setting["position_ms"], json!(over_u32));
+
+    // Served MCP RPC accepts u64 millisecond values > u32::MAX and u64::MAX,
+    // rejects invalid negative values cleanly, and stays available.
+    let server = Server::start(&data);
+    let mut rpc_lookup = base_request(&source, &out);
+    rpc_lookup["action"] = json!("lookup");
+    rpc_lookup["position_ms"] = json!(u64::MAX);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_lookup);
+    assert!(!is_error, "served u64::MAX lookup must succeed: {text}");
+    let rpc_res: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rpc_res["position_ms"], json!(u64::MAX));
+    assert_eq!(rpc_res["preview"]["timestamp_ms"], json!(333));
+
+    let mut rpc_gen = base_request(&source, &root.join("rpc-end-u64"));
+    rpc_gen["start_ms"] = json!(0);
+    rpc_gen["end_ms"] = json!(over_u32);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_gen);
+    assert!(!is_error, "served end_ms > u32::MAX generate must succeed: {text}");
+    let rpc_gen_res: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rpc_gen_res["previews"], json!(4));
+
+    let (text, is_error) = server.call_text(
+        "settings_set",
+        json!({ "key": "playback_preview_thumbnails.position_ms", "value": over_u32 }),
+    );
+    assert!(!is_error, "served settings_set u64 must succeed: {text}");
+    let (text, is_error) = server.call_text(
+        "settings_get",
+        json!({ "key": "playback_preview_thumbnails.position_ms" }),
+    );
+    assert!(!is_error, "served settings_get u64 must succeed: {text}");
+    let got_setting: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(got_setting["value"], json!(over_u32));
+
+    let mut rpc_neg = base_request(&source, &out);
+    rpc_neg["action"] = json!("lookup");
+    rpc_neg["position_ms"] = json!(-1);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_neg);
+    assert!(is_error, "served negative position_ms must fail: {text}");
+
+    // Server remains healthy after scoped validation refusal.
+    let mut rpc_ok = base_request(&source, &out);
+    rpc_ok["action"] = json!("lookup");
+    rpc_ok["position_ms"] = json!(over_u32);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_ok);
+    assert!(!is_error, "served lookup after scoped failure must succeed: {text}");
+}

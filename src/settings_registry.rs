@@ -7833,11 +7833,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.start_ms", "Playback preview range start in milliseconds (zero starts at the first frame)", ValueType::Int, Unit::Milliseconds,
-        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        SettingValue::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.end_ms", "Playback preview range end in milliseconds (zero ends at the last frame)", ValueType::Int, Unit::Milliseconds,
-        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        SettingValue::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.workers", "Playback preview decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
@@ -7849,7 +7849,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.position_ms", "Playback preview lookup time in milliseconds", ValueType::Int, Unit::Milliseconds,
-        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        SettingValue::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,

@@ -2671,6 +2671,67 @@ fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_d
 }
 
 #[test]
+fn playback_preview_thumbnails_millisecond_settings_support_full_u64_range() {
+    let over_u32 = u64::from(u32::MAX) + 1;
+    let keys = [
+        "playback_preview_thumbnails.start_ms",
+        "playback_preview_thumbnails.end_ms",
+        "playback_preview_thumbnails.position_ms",
+    ];
+    for key in keys {
+        let mut registry = SettingsRegistry::new();
+        registry
+            .set_user(key, SettingValue::Int(i128::from(over_u32)))
+            .unwrap();
+        assert_eq!(registry.get_u64(key).unwrap(), over_u32);
+        registry
+            .set_user(key, SettingValue::Int(i128::from(u64::MAX)))
+            .unwrap();
+        assert_eq!(registry.get_u64(key).unwrap(), u64::MAX);
+
+        for refused in [
+            SettingValue::Int(-1),
+            SettingValue::Int(i128::from(u64::MAX) + 1),
+            SettingValue::Float(1.5),
+            SettingValue::Text("5000000000".into()),
+        ] {
+            assert!(
+                registry.set_user(key, refused.clone()).is_err(),
+                "{key} must refuse {refused:?}"
+            );
+        }
+
+        // CLI round-trip preserves u64::MAX.
+        let mut cli_reg = SettingsRegistry::new();
+        match cli_dispatch(
+            &["--settings-set".to_owned(), format!("{key}={}", u64::MAX)],
+            &mut cli_reg,
+        ) {
+            CliOutcome::Set(view) => {
+                assert_eq!(view.value, SettingValue::Int(i128::from(u64::MAX)));
+            }
+            other => panic!("{key}: expected CliOutcome::Set, got {other:?}"),
+        }
+        assert_eq!(cli_reg.get_u64(key).unwrap(), u64::MAX);
+
+        // RPC round-trip preserves values above u32::MAX.
+        let mut rpc_reg = SettingsRegistry::new();
+        let answer = rpc_dispatch(
+            &mut rpc_reg,
+            &json!({ "method": "settings.set", "key": key, "value": over_u32 }).to_string(),
+        );
+        let parsed: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(parsed["ok"], json!(true), "{key}: {answer}");
+        assert_eq!(rpc_reg.get_u64(key).unwrap(), over_u32);
+
+        // Saved JSON round-trip preserves u64::MAX without rounding.
+        let doc = registry.to_json_string();
+        let reloaded = SettingsRegistry::from_json(&doc).unwrap();
+        assert_eq!(reloaded.get_u64(key).unwrap(), u64::MAX);
+    }
+}
+
+#[test]
 fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
