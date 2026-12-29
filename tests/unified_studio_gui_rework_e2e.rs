@@ -146,7 +146,7 @@ impl Server {
         Self { child, addr, key }
     }
 
-    fn call(&self, name: &str, arguments: Value) -> Value {
+    fn call_raw(&self, name: &str, arguments: Value) -> Value {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -171,7 +171,11 @@ impl Server {
         let envelope: Value =
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(envelope.get("error").is_none(), "{envelope}");
-        let result = &envelope["result"];
+        envelope["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call_raw(name, arguments);
         assert_eq!(result["isError"], false, "{name}: {result}");
         result["structuredContent"].clone()
     }
@@ -1305,4 +1309,115 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
         }
         assert!(saw_xml && saw_edl && saw_aaf);
     }
+}
+
+#[test]
+fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
+    let work = Work::new("flv-aac-no-param-change");
+    work.set_setting("capture.mode", "professional");
+    work.set_setting("output.container", "flv");
+    work.set_setting("output.video_encoder", "h264");
+    work.set_setting("output.audio_encoder", "aac");
+    work.set_setting("audio.bit_depth", "16");
+    work.set_setting("output.keyframe_interval_sec", "1");
+
+    let media_src = work.media_fixture_with_sound("flv_src", 115, 440.0, 660.0);
+    let server = Server::start(&work);
+    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
+    server.call("scene_new", json!({"name": "FlvScene", "width": 96, "height": 64}));
+    server.call(
+        "source_switch",
+        json!({"kind": "media", "id": media_src, "scene": "FlvScene"}),
+    );
+
+    // 1. Scoped failure: invalid codec selection and missing-scene capture_start must fail
+    //    cleanly via served RPC without wedging or degrading the server.
+    let refused_codec = server.call_raw("encode_profile", json!({"codec": "vp8", "preference": "software"}));
+    assert_eq!(
+        refused_codec["isError"], true,
+        "unsupported studio encode_profile codec must fail cleanly via served RPC: {refused_codec}"
+    );
+    let refused_start = server.call_raw("capture_start", json!({"name": "refused_missing", "scene": "NoSuchScene"}));
+    assert_eq!(
+        refused_start["isError"], true,
+        "capture_start on a nonexistent scene must fail cleanly via served RPC: {refused_start}"
+    );
+
+    // 2. Ordinary FLV H.264 + AAC recording immediately after the scoped failures must succeed.
+    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
+    server.call("capture_start", json!({"name": "clean_flv_aac", "scene": "FlvScene"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = server.call("studio_status", json!({}));
+        if st["capture"]["frames"].as_u64().unwrap_or(0) >= 14 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for FLV frames: {st}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let stopped = server.call("capture_stop", json!({}));
+    let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
+    assert!(out_path.is_file(), "missing FLV output: {stopped}");
+
+    // Verify ffprobe streams & packets carry zero PARAM_CHANGE side data and exactly H.264 + AAC.
+    let pkt_out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_packets",
+            "-of",
+            "json",
+        ])
+        .arg(&out_path)
+        .output()
+        .expect("ffprobe must be installed");
+    assert!(
+        pkt_out.status.success() && pkt_out.stderr.is_empty(),
+        "ffprobe reported errors on {}: {}",
+        out_path.display(),
+        String::from_utf8_lossy(&pkt_out.stderr)
+    );
+    let probe: Value = serde_json::from_slice(&pkt_out.stdout).unwrap();
+    let streams = probe["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2, "expected exactly 2 FLV streams (h264 + aac): {streams:?}");
+    assert!(streams.iter().any(|s| s["codec_name"] == "h264"));
+    let aac_stream = streams
+        .iter()
+        .find(|s| s["codec_name"] == "aac")
+        .expect("expected AAC stream");
+    assert_eq!(aac_stream["sample_rate"], "48000");
+    assert_eq!(aac_stream["channels"], 2);
+    let packets = probe["packets"].as_array().unwrap();
+    assert!(!packets.is_empty(), "expected non-empty FLV packet list");
+    for pkt in packets {
+        if let Some(side_data) = pkt.get("side_data_list").and_then(Value::as_array) {
+            assert!(
+                !side_data
+                    .iter()
+                    .any(|sd| sd["side_data_type"] == "Param Change"),
+                "FLV AAC packet must not carry PARAM_CHANGE side data: {pkt}"
+            );
+        }
+    }
+
+    assert_ffmpeg_decodes_cleanly(&out_path);
+    let (rms_l, rms_r) = decode_stereo_pcm_rms(&out_path);
+    assert!(
+        rms_l > 0.05 && rms_r > 0.05,
+        "decoded FLV AAC stereo audio must be real non-silent sound: L={rms_l}, R={rms_r}"
+    );
+    drop(server);
+
+    // 3. Also verify CLI `--capture-container flv` produces a clean, ffmpeg-playable FLV.
+    let cli_work = Work::new("cli-flv-regression");
+    let cli_target = cli_work.file("cli_flv.flv");
+    let receipt = run_cli_screen_capture(&cli_work, &cli_target, &["--capture-container", "flv"]);
+    assert!(cli_target.is_file(), "CLI FLV capture missing: {receipt}");
+    let cli_bytes = fs::read(&cli_target).unwrap();
+    assert_eq!(&cli_bytes[0..4], b"FLV\x01");
+    let cli_probe = ffprobe_json(&cli_target);
+    assert!(cli_probe["format"]["format_name"].as_str().unwrap().contains("flv"));
+    assert_eq!(cli_probe["streams"][0]["codec_name"], "h264");
+    assert_ffmpeg_decodes_cleanly(&cli_target);
 }
