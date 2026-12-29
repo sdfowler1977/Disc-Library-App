@@ -565,6 +565,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                     props[key] = json!({"type":["object","null"]});
                 }
             }
+            "bonus_extras" => {
+                props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
+            }
             "preview_viewport" => {
                 for key in ["width", "height"] {
                     props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
