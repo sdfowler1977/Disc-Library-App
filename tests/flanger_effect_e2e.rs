@@ -580,6 +580,45 @@ fn a_flanger_is_applied_to_a_programme() {
 }
 
 #[test]
+fn the_monitor_reports_dry_and_wet_peaks_and_delay_span() {
+    let scratch = Scratch::new("monitor");
+    let source = scratch.path().join("impulses.wav");
+    let mut samples = vec![0i16; 4_800];
+    // The sweep reaches 5 ms (240 frames) at frame 2,400. Only the
+    // quieter impulse has time to reach the delay output before playback ends.
+    samples[2_400 - 240] = 8_192;
+    samples[4_799] = 16_384;
+    write_wav(&source, &samples, 1, RATE);
+    let result = flanger(
+        &scratch.data(),
+        &json!({
+            "action": "monitor",
+            "hardware": false,
+            "source": source,
+            "waveform": "triangle",
+            "rate_hz": 10.0,
+            "base_delay_ms": 1.0,
+            "depth_ms": 4.0,
+            "feedback": 0.0,
+            "mix": 0.25,
+        }),
+    );
+    let report = &result["files"][0]["report"];
+    assert_eq!(report["hardware_active"], false);
+    assert_eq!(report["frames_in"], samples.len());
+    for (field, expected) in [
+        ("input_peak_dbfs", 20.0 * 0.5f64.log10()),
+        ("wet_peak_dbfs", 20.0 * 0.25f64.log10()),
+        ("peak_dbfs", 20.0 * 0.375f64.log10()),
+        ("min_delay_ms", 1.0),
+        ("max_delay_ms", 5.0),
+    ] {
+        let measured = report[field].as_f64().expect(field);
+        assert!((measured - expected).abs() < 0.001, "{field}: {measured}");
+    }
+}
+
+#[test]
 fn the_delivery_carries_the_delay_the_operation_promised() {
     let scratch = Scratch::new("delay");
     let root = scratch.path();
@@ -999,6 +1038,10 @@ fn an_existing_delivery_is_never_written_over_by_accident() {
         &json!({"source": source, "output": output, "overwrite": true}),
     );
     assert_eq!(overwritten["processed"], json!(1));
+    assert_eq!(
+        overwritten["files"][0]["bytes"],
+        fs::metadata(&output).unwrap().len()
+    );
     assert!(read_wav(&output).samples.len() > 44, "the delivery was written");
 }
 
@@ -1126,7 +1169,42 @@ fn the_served_mcp_surface_publishes_the_flanger() {
         json!(PROGRAMME_SECONDS * RATE as usize),
         "the served run honours the request"
     );
-    assert!(output.exists(), "the served run writes its delivery");
+    assert_eq!(
+        delivered["files"][0]["bytes"],
+        fs::metadata(&output).unwrap().len()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_post_write_metadata_error_stays_local_to_the_flanger() {
+    let scratch = Scratch::new("metadata");
+    let source = programme_wav(scratch.path());
+    let server = Server::start(&scratch.data());
+
+    // The same link names the directory and the destination. Publishing the
+    // WAV replaces that link, so the original path can no longer be measured.
+    let alias = scratch.path().join("delivery.wav");
+    std::os::unix::fs::symlink(".", &alias).unwrap();
+    let output = alias.join("delivery.wav");
+    let failed = server.call(
+        "flanger_effect",
+        json!({"source": source, "output": output, "overwrite": true}),
+    );
+    assert!(!read_wav(&alias).samples.is_empty());
+    let cause = output.metadata().unwrap_err();
+    assert_eq!(failed["isError"], true, "{failed}");
+    let error = failed["content"][0]["text"].as_str().unwrap();
+    assert!(error.contains(&output.display().to_string()), "{error}");
+    assert!(error.contains(&cause.to_string()), "{error}");
+
+    let saved = server.call(
+        "replay_save",
+        json!({"duration_seconds": 1, "width": 64, "height": 48, "source_wav": source}),
+    );
+    assert_eq!(saved["isError"], false, "{saved}");
+    let replay = Path::new(saved["structuredContent"]["saved"].as_str().unwrap());
+    assert!(replay.metadata().unwrap().len() > 0);
 }
 
 #[test]

@@ -590,6 +590,14 @@ pub struct MonitorReport {
     pub frames_in: u64,
     /// The loudest sample the preview carried.
     pub peak_dbfs: f64,
+    /// Peak of the input signal before mixing.
+    pub input_peak_dbfs: f64,
+    /// Peak of the delayed signal before mixing.
+    pub wet_peak_dbfs: f64,
+    /// Shortest delay reached during playback, in milliseconds.
+    pub min_delay_ms: f64,
+    /// Longest delay reached during playback, in milliseconds.
+    pub max_delay_ms: f64,
     /// The resource mode the preview ran under.
     pub resource_mode: String,
     /// The number of CPU cores the preview used.
@@ -607,6 +615,10 @@ impl MonitorReport {
             "channels": self.channels,
             "frames_in": self.frames_in,
             "peak_dbfs": self.peak_dbfs,
+            "input_peak_dbfs": self.input_peak_dbfs,
+            "wet_peak_dbfs": self.wet_peak_dbfs,
+            "min_delay_ms": self.min_delay_ms,
+            "max_delay_ms": self.max_delay_ms,
             "resource_mode": self.resource_mode,
             "workers": self.workers,
         })
@@ -893,6 +905,7 @@ impl FlangerMonitor {
     /// Report what was heard.
     pub fn finish(&mut self) -> R<MonitorReport> {
         let stats = self.sink.stats();
+        let (min_delay_ms, max_delay_ms) = self.engine.delay_span_ms();
         Ok(MonitorReport {
             backend: stats.backend,
             hardware_active: stats.hardware_active,
@@ -901,6 +914,10 @@ impl FlangerMonitor {
             channels: self.channels,
             frames_in: self.engine.frames_seen(),
             peak_dbfs: peak_dbfs(self.peak),
+            input_peak_dbfs: peak_dbfs(self.engine.peak_dry()),
+            wet_peak_dbfs: peak_dbfs(self.engine.peak_wet()),
+            min_delay_ms,
+            max_delay_ms,
             resource_mode: self.resource_mode.clone(),
             workers: self.workers,
         })
@@ -1464,6 +1481,7 @@ fn fold_to_stereo(track: &Soundtrack) -> Soundtrack {
 }
 
 /// The loudest sample a set of samples carries.
+#[cfg(test)]
 fn peak(samples: &[f32]) -> f64 {
     let mut loudest = 0.0f64;
     for value in samples {
@@ -1563,6 +1581,13 @@ fn reserve_for_policy(
 // ---------------------------------------------------------------------------
 // The operation
 // ---------------------------------------------------------------------------
+
+fn delivery_bytes(output: &Path) -> R<u64> {
+    output
+        .metadata()
+        .map(|meta| meta.len())
+        .map_err(|error| format!("Cannot measure flanger output {}: {error}", output.display()))
+}
 
 /// Flanger one source and write the delivery.
 ///
@@ -1685,7 +1710,7 @@ fn process_source(
         })?;
     }
 
-    let bytes = std::fs::metadata(output).map(|meta| meta.len()).unwrap_or(0);
+    let bytes = delivery_bytes(output)?;
     let mut report = reports
         .into_iter()
         .next()
@@ -1914,6 +1939,16 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_delivery_metadata_returns_the_file_error() {
+        let output =
+            std::env::temp_dir().join(format!("missing-flanger-{}.wav", std::process::id()));
+        let cause = output.metadata().unwrap_err();
+        let error = delivery_bytes(&output).unwrap_err();
+        assert!(error.contains(&output.display().to_string()), "{error}");
+        assert!(error.contains(&cause.to_string()), "{error}");
+    }
 
     /// A short tone burst, used as the programme under test.
     fn tone(seconds: f64, rate: u32, channels: usize, frequency: f64) -> Soundtrack {
