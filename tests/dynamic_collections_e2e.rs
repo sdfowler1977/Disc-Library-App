@@ -1,8 +1,8 @@
-//! End-to-end verification of `smart_collections`: rule-based collections
+//! End-to-end verification of `dynamic_collections`: rule-based collections
 //! built over the Local Media Library catalog. Every case builds real media
 //! files and real NFO sidecars on disk, scans them into the real catalog with
-//! the shipped binary, and then drives the smart-collection operations over
-//! both the command line (`--smart-collections`) and the served MCP
+//! the shipped binary, and then drives the dynamic collection operations over
+//! both the command line (`--dynamic-collections`) and the served MCP
 //! `tools/call` surface. Nothing is mocked: membership, the frozen saved
 //! collections, the exported playlists and the collection store are all
 //! read back off the filesystem, and the failures are asserted to leave the
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The operation every surface carries.
-const OPERATION: &str = "smart_collections";
+const OPERATION: &str = "dynamic_collections";
 
 /// The shipped closed-schema enums, mirrored here so the wire schema and the
 /// widget declaration are checked against the same fixed lists.
@@ -61,7 +61,7 @@ impl Scratch {
             .unwrap_or_default()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "disc-library-smart-collections-e2e-{tag}-{}-{seq}-{nanos}",
+            "disc-library-dynamic-collections-e2e-{tag}-{}-{seq}-{nanos}",
             std::process::id()
         ));
         let data = root.join("data");
@@ -82,8 +82,8 @@ impl Scratch {
                     Value::String(data.join("library-catalog").display().to_string()),
                 ),
                 (
-                    "library.smart_collections_dir",
-                    Value::String(data.join("smart-collections").display().to_string()),
+                    "library.dynamic_collections_dir",
+                    Value::String(data.join("dynamic-collections").display().to_string()),
                 ),
                 ("library.digest_content", json!(true)),
             ],
@@ -134,13 +134,13 @@ impl Scratch {
     fn operation(&self, input: Value) -> Value {
         let output = self
             .command()
-            .arg("--smart-collections")
+            .arg("--dynamic-collections")
             .arg(input.to_string())
             .output()
             .expect("the shipped binary runs");
         assert!(
             output.status.success(),
-            "the smart-collection operation failed: {}",
+            "the dynamic collection operation failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).expect("the operation reports JSON")
@@ -149,7 +149,7 @@ impl Scratch {
     fn operation_error(&self, input: Value) -> String {
         let output = self
             .command()
-            .arg("--smart-collections")
+            .arg("--dynamic-collections")
             .arg(input.to_string())
             .output()
             .expect("the shipped binary runs");
@@ -189,7 +189,7 @@ impl Scratch {
     }
 
     fn store_dir(&self) -> PathBuf {
-        self.data.join("smart-collections")
+        self.data.join("dynamic-collections")
     }
 
     fn store_file(&self) -> PathBuf {
@@ -231,7 +231,7 @@ impl Scratch {
 /// the evidence behind for reading.
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if std::env::var_os("KEEP_SMART_COLLECTIONS_E2E").is_none() {
+        if std::env::var_os("KEEP_DYNAMIC_COLLECTIONS_E2E").is_none() {
             self.cleanup();
         }
     }
@@ -590,7 +590,7 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     }));
     assert_eq!(created["action"], "create");
     assert_eq!(created["name"], "Vault");
-    assert_eq!(created["kind"], "smart");
+    assert_eq!(created["kind"], "dynamic");
     assert_eq!(
         created["members"], 2,
         "the film held twice is two members; the sidecar-less copy still \
@@ -618,7 +618,9 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
 
     // The store file is a real file carrying the rule tree and the members.
     let store = scratch.store();
+    assert!(store.get("version").is_none());
     assert_eq!(store["collections"].as_array().unwrap().len(), 1);
+    assert_eq!(store["collections"][0]["kind"], "dynamic");
     assert_eq!(scratch.stored_members("Vault"), {
         let mut expected = vec![
             dune_backup.display().to_string(),
@@ -632,7 +634,7 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     let described = scratch.operation(json!({"action": "describe", "name": "Vault"}));
     assert_eq!(described["action"], "describe");
     assert_eq!(described["collection"]["name"], "Vault");
-    assert_eq!(described["collection"]["kind"], "smart");
+    assert_eq!(described["collection"]["kind"], "dynamic");
     assert_eq!(described["collection"]["rules"], vault_rules);
     assert_eq!(
         described["collection"]["members"].as_array().unwrap().len(),
@@ -644,7 +646,7 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     assert_eq!(listed["action"], "list");
     assert_eq!(names(&listed), vec!["Vault".to_owned()]);
     let entry = &listed["collections"][0];
-    assert_eq!(entry["kind"], "smart");
+    assert_eq!(entry["kind"], "dynamic");
     assert_eq!(entry["members"], 2);
     assert_eq!(entry["stale"], false);
     assert!(
@@ -709,6 +711,7 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     }));
     let json_export: Value = serde_json::from_str(&read_text(&json_path)).unwrap();
     assert_eq!(json_export["name"], "Vault");
+    assert_eq!(json_export["kind"], "dynamic");
     assert_eq!(json_export["entries"], 2);
     assert_eq!(json_export["members"].as_array().unwrap().len(), 2);
 
@@ -726,7 +729,7 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
         default_export["path"]
             .as_str()
             .unwrap()
-            .ends_with("smart-collections/exports/vault.m3u"),
+            .ends_with("dynamic-collections/exports/vault.m3u"),
         "the default export path is the store's exports folder: {}",
         default_export["path"]
     );
@@ -832,7 +835,7 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
     assert_eq!(status["action"], "status");
     assert_eq!(status["auto_refresh"], true);
     assert_eq!(status["export_format"], "m3u");
-    assert_eq!(status["smart"], 1);
+    assert_eq!(status["dynamic"], 1);
     assert_eq!(status["saved"], 0);
     assert!(status["store_dir"].as_str().is_some());
 
@@ -870,7 +873,7 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
 
     // With auto-refresh off, a new file leaves the collection stale until
     // the refresh action runs.
-    scratch.set_override("library.smart_collections_auto_refresh", json!(false));
+    scratch.set_override("library.dynamic_collections_auto_refresh", json!(false));
     write_media(
         &scratch.library,
         "Movies/Holder.2026.mp4",
@@ -913,7 +916,7 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
         .expect("the collection is listed");
     assert_eq!(recent["stale"], false);
 
-    // A refresh without a name covers every smart collection.
+    // A refresh without a name covers every dynamic collection.
     fs::copy(
         scratch.library.join("Backup/Dune.2021.mp4"),
         scratch.library.join("Backup/Dune.2021.mp4.bak"),
@@ -928,7 +931,7 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
     scratch.cleanup();
 }
 
-/// A smart collection freezes into a saved collection: the members are kept
+/// A dynamic collection freezes into a saved collection: the members are kept
 /// as they were, the rules are gone, and later library changes no longer
 /// move it. The saved collection still exports as a playlist.
 #[test]
@@ -982,7 +985,7 @@ fn a_collection_freezes_into_a_saved_one_that_leaves_the_library_behind() {
         names(&listed),
         vec!["Vault".to_owned(), "Vault Frozen".to_owned()]
     );
-    assert_eq!(listed["collections"][0]["kind"], "smart");
+    assert_eq!(listed["collections"][0]["kind"], "dynamic");
     assert_eq!(listed["collections"][1]["kind"], "saved");
 
     // A new matching film joins the library; the frozen collection does
@@ -1046,7 +1049,7 @@ fn a_collection_freezes_into_a_saved_one_that_leaves_the_library_behind() {
     );
 
     // The default export format comes from the runtime setting.
-    scratch.set_override("library.smart_collections_export_format", json!("pls"));
+    scratch.set_override("library.dynamic_collections_export_format", json!("pls"));
     let exported = scratch.operation(json!({
         "action": "export",
         "name": "Vault Frozen",
@@ -1063,7 +1066,7 @@ fn a_collection_freezes_into_a_saved_one_that_leaves_the_library_behind() {
 /// The served request surface carries the same operation with the same
 /// closed schema, and answers the same requests the command line does.
 #[test]
-fn the_served_request_surface_carries_smart_collections() {
+fn the_served_request_surface_carries_dynamic_collections() {
     let scratch = Scratch::new("served");
     library_tree(&scratch.library);
     scratch.scan();
@@ -1139,6 +1142,7 @@ fn the_served_request_surface_carries_smart_collections() {
     );
     assert_eq!(created["action"], "create");
     assert_eq!(created["name"], "Served Vault");
+    assert_eq!(created["kind"], "dynamic");
     assert_eq!(created["members"], 3, "the three films are the members");
 
     let described = server.call(
@@ -1175,6 +1179,7 @@ fn the_served_request_surface_carries_smart_collections() {
     // The store the served surface wrote is the store on disk.
     assert!(scratch.store_file().is_file());
     let stored = scratch.store();
+    assert!(stored.get("version").is_none());
     assert_eq!(stored["collections"].as_array().unwrap().len(), 1);
     assert_eq!(stored["collections"][0]["name"], "Served Vault");
 
@@ -1210,7 +1215,7 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
     refused(
         &scratch,
         json!({"action": "fly"}),
-        "unknown smart collection action",
+        "unknown dynamic collection action",
     );
     refused(
         &scratch,
@@ -1250,17 +1255,17 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
     refused(
         &scratch,
         json!({"action": "describe", "name": "Ghost"}),
-        "no smart collection named",
+        "no dynamic collection named",
     );
     refused(
         &scratch,
         json!({"action": "delete", "name": "Ghost"}),
-        "no smart collection named",
+        "no dynamic collection named",
     );
     refused(
         &scratch,
         json!({"action": "refresh", "name": "Ghost"}),
-        "no smart collection named",
+        "no dynamic collection named",
     );
     refused(
         &scratch,
@@ -1318,7 +1323,7 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
             "name": "Bad Field",
             "rules": condition("actor", "contains", "Nobody"),
         }),
-        "unknown smart collection field",
+        "unknown dynamic collection field",
     );
     refused(
         &scratch,
@@ -1359,7 +1364,7 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
 
     // The settings limits: two conditions is the ceiling, and the depth is
     // measured from the root group.
-    scratch.set_override("library.smart_collections_max_rules", json!(2));
+    scratch.set_override("library.dynamic_collections_max_rules", json!(2));
     refused(
         &scratch,
         json!({
@@ -1373,8 +1378,8 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
         }),
         "allows 2",
     );
-    scratch.set_override("library.smart_collections_max_rules", json!(0));
-    scratch.set_override("library.smart_collections_max_depth", json!(2));
+    scratch.set_override("library.dynamic_collections_max_rules", json!(0));
+    scratch.set_override("library.dynamic_collections_max_depth", json!(2));
     refused(
         &scratch,
         json!({
@@ -1386,7 +1391,7 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
     );
     assert_eq!(read_text(&scratch.store_file()), store_before);
     // A tree within the depth limit is accepted once the limit is lifted.
-    scratch.set_override("library.smart_collections_max_depth", json!(0));
+    scratch.set_override("library.dynamic_collections_max_depth", json!(0));
     let accepted = scratch.operation(json!({
         "action": "create",
         "name": "Deep Enough",
@@ -1447,14 +1452,14 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
 }
 
 /// The settings surface validates every operation's effective defaults, and
-/// a smart collection's saved document carries its standing action. The
+/// a dynamic collection's saved document carries its standing action. The
 /// describe surface must accept the built-in and the saved standing action,
 /// and the operation must still run past a saved one.
 #[test]
 fn the_standing_action_default_survives_settings_validation() {
     let scratch = Scratch::new("standing-action");
 
-    // A fresh data folder describes the built-in defaults; the smart
+    // A fresh data folder describes the built-in defaults; the dynamic
     // collection's built-in default carries its standing action and the
     // describe surface must accept it.
     let built_in = scratch

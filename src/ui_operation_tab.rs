@@ -3039,7 +3039,7 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
-fn format_smart_collections_lines(response: &OperationValue) -> Vec<String> {
+fn format_dynamic_collections_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
     let member_line = |member: &OperationValue| {
@@ -3073,8 +3073,8 @@ fn format_smart_collections_lines(response: &OperationValue) -> Vec<String> {
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Smart collections: {}  ·  Frozen saved: {}  ·  Auto-refresh {on}",
-                    response["smart"].as_u64().unwrap_or(0),
+                    "Dynamic collections: {}  ·  Frozen saved: {}  ·  Auto-refresh {on}",
+                    response["dynamic"].as_u64().unwrap_or(0),
                     response["saved"].as_u64().unwrap_or(0),
                 ),
             );
@@ -3091,7 +3091,7 @@ fn format_smart_collections_lines(response: &OperationValue) -> Vec<String> {
                 Some(collections) if !collections.is_empty() => {
                     for collection in collections {
                         let name = collection["name"].as_str().unwrap_or("Unnamed");
-                        let kind = collection["kind"].as_str().unwrap_or("smart");
+                        let kind = collection["kind"].as_str().unwrap_or("dynamic");
                         let members = collection["members"].as_u64().unwrap_or(0);
                         let stale = if collection["stale"].as_bool().unwrap_or(false) {
                             "  ·  stale"
@@ -3129,7 +3129,7 @@ fn format_smart_collections_lines(response: &OperationValue) -> Vec<String> {
         "describe" => {
             let collection = &response["collection"];
             let name = collection["name"].as_str().unwrap_or("Unnamed");
-            let kind = collection["kind"].as_str().unwrap_or("smart");
+            let kind = collection["kind"].as_str().unwrap_or("dynamic");
             push_wrapped(&mut lines, format!("{name}  ·  {kind}"));
             if let Ok(rule) = serde_json::from_value(collection["rules"].clone()) {
                 push_wrapped(&mut lines, format!("Rules: {}", collections::rule_summary(&rule)));
@@ -10818,8 +10818,8 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
-        if kind == "smart_collections" {
-            let lines = format_smart_collections_lines(resp);
+        if kind == "dynamic_collections" {
+            let lines = format_dynamic_collections_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -12180,7 +12180,7 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
-        } else if self.kind == "smart_collections" {
+        } else if self.kind == "dynamic_collections" {
             let allowed = collections::allowed_fields_for_action(self.action).unwrap_or_default();
             fields.retain(|field| allowed.contains(&field.split(':').next().unwrap_or("")));
         } else if self.kind == "game_capture" {
@@ -13310,7 +13310,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "smart_collections") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "dynamic_collections") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13351,7 +13351,7 @@ impl OperationPanel {
                 | "memory_budget"
                 | "autopilot"
                 | "library_catalog"
-                | "smart_collections"
+                | "dynamic_collections"
                 | "preview_viewport"
                 | "per_app_audio"
                 | "game_capture"
@@ -13672,7 +13672,7 @@ impl OperationPanel {
                             }
                             OperationValue::from(freq)
                         }
-                    } else if self.kind == "smart_collections" && key == "rules" {
+                    } else if self.kind == "dynamic_collections" && key == "rules" {
                         if raw.trim().is_empty() {
                             continue;
                         }
@@ -15328,7 +15328,7 @@ impl App {
                     | "scene_collections"
                     | "conversion_profiles"
                     | "desktop_audio_loopback"
-                    | "smart_collections"
+                    | "dynamic_collections"
             ) {
                 "list"
             } else if value == "video_capture_device" {
@@ -18414,11 +18414,11 @@ impl App {
             ("per_app_audio", "status") => "Enter a recording label or leave it blank to show all tracks.",
             ("per_app_audio", "stop") => "Enter one recording label. Leaving the label blank stops every recording.",
             ("per_app_audio", "list_sessions") => "Run the operation to find applications playing audio. Selecting a session prepares a recording.",
-            ("smart_collections", "create" | "update") => "Build nested rules with Edit rules, or paste a rule tree. Describe a collection first to load its rules for editing.",
-            ("smart_collections", "convert") => "Freeze the current members under a new name. The original collection keeps updating.",
-            ("smart_collections", "export") => "Choose a playlist format and file path. Leave the path blank to use the collection folder.",
-            ("smart_collections", "refresh") => "Leave the name blank to refresh all rule-based collections.",
-            ("smart_collections", _) => "List your collections or enter a name to browse members and inspect rules.",
+            ("dynamic_collections", "create" | "update") => "Build nested rules with Edit rules, or paste a rule tree. Describe a collection first to load its rules for editing.",
+            ("dynamic_collections", "convert") => "Freeze the current members under a new name. The original collection keeps updating.",
+            ("dynamic_collections", "export") => "Choose a playlist format and file path. Leave the path blank to use the collection folder.",
+            ("dynamic_collections", "refresh") => "Leave the name blank to refresh all rule-based collections.",
+            ("dynamic_collections", _) => "List your collections or enter a name to browse members and inspect rules.",
             ("library_export", "embed_art") => "Choose a media file and artwork. Leave output blank to replace the source in place.",
             ("library_export", "export") => "Choose a library root and output folder. Dry run previews the files. Embed updates the source media.",
             ("library_export", "extract_art") => "Choose a folder or a media file. Leave output blank to save artwork beside each source.",
@@ -18580,15 +18580,15 @@ impl App {
                 ("library_export", "export") => "Export",
                 ("library_export", "extract_art") => "Extract art",
                 ("library_export", "embed_art") => "Embed art",
-                ("smart_collections", "list") => "List",
-                ("smart_collections", "describe") => "Describe",
-                ("smart_collections", "create") => "Create",
-                ("smart_collections", "update") => "Update",
-                ("smart_collections", "delete") => "Delete",
-                ("smart_collections", "refresh") => "Refresh",
-                ("smart_collections", "members") => "Members",
-                ("smart_collections", "convert") => "Freeze",
-                ("smart_collections", "export") => "Export",
+                ("dynamic_collections", "list") => "List",
+                ("dynamic_collections", "describe") => "Describe",
+                ("dynamic_collections", "create") => "Create",
+                ("dynamic_collections", "update") => "Update",
+                ("dynamic_collections", "delete") => "Delete",
+                ("dynamic_collections", "refresh") => "Refresh",
+                ("dynamic_collections", "members") => "Members",
+                ("dynamic_collections", "convert") => "Freeze",
+                ("dynamic_collections", "export") => "Export",
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
@@ -21461,7 +21461,7 @@ fn format_memory_budget_lines(
 #[cfg(test)]
 mod operation_tests {
     #[test]
-    fn smart_collections_panel_edits_nested_rules_and_browses_all_members() {
+    fn dynamic_collections_panel_edits_nested_rules_and_browses_all_members() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("collection-panel");
         let library = data.path.join("Movies");
@@ -21485,7 +21485,7 @@ mod operation_tests {
         app.action("op:field:root").unwrap();
         app.input(library.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        app.action("op:kind:smart_collections").unwrap();
+        app.action("op:kind:dynamic_collections").unwrap();
         app.draw(&mut canvas);
         assert_eq!(app.operation.action, "list");
         for action in collections::ACTIONS {
@@ -21532,7 +21532,7 @@ mod operation_tests {
         app.action("op:action:members").unwrap();
         execute(&mut app, &mut canvas);
         let response = app.operation.last_response.as_ref().expect(&app.operation.result);
-        assert!(format_smart_collections_lines(response).iter().any(|line| line.contains("Summer 29")));
+        assert!(format_dynamic_collections_lines(response).iter().any(|line| line.contains("Summer 29")));
         assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
         snapshot(&mut canvas, "collection-members.png");
         app.action("op:jobs:1").unwrap();

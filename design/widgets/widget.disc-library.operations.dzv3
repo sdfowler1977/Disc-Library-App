@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:c051787bdd125a3b29a18fc63e72bcb85699752509943504f03bfe49989bb793",
+  "content_digest": "sha256:b2fd789ee5cd07d0e3a24a5cd84cea726b11b4cd47be5b0e4f63af98c2f71d40",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3023,8 +3023,8 @@
         "banner_name:text"
       ]
     },
-    "smart_collections": {
-      "label": "Smart collections",
+    "dynamic_collections": {
+      "label": "Dynamic collections",
       "actions": [
         "status",
         "list",

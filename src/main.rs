@@ -68,7 +68,7 @@ pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
 mod library_search;
-mod smart_collections;
+mod dynamic_collections;
 pub use disc_library::library_export;
 mod per_app_audio;
 mod game_capture;

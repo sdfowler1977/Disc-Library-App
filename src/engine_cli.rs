@@ -2290,8 +2290,8 @@ fn validate_strict_operation_fields(
                 }
             }
         }
-        "smart_collections" => {
-            crate::smart_collections::validate_request_fields(&Value::Object(fields.clone()))?;
+        "dynamic_collections" => {
+            crate::dynamic_collections::validate_request_fields(&Value::Object(fields.clone()))?;
         }
         "library_search" => {
             let configured = match fields.get("action") {
@@ -7233,7 +7233,7 @@ pub fn help() -> String {
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
-         --smart-collections [status|list|describe|create|update|delete|refresh|members|convert|export] JSON    Rule-based collections over the catalog\n\
+         --dynamic-collections [status|list|describe|create|update|delete|refresh|members|convert|export] JSON    Rule-based collections over the catalog\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
@@ -7504,7 +7504,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
-            | "smart_collections"
+            | "dynamic_collections"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -7991,9 +7991,9 @@ fn operation_defaults_inner(
         "palette",
     ] {
         if values.contains_key(field) {
-            // A smart collection's saved document carries its standing
-            // action; smart_collections::validate_defaults checks it below.
-            if name == "smart_collections" && field == "action" {
+            // A dynamic collection's saved document carries its standing
+            // action; dynamic_collections::validate_defaults checks it below.
+            if name == "dynamic_collections" && field == "action" {
                 continue;
             }
             return Err(format!(
@@ -8195,8 +8195,8 @@ fn operation_defaults_inner(
     if name == "library_export" {
         crate::library_export::validate_defaults(&values)?;
     }
-    if name == "smart_collections" {
-        crate::smart_collections::validate_defaults(&Value::Object(values.clone()))?;
+    if name == "dynamic_collections" {
+        crate::dynamic_collections::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
@@ -8598,7 +8598,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export"
-        | "smart_collections" | "library_search" => validate_strict_operation_fields(name, fields),
+        | "dynamic_collections" | "library_search" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "watch_folder_auto_convert" => {
@@ -8777,7 +8777,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
-            | "smart_collections"
+            | "dynamic_collections"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -8922,12 +8922,12 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
-    let smart_collections_allowed = if name == "smart_collections" {
+    let dynamic_collections_allowed = if name == "dynamic_collections" {
         let action = explicit
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("list");
-        let allowed = crate::smart_collections::allowed_fields_for_action(action)?;
+        let allowed = crate::dynamic_collections::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -9273,7 +9273,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         }
         if let Some(allowed) = action_allowed
             .or(library_export_allowed)
-            .or(smart_collections_allowed)
+            .or(dynamic_collections_allowed)
             .or(library_search_allowed)
         {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
@@ -10376,9 +10376,9 @@ fn run_operation_inner(
             let result = library_catalog::operation(&x, &library_catalog_config());
             let action = x.get("action").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_lowercase();
             if result.is_ok() && matches!(action.as_str(), "scan" | "save" | "recover") {
-                // Smart collection membership follows the library without a
+                // Dynamic collection membership follows the library without a
                 // request; a failure here never fails the catalog operation.
-                let _ = crate::smart_collections::refresh_all_stale(&smart_collections_config());
+                let _ = crate::dynamic_collections::refresh_all_stale(&dynamic_collections_config());
             }
             result
         }
@@ -10595,7 +10595,7 @@ fn run_operation_inner(
             crate::clip_color_match::operation(&x)
         }
         "library_export" => crate::library_export::operation(&x),
-        "smart_collections" => crate::smart_collections::operation(&x, &smart_collections_config()),
+        "dynamic_collections" => crate::dynamic_collections::operation(&x, &dynamic_collections_config()),
         "captions" => crate::captions_operation::operation(&x),
         "ad_breaks" => {
             sync_memory_budget_settings()?;
@@ -11265,34 +11265,34 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     }
 }
 
-pub(crate) fn smart_collections_config() -> crate::smart_collections::Config {
+pub(crate) fn dynamic_collections_config() -> crate::dynamic_collections::Config {
     let catalog = library_catalog_config();
     let settings = runtime_settings().unwrap_or_default();
     let store_dir = settings
-        .get_text("library.smart_collections_dir")
+        .get_text("library.dynamic_collections_dir")
         .ok()
         .map(|path| path.trim().to_owned())
         .filter(|path| !path.is_empty())
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::queue::home().join("smart-collections"));
+        .unwrap_or_else(|| crate::settings_registry::collection_store_dirs().0);
     let export_format = settings
-        .get_text("library.smart_collections_export_format")
+        .get_text("library.dynamic_collections_export_format")
         .ok()
         .map(|format| format.trim().to_ascii_lowercase())
         .filter(|format| !format.is_empty())
         .unwrap_or_else(|| "m3u".to_owned());
-    crate::smart_collections::Config {
+    crate::dynamic_collections::Config {
         catalog_dir: catalog.catalog_dir,
         store_dir,
         auto_refresh: settings
-            .get_bool("library.smart_collections_auto_refresh")
+            .get_bool("library.dynamic_collections_auto_refresh")
             .unwrap_or(true),
         export_format,
         max_rules: settings
-            .get_u64("library.smart_collections_max_rules")
+            .get_u64("library.dynamic_collections_max_rules")
             .unwrap_or(0),
         max_depth: settings
-            .get_u64("library.smart_collections_max_depth")
+            .get_u64("library.dynamic_collections_max_depth")
             .unwrap_or(0),
     }
 }

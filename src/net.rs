@@ -515,7 +515,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "premiere_ingest"
                 | "per_app_audio"
                 | "game_capture"
-                | "smart_collections"
+                | "dynamic_collections"
         ) {
             return;
         }
@@ -1176,7 +1176,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
     let folded: &[&str] = match name {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
-        "library_catalog" | "whep_studio" | "smart_collections" | "library_search" => &["action"],
+        "library_catalog" | "whep_studio" | "dynamic_collections" | "library_search" => &["action"],
         "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],

@@ -1,4 +1,4 @@
-use crate::smart_collections::{self as collections, Rule as CollectionRule};
+use crate::dynamic_collections::{self as collections, Rule as CollectionRule};
 
 /// The draft stays separate from the operation until Apply. A path of child
 /// indices allows nesting groups without a fixed number of controls or levels.

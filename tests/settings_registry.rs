@@ -38,25 +38,25 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
-fn smart_collections_settings_preserve_types_and_uncapped_defaults() {
+fn dynamic_collections_settings_preserve_types_and_uncapped_defaults() {
     let mut settings = SettingsRegistry::new();
-    for key in ["library.smart_collections_max_depth", "library.smart_collections_max_rules"] {
+    for key in ["library.dynamic_collections_max_depth", "library.dynamic_collections_max_rules"] {
         assert_eq!(settings.get_u64(key).unwrap(), 0);
         assert!(settings.set_user(key, SettingValue::Int(-1)).is_err());
         settings.set_user(key, SettingValue::Int(100_000)).unwrap();
         assert_eq!(settings.get_u64(key).unwrap(), 100_000);
     }
-    let format = "library.smart_collections_export_format";
+    let format = "library.dynamic_collections_export_format";
     assert!(settings.set_user(format, SettingValue::Text("invalid".into())).is_err());
     for choice in ["m3u", "pls", "json"] {
         settings.set_user(format, SettingValue::Text(choice.into())).unwrap();
         assert_eq!(settings.get_text(format).unwrap(), choice);
     }
-    let auto = "library.smart_collections_auto_refresh";
+    let auto = "library.dynamic_collections_auto_refresh";
     assert!(settings.get_bool(auto).unwrap());
     settings.set_user(auto, SettingValue::Bool(false)).unwrap();
     assert!(!settings.get_bool(auto).unwrap());
-    let directory = "library.smart_collections_dir";
+    let directory = "library.dynamic_collections_dir";
     settings.set_user(directory, SettingValue::Text("My collections".into())).unwrap();
     assert_eq!(settings.get_text(directory).unwrap(), "My collections");
 }

@@ -1944,6 +1944,15 @@ const LEGACY_STANDARD_MODE: &str = "basic";
 const LEGACY_PROFESSIONAL_MODE: &str = "advanced";
 
 /// The names the earlier builds saved, and the names they read as now.
+const LEGACY_COLLECTION_KEYS: &[(&str, &str)] = &[
+    ("smart_collections", "dynamic_collections"),
+    ("library.smart_collections_dir", "library.dynamic_collections_dir"),
+    ("library.smart_collections_auto_refresh", "library.dynamic_collections_auto_refresh"),
+    ("library.smart_collections_export_format", "library.dynamic_collections_export_format"),
+    ("library.smart_collections_max_rules", "library.dynamic_collections_max_rules"),
+    ("library.smart_collections_max_depth", "library.dynamic_collections_max_depth"),
+];
+
 const LEGACY_KEY_ALIASES: &[(&str, &str)] = &[
     ("cap.adv.fps", "cap.pro.fps"),
     ("cap.adv.record", "cap.pro.record"),
@@ -1986,6 +1995,22 @@ fn canonical_key(key: &str) -> &str {
         .find(|(old, _)| *old == key)
         .map(|(_, new)| *new)
         .unwrap_or(key)
+}
+
+/// A renamed collection key cannot override its replacement in the same layer.
+fn saved_entries(values: &Map<String, Value>) -> impl Iterator<Item = (&str, &Value)> {
+    values.iter().filter_map(|(key, value)| {
+        match LEGACY_COLLECTION_KEYS.iter().find(|(old, _)| *old == key) {
+            Some(&(_, new)) => (!values.contains_key(new)).then_some((new, value)),
+            None => Some((canonical_key(key), value)),
+        }
+    })
+}
+
+/// Current default and read-only migration source for the collection store.
+pub fn collection_store_dirs() -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = disc_library::overrides::data_home();
+    (home.join("dynamic-collections"), home.join("smart-collections"))
 }
 
 // ---------------------------------------------------------------------------
@@ -4657,6 +4682,14 @@ pub fn render_delay_sources(
 }
 
 fn canonicalize_setting_value(key: &str, value: SettingValue) -> SettingValue {
+    if key == "library.dynamic_collections_dir" {
+        if let Some(path) = value.as_text().filter(|path| !path.trim().is_empty()) {
+            let (current, previous) = collection_store_dirs();
+            if Path::new(path.trim()) == previous {
+                return SettingValue::Text(current.display().to_string());
+            }
+        }
+    }
     if key == MODE_KEY {
         return match value.as_text().and_then(Mode::parse) {
             Some(mode) => SettingValue::Text(mode.key().to_owned()),
@@ -5745,8 +5778,7 @@ impl SettingsRegistry {
             let values = values.as_object().ok_or_else(|| RegistryError::Malformed {
                 reason: format!("the {section} section must be an object"),
             })?;
-            for (key, value) in values {
-                let key = canonical_key(key);
+            for (key, value) in saved_entries(values) {
                 let descriptor = registry
                     .descriptor(key)
                     .ok_or_else(|| RegistryError::UnknownKey {
@@ -5794,8 +5826,7 @@ impl SettingsRegistry {
             let values = values.as_object().ok_or_else(|| RegistryError::Malformed {
                 reason: "the proposals section must be an object".to_owned(),
             })?;
-            for (key, value) in values {
-                let key = canonical_key(key);
+            for (key, value) in saved_entries(values) {
                 let descriptor = registry
                     .descriptor(key)
                     .ok_or_else(|| RegistryError::UnknownKey {
@@ -6528,8 +6559,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
-        "smart_collections",
-        "Rule-based smart collections over the library catalog (action status, list, describe, create, update, delete, refresh, members, convert or export; name, new_name, rules, output, format, overwrite)",
+        "dynamic_collections",
+        "Dynamic collections over the library catalog (action status, list, describe, create, update, delete, refresh, members, convert or export; name, new_name, rules, output, format, overwrite)",
         r#"{"action":"list"}"#,
     ),
     (
@@ -13193,8 +13224,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         3,
     ));
     entries.push(descriptor(
-        "library.smart_collections_dir",
-        "Smart collection store folder (empty for the product data folder)",
+        "library.dynamic_collections_dir",
+        "Dynamic collection store folder (empty for the product data folder)",
         ValueType::Text,
         Unit::Folder,
         SettingValue::Text(String::new()),
@@ -13203,8 +13234,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
-        "library.smart_collections_auto_refresh",
-        "Refresh smart collection membership whenever the library catalog changes",
+        "library.dynamic_collections_auto_refresh",
+        "Refresh dynamic collection membership whenever the library catalog changes",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -13213,7 +13244,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
-        "library.smart_collections_export_format",
+        "library.dynamic_collections_export_format",
         "The playlist format a collection export writes when the request names none",
         ValueType::Text,
         Unit::Choice,
@@ -13223,7 +13254,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
-        "library.smart_collections_max_rules",
+        "library.dynamic_collections_max_rules",
         "The most conditions one rule tree may hold; zero removes the ceiling",
         ValueType::Int,
         Unit::Count,
@@ -13233,7 +13264,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
-        "library.smart_collections_max_depth",
+        "library.dynamic_collections_max_depth",
         "The deepest one rule tree may nest; zero removes the ceiling",
         ValueType::Int,
         Unit::Count,

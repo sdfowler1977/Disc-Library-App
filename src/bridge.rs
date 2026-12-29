@@ -11123,7 +11123,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "fanart_name": {"type": "string"},
                     "banner_name": {"type": "string"}
                 });
-            } else if name == "smart_collections" {
+            } else if name == "dynamic_collections" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let condition = |fields: &[&str], ops: &[&str]| json!({
                     "type":"object", "additionalProperties":false,
@@ -11135,7 +11135,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 });
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
-                    "action": {"type": "string", "enum": crate::smart_collections::ACTIONS},
+                    "action": {"type": "string", "enum": crate::dynamic_collections::ACTIONS},
                     "name": {"type": "string", "minLength": 1},
                     "new_name": {"type": "string", "minLength": 1},
                     "rules": {
@@ -11150,12 +11150,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                                     "rules":{"type":"array","minItems":1,"items":{"$ref":"#/properties/rules"}}
                                 }
                             },
-                            condition(&crate::smart_collections::TEXT_FIELDS, &crate::smart_collections::TEXT_OPS),
-                            condition(&crate::smart_collections::NUMERIC_FIELDS, &crate::smart_collections::NUMERIC_OPS)
+                            condition(&crate::dynamic_collections::TEXT_FIELDS, &crate::dynamic_collections::TEXT_OPS),
+                            condition(&crate::dynamic_collections::NUMERIC_FIELDS, &crate::dynamic_collections::NUMERIC_OPS)
                         ]
                     },
                     "output": {"type": "string", "minLength": 1},
-                    "format": {"type": "string", "enum": crate::smart_collections::EXPORT_FORMATS},
+                    "format": {"type": "string", "enum": crate::dynamic_collections::EXPORT_FORMATS},
                     "overwrite": {"type": "boolean"}
                 });
             } else if name == "broadcast_capture" {

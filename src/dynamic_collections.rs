@@ -1,10 +1,10 @@
-//! Rule-based smart collections over the local media library catalog.
+//! Dynamic collections over the local media library catalog.
 //!
-//! A smart collection is a saved, nested AND/OR rule tree over catalog
+//! A dynamic collection is a saved, nested AND/OR rule tree over catalog
 //! fields (title, year, genre, duration, media type, folder, path and
 //! size). Membership is recomputed from the local library catalog whenever
 //! the catalog changes, so the collection always mirrors the library as it
-//! is now. A smart collection can be frozen into a regular saved collection
+//! is now. A dynamic collection can be frozen into a regular saved collection
 //! or exported as a playlist. All state lives in the local store folder;
 //! nothing leaves the machine and no account or telemetry is involved.
 
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub type R<T> = Result<T, String>;
 
 /// The operation name the CLI flag, RPC tool and settings registry share.
-pub const OPERATION: &str = "smart_collections";
+pub const OPERATION: &str = "dynamic_collections";
 
 /// The actions the operation accepts.
 pub const ACTIONS: [&str; 10] = [
@@ -66,13 +66,10 @@ pub const NUMERIC_OPS: [&str; 6] = [
 /// The playlist formats an export can write.
 pub const EXPORT_FORMATS: [&str; 3] = ["m3u", "pls", "json"];
 
-const KIND_SMART: &str = "smart";
-const KIND_SAVED: &str = "saved";
 const STORE_FILE: &str = "collections.json";
-const STORE_VERSION: u64 = 1;
 const EXPORT_DIR: &str = "exports";
 
-/// One node of a smart collection's rule tree: an AND group, an OR group,
+/// One node of a dynamic collection's rule tree: an AND group, an OR group,
 /// or a single condition over one catalog field.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -113,16 +110,23 @@ pub struct Member {
     pub size: u64,
 }
 
-/// One saved collection: a smart collection carries its rule tree and the
-/// membership it last computed; a regular saved collection carries a frozen
-/// member list and no rules.
+/// The old on-disk spelling is accepted only while reading stored records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionKind {
+    #[serde(alias = "smart")]
+    Dynamic,
+    Saved,
+}
+
+/// Dynamic collections retain their rules and last computed membership.
+/// Saved collections retain a frozen member list without rules.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SmartCollection {
+pub struct Collection {
     /// The unique collection name.
     pub name: String,
-    /// `smart` for rule-based collections, `saved` for frozen ones.
-    pub kind: String,
-    /// The rule tree, for smart collections; absent for saved ones.
+    pub kind: CollectionKind,
+    /// Only dynamic collections have a rule tree.
     pub rules: Option<Rule>,
     /// The members the collection last resolved to.
     pub members: Vec<Member>,
@@ -137,7 +141,7 @@ pub struct SmartCollection {
     pub catalog_stamp: String,
 }
 
-impl SmartCollection {
+impl Collection {
     fn to_json(&self) -> Value {
         json!({
             "name": self.name,
@@ -153,9 +157,9 @@ impl SmartCollection {
 
     fn from_value(value: &Value) -> Option<Self> {
         let collection: Self = serde_json::from_value(value.clone()).ok()?;
-        match (collection.kind.as_str(), &collection.rules) {
-            (KIND_SMART, Some(rule)) => validate_rule(rule, 1, 0, 0).ok()?,
-            (KIND_SAVED, None) => (),
+        match (collection.kind, &collection.rules) {
+            (CollectionKind::Dynamic, Some(rule)) => validate_rule(rule, 1, 0, 0).ok()?,
+            (CollectionKind::Saved, None) => (),
             _ => return None,
         }
         Some(collection)
@@ -251,7 +255,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
         "update" => Ok(UPDATE_FIELDS),
         "convert" => Ok(CONVERT_FIELDS),
         "export" => Ok(EXPORT_FIELDS),
-        other => Err(format!("Unknown smart collection action '{other}'")),
+        other => Err(format!("Unknown dynamic collection action '{other}'")),
     }
 }
 
@@ -260,7 +264,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
 fn validate_rule(rule: &Rule, depth: u64, max_rules: u64, max_depth: u64) -> R<()> {
     if max_depth > 0 && depth > max_depth {
         return Err(format!(
-            "The rule tree nests {depth} deep; library.smart_collections_max_depth allows {max_depth}"
+            "The rule tree nests {depth} deep; library.dynamic_collections_max_depth allows {max_depth}"
         ));
     }
     match rule {
@@ -280,7 +284,7 @@ fn validate_rule(rule: &Rule, depth: u64, max_rules: u64, max_depth: u64) -> R<(
         Rule::Condition { field, op, value } => {
             if !FIELDS.contains(&field.as_str()) {
                 return Err(format!(
-                    "Unknown smart collection field '{field}'; the catalog publishes {}",
+                    "Unknown dynamic collection field '{field}'; the catalog publishes {}",
                     FIELDS.join(", ")
                 ));
             }
@@ -309,7 +313,7 @@ fn validate_rule(rule: &Rule, depth: u64, max_rules: u64, max_depth: u64) -> R<(
     }
     if max_rules > 0 && count_conditions(rule) > max_rules {
         return Err(format!(
-            "The rule tree holds {} conditions; library.smart_collections_max_rules allows {max_rules}",
+            "The rule tree holds {} conditions; library.dynamic_collections_max_rules allows {max_rules}",
             count_conditions(rule)
         ));
     }
@@ -334,7 +338,7 @@ fn rule_from_value(value: &Value) -> R<Rule> {
         .map_err(|e| format!("The rules must be a nested AND/OR rule tree: {e}"))
 }
 
-/// Validates one explicit smart collection request: the action, the fields
+/// Validates one explicit dynamic collection request: the action, the fields
 /// its action reads, the required siblings and the rule tree itself.
 pub fn validate_request_fields(fields: &Value) -> R<()> {
     let action = fields
@@ -345,7 +349,7 @@ pub fn validate_request_fields(fields: &Value) -> R<()> {
         .ok_or("The request carries no action")?;
     if !ACTIONS.contains(&action) {
         return Err(format!(
-            "Unknown smart collection action '{action}'; the operation accepts {}",
+            "Unknown dynamic collection action '{action}'; the operation accepts {}",
             ACTIONS.join(", ")
         ));
     }
@@ -430,14 +434,14 @@ pub(crate) fn validate_rule_tree(rules: &Value) -> R<()> {
     validate_rule(&parsed, 1, 0, 0)
 }
 
-/// Validates a saved smart collection settings document. The document only
+/// Validates a saved dynamic collection settings document. The document only
 /// ever carries the standing action and, at most, a rule shape; limits are
 /// enforced where the request runs.
 pub fn validate_defaults(values: &Value) -> R<()> {
     if let Some(action) = values.get("action").and_then(Value::as_str) {
         if !ACTIONS.contains(&action) {
             return Err(format!(
-                "Unknown smart collection action '{action}'; the operation accepts {}",
+                "Unknown dynamic collection action '{action}'; the operation accepts {}",
                 ACTIONS.join(", ")
             ));
         }
@@ -448,7 +452,7 @@ pub fn validate_defaults(values: &Value) -> R<()> {
     }
     Ok(())
 }
-/// Runs one smart collection request against the configured store.
+/// Runs one dynamic collection request against the configured store.
 pub fn operation(fields: &Value, config: &Config) -> R<Value> {
     validate_request_fields(fields)?;
     // A read can also publish refreshed membership. Serialize the complete
@@ -483,7 +487,7 @@ pub fn operation(fields: &Value, config: &Config) -> R<Value> {
         ),
         "convert" => convert(name(fields)?, fields, config),
         "export" => export(name(fields)?, fields, config),
-        other => Err(format!("Unknown smart collection action '{other}'")),
+        other => Err(format!("Unknown dynamic collection action '{other}'")),
     }
 }
 
@@ -499,12 +503,12 @@ fn name(fields: &Value) -> R<String> {
 
 fn status(config: &Config) -> R<Value> {
     let store = load_store(&config.store_dir)?;
-    let smart = store
+    let dynamic = store
         .collections
         .iter()
-        .filter(|collection| collection.kind == KIND_SMART)
+        .filter(|collection| collection.kind == CollectionKind::Dynamic)
         .count();
-    let saved = store.collections.len() - smart;
+    let saved = store.collections.len() - dynamic;
     Ok(json!({
         "action": "status",
         "operation": OPERATION,
@@ -516,7 +520,7 @@ fn status(config: &Config) -> R<Value> {
         "max_rules": config.max_rules,
         "max_depth": config.max_depth,
         "collections": store.collections.len(),
-        "smart": smart,
+        "dynamic": dynamic,
         "saved": saved,
     }))
 }
@@ -535,7 +539,7 @@ fn list(config: &Config) -> R<Value> {
                 "members": collection.members.len(),
                 "updated_ms": collection.updated_ms,
                 "refreshed_ms": collection.refreshed_ms,
-                "stale": collection.kind == KIND_SMART && collection.catalog_stamp != stamp,
+                "stale": collection.kind == CollectionKind::Dynamic && collection.catalog_stamp != stamp,
             })
         })
         .collect::<Vec<_>>();
@@ -554,7 +558,7 @@ fn describe(collection_name: String, config: &Config) -> R<Value> {
         .collections
         .iter()
         .find(|candidate| candidate.name == collection_name)
-        .ok_or_else(|| format!("No smart collection named '{collection_name}'"))?;
+        .ok_or_else(|| format!("No dynamic collection named '{collection_name}'"))?;
     Ok(json!({
         "action": "describe",
         "operation": OPERATION,
@@ -570,7 +574,7 @@ fn members(collection_name: String, config: &Config) -> R<Value> {
         .collections
         .iter()
         .find(|candidate| candidate.name == collection_name)
-        .ok_or_else(|| format!("No smart collection named '{collection_name}'"))?;
+        .ok_or_else(|| format!("No dynamic collection named '{collection_name}'"))?;
     Ok(json!({
         "action": "members",
         "operation": OPERATION,
@@ -597,9 +601,9 @@ fn create(collection_name: String, rules: &Value, config: &Config) -> R<Value> {
     validate_rule(&parsed, 1, config.max_rules, config.max_depth)?;
     let (catalog, stamp) = open_catalog(config)?;
     let now = now_ms();
-    let mut collection = SmartCollection {
+    let mut collection = Collection {
         name: collection_name.clone(),
-        kind: KIND_SMART.to_owned(),
+        kind: CollectionKind::Dynamic,
         rules: Some(parsed),
         members: Vec::new(),
         created_ms: now,
@@ -628,7 +632,7 @@ fn update(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
         .collections
         .iter()
         .position(|collection| collection.name == collection_name)
-        .ok_or_else(|| format!("No smart collection named '{collection_name}'"))?;
+        .ok_or_else(|| format!("No dynamic collection named '{collection_name}'"))?;
     let new_name = fields
         .get("new_name")
         .and_then(Value::as_str)
@@ -664,7 +668,7 @@ fn update(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
         }
         if let Some(parsed) = parsed {
             collection.rules = Some(parsed);
-            collection.kind = KIND_SMART.to_owned();
+            collection.kind = CollectionKind::Dynamic;
         }
         collection.updated_ms = now;
         collection.catalog_stamp = stamp.clone();
@@ -696,7 +700,7 @@ fn delete(collection_name: String, config: &Config) -> R<Value> {
         .collections
         .retain(|collection| collection.name != collection_name);
     if store.collections.len() == before {
-        return Err(format!("No smart collection named '{collection_name}'"));
+        return Err(format!("No dynamic collection named '{collection_name}'"));
     }
     save_store(&config.store_dir, &store)?;
     Ok(json!({
@@ -714,7 +718,7 @@ fn refresh(collection_name: Option<&str>, config: &Config) -> R<Value> {
     let mut refreshed: Vec<String> = Vec::new();
     let mut dirty = false;
     for collection in &mut store.collections {
-        if collection.kind != KIND_SMART {
+        if collection.kind != CollectionKind::Dynamic {
             continue;
         }
         if let Some(wanted) = collection_name {
@@ -733,7 +737,7 @@ fn refresh(collection_name: Option<&str>, config: &Config) -> R<Value> {
                 .iter()
                 .any(|collection| collection.name == wanted)
         {
-            return Err(format!("No smart collection named '{wanted}'"));
+            return Err(format!("No dynamic collection named '{wanted}'"));
         }
     }
     if dirty {
@@ -765,7 +769,7 @@ fn convert(collection_name: String, fields: &Value, config: &Config) -> R<Value>
         .iter()
         .find(|collection| collection.name == collection_name)
         .cloned()
-        .ok_or_else(|| format!("No smart collection named '{collection_name}'"))?;
+        .ok_or_else(|| format!("No dynamic collection named '{collection_name}'"))?;
     if store.collections.iter().any(|c| c.name == target) {
         if !overwrite {
             return Err(format!(
@@ -776,9 +780,9 @@ fn convert(collection_name: String, fields: &Value, config: &Config) -> R<Value>
     }
     let (catalog, stamp) = open_catalog(config)?;
     let now = now_ms();
-    let mut saved = SmartCollection {
+    let mut saved = Collection {
         name: target.clone(),
-        kind: KIND_SAVED.to_owned(),
+        kind: CollectionKind::Saved,
         rules: None,
         members: source.members.clone(),
         created_ms: now,
@@ -827,7 +831,7 @@ fn export(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
         .collections
         .iter()
         .find(|candidate| candidate.name == collection_name)
-        .ok_or_else(|| format!("No smart collection named '{collection_name}'"))?;
+        .ok_or_else(|| format!("No dynamic collection named '{collection_name}'"))?;
     let output = fields
         .get("output")
         .and_then(Value::as_str)
@@ -849,6 +853,7 @@ fn export(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
     if output.exists() {
         let aliases = |path: &Path| disc_os_ffi::fs::same_file_identity(&output, path);
         if aliases(&config.store_dir.join(STORE_FILE))
+            || previous_store(&config.store_dir).is_some_and(|path| aliases(&path))
             || aliases(&config.store_dir.join("collections.lock"))
             || aliases(&config.catalog_dir.join("catalog.json"))
             || aliases(&config.catalog_dir.join("journal.jsonl"))
@@ -1166,7 +1171,7 @@ fn matches_condition(field: &str, op: &str, value: &str, facts: &Facts) -> bool 
 }
 
 /// The members one collection resolves to against the current catalog.
-fn resolve_members(collection: &SmartCollection, catalog: &[Facts]) -> Vec<Member> {
+fn resolve_members(collection: &Collection, catalog: &[Facts]) -> Vec<Member> {
     let Some(rules) = &collection.rules else {
         return collection.members.clone();
     };
@@ -1183,7 +1188,7 @@ fn resolve_members(collection: &SmartCollection, catalog: &[Facts]) -> Vec<Membe
 }
 
 /// Recomputes one collection's membership and stamp.
-fn refresh_membership(collection: &mut SmartCollection, catalog: &[Facts], stamp: &str) {
+fn refresh_membership(collection: &mut Collection, catalog: &[Facts], stamp: &str) {
     collection.members = resolve_members(collection, catalog);
     collection.refreshed_ms = now_ms();
     collection.catalog_stamp = stamp.to_owned();
@@ -1225,17 +1230,11 @@ fn open_catalog(config: &Config) -> R<(Vec<Facts>, String)> {
     Ok((rows, format!("{:x}", digest.finalize())))
 }
 
-/// Refreshes every stale smart collection when auto-refresh is on. This is
+/// Refreshes every stale dynamic collection when auto-refresh is on. This is
 /// the hook the catalog scan, save and recovery run after they change the
 /// library, so membership follows the library without a request.
 pub fn refresh_all_stale(config: &Config) -> R<usize> {
-    if !config.auto_refresh
-        || !config
-            .store_dir
-            .join(STORE_FILE)
-            .try_exists()
-            .map_err(|e| e.to_string())?
-    {
+    if !config.auto_refresh || store_for_read(&config.store_dir)?.is_none() {
         return Ok(0);
     }
     let _guard = lock_store(&config.store_dir)?;
@@ -1264,7 +1263,7 @@ fn freshen_store(config: &Config, catalog: &[Facts], stamp: &str) -> R<(Store, V
         return Ok((store, refreshed));
     }
     for collection in &mut store.collections {
-        if collection.kind == KIND_SMART && collection.catalog_stamp != stamp {
+        if collection.kind == CollectionKind::Dynamic && collection.catalog_stamp != stamp {
             refresh_membership(collection, catalog, stamp);
             refreshed.push(collection.name.clone());
         }
@@ -1278,14 +1277,13 @@ fn freshen_store(config: &Config, catalog: &[Facts], stamp: &str) -> R<(Store, V
 
 #[derive(Default)]
 struct Store {
-    collections: Vec<SmartCollection>,
+    collections: Vec<Collection>,
 }
 
 impl Store {
     fn to_json(&self) -> Value {
         json!({
-            "version": STORE_VERSION,
-            "collections": self.collections.iter().map(SmartCollection::to_json).collect::<Vec<_>>(),
+            "collections": self.collections.iter().map(Collection::to_json).collect::<Vec<_>>(),
         })
     }
 
@@ -1293,12 +1291,12 @@ impl Store {
         let collections = value
             .get("collections")
             .and_then(Value::as_array)
-            .ok_or("The smart collection store carries no collection list")?;
+            .ok_or("The dynamic collection store carries no collection list")?;
         let mut store = Store::default();
         for entry in collections {
             store.collections.push(
-                SmartCollection::from_value(entry)
-                    .ok_or("The smart collection store holds a damaged record")?,
+                Collection::from_value(entry)
+                    .ok_or("The dynamic collection store holds a damaged record")?,
             );
         }
         Ok(store)
@@ -1324,17 +1322,36 @@ fn lock_store(dir: &Path) -> R<fs::File> {
     Ok(file)
 }
 
-fn load_store(dir: &Path) -> R<Store> {
-    let path = dir.join(STORE_FILE);
-    match fs::read_to_string(&path) {
-        Ok(text) => {
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|e| format!("The smart collection store cannot be read: {e}"))?;
-            Store::from_value(&value)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
-        Err(e) => Err(format!("The smart collection store cannot be read: {e}")),
+/// Only the product's default directory moved. User-selected folders are independent.
+fn previous_store(dir: &Path) -> Option<PathBuf> {
+    let (current, previous) = crate::settings_registry::collection_store_dirs();
+    (dir == current).then(|| previous.join(STORE_FILE))
+}
+
+/// Prefer the current store, including an empty collection list. The first
+/// successful write saves any imported records under the current name.
+fn store_for_read(dir: &Path) -> R<Option<PathBuf>> {
+    let current = dir.join(STORE_FILE);
+    if current.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Some(current));
     }
+    if let Some(previous) = previous_store(dir) {
+        if previous.try_exists().map_err(|e| e.to_string())? {
+            return Ok(Some(previous));
+        }
+    }
+    Ok(None)
+}
+
+fn load_store(dir: &Path) -> R<Store> {
+    let Some(path) = store_for_read(dir)? else {
+        return Ok(Store::default());
+    };
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("The dynamic collection store cannot be read: {e}"))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("The dynamic collection store cannot be read: {e}"))?;
+    Store::from_value(&value)
 }
 
 fn save_store(dir: &Path, store: &Store) -> R<()> {
@@ -1347,7 +1364,7 @@ fn save_store(dir: &Path, store: &Store) -> R<()> {
 // Playlists
 // ---------------------------------------------------------------------------
 
-fn playlist_m3u(collection: &SmartCollection) -> String {
+fn playlist_m3u(collection: &Collection) -> String {
     let mut text = String::from("#EXTM3U\n");
     for member in &collection.members {
         text.push_str(&format!("#EXTINF:-1,{}\n{}\n", member.title, member.path));
@@ -1355,7 +1372,7 @@ fn playlist_m3u(collection: &SmartCollection) -> String {
     text
 }
 
-fn playlist_pls(collection: &SmartCollection) -> String {
+fn playlist_pls(collection: &Collection) -> String {
     let mut text = format!("[playlist]\nNumberOfEntries={}\n", collection.members.len());
     for (index, member) in collection.members.iter().enumerate() {
         let number = index + 1;
@@ -1369,7 +1386,7 @@ fn playlist_pls(collection: &SmartCollection) -> String {
     text
 }
 
-fn playlist_json(collection: &SmartCollection, exported_ms: u64) -> String {
+fn playlist_json(collection: &Collection, exported_ms: u64) -> String {
     json!({
         "name": collection.name,
         "kind": collection.kind,
@@ -1408,7 +1425,7 @@ mod tests {
     impl TempDir {
         fn new(label: &str) -> TempDir {
             let dir = std::env::temp_dir().join(format!(
-                "smart-collections-{label}-{}-{}",
+                "dynamic-collections-{label}-{}-{}",
                 std::process::id(),
                 TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
             ));
@@ -1593,9 +1610,9 @@ mod tests {
         let (catalog, stamp) = open_catalog(&config(&temp)).unwrap();
         assert!(!stamp.is_empty());
 
-        let collection = SmartCollection {
+        let collection = Collection {
             name: "probe".to_owned(),
-            kind: KIND_SMART.to_owned(),
+            kind: CollectionKind::Dynamic,
             rules: Some(
                 serde_json::from_value(all(vec![
                     rule("title", "contains", "star trek"),
@@ -1616,9 +1633,9 @@ mod tests {
             "the AND of title and media type matches both films"
         );
 
-        let collection = SmartCollection {
+        let collection = Collection {
             name: "probe".to_owned(),
-            kind: KIND_SMART.to_owned(),
+            kind: CollectionKind::Dynamic,
             rules: Some(
                 serde_json::from_value(any(vec![
                     rule("media_type", "equals", "episode"),
@@ -1639,9 +1656,9 @@ mod tests {
             "the OR matches the episode and the second film"
         );
 
-        let collection = SmartCollection {
+        let collection = Collection {
             name: "probe".to_owned(),
-            kind: KIND_SMART.to_owned(),
+            kind: CollectionKind::Dynamic,
             rules: Some(serde_json::from_value(rule("folder", "contains", "/lib")).unwrap()),
             members: Vec::new(),
             created_ms: 0,
@@ -1770,7 +1787,10 @@ mod tests {
         )
         .expect("the collection is created");
         assert_eq!(created["members"], json!(1));
-        assert!(temp.0.join("collections/collections.json").is_file());
+        let stored: Value =
+            serde_json::from_slice(&fs::read(config.store_dir.join(STORE_FILE)).unwrap()).unwrap();
+        assert!(stored.get("version").is_none(), "{stored}");
+        assert_eq!(stored["collections"][0]["kind"], "dynamic");
 
         // The library grows; auto-refresh moves the membership on the next
         // read without any explicit refresh request.
@@ -1791,7 +1811,7 @@ mod tests {
 
         let described = operation(&json!({"action": "describe", "name": "Trek"}), &config)
             .expect("the describe succeeds");
-        assert_eq!(described["collection"]["kind"], json!("smart"));
+        assert_eq!(described["collection"]["kind"], json!("dynamic"));
         assert_eq!(
             described["collection"]["members"].as_array().unwrap().len(),
             2
@@ -1998,6 +2018,34 @@ mod tests {
             "with auto-refresh off the membership stands still"
         );
         assert_eq!(listed["collections"][0]["stale"], json!(true));
+    }
+
+    #[test]
+    fn previous_store_is_read_only_and_never_replaces_an_empty_current_store() {
+        let _lock = crate::overrides::test_env_lock();
+        let _home = crate::overrides::TestDataDir::new("collection-migration");
+        let (current, previous) = crate::settings_registry::collection_store_dirs();
+        let temp = TempDir::new("catalog");
+        let mut config = config(&temp);
+        config.store_dir = current.clone();
+        write_catalog(&temp, vec![movie("/lib/One.mp4", "One", 10)]);
+        operation(
+            &json!({"action":"create", "name":"Films", "rules":rule("title","equals","One")}),
+            &config,
+        )
+        .unwrap();
+        fs::rename(&current, &previous).unwrap();
+        let original = fs::read(previous.join(STORE_FILE)).unwrap();
+        let status = operation(&json!({"action":"status"}), &config).unwrap();
+        assert_eq!(status["dynamic"], 1);
+        let export = json!({"action":"export", "name":"Films", "overwrite":true,
+                            "output":previous.join(STORE_FILE)});
+        assert!(operation(&export, &config).is_err());
+        operation(&json!({"action":"delete","name":"Films"}), &config).unwrap();
+        let status = operation(&json!({"action":"status"}), &config).unwrap();
+        assert_eq!(status["collections"], 0);
+        assert!(current.join(STORE_FILE).is_file());
+        assert_eq!(fs::read(previous.join(STORE_FILE)).unwrap(), original);
     }
 
     #[test]
