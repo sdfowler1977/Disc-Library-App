@@ -817,7 +817,7 @@ pub(crate) fn cert_sha256_fingerprint(cert_der: &[u8]) -> String {
 /// RFC 3711 §4.3.1 SRTP & SRTCP session keys derived from a 16-byte master key
 /// and 14-byte master salt (`SRTP_AES128_CM_HMAC_SHA1_80`).
 #[derive(Clone)]
-pub(crate) struct SrtpContext {
+pub struct SrtpContext {
     enc_aes: Aes128,
     pub(crate) enc_key: [u8; 16],
     pub(crate) auth_key: [u8; 20],
@@ -833,7 +833,9 @@ pub(crate) struct SrtpContext {
 }
 
 impl SrtpContext {
-    pub(crate) fn derive(master_key: &[u8; 16], master_salt: &[u8; 14]) -> Self {
+    /// Derive the RTP and RTCP session keys from a DTLS-exported master key
+    /// and master salt.
+    pub fn derive(master_key: &[u8; 16], master_salt: &[u8; 14]) -> Self {
         let prf = |label: u8, out_len: usize| -> Vec<u8> {
             let aes = Aes128::new(master_key);
             let mut iv = [0u8; 16];
@@ -998,7 +1000,7 @@ impl SrtpContext {
 
     /// Protect an RTP packet in-place into an RFC 3711 SRTP packet (encrypted
     /// payload + 10-byte HMAC-SHA1-80 tag).
-    pub(crate) fn protect_rtp(&mut self, rtp: &[u8]) -> R<Vec<u8>> {
+    pub fn protect_rtp(&mut self, rtp: &[u8]) -> R<Vec<u8>> {
         let hdr_len = Self::rtp_header_len(rtp)?;
         let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
         let ssrc = u32::from_be_bytes([rtp[8], rtp[9], rtp[10], rtp[11]]);
@@ -1037,8 +1039,7 @@ impl SrtpContext {
     }
 
     /// Authenticate and decrypt an RFC 3711 SRTP packet back to plaintext RTP.
-    #[cfg(test)]
-    pub(crate) fn unprotect_rtp(&mut self, srtp: &[u8]) -> R<Vec<u8>> {
+    pub fn unprotect_rtp(&mut self, srtp: &[u8]) -> R<Vec<u8>> {
         if srtp.len() < 22 {
             return Err("SRTP packet too short".into());
         }
@@ -3163,6 +3164,11 @@ impl WhipStreamSink {
             Arc::new(Mutex::new(WhipEncoderFeedback::default())),
             timeout,
         )
+    }
+
+    /// The SRTP octets this session has placed on the wire.
+    pub fn wire_octets_sent(&self) -> u64 {
+        u64::from(self.video_octets_sent)
     }
 
     /// Negotiate a live multi-codec WHIP session (H.264, HEVC RFC 7798, or AV1

@@ -116,9 +116,11 @@ impl StreamProtocol {
         matches!(self, Self::Rtmps | Self::Whip)
     }
 
-    /// The transport a name stands for.
+    /// The transport a name stands for. The name is exact: the command line,
+    /// the MCP schema and the user interface all spell it one small way, so
+    /// an uppercase or mixed-case spelling is refused everywhere at once.
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text.trim() {
             "rtmp" => Some(Self::Rtmp),
             "rtmps" => Some(Self::Rtmps),
             "srt" => Some(Self::Srt),
@@ -485,6 +487,12 @@ pub trait FrameSink {
     /// Take one picture. The picture is borrowed for the call, so a sink that
     /// keeps it copies the bytes it wants to keep.
     fn submit(&mut self, frame: &Frame) -> Result<(), String>;
+
+    /// The wire bytes the most recent submitted picture placed on the
+    /// transport. A sink that does not measure its wire answers zero.
+    fn wire_bytes(&self) -> usize {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +622,9 @@ pub struct FanOutReport {
     pub sequence: u64,
     /// How many destinations took the picture.
     pub delivered: usize,
+    /// The wire bytes the delivered pictures placed on the transports: the
+    /// encoded bytes each transport actually wrote, not the raw frame size.
+    pub wire_bytes: u64,
     /// The destinations that did not take it, and why.
     pub refused: Vec<(String, String)>,
 }
@@ -880,6 +891,7 @@ impl FanOutManager {
         let mut report = FanOutReport {
             sequence: frame.sequence,
             delivered: 0,
+            wire_bytes: 0,
             refused: Vec::new(),
         };
         let redactor = self.redactor();
@@ -887,12 +899,13 @@ impl FanOutManager {
             if !slot.state.is_live() {
                 continue;
             }
-            let bytes = frame.as_slice().len() as u64;
             let outcome = slot.sink.submit(frame);
             match outcome {
                 Ok(()) => {
                     slot.frames_sent += 1;
-                    slot.bytes_sent += bytes;
+                    let wire = slot.sink.wire_bytes() as u64;
+                    slot.bytes_sent += wire;
+                    report.wire_bytes += wire;
                     report.delivered += 1;
                 }
                 Err(reason) => {
@@ -1615,12 +1628,17 @@ impl FileNameTemplate {
                 "title" => name_part(&ctx.title, "untitled")?,
                 "ext" => {
                     let extension = ctx.extension.trim().trim_start_matches('.');
-                    if extension.eq_ignore_ascii_case("mp4") {
-                        "mp4".to_string()
-                    } else if extension.eq_ignore_ascii_case("wav") {
-                        "wav".to_string()
-                    } else {
-                        return Err("recording output must be MP4 video or WAV audio-only".into());
+                    let lowered = extension.to_ascii_lowercase();
+                    match lowered.as_str() {
+                        // Every container the unified recording pipeline writes:
+                        // MP4, Matroska, QuickTime, FLV and MPEG-TS for pictures,
+                        // WAV, FLAC and M4A for sound.
+                        "mp4" | "mkv" | "mov" | "flv" | "ts" | "wav" | "flac" | "m4a" => lowered,
+                        other => {
+                            return Err(format!(
+                                "the recording file name template extension '{other}' must be one of MP4, MKV, MOV, FLV, MPEG-TS, WAV, FLAC or M4A"
+                            ));
+                        }
                     }
                 }
                 other => {
@@ -2797,7 +2815,7 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -3323,13 +3341,61 @@ struct RtmpChunkState {
     length: u32,
 }
 
+/// The socket an RTMP session runs over: a plain TCP connection or a
+/// TLS-wrapped one (RTMPS). Both carry the same chunked protocol, and the
+/// TLS variant is the product's own TLS stack, so RTMPS adds a transport
+/// rather than a dependency.
+enum RtmpWire {
+    Plain(TcpStream),
+    Tls(disc_os_ffi::tls_http::TlsStream),
+}
+
+impl std::io::Read for RtmpWire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for RtmpWire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            // TLS writes are unbuffered: every write already reached the wire.
+            Self::Tls(_) => Ok(()),
+        }
+    }
+}
+
+impl RtmpWire {
+    fn shutdown_write(&mut self) {
+        match self {
+            Self::Plain(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            Self::Tls(tls) => tls.shutdown(),
+        }
+    }
+}
+
 struct RtmpPublisher {
-    stream: TcpStream,
+    wire: RtmpWire,
     out_chunk_size: u32,
     in_chunk_size: u32,
     stream_id: u32,
     in_headers: HashMap<u32, RtmpChunkState>,
     header_sent: bool,
+    /// The wire bytes the last submitted frame placed on the transport.
+    last_wire_bytes: usize,
 }
 
 impl RtmpPublisher {
@@ -3344,35 +3410,46 @@ impl RtmpPublisher {
         stream
             .set_write_timeout(Some(timeout))
             .map_err(|e| format!("RTMP write timeout: {e}"))?;
+        Self::establish(RtmpWire::Plain(stream), target)
+    }
 
+    /// An RTMPS session: the same RTMP protocol over the product's own TLS,
+    /// verified against the system trust store and the endpoint's name.
+    fn connect_tls(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        let tls =
+            disc_os_ffi::tls_http::TlsStream::connect(&target.host, target.port, timeout, true)?;
+        Self::establish(RtmpWire::Tls(tls), target)
+    }
+
+    fn establish(mut wire: RtmpWire, target: &StreamTarget) -> R<Self> {
         let mut c1_random = [0u8; 1528];
         getrandom::fill(&mut c1_random).map_err(|e| format!("RTMP handshake randomness: {e}"))?;
         let mut c0c1 = Vec::with_capacity(1537);
         c0c1.push(3);
         c0c1.extend_from_slice(&[0u8; 8]);
         c0c1.extend_from_slice(&c1_random);
-        stream
+        wire
             .write_all(&c0c1)
             .map_err(|e| format!("RTMP handshake write failed: {e}"))?;
 
-        let s0s1s2 = Self::read_exact_bytes(&mut stream, 1 + 1536 + 1536)?;
+        let s0s1s2 = Self::read_exact_bytes(&mut wire, 1 + 1536 + 1536)?;
         if s0s1s2[0] != 3 {
             return Err(format!(
                 "RTMP server answered unsupported version {}",
                 s0s1s2[0]
             ));
         }
-        stream
-            .write_all(&s0s1s2[1..1537])
+        wire.write_all(&s0s1s2[1..1537])
             .map_err(|e| format!("RTMP handshake C2 failed: {e}"))?;
 
         let mut publisher = Self {
-            stream,
+            wire,
             out_chunk_size: 128,
             in_chunk_size: 128,
             stream_id: 1,
             in_headers: HashMap::new(),
             header_sent: false,
+            last_wire_bytes: 0,
         };
 
         publisher.send_message(
@@ -3442,7 +3519,7 @@ impl RtmpPublisher {
         Ok(publisher)
     }
 
-    fn read_exact_bytes(stream: &mut TcpStream, count: usize) -> R<Vec<u8>> {
+    fn read_exact_bytes(stream: &mut RtmpWire, count: usize) -> R<Vec<u8>> {
         let mut buf = vec![0u8; count];
         let mut filled = 0;
         while filled < count {
@@ -3457,7 +3534,7 @@ impl RtmpPublisher {
         Ok(buf)
     }
 
-    fn read_basic_header(stream: &mut TcpStream) -> R<(u8, u32)> {
+    fn read_basic_header(stream: &mut RtmpWire) -> R<(u8, u32)> {
         let first = Self::read_exact_bytes(stream, 1)?[0];
         let fmt = first >> 6;
         let low = u32::from(first & 0x3F);
@@ -3473,14 +3550,14 @@ impl RtmpPublisher {
     }
 
     fn read_message(&mut self) -> R<(u8, Vec<u8>)> {
-        let (fmt, csid) = Self::read_basic_header(&mut self.stream)?;
+        let (fmt, csid) = Self::read_basic_header(&mut self.wire)?;
         let prev = self.in_headers.get(&csid).copied();
         let state = match fmt {
             0 => {
-                let raw = Self::read_exact_bytes(&mut self.stream, 11)?;
+                let raw = Self::read_exact_bytes(&mut self.wire, 11)?;
                 let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
                 if ts == 0x00FF_FFFF {
-                    let ext = Self::read_exact_bytes(&mut self.stream, 4)?;
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
                     ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
                 }
                 RtmpChunkState {
@@ -3490,10 +3567,10 @@ impl RtmpPublisher {
                 }
             }
             1 => {
-                let raw = Self::read_exact_bytes(&mut self.stream, 7)?;
+                let raw = Self::read_exact_bytes(&mut self.wire, 7)?;
                 let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
                 if ts == 0x00FF_FFFF {
-                    let ext = Self::read_exact_bytes(&mut self.stream, 4)?;
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
                     ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
                 }
                 RtmpChunkState {
@@ -3503,10 +3580,10 @@ impl RtmpPublisher {
                 }
             }
             2 => {
-                let raw = Self::read_exact_bytes(&mut self.stream, 3)?;
+                let raw = Self::read_exact_bytes(&mut self.wire, 3)?;
                 let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
                 if ts == 0x00FF_FFFF {
-                    let ext = Self::read_exact_bytes(&mut self.stream, 4)?;
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
                     ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
                 }
                 let prev = prev.ok_or("RTMP fmt 2 chunk arrived without prior header")?;
@@ -3525,10 +3602,10 @@ impl RtmpPublisher {
         let mut payload = Vec::with_capacity(total);
         while payload.len() < total {
             if !payload.is_empty() {
-                let _ = Self::read_basic_header(&mut self.stream)?;
+                let _ = Self::read_basic_header(&mut self.wire)?;
             }
             let chunk = (total - payload.len()).min(self.in_chunk_size as usize);
-            payload.extend_from_slice(&Self::read_exact_bytes(&mut self.stream, chunk)?);
+            payload.extend_from_slice(&Self::read_exact_bytes(&mut self.wire, chunk)?);
         }
         let _ = state.timestamp;
         Ok((state.msg_type, payload))
@@ -3588,9 +3665,10 @@ impl RtmpPublisher {
             wire.extend_from_slice(&timestamp.to_be_bytes());
         }
         if payload.is_empty() {
-            self.stream
+            self.wire
                 .write_all(&wire)
                 .map_err(|e| format!("RTMP write failed: {e}"))?;
+            self.last_wire_bytes += wire.len();
             return Ok(());
         }
         for (index, chunk) in payload.chunks(self.out_chunk_size as usize).enumerate() {
@@ -3602,15 +3680,23 @@ impl RtmpPublisher {
             }
             wire.extend_from_slice(chunk);
         }
-        self.stream
+        self.wire
             .write_all(&wire)
             .map_err(|e| format!("RTMP write failed: {e}"))?;
-        self.stream
+        self.wire
             .flush()
-            .map_err(|e| format!("RTMP flush failed: {e}"))
+            .map_err(|e| format!("RTMP flush failed: {e}"))?;
+        self.last_wire_bytes += wire.len();
+        Ok(())
+    }
+
+    /// The wire bytes the last submitted frame placed on the transport.
+    fn last_wire_bytes(&self) -> usize {
+        self.last_wire_bytes
     }
 
     fn send_frame(&mut self, encoded: &EncodedAccessUnit, pts_ms: u64) -> R<()> {
+        self.last_wire_bytes = 0;
         let ts = u32::try_from(pts_ms).unwrap_or(u32::MAX);
         if !self.header_sent {
             let mut seq_header = Vec::with_capacity(5 + encoded.avcc.len());
@@ -3631,13 +3717,15 @@ impl RtmpPublisher {
 
 impl Drop for RtmpPublisher {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Write);
+        self.wire.shutdown_write();
     }
 }
 
 struct SrtPublisher {
     link: crate::stream::LiveLink,
     header_sent: bool,
+    /// The wire bytes the last submitted frame placed on the transport.
+    last_wire_bytes: usize,
 }
 
 impl SrtPublisher {
@@ -3674,24 +3762,31 @@ impl SrtPublisher {
         Ok(Self {
             link,
             header_sent: false,
+            last_wire_bytes: 0,
         })
     }
 
     fn send_frame(&mut self, encoded: &EncodedAccessUnit, pts_ms: u64) -> R<()> {
+        self.last_wire_bytes = 0;
         if !self.header_sent {
-            self.link.send(&crate::stream::LivePacket {
+            self.last_wire_bytes += self.link.send(&crate::stream::LivePacket {
                 kind: 0,
                 pts_ms: 0,
                 payload: encoded.avcc.clone(),
             })?;
             self.header_sent = true;
         }
-        self.link.send(&crate::stream::LivePacket {
+        self.last_wire_bytes += self.link.send(&crate::stream::LivePacket {
             kind: 1,
             pts_ms,
             payload: encoded.annex_b.clone(),
         })?;
         Ok(())
+    }
+
+    /// The wire bytes the last submitted frame placed on the transport.
+    fn last_wire_bytes(&self) -> usize {
+        self.last_wire_bytes
     }
 }
 
