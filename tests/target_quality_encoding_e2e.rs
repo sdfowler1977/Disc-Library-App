@@ -248,6 +248,39 @@ fn cli_selects_the_smallest_passing_scene_and_matches_readback() {
 }
 
 #[test]
+fn prores_xq_alpha_source_reaches_the_same_scene_search() {
+    use disc_library::media_pipeline::{
+        mp4::Mp4Brand,
+        prores::{ProResEncoder, ProResProfile},
+    };
+    let movie = Movie::new();
+    let source = movie.0.join("alpha.mov");
+    let mut writer = Mp4Writer::create(&source, 64, 48, 25, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"ap4x", [0; 4], Vec::new());
+    let encoder = ProResEncoder::new(WIDTH, HEIGHT, ProResProfile::ProRes4444Xq);
+    let neutral = vec![2048; WIDTH * HEIGHT];
+    let alpha: Vec<u16> = (0..WIDTH * HEIGHT).map(|n| (n * 15) as u16).collect();
+    for level in [512, 512, 3200, 3200] {
+        let y = vec![level; WIDTH * HEIGHT];
+        let packet = encoder
+            .encode_yuv444p12_alpha(&y, &neutral, &neutral, Some(&alpha), 2)
+            .unwrap();
+        writer.write_video_sample(&packet, true).unwrap();
+    }
+    writer.finish().unwrap();
+    let mut request = movie.request("converted.mp4");
+    request["source"] = json!(source);
+    let result = movie.ok(&[FLAG, &request.to_string()]);
+    assert_eq!(result["target_met"], true);
+    assert_eq!(result["frames"], 4);
+    assert_eq!(result["scene_count"], 2);
+    let tracks = mp4::read_tracks(&movie.0.join("converted.mp4")).unwrap();
+    assert_eq!(tracks[0].codec, "avc1");
+    assert_eq!(tracks[0].sizes.len(), 4);
+}
+
+#[test]
 fn strict_shortfall_keeps_the_existing_movie_and_report_names_every_miss() {
     let movie = Movie::new();
     let out = movie.0.join("held.mp4");

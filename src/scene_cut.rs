@@ -889,6 +889,7 @@ fn is_supported_mp4_video_codec(codec: &str) -> bool {
             | "apcs"
             | "apco"
             | "ap4h"
+            | "ap4x"
             | "m2v1"
             | "mp2v"
             | "jpeg"
@@ -917,6 +918,7 @@ fn is_intra_only_mp4_codec(codec: &str) -> bool {
             | "apcs"
             | "apco"
             | "ap4h"
+            | "ap4x"
             | "jpeg"
             | "mjpa"
             | "mjpg"
@@ -1586,7 +1588,7 @@ fn decode_intra_mp4_sample_luma(
             let luma = luma_plane(&rgb, width, height)?;
             Ok((luma, width, height))
         }
-        "apcn" | "apch" | "apcs" | "apco" | "ap4h" => {
+        "apcn" | "apch" | "apcs" | "apco" | "ap4h" | "ap4x" => {
             let decoded = crate::media_pipeline::prores::decode_prores_frame(sample)?;
             let luma: Vec<u8> = decoded
                 .y10
@@ -4036,7 +4038,7 @@ fn decode_intra_mp4_sample_yuv420(
         })
         .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
     match codec {
-        "apcn" | "apch" | "apcs" | "apco" | "ap4h" => {
+        "apcn" | "apch" | "apcs" | "apco" | "ap4h" | "ap4x" => {
             let decoded = crate::media_pipeline::prores::decode_prores_frame(sample)?;
             let (y, u, v) = decoded.to_yuv420p_8bit();
             Ok(Yuv420Picture {

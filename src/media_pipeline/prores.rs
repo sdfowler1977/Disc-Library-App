@@ -1230,6 +1230,28 @@ pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame16> {
 /// Decode a complete SMPTE RDD 36 `icpf` 4:2:2 (10-bit) or 4:4:4 / 4:4:4:4
 /// (12-bit + optional 8/16-bit lossless alpha) intraframe.
 pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
+    // Some older 4:4:4 recordings have a blank creator field but use the
+    // unsigned DC codeword to select the next codebook. A selector mismatch
+    // misaligns the following AC runs. Keep the current writer's convention
+    // first and require a complete, valid picture under one convention.
+    let coding = match frame.get(12..16) {
+        Some(b"dl00") => CoefficientCoding::Original,
+        Some(b"pr42") => CoefficientCoding::RawDelta,
+        _ => CoefficientCoding::Standard,
+    };
+    let result = decode_frame_with_coding(frame, coding);
+    if result.is_err()
+        && frame.get(12..16) == Some(b"    ")
+        && frame.get(20).is_some_and(|flags| flags >> 6 == 3)
+    {
+        if let Ok(picture) = decode_frame_with_coding(frame, CoefficientCoding::RawDelta) {
+            return Ok(picture);
+        }
+    }
+    result
+}
+
+fn decode_frame_with_coding(frame: &[u8], coding: CoefficientCoding) -> R<DecodedProResFrame> {
     if frame.len() < 16 || &frame[4..8] != b"icpf" {
         return Err("ProRes frame missing icpf atom header".into());
     }
@@ -1245,13 +1267,6 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     if hdr_size < 20 || hdr_size > hdr.len() {
         return Err("ProRes frame header truncated".into());
     }
-    // Keep the prediction and transform conventions of both existing
-    // recording writers when reading their previously authored files.
-    let coding = match &hdr[4..8] {
-        b"dl00" => CoefficientCoding::Original,
-        b"pr42" => CoefficientCoding::Progressive422,
-        _ => CoefficientCoding::Standard,
-    };
     let width = u16::from_be_bytes([hdr[8], hdr[9]]) as usize;
     let height = u16::from_be_bytes([hdr[10], hdr[11]]) as usize;
     if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
@@ -2351,7 +2366,7 @@ fn encode_component(blocks: &[[i32; 64]]) -> Vec<u8> {
 enum CoefficientCoding {
     Standard,
     Original,
-    Progressive422,
+    RawDelta,
 }
 
 #[cfg(test)]
@@ -2384,7 +2399,7 @@ fn decode_component_depth(
         .ok_or("ProRes truncated first DC codeword")?;
     let mut prev_dc = from_unsigned(first_raw);
     coeffs[0][0] = prev_dc;
-    let mut selector = if coding == CoefficientCoding::Progressive422 { 5 } else { 3 };
+    let mut selector = if coding == CoefficientCoding::RawDelta { 5 } else { 3 };
     let mut sign = 1i32;
     for blk in coeffs.iter_mut().skip(1) {
         let raw = decode_codeword(&mut br, DC_CODEBOOK[selector])
@@ -2395,7 +2410,7 @@ fn decode_component_depth(
         if coding != CoefficientCoding::Original || diff != 0 {
             sign = if diff < 0 { -1 } else { 1 };
         }
-        let next = if coding == CoefficientCoding::Progressive422 { raw } else { diff.unsigned_abs() };
+        let next = if coding == CoefficientCoding::RawDelta { raw } else { diff.unsigned_abs() };
         selector = (next as usize).min(DC_CODEBOOK.len() - 1);
     }
 
@@ -2908,6 +2923,33 @@ mod tests {
             decode_prores_frame(&bad_qscale).is_err(),
             "zero qscale in slice header must return Err"
         );
+    }
+
+    #[test]
+    fn target_quality_prores_blank_header_raw_delta_picture_preserves_alpha() {
+        let neutral = [2048u16; 256];
+        let alpha = [0x1234u16; 256];
+        let encoder = ProResEncoder::new(16, 16, ProResProfile::ProRes4444);
+        let mut frame = encoder.encode_yuv444p12_alpha(
+            &neutral, &neutral, &neutral, Some(&alpha), 2,
+        ).unwrap();
+        // One slice with four neutral blocks per plane. Zero first DC
+        // (100000), zero delta in codebook 5 (1000), then two in codebook
+        // 0 (11) and four alignment bits. No AC coefficients.
+        let pic = 8 + usize::from(u16::from_be_bytes([frame[8], frame[9]]));
+        let slice = pic + 8 + 2;
+        for component in 0..3 {
+            let len = slice + 2 + component * 2;
+            assert_eq!(&frame[len..len + 2], &[0, 2]);
+            let data = slice + 8 + component * 2;
+            frame[data..data + 2].copy_from_slice(&[0x82, 0x30]);
+        }
+        assert!(decode_frame_with_coding(&frame, CoefficientCoding::Standard).is_err());
+        let decoded = decode_prores_frame(&frame).unwrap();
+        assert_eq!(decoded.y12.unwrap(), neutral);
+        assert_eq!(decoded.alpha16.unwrap(), alpha);
+        frame[slice + 1] = 0;
+        assert!(decode_prores_frame(&frame).is_err());
     }
 
     #[test]

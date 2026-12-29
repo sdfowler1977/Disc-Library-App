@@ -506,7 +506,16 @@ pub(crate) fn encode(
             .filter(|t| {
                 matches!(
                     t.codec.as_str(),
-                    "avc1" | "avc3" | "hvc1" | "hev1" | "apcn" | "apch" | "apcs" | "apco" | "ap4h"
+                    "avc1"
+                        | "avc3"
+                        | "hvc1"
+                        | "hev1"
+                        | "apcn"
+                        | "apch"
+                        | "apcs"
+                        | "apco"
+                        | "ap4h"
+                        | "ap4x"
                 )
             })
             .and_then(|t| {
