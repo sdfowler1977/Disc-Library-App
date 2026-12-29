@@ -4343,7 +4343,9 @@ mod tests {
     fn memory_budget_enforces_standard_ceiling_and_yolo_lifts_caps() {
         use crate::memory_budget::{
             apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
         };
+        let _budget_guard = SharedBudgetTestGuard::lock();
         let saved = shared_config();
         let rate = 44_100u32;
         let frames = 44_100usize;

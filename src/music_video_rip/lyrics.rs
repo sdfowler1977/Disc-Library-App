@@ -846,6 +846,7 @@ mod tests {
     fn sidecar_lyrics_respect_shared_memory_budget_and_keep_yolo_uncapped() {
         use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
 
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let saved = memory_budget::shared_config();
         struct Restore(BudgetConfig);
         impl Drop for Restore {
