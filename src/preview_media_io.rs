@@ -5712,10 +5712,7 @@ mod tests {
     }
 
     fn budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::memory_budget::shared_budget_test_lock()
     }
 
     #[test]
@@ -7194,13 +7191,14 @@ mod tests {
             writer.finish(None).expect("finish container");
 
             // Estimate Tracks body size: Tracks header wraps CodecID + small track metadata (~128 B).
-            // Under a ceiling of `codec_id_len + 16 KiB`, `Tracks` (~64.1 KiB) fits cleanly,
+            // Under a ceiling of `baseline + codec_id_len + 16 KiB`, `Tracks` (~64.1 KiB) fits cleanly,
             // while copying the 64 KiB `CodecID` beside the live `Tracks` buffer (~128.1 KiB peak)
             // must refuse at `mkv_reader:codec_id`.
             {
+                let baseline = crate::memory_budget::shared_status().resident_system;
                 let _tight = apply_timestamp_budget(BudgetConfig {
                     mode: ResourceMode::Standard,
-                    ceiling: Ceiling::Bytes(codec_id_len + 16 * 1024),
+                    ceiling: Ceiling::Bytes(baseline + codec_id_len + 16 * 1024),
                     reserve: None,
                 });
                 let err = read_source_frame_timestamps_ms(&tmp, 0)
@@ -7221,9 +7219,10 @@ mod tests {
             // the timestamp index succeeds, releases `mkv_reader:codec_id` before
             // returning, and keeps `preview_media_io:timestamp_index` alive until drop.
             {
+                let baseline = crate::memory_budget::shared_status().resident_system;
                 let _fit = apply_timestamp_budget(BudgetConfig {
                     mode: ResourceMode::Standard,
-                    ceiling: Ceiling::Bytes(codec_id_len * 2 + 32 * 1024),
+                    ceiling: Ceiling::Bytes(baseline + codec_id_len * 2 + 32 * 1024),
                     reserve: None,
                 });
                 let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
@@ -7259,5 +7258,153 @@ mod tests {
 
             let _ = std::fs::remove_file(&tmp);
         }
+    }
+
+    #[test]
+    fn large_codec_id_cross_module_mkv_and_timestamp_budget_tests_serialize_cleanly_in_parallel() {
+        use crate::memory_budget::{
+            enter_local_config, shared_budget_test_lock, shared_status, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::{Arc, Barrier};
+
+        let pts = [0u64, 40, 80, 120];
+        let large_codec_id = format!("V_CUSTOM/{}", "P".repeat(64 * 1024));
+        let codec_id_len = large_codec_id.len() as u64;
+
+        let mkv_path = std::env::temp_dir().join(format!(
+            "preview-media-io-cross-mod-large-cid-{}.mkv",
+            std::process::id()
+        ));
+        let webm_path = std::env::temp_dir().join(format!(
+            "preview-media-io-cross-mod-large-cid-{}.webm",
+            std::process::id()
+        ));
+
+        for (path, webm) in [(&mkv_path, false), (&webm_path, true)] {
+            let track = mkv::MkvTrackSpec {
+                track_number: 1,
+                codec_id: large_codec_id.clone(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: "cross-mod-cid".to_owned(),
+                default_track: true,
+                kind: mkv::MkvTrackKind::Video {
+                    width: 16,
+                    height: 16,
+                    default_duration_ns: 40_000_000,
+                    colour: Colour::default(),
+                    bits_per_channel: 8,
+                },
+            };
+            let mut writer = if webm {
+                mkv::MkvWriter::create_webm(path, "Cross-Module WebM", &[track])
+                    .expect("create webm")
+            } else {
+                mkv::MkvWriter::create(path, "Cross-Module MKV", &[track]).expect("create mkv")
+            };
+            for &pts_ms in &pts {
+                writer
+                    .write_block(1, pts_ms, true, &[0x10, 0x20, 0x30, 0x40])
+                    .expect("write block");
+            }
+            writer.finish(None).expect("finish container");
+        }
+
+        // Launch two concurrent threads mirroring the cross-module `mkv` and
+        // `preview_media_io` large-CodecID tests, racing across multiple rounds.
+        // Because both synchronize on `shared_budget_test_lock()`, neither can
+        // starve the other into refusing early at `mkv_reader:tracks`.
+        let barrier = Arc::new(Barrier::new(2));
+        let mkv_for_thread = mkv_path.clone();
+        let webm_for_thread = webm_path.clone();
+        let expected_cid = large_codec_id.clone();
+
+        let b1 = Arc::clone(&barrier);
+        let mkv_handle = std::thread::spawn(move || {
+            b1.wait();
+            for _ in 0..4 {
+                let _lock = shared_budget_test_lock();
+                let baseline = shared_status().resident_system;
+                {
+                    let _tight = enter_local_config(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + codec_id_len + 16 * 1024),
+                        reserve: None,
+                    });
+                    let err = mkv::index_mkv_video_streaming_budgeted(&mkv_for_thread, false)
+                        .expect_err("mkv indexer must refuse Tracks + CodecID");
+                    assert!(
+                        err.contains("mkv_reader:codec_id"),
+                        "mkv thread must hit mkv_reader:codec_id boundary: {err}"
+                    );
+                    assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                }
+                {
+                    let _fit = enter_local_config(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + codec_id_len * 2 + 32 * 1024),
+                        reserve: None,
+                    });
+                    let held = mkv::index_mkv_video_streaming_budgeted(&mkv_for_thread, false)
+                        .expect("mkv indexer must succeed with headroom")
+                        .expect("video track present");
+                    assert_eq!(held.track().codec_id, expected_cid);
+                    assert!(held.reserved_bytes() >= codec_id_len);
+                    drop(held);
+                    assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                }
+            }
+        });
+
+        let b2 = Arc::clone(&barrier);
+        let preview_handle = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..4 {
+                let _lock = budget_test_lock();
+                let baseline = shared_status().resident_system;
+                {
+                    let _tight = apply_timestamp_budget(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + codec_id_len + 16 * 1024),
+                        reserve: None,
+                    });
+                    let err = read_source_frame_timestamps_ms(&webm_for_thread, 0)
+                        .expect_err("timestamp reader must refuse Tracks + CodecID");
+                    assert!(
+                        err.contains("mkv_reader:codec_id"),
+                        "preview thread must hit mkv_reader:codec_id boundary: {err}"
+                    );
+                    assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                    assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+                }
+                {
+                    let _fit = apply_timestamp_budget(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + codec_id_len * 2 + 32 * 1024),
+                        reserve: None,
+                    });
+                    let timestamps = read_source_frame_timestamps_ms(&webm_for_thread, 0)
+                        .expect("timestamp reader must succeed with headroom")
+                        .expect("webm carries timestamps");
+                    assert_eq!(timestamps.as_slice(), pts.as_slice());
+                    assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                    assert_eq!(
+                        ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+                        timestamps.reserved_bytes()
+                    );
+                    drop(timestamps);
+                    assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+                }
+            }
+        });
+
+        mkv_handle.join().expect("mkv worker thread must succeed");
+        preview_handle
+            .join()
+            .expect("preview worker thread must succeed");
+
+        let _ = std::fs::remove_file(&mkv_path);
+        let _ = std::fs::remove_file(&webm_path);
     }
 }

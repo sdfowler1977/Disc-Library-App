@@ -885,6 +885,18 @@ fn shared_ledger_cell() -> &'static OnceLock<Mutex<ResidencyLedger>> {
     &LEDGER
 }
 
+/// Process-wide test synchronization lock for tests across modules and
+/// targets that mutate the shared R16 budget configuration or assert on exact
+/// shared residency-ledger totals and entries under default parallel execution.
+#[doc(hidden)]
+pub fn shared_budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn merged_host_capacity(current: MemoryCapacity, fresh: MemoryCapacity) -> MemoryCapacity {
     let _ = current;
     fresh
@@ -3470,6 +3482,7 @@ mod tests {
 
     #[test]
     fn local_budget_override_isolates_thread_from_shared_state() {
+        let _budget_lock = shared_budget_test_lock();
         let saved = shared_config();
         let tight = BudgetConfig {
             mode: ResourceMode::Standard,
@@ -3526,5 +3539,62 @@ mod tests {
         assert_eq!(budget_config_epoch(), epoch_before);
 
         apply_shared_config(saved);
+    }
+
+    #[test]
+    fn shared_budget_test_lock_serializes_concurrent_ledger_access_across_threads() {
+        use std::sync::{Arc, Barrier};
+
+        let threads = 4usize;
+        let rounds = 4usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let active_holders = Arc::new(AtomicUsize::new(0));
+        let peak_holders = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let barrier = Arc::clone(&barrier);
+            let active_holders = Arc::clone(&active_holders);
+            let peak_holders = Arc::clone(&peak_holders);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..rounds {
+                    let _lock = shared_budget_test_lock();
+                    let now = active_holders.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_holders.fetch_max(now, Ordering::SeqCst);
+                    assert_eq!(now, 1, "shared_budget_test_lock must never allow overlap");
+
+                    let baseline = shared_status().resident_system;
+                    let chunk = 32 * 1024u64;
+                    let _local = enter_local_config(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + chunk),
+                        reserve: None,
+                    });
+                    let scope = format!("test:shared_lock_{tid}_{round}");
+                    let lease = BudgetLease::reserve(&scope, chunk, false)
+                        .expect("exact-fit reservation must succeed under shared test lock");
+                    assert!(
+                        BudgetLease::reserve("test:shared_lock_overflow", 1, false).is_err(),
+                        "exact-fit reservation must consume remaining headroom"
+                    );
+                    std::thread::yield_now();
+                    drop(lease);
+                    assert_eq!(
+                        shared_status().resident_system,
+                        baseline,
+                        "dropping lease under shared lock must restore baseline cleanly"
+                    );
+
+                    active_holders.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("worker thread must succeed");
+        }
+        assert_eq!(peak_holders.load(Ordering::SeqCst), 1);
+        assert_eq!(active_holders.load(Ordering::SeqCst), 0);
     }
 }

@@ -5424,6 +5424,7 @@ mod playback_tests {
 
     #[test]
     fn mkv_frame_rate_reports_high_rates_without_240_fps_clamp() {
+        let _test_lock = crate::memory_budget::shared_budget_test_lock();
         let dir = std::env::temp_dir().join(format!(
             "disc-lib-mkv-high-fps-{}",
             std::process::id()
@@ -5574,8 +5575,10 @@ mod playback_tests {
     #[test]
     fn budgeted_mkv_indexer_accounts_large_codec_id_during_parse_and_while_resident() {
         use crate::memory_budget::{
-            enter_local_config, shared_status, BudgetConfig, BudgetLease, Ceiling, ResourceMode,
+            enter_local_config, shared_budget_test_lock, shared_status, BudgetConfig, BudgetLease,
+            Ceiling, ResourceMode,
         };
+        let _test_lock = shared_budget_test_lock();
 
         let dir = std::env::temp_dir().join(format!(
             "disc-lib-mkv-large-codec-id-{}",
