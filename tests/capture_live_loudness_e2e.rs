@@ -1,0 +1,565 @@
+//! capture-live-loudness: the live loudness filter on real media, end to end.
+//!
+//! A real H.264 + AAC tone recording is bound into a studio scene, captured
+//! through the served RPC surface, and the recording is measured back with
+//! the library's own loudness measurement. The ordinary proof shows a quiet
+//! source normalized toward its target while the meters read the input and
+//! output levels and the channel layout survives. The scoped-failure proof
+//! shows a malformed loudness setting refused over RPC without disturbing the
+//! capture that follows, and that a bypassed filter lets real audio through
+//! at its original level.
+//!
+//! Every knob here is set through the runtime settings surface - the same
+//! `audio.source_filters_json` the command line and the Settings tab write -
+//! so the proofs exercise the shipped configuration path, not a test hook.
+
+#![allow(dead_code)]
+
+use disc_library::audio_waveform_editor::{self, AudioBuffer};
+use disc_library::disc_mastering::aac_dec::{self, DecodedMp4Audio};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const WIDTH: u32 = 64;
+const HEIGHT: u32 = 64;
+const SAMPLE_RATE: u32 = 48_000;
+const CHANNELS: usize = 2;
+const TONE_HZ: f64 = 1_000.0;
+/// A quiet source tone: about -30 LUFS, well under the -23 target, so the
+/// filter has real work to do and the proof can see it.
+const QUIET_AMPLITUDE: f64 = 1_000.0;
+const TARGET_LUFS: f64 = -23.0;
+const CEILING_DBTP: f64 = -1.0;
+const RESPONSE_MS: f64 = 400.0;
+/// How long the source media runs; the capture stops well inside it.
+const MEDIA_SECONDS: u64 = 5;
+/// How long the capture runs before it is stopped.
+const CAPTURE_SECONDS: u64 = 3;
+
+// ---------------------------------------------------------------------------
+// The scratch folder and the served RPC surface.
+// ---------------------------------------------------------------------------
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh folder inside the build directory, removed when the guard drops.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let path = base
+            .join("capture-live-loudness-scratch")
+            .join(format!("{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder is created");
+        Scratch(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(label: &str) -> Scratch {
+    Scratch::new(label)
+}
+
+struct Serve {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl Serve {
+    fn start_in(data: &Path) -> Self {
+        fs::create_dir_all(data).unwrap();
+        // The MCP door is a saved setting: line index 9 of the queue config.
+        let mut rows = [""; 11];
+        rows[9] = "true";
+        fs::write(data.join("settings"), rows.join("\n")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        command
+            .arg("--serve")
+            .arg(port.to_string())
+            .env("DISC_LIBRARY_DATA", data)
+            .env("XDG_DATA_HOME", data.join("xdg"))
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("LIBVA_DRIVERS_PATH", "/nonexistent")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(
+            address.starts_with("http://127.0.0.1:"),
+            "unexpected serve output: {address:?}"
+        );
+        let key = fs::read_to_string(data.join("server.key")).unwrap();
+        Self { child, port, key }
+    }
+
+    fn raw_rpc(&self, request: Value) -> Value {
+        let body = request.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("HTTP response header separator");
+        serde_json::from_slice(&response[split + 4..]).unwrap()
+    }
+
+    fn rpc(&self, request: Value) -> Value {
+        let reply = self.raw_rpc(request);
+        assert!(reply.get("error").is_none(), "RPC protocol error: {reply}");
+        reply["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }))
+    }
+
+    fn structured(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call(name, arguments);
+        assert_eq!(result["isError"], false, "RPC {name} failed: {result}");
+        result["structuredContent"].clone()
+    }
+
+    /// The error text of a refused call.
+    fn error_text(&self, name: &str, arguments: Value) -> String {
+        let result = self.call(name, arguments);
+        assert_eq!(result["isError"], true, "RPC {name} must be refused: {result}");
+        result["content"]
+            .as_array()
+            .and_then(|parts| parts.first())
+            .and_then(|part| part["text"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The real media and the measurement read-back.
+// ---------------------------------------------------------------------------
+
+/// A real H.264 + AAC recording: the product's own encoder writes a tone at
+/// the given amplitude, so the source is real material the capture ingests.
+fn write_tone_mp4(path: &Path, amplitude: f64, seconds: u64) -> PathBuf {
+    use disc_library::media_pipeline::{
+        aac::{AacEncoder, AacPcmStream},
+        compute::ComputeTopology,
+        h264::RealH264Encoder,
+        mp4::{AudioTrackSpec, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+
+    let width = 64usize;
+    let height = 64usize;
+    let fps = 25u32;
+    let frames = (SAMPLE_RATE as f64 * seconds as f64 / 25.0) as usize;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut video = RealH264Encoder::new(width, height, fps, 256);
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create tone MP4");
+    writer.set_video_config(video.avcc_record());
+
+    let y = vec![0u8; width * height];
+    let uv = vec![128u8; (width * height) / 4];
+    for idx in 0..frames {
+        let pts_us = (idx as u64) * 40_000;
+        let (coded, _) = video.encode_yuv420p(&topology, &y, &uv, &uv, pts_us, idx == 0);
+        writer
+            .write_video_sample(&coded.avcc_sample, coded.keyframe)
+            .expect("write video sample");
+    }
+
+    let aac = AacEncoder::new(SAMPLE_RATE, 2, 128);
+    let audio_id = writer.add_audio(AudioTrackSpec::aac(
+        "Tone",
+        *b"eng",
+        SAMPLE_RATE,
+        2,
+        aac.audio_specific_config(),
+    ));
+    let mut stream = AacPcmStream::new(aac);
+    let total_samples = SAMPLE_RATE as usize * seconds as usize;
+    let mut pcm = Vec::with_capacity(total_samples * 2);
+    for n in 0..total_samples {
+        let t = (n as f64) / f64::from(SAMPLE_RATE);
+        let sample = ((2.0 * std::f64::consts::PI * TONE_HZ * t).sin() * amplitude).round() as i16;
+        pcm.push(sample);
+        pcm.push(sample);
+    }
+    for coded in stream.push(&pcm) {
+        writer.set_audio_frame_samples(audio_id, coded.samples_per_channel as u32);
+        writer
+            .write_audio_sample(audio_id, &coded.data)
+            .expect("write AAC frame");
+    }
+    for coded in stream.finish() {
+        writer.set_audio_frame_samples(audio_id, coded.samples_per_channel as u32);
+        writer
+            .write_audio_sample(audio_id, &coded.data)
+            .expect("write trailing AAC frame");
+    }
+    writer.finish().expect("finalize tone MP4");
+    path.to_path_buf()
+}
+
+/// Measure a real recording the way the product measures sound: the AAC
+/// soundtrack is decoded and the integrated loudness, true peak and channel
+/// count are read back through the library's own measurement.
+fn measure_recording(path: &Path) -> (Option<f64>, f64, usize) {
+    let media = aac_dec::decode_mp4_media(path)
+        .unwrap_or_else(|e| panic!("decode {}: {e}", path.display()));
+    let audio = media.audio.expect("the recording carries a soundtrack");
+    let DecodedMp4Audio::Pcm(pcm) = audio else {
+        panic!("the decoded soundtrack is not PCM: {audio:?}");
+    };
+    let buffer = AudioBuffer::from_f32(&pcm.samples, pcm.channels, pcm.sample_rate)
+        .expect("the decoded samples form a buffer");
+    let report = audio_waveform_editor::measure(&buffer).expect("the soundtrack measures");
+    assert!(report.frames > 0, "the soundtrack holds frames to measure");
+    (report.integrated_lufs, report.true_peak_dbfs, pcm.channels)
+}
+
+/// The per-source filter chain the runtime settings carry for one media
+/// source, keyed by the source id - the bound file path - exactly as the
+/// command line and the Settings tab would write it.
+fn source_filter_json(media_path: &Path, target_lufs: f64, bypass: bool) -> String {
+    format!(
+        r#"{{"{}":{{"loudness_enabled":true,"loudness_target_lufs":{target_lufs},"loudness_ceiling_dbtp":{CEILING_DBTP},"loudness_response_ms":{RESPONSE_MS},"loudness_bypass":{bypass}}}}}"#,
+        media_path.display()
+    )
+}
+
+/// Detach the operating system's audio buses - the microphone and the desktop
+/// loopback - so the recording holds only the scene source. On a headless host
+/// those buses carry the machine's own noise floor, which the mix sums on top
+/// of the filtered source and the read-back would then measure louder than the
+/// source alone. This is the same device-label path the Settings tab and the
+/// command line write: a `Disabled` label closes the bus at capture start.
+fn isolate_os_audio_buses(server: &Serve) {
+    for (key, value) in [
+        ("audio.mic_device_1", "Disabled"),
+        ("audio.desktop_device_1", "Disabled"),
+        ("audio.desktop_device_2", "Disabled"),
+    ] {
+        let set = server.call("settings_set", json!({"key": key, "value": value}));
+        assert_eq!(set["isError"], false, "detaching the OS audio bus {key}: {set}");
+    }
+}
+
+/// Poll the served studio status until the loudness meter for the filtered
+/// source reports an output within `tolerance` of `target`, or time out. The
+/// meter is the same telemetry the mixer dock draws its badges from.
+fn poll_loudness_meter(server: &Serve, target: f64, tolerance: f64, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = server.structured("studio_status", json!({}));
+        let tracks = status["audio_tracks"].as_array().cloned().unwrap_or_default();
+        for track in &tracks {
+            let loudness = &track["loudness"];
+            if loudness.is_null() {
+                continue;
+            }
+            if let Some(output) = loudness["output_lufs"].as_f64() {
+                if (output - target).abs() <= tolerance {
+                    return track.clone();
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            let dump: String = serde_json::to_string(&tracks)
+                .unwrap_or_else(|_| "?".into())
+                .chars()
+                .take(1200)
+                .collect();
+            panic!(
+                "the loudness meter never reached {target} within {tolerance}; \
+                 {} tracks: {dump}",
+                tracks.len()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Poll the served studio status until the loudness meter for the filtered
+/// source reports any reading at all, or time out.
+fn poll_loudness_reading(server: &Serve, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    let mut last = String::from("no status yet");
+    loop {
+        let status = server.structured("studio_status", json!({}));
+        let tracks = status["audio_tracks"].as_array().cloned().unwrap_or_default();
+        for track in &tracks {
+            let loudness = &track["loudness"];
+            if loudness.is_null() {
+                continue;
+            }
+            last = track.to_string();
+            if loudness["output_lufs"].as_f64().is_some() {
+                return track.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the loudness meter never reported a reading; last: {last}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Build a scene, bind the media file into it, and return the scene name.
+fn bind_media_scene(server: &Serve, scene: &str, media_path: &Path) -> String {
+    let created = server.structured(
+        "scene_new",
+        json!({"name": scene, "width": WIDTH, "height": HEIGHT}),
+    );
+    assert_eq!(created["name"], json!(scene), "scene_new: {created}");
+    let switched = server.structured(
+        "source_switch",
+        json!({"kind": "media", "id": media_path.to_string_lossy(), "layer": "loudness-source", "scene": scene}),
+    );
+    let layers = switched["layers"].as_array().expect("the scene lists its layers");
+    let bound = layers.iter().any(|layer| {
+        layer["kind"] == json!("media")
+            && layer["source"] == json!(media_path.to_string_lossy().to_string())
+    });
+    assert!(
+        bound,
+        "the media source must be bound into the scene: {switched}"
+    );
+    scene.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// The ordinary proof: a quiet real source, normalized to its target.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
+    let dir = scratch("normal-success");
+    let media = write_tone_mp4(&dir.join("quiet-tone.mp4"), QUIET_AMPLITUDE, MEDIA_SECONDS);
+    let data = dir.join("data");
+    let server = Serve::start_in(&data);
+    isolate_os_audio_buses(&server);
+
+    // The filter is a runtime setting: the target, the ceiling and the
+    // response are carried through `audio.source_filters_json`, keyed by the
+    // source id, before the capture starts.
+    let filters = source_filter_json(&media, TARGET_LUFS, false);
+    let set = server.call(
+        "settings_set",
+        json!({"key": "audio.source_filters_json", "value": filters}),
+    );
+    assert_eq!(set["isError"], false, "the loudness filter must be accepted: {set}");
+
+    let scene = bind_media_scene(&server, "loudness-normal", &media);
+    let started = server.structured(
+        "capture_start",
+        json!({"scene": scene, "name": "live_loudness_take"}),
+    );
+    assert_eq!(started["running"], json!(true), "capture_start: {started}");
+
+    // The meters read the input and the output while the capture runs: the
+    // quiet source is measured, and the output holds the target.
+    let meter = poll_loudness_meter(&server, TARGET_LUFS, 1.0, Duration::from_secs(15));
+    let loudness = &meter["loudness"];
+    let input = loudness["input_lufs"].as_f64().expect("the input loudness is reported");
+    let output = loudness["output_lufs"].as_f64().expect("the output loudness is reported");
+    let input_peak = loudness["input_peak_dbtp"].as_f64().expect("the input peak is reported");
+    let output_peak = loudness["output_peak_dbtp"]
+        .as_f64()
+        .expect("the output peak is reported");
+    assert!(input < -27.0, "the source should be quiet, got {input} LUFS");
+    assert!(
+        (output - TARGET_LUFS).abs() <= 1.0,
+        "the output should hold the {TARGET_LUFS} LUFS target, got {output}"
+    );
+    assert!(input_peak < -20.0, "the quiet source peak should be low, got {input_peak}");
+    assert!(
+        output_peak < CEILING_DBTP + 1.0,
+        "the output peak should stay under the ceiling, got {output_peak}"
+    );
+
+    // Let the capture run to its full length, then stop it.
+    std::thread::sleep(Duration::from_millis(
+        (CAPTURE_SECONDS.saturating_sub(2)) * 1000,
+    ));
+    let stopped = server.structured("capture_stop", json!({}));
+    assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
+    let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
+    assert!(recorded.is_file(), "the recording must exist at {}", recorded.display());
+
+    // The recording is real material and it carries the normalized sound:
+    // the channel layout survives, the loudness holds the target, and the
+    // recording is clearly louder than the quiet source it came from.
+    let (recorded_lufs, recorded_peak, recorded_channels) = measure_recording(&recorded);
+    assert_eq!(recorded_channels, CHANNELS, "the stereo layout survives the capture");
+    let (source_lufs, _, _) = measure_recording(&media);
+    let recorded_lufs = recorded_lufs.expect("the recording measures a level");
+    let source_lufs = source_lufs.expect("the source measures a level");
+    assert!(
+        (recorded_lufs - TARGET_LUFS).abs() <= 2.0,
+        "the recording should hold the {TARGET_LUFS} LUFS target, got {recorded_lufs}"
+    );
+    assert!(
+        recorded_lufs > source_lufs + 4.0,
+        "the recording ({recorded_lufs}) must be clearly louder than the source ({source_lufs})"
+    );
+    assert!(
+        recorded_peak < CEILING_DBTP + 1.0,
+        "the recording peak {recorded_peak} dBTP should stay under the ceiling"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The scoped-failure proof: a bad setting is refused without disturbing the
+// capture, and a bypassed filter lets real audio through untouched.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
+    let dir = scratch("scoped-failure");
+    let media = write_tone_mp4(&dir.join("quiet-tone.mp4"), QUIET_AMPLITUDE, MEDIA_SECONDS);
+    let data = dir.join("data");
+    let server = Serve::start_in(&data);
+    isolate_os_audio_buses(&server);
+
+    // A target outside the documented range is refused, and the refusal
+    // names the setting that was wrong.
+    let bad = format!(
+        r#"{{"{}":{{"loudness_enabled":true,"loudness_target_lufs":99.0}}}}"#,
+        media.display()
+    );
+    let refused = server.error_text(
+        "settings_set",
+        json!({"key": "audio.source_filters_json", "value": bad}),
+    );
+    assert!(
+        refused.contains("loudness_target_lufs"),
+        "the refusal must name the bad setting, got: {refused}"
+    );
+
+    // The refusal leaves the setting at its default: nothing was written.
+    let read_back = server.structured("settings_get", json!({"key": "audio.source_filters_json"}));
+    assert_eq!(
+        read_back["value"],
+        json!(String::new()),
+        "the refused setting must not stick: {read_back}"
+    );
+
+    // The capture that follows is undisturbed: a valid bypassed filter is
+    // accepted, the capture runs, and the meters show the source passing
+    // through at its original level.
+    let filters = source_filter_json(&media, TARGET_LUFS, true);
+    let set = server.call(
+        "settings_set",
+        json!({"key": "audio.source_filters_json", "value": filters}),
+    );
+    assert_eq!(set["isError"], false, "the bypass filter must be accepted: {set}");
+
+    let scene = bind_media_scene(&server, "loudness-bypass", &media);
+    let started = server.structured(
+        "capture_start",
+        json!({"scene": scene, "name": "live_loudness_bypass_take"}),
+    );
+    assert_eq!(started["running"], json!(true), "capture_start: {started}");
+
+    let meter = poll_loudness_reading(&server, Duration::from_secs(15));
+    let loudness = &meter["loudness"];
+    let input = loudness["input_lufs"].as_f64().expect("the input loudness is reported");
+    let output = loudness["output_lufs"].as_f64().expect("the output loudness is reported");
+    assert_eq!(
+        input, output,
+        "a bypassed filter passes the level through: {input} vs {output}"
+    );
+    assert!(input < -27.0, "the source should still be quiet, got {input}");
+
+    std::thread::sleep(Duration::from_millis(
+        (CAPTURE_SECONDS.saturating_sub(2)) * 1000,
+    ));
+    let stopped = server.structured("capture_stop", json!({}));
+    assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
+    let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
+    assert!(recorded.is_file(), "the recording must exist at {}", recorded.display());
+
+    // The recording carries the source at its original level: the failed
+    // setting never reached the audio, and the bypass kept it untouched.
+    let (recorded_lufs, _, recorded_channels) = measure_recording(&recorded);
+    let (source_lufs, _, _) = measure_recording(&media);
+    assert_eq!(recorded_channels, CHANNELS, "the stereo layout survives the capture");
+    let recorded_lufs = recorded_lufs.expect("the recording measures a level");
+    let source_lufs = source_lufs.expect("the source measures a level");
+    assert!(
+        (recorded_lufs - source_lufs).abs() <= 2.0,
+        "a bypassed recording ({recorded_lufs}) must hold the source level ({source_lufs})"
+    );
+    assert!(
+        recorded_lufs < -27.0,
+        "the bypassed recording must stay quiet, got {recorded_lufs}"
+    );
+}

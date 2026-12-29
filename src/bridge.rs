@@ -1476,8 +1476,18 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
         .lock()
         .map(|c| c.track_levels.clone())
         .unwrap_or_default();
+    let loudness = st
+        .control
+        .lock()
+        .map(|c| c.loudness_meters.clone())
+        .unwrap_or_default();
     let any_solo = st.audio.values().any(|s| s.solo);
     let sources = st.mixer_sources();
+    // Scene source tracks sit behind the reserved microphone and desktop
+    // buses: with no application inputs the first scene source carries mix
+    // track 4 even though it is the second row listed here. Resolve each
+    // listed row to the mixer track its measurements are keyed by.
+    let measurement_offset = if st.application_inputs.is_empty() { 2 } else { 0 };
     (offset..end)
         .map(|index| {
             let track = index + 1;
@@ -1485,11 +1495,13 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             let muted = state.is_some_and(|s| s.muted);
             let solo = state.is_some_and(|s| s.solo);
             let gain_db = state.map_or(0.0, |s| s.gain_db);
+            let measured_track = if track == 1 { 1 } else { track + measurement_offset };
             let (lvl, pk) = if muted || (any_solo && !solo && track >= 2) {
                 (0.0f32, 0.0f32)
             } else {
-                levels.get(&track).copied().unwrap_or((0.0, 0.0))
+                levels.get(&measured_track).copied().unwrap_or((0.0, 0.0))
             };
+            let loudness_reading = loudness.get(&measured_track).copied();
             json!({
                 "track": track,
                 "label": if track == 1 { Some("Program Mix") } else {
@@ -1500,6 +1512,13 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
                 "gain_db": gain_db,
                 "level": lvl,
                 "peak": pk,
+                "loudness": loudness_reading.map(|reading| json!({
+                    "active": true,
+                    "input_lufs": reading.input_lufs,
+                    "output_lufs": reading.output_lufs,
+                    "input_peak_dbtp": reading.input_peak_dbtp,
+                    "output_peak_dbtp": reading.output_peak_dbtp,
+                })),
             })
         })
         .collect()
@@ -7480,6 +7499,7 @@ impl State {
         Vec<f32>,
         Option<crate::screen_capture::frame::Frame>,
         String,
+        std::collections::BTreeMap<u64, crate::planner::LiveLoudnessReading>,
     ) {
         if self.shared.studio.refresh_settings().is_err() {
             return Default::default();
@@ -7498,6 +7518,7 @@ impl State {
             sa,
             ctrl.latest_program_frame.as_deref().cloned(),
             ctrl.camera.status().detail,
+            ctrl.loudness_meters.clone(),
         )
     }
     pub(crate) fn studio_audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {

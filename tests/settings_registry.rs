@@ -1942,6 +1942,70 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
 }
 
 #[test]
+fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
+    let mut registry = SettingsRegistry::new();
+
+    // Valid loudness chains must be accepted, including the range edges: the
+    // knobs are runtime-configurable with no artificial caps inside them.
+    for good_filters in [
+        r#"{"desktop":{"loudness_enabled":true}}"#,
+        r#"{"desktop":{"loudness_enabled":true,"loudness_target_lufs":-23.0,"loudness_ceiling_dbtp":-1.0,"loudness_response_ms":400.0,"loudness_bypass":false}}"#,
+        r#"{"mic":{"loudness_enabled":true,"loudness_target_lufs":-99.0,"loudness_ceiling_dbtp":-70.0,"loudness_response_ms":0.0}}"#,
+        r#"{"track:3":{"loudness_target_lufs":12.0,"loudness_ceiling_dbtp":0.0,"loudness_response_ms":5000.0,"loudness_bypass":true}}"#,
+        r#"{"scene-src-1":{"gain_db":-3.0,"loudness_enabled":true,"loudness_target_lufs":-16.0}}"#,
+    ] {
+        registry
+            .set_user(
+                "audio.source_filters_json",
+                SettingValue::Text(good_filters.into()),
+            )
+            .unwrap_or_else(|e| panic!("audio.source_filters_json must accept {good_filters:?}: {e}"));
+    }
+
+    // Malformed loudness chains must be rejected.
+    for bad_filters in [
+        r#"{"desktop":{"loudness_enabled":"yes"}}"#,
+        r#"{"desktop":{"loudness_bypass":1}}"#,
+        r#"{"desktop":{"loudness_target_lufs":"loud"}}"#,
+        r#"{"desktop":{"loudness_target_lufs":12.5}}"#,
+        r#"{"desktop":{"loudness_target_lufs":-100.0}}"#,
+        r#"{"desktop":{"loudness_ceiling_dbtp":0.5}}"#,
+        r#"{"desktop":{"loudness_ceiling_dbtp":-71.0}}"#,
+        r#"{"desktop":{"loudness_response_ms":-1.0}}"#,
+        r#"{"desktop":{"loudness_response_ms":5001.0}}"#,
+        r#"{"desktop":{"loudness_targett_lufs":-23.0}}"#,
+        r#"{"desktop":{"loudness":{"target":-23.0}}}"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio.source_filters_json",
+                    SettingValue::Text(bad_filters.into())
+                )
+                .is_err(),
+            "audio.source_filters_json must reject {bad_filters:?}"
+        );
+    }
+
+    // The descriptor documents the loudness fields so the RPC surface and the
+    // Settings tab can present them.
+    let descriptor = settings_registry::built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "audio.source_filters_json")
+        .expect("the source filters setting is registered");
+    assert!(
+        descriptor.label.contains("loudness_enabled"),
+        "the descriptor must document loudness_enabled: {}",
+        descriptor.label
+    );
+    assert!(
+        descriptor.label.contains("loudness_bypass"),
+        "the descriptor must document loudness_bypass: {}",
+        descriptor.label
+    );
+}
+
+#[test]
 fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
     let mut reg = SettingsRegistry::new();
     assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);

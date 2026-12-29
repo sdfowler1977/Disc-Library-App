@@ -841,7 +841,9 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_enabled"
                 | "eq_enabled"
                 | "compressor_enabled"
-                | "limiter_enabled" => check_bool(source_key, field, val)?,
+                | "limiter_enabled"
+                | "loudness_enabled"
+                | "loudness_bypass" => check_bool(source_key, field, val)?,
                 "noise_suppression_method" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -867,6 +869,9 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_release_ms"
                 | "compressor_release_ms"
                 | "limiter_release_ms" => check_num(source_key, field, val, 0.0, 5000.0, true)?,
+                "loudness_target_lufs" => check_num(source_key, field, val, -99.0, 12.0, false)?,
+                "loudness_ceiling_dbtp" => check_num(source_key, field, val, -70.0, 0.0, false)?,
+                "loudness_response_ms" => check_num(source_key, field, val, 0.0, 5000.0, false)?,
                 "expander_preset" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -12352,7 +12357,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "audio.source_filters_json",
-        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID)",
+        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID); each chain may carry gain_db, invert_polarity, noise suppression, noise gate, expander, parametric EQ, compressor, brickwall limiter, and the live loudness filter (loudness_enabled, loudness_target_lufs, loudness_ceiling_dbtp, loudness_response_ms, loudness_bypass)",
         ValueType::Text,
         Unit::None,
         SettingValue::Text(String::new()),

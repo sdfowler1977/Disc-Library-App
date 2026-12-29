@@ -196,7 +196,7 @@ impl App {
             });
         let (track_count, audio_tracks) = self.mcp.studio_audio_snapshot();
         self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
-        let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status) =
+        let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status, loudness_meters) =
             self.mcp.studio_live_telemetry();
         if let Some(index) = self.mcp.preview_index().filter(|&i| i < scenes.len()) {
             self.pro_preview_scene = index;
@@ -397,7 +397,7 @@ impl App {
             let right_w = full_w - pad_w - gap;
             self.draw_macro_pad_pane(c, left, dock_y, pad_w, dock_total_h);
             let mix_h = (dock_total_h - gap) / 2;
-            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels);
+            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
             self.draw_pro_controls_dock(
                 c,
                 left + pad_w + gap,
@@ -419,7 +419,7 @@ impl App {
             let right_w = full_w - nle_w - gap;
             self.draw_pro_nle_color_dock(c, left, dock_y, nle_w, dock_total_h);
             let mix_h = (dock_total_h - gap) / 2;
-            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels);
+            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
             self.draw_pro_controls_dock(
                 c,
                 left + nle_w + gap,
@@ -456,7 +456,7 @@ impl App {
         // Dock 2: SOURCES & LAYERS
         self.draw_pro_sources_dock(c, x_sources, dock_y, w_sources, docks_h, &layers);
         // Dock 3: AUDIO MIXER (with live broadcast PPM meters)
-        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks, &track_levels);
+        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
         // Dock 4: TRANSITIONS, ENCODE & BROADCAST CONTROLS
         self.draw_pro_controls_dock(
             c,
@@ -1009,6 +1009,7 @@ impl App {
         track_count: u64,
         tracks: &[(u64, bool, f64)],
         track_levels: &std::collections::BTreeMap<u64, (f32, f32)>,
+        loudness_meters: &std::collections::BTreeMap<u64, crate::planner::LiveLoudnessReading>,
     ) {
         let target_lufs = self.studio_settings.get_float("audio.target_lufs").unwrap_or(-23.0);
         let (lufs_badge, lufs_col) = match track_levels.get(&1).copied() {
@@ -1081,7 +1082,27 @@ impl App {
                 _ => "Aux Channel",
             });
             let db_label = format!("{:+.1} dB", gain_db);
-            c.txt(ix, ry + 1, iw - 146, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
+            // The live loudness filter's input and output meters, when this
+            // track's source runs the filter. Green once the output holds the
+            // target; soft while it is still moving or the block is silent.
+            let loudness = loudness_meters.get(&track_id).copied();
+            let badge = loudness.map(|reading| {
+                let fmt = |value: Option<f64>| match value {
+                    Some(v) if v.is_finite() => format!("{v:+.1}"),
+                    _ => "-".to_owned(),
+                };
+                format!("IN {} OUT {} LUFS", fmt(reading.input_lufs), fmt(reading.output_lufs))
+            });
+            let badge_col = match loudness.and_then(|reading| reading.output_lufs) {
+                Some(out) if (out - target_lufs).abs() <= 1.0 => GREEN,
+                _ => SOFT,
+            };
+            let badge_w = if badge.is_some() { 138 } else { 0 };
+            let title_w = (iw - 146).saturating_sub(badge_w);
+            c.txt(ix, ry + 1, title_w, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
+            if let (Some(text), true) = (&badge, title_w > 60) {
+                c.txt(ix + title_w + 4, ry + 1, badge_w, text, 10, false, badge_col);
+            }
             c.text(ix + iw - 144, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
 
             // Real segmented broadcast PPM meter bar: strictly measured signal only (0.0 when idle).
