@@ -564,6 +564,7 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
                 Route::post_fader(bus_out, 0.0),
                 Route::pre_fader(bus_mon, -3.0),
             ],
+            ..Default::default()
         })
         .unwrap();
     mixer.set_output_limiter(Some(LimiterSettings::default()));

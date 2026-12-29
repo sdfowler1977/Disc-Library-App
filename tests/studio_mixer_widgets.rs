@@ -1075,3 +1075,38 @@ fn the_state_documents_carry_the_defaults_the_controls_start_at() {
     assert_eq!(FADER_DEFAULT_DB, 0.0);
     assert_eq!(SYNC_OFFSET_DEFAULT_MS, 0.0);
 }
+
+#[test]
+fn balance_pan_law_and_mono_downmix_round_trip_and_refuse_invalid_values() {
+    let mut mixer = StudioAudioMixer::new();
+    let track = mixer.add_track();
+    mixer.set_balance(track, -0.35).expect("balance sets");
+    mixer
+        .set_pan_law(track, "constant_power")
+        .expect("pan law sets");
+    mixer.set_mono_downmix(track, true).expect("mono downmix sets");
+    mixer
+        .set_sync_offset_ms(track, -45.0)
+        .expect("negative sync offset sets");
+
+    let doc = mixer.to_state_json();
+    let restored = StudioAudioMixer::from_state_json(&doc).expect("state restores");
+    assert_eq!(restored, mixer);
+    let t = restored.track(track).expect("track present");
+    assert_eq!(t.balance, -0.35);
+    assert_eq!(t.pan_law, "constant_power");
+    assert!(t.mono_downmix);
+    assert_eq!(t.sync_offset_ms, -45.0);
+
+    // Scoped refusals leave the track untouched.
+    assert!(matches!(
+        mixer.set_balance(track, 1.5),
+        Err(studio_mixer_widgets::MixerError::BalanceOutOfRange { .. })
+    ));
+    assert!(matches!(
+        mixer.set_pan_law(track, "invalid_law"),
+        Err(studio_mixer_widgets::MixerError::UnknownPanLaw { .. })
+    ));
+    assert_eq!(mixer.track(track).unwrap().balance, -0.35);
+    assert_eq!(mixer.track(track).unwrap().pan_law, "constant_power");
+}
