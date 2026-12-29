@@ -108,7 +108,7 @@ mod tests {
         std::fs::write(&second, b"another body").expect("the second file is written");
         assert_ne!(
             fingerprint(&first, 8).expect("the fingerprint is taken"),
-            fingerprint(&second, 13).expect("the fingerprint is taken")
+            fingerprint(&second, 12).expect("the fingerprint is taken")
         );
         assert_ne!(
             content_digest(&first).expect("the digest is taken"),

@@ -78,6 +78,7 @@ pub mod music_video_rip;
 pub mod hdr_color;
 pub mod color_scopes;
 pub mod halftone_print;
+pub mod watercolor_effect;
 pub mod overrides;
 pub mod render_delay_filter;
 pub mod pgs_subtitles;
@@ -162,8 +163,10 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "profile.rs"]
     pub mod profile;
-    #[path = "prores.rs"]
-    pub mod prores;
+    #[path = "rdd36.rs"]
+    pub mod rdd36;
+    /// Compatibility alias for legacy callers of the SMPTE RDD 36 codec module.
+    pub use rdd36 as prores;
     #[path = "ps.rs"]
     pub mod ps;
     #[path = "quality.rs"]

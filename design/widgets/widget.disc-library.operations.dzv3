@@ -4,8 +4,37 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:90b6351c7e68e314575a77b0009b56e0f9b4d50ee1ea69f6135dc50087b6cd1f",
+  "content_digest": "sha256:a51cd1a222b3e39a1a11d5456c085ea34bcefd11f618c013f1df52cc1b9c20fd",
   "controls": {
+    "rolling_shutter": {
+      "label": "Rolling shutter",
+      "actions": [
+        "analyze",
+        "correct",
+        "preview"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "correction_strength:float",
+        "wobble_strength:float",
+        "scan_direction:choice:auto|top_down|bottom_up",
+        "readout_ms:float",
+        "exposure_ms:float",
+        "smoothing_window:uint",
+        "search_radius:uint",
+        "shear_sample_rows:uint",
+        "analysis_height:uint",
+        "refinements:uint",
+        "border:choice:reflect|clamp|crop",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "frame:uint",
+        "timestamp_ms:float"
+      ]
+    },
     "web_page": {
       "label": "Web page source",
       "actions": [
@@ -196,6 +225,22 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "watercolor_effect": {
+      "label": "Watercolour painting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "wash_strength:float",
+        "edge_intensity:float",
+        "palette_detail:uint",
+        "paper_texture:float",
+        "blend:float",
+        "paper_color:text",
+        "temporal_smooth:float",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
@@ -614,6 +659,37 @@
         "yolo:bool"
       ]
     },
+    "dds_sequence": {
+      "label": "DDS texture sequence",
+      "actions": [
+        "export",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "folder:path",
+        "output:path",
+        "compression:choice:uncompressed_rgba|uncompressed_rgba16|uncompressed_rgba16f|bc1|bc2|bc3|bc4|bc5|bc6|bc7",
+        "header:choice:classic|dx10",
+        "mipmaps:bool",
+        "alpha:choice:source|opaque|premultiplied",
+        "import_codec:choice:auto|uncompressed_rgba|prores_4444|prores_4444_xq|h264",
+        "bitrate_kbps:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "read_cache_frames:uint",
+        "memory_budget_mb:uint",
+        "workers:uint",
+        "yolo:bool"
+      ]
+    },
     "psd_sequence": {
       "label": "Layered document sequence",
       "actions": [
@@ -647,6 +723,75 @@
         "bitrate_kbps:uint"
       ]
     },
+    "farbfeld_sequence": {
+      "label": "Farbfeld sequence",
+      "actions": [
+        "export",
+        "export_timeline",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "encoding:choice:raw|gzip|zlib",
+        "compression:uint",
+        "alpha:choice:source|opaque|unpremultiply",
+        "bit_depth:choice:8|16",
+        "conversion:choice:scale|shift",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "queue_depth:uint",
+        "memory_budget_mb:uint",
+        "yolo:bool"
+      ]
+    },
+    "sgi_rgb_sequence": {
+      "label": "SGI RGB sequence export",
+      "actions": [
+        "export",
+        "export_timeline",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "timeline:path",
+        "timeline_text:text",
+        "sources:list:reel.text|path.path",
+        "bit_depth:choice:8|16",
+        "channels:choice:1|2|3|4",
+        "compression:choice:verbatim|rle",
+        "orientation:choice:left_to_right_top_to_bottom|right_to_left_top_to_bottom|left_to_right_bottom_to_top|right_to_left_bottom_to_top|left_to_right_top_to_bottom_column_plane_interleave|right_to_left_top_to_bottom_column_plane_interleave|left_to_right_bottom_to_top_column_plane_interleave|right_to_left_bottom_to_top_column_plane_interleave",
+        "name_pattern:text",
+        "frame_digits:uint",
+        "start_number:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "frame_step:uint",
+        "fps:uint",
+        "denominator:uint",
+        "image_name:text",
+        "overwrite:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "memory_budget_bytes:uint",
+        "yolo:bool",
+        "width:uint",
+        "height:uint",
+        "sample_limit:uint"
+      ]
+    },
+
     "keyframe_motion": {
       "label": "Keyframe motion",
       "fields": [
@@ -1349,6 +1494,69 @@
         "resource_mode:choice:auto|standard|performance|yolo"
       ]
     },
+    "surround_upmix": {
+      "label": "Surround upmix",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "layout:choice:5.1|7.1|2.0|3.0|4.0|5.0|6.0|6.1|7.0|2.1|4.1|5.1.2|5.1.4|5.1.6|7.1.2|7.1.4|7.1.6",
+        "mode:choice:dpl|matrix|passthrough",
+        "center_extract:float",
+        "center_gain_db:float",
+        "correlation_window_ms:float",
+        "correlation_smooth_ms:float",
+        "surround_level:float",
+        "surround_width:float",
+        "surround_delay_ms:float",
+        "surround_side_gain:float",
+        "surround_crossfeed:float",
+        "ambience:float",
+        "modulation_depth_ms:float",
+        "modulation_hz:float",
+        "surround_side_offset_ms:float",
+        "back_delay_ms:float",
+        "back_share:float",
+        "height_delay_ms:float",
+        "height_corner_hz:float",
+        "height_front_share:float",
+        "height_middle_share:float",
+        "height_rear_share:float",
+        "lfe_source:choice:extract|off|synthesize",
+        "crossover_hz:float",
+        "lfe_gain_db:float",
+        "sub_amount:float",
+        "sub_fundamental_min_hz:float",
+        "sub_fundamental_max_hz:float",
+        "sub_envelope_ms:float",
+        "bass_management:bool",
+        "bass_rolloff_hz:float",
+        "front_left_gain_db:float",
+        "front_right_gain_db:float",
+        "front_center_gain_db:float",
+        "surround_left_gain_db:float",
+        "surround_right_gain_db:float",
+        "back_gain_db:float",
+        "height_gain_db:float",
+        "binaural:bool",
+        "binaural_distance:float",
+        "binaural_notch_depth:float",
+        "peak_ceiling_db:float",
+        "limiter:bool",
+        "limiter_lookahead_ms:float",
+        "limiter_release_ms:float",
+        "track:uint",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "live_voice_chain": {
       "label": "Live voice chain",
       "fields": [
@@ -1703,6 +1911,33 @@
         "container:choice:auto|mp4|mov",
         "fade_in_ms:uint",
         "fade_out_ms:uint"
+      ]
+    },
+    "audio_visualization": {
+      "label": "Audio visualization",
+      "fields": [
+        "source:path",
+        "output:path",
+        "background:path",
+        "title:text",
+        "show_title:bool",
+        "width:uint",
+        "height:uint",
+        "fps:uint",
+        "denominator:uint",
+        "fft_size:uint",
+        "smoothing:float",
+        "frequency_scale:choice:linear|log",
+        "colors:choice:default|ember|ocean|mono",
+        "codec:choice:auto|h264|rdd36",
+        "container:choice:auto|mp4|mov",
+        "rdd36_profile:choice:proxy|lt|standard|hq|4444|4444_xq",
+        "h264_rate_control:choice:crf|cqp|vbr|cbr|lossless",
+        "h264_crf:uint",
+        "h264_bitrate_kbps:uint",
+        "audio_track_mode:choice:select|mix",
+        "audio_track:uint",
+        "workers:uint"
       ]
     },
     "render_queue": {

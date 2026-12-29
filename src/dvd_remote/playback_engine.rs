@@ -3958,6 +3958,7 @@ mod tests {
         assert_eq!(yolo_b.read_window_bytes, usize::MAX);
 
         // Verify shared config switching is respected dynamically.
+        let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
         let prev = memory_budget::set_shared_config(BudgetConfig::new(ResourceMode::Yolo));
         assert!(PlaybackBudget::active().software_caps_lifted);
         memory_budget::set_shared_config(prev);
