@@ -1780,6 +1780,12 @@ pub struct PrecisionHeader {
     pub chroma: disc_library::time_remap::ChromaSubsampling,
     pub has_alpha: bool,
     pub color: disc_library::time_remap::ColorMetadata,
+    /// True when the source container or bitstream explicitly carried colourimetry
+    /// metadata (e.g., MP4 `colr` nclx/nclc or HEVC SPS VUI) rather than a fallback.
+    pub color_explicit: bool,
+    /// Raw ICC profile bytes carried by the source container (e.g., MP4 `colr` `rICC`/`prof`),
+    /// when present.
+    pub icc_profile: Option<Vec<u8>>,
     pub is_native_yuv: bool,
     pub audio_tracks: usize,
     pub audio_track_estimated_bytes: Vec<u64>,
@@ -1919,16 +1925,17 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
     });
     let fallback_color =
         container_color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
-    let (bit_depth, chroma, has_alpha, color, is_native_yuv) = if video.codec == "v210" {
+    let (bit_depth, chroma, has_alpha, color, color_explicit, is_native_yuv) = if video.codec == "v210" {
         (
             10u8,
             disc_library::time_remap::ChromaSubsampling::Yuv422,
             false,
             fallback_color,
+            container_color.is_some(),
             true,
         )
     } else if let Some(ch) = yuv16_chroma_for_fourcc(video.codec.as_bytes()) {
-        (16u8, ch, false, fallback_color, true)
+        (16u8, ch, false, fallback_color, container_color.is_some(), true)
     } else if video.codec == "png " {
         let (bd, alpha) = probe_mp4_png_depth_alpha(path, video);
         (
@@ -1936,6 +1943,7 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             disc_library::time_remap::ChromaSubsampling::Yuv444,
             alpha,
             fallback_color,
+            container_color.is_some(),
             false,
         )
     } else if video.codec == "b64a" {
@@ -1944,6 +1952,7 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             disc_library::time_remap::ChromaSubsampling::Yuv444,
             true,
             fallback_color,
+            container_color.is_some(),
             false,
         )
     } else if let Some(profile) = codec_fourcc(&video.codec)
@@ -1960,6 +1969,7 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             },
             profile.is_444(),
             fallback_color,
+            container_color.is_some(),
             false,
         )
     } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
@@ -1980,6 +1990,7 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             ch,
             false,
             container_color.or(sps_col).unwrap_or(fallback_color),
+            container_color.is_some() || sps_col.is_some(),
             true,
         )
     } else {
@@ -1988,6 +1999,7 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             disc_library::time_remap::ChromaSubsampling::Yuv420,
             false,
             fallback_color,
+            container_color.is_some(),
             true,
         )
     };
@@ -2034,6 +2046,8 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         chroma,
         has_alpha,
         color,
+        color_explicit,
+        icc_profile: video.color_icc.clone(),
         is_native_yuv,
         audio_tracks: sound_tracks.len(),
         audio_track_estimated_bytes,
@@ -2065,6 +2079,8 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
                     chroma: idx.chroma,
                     has_alpha: idx.has_alpha,
                     color: idx.color,
+                    color_explicit: idx.color_explicit,
+                    icc_profile: None,
                     is_native_yuv: !idx.has_alpha,
                     audio_tracks: idx.audio_tracks,
                     audio_track_estimated_bytes: idx.audio_track_estimated_bytes,
@@ -2092,6 +2108,8 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
                         chroma: idx.chroma,
                         has_alpha: idx.has_alpha,
                         color: disc_library::time_remap::ColorMetadata::bt709(),
+                        color_explicit: false,
+                        icc_profile: None,
                         is_native_yuv,
                         audio_tracks: idx.audio_tracks,
                         audio_track_estimated_bytes: idx.audio_track_estimated_bytes,
@@ -2120,6 +2138,7 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             width, height, fps, frame_count, bit_depth: 8,
             chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
             has_alpha: false, color: disc_library::time_remap::ColorMetadata::bt709(),
+            color_explicit: false, icc_profile: None,
             is_native_yuv: false, audio_tracks: 0,
             audio_track_estimated_bytes: Vec::new(), audio_track_compressed_bytes: Vec::new(),
             audio_track_decode_peak_bytes: Vec::new(), estimated_audio_bytes: 0,
@@ -2158,6 +2177,8 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
         has_alpha: false,
         color: disc_library::time_remap::ColorMetadata::bt709(),
+        color_explicit: false,
+        icc_profile: None,
         is_native_yuv: false,
         audio_tracks,
         audio_track_estimated_bytes: if audio_tracks > 0 { vec![est_audio] } else { Vec::new() },
@@ -2307,6 +2328,8 @@ impl PrecisionVideoReader {
                 chroma: index.chroma,
                 has_alpha: index.has_alpha,
                 color: index.color,
+                color_explicit: index.color_explicit,
+                icc_profile: None,
                 is_native_yuv: !index.has_alpha,
                 audio_tracks: index.audio_tracks,
                 audio_track_estimated_bytes: index.audio_track_estimated_bytes.clone(),
@@ -2352,6 +2375,8 @@ impl PrecisionVideoReader {
                     chroma: index.chroma,
                     has_alpha: index.has_alpha,
                     color: disc_library::time_remap::ColorMetadata::bt709(),
+                    color_explicit: false,
+                    icc_profile: None,
                     is_native_yuv,
                     audio_tracks: index.audio_tracks,
                     audio_track_estimated_bytes: index.audio_track_estimated_bytes.clone(),
@@ -2402,6 +2427,8 @@ impl PrecisionVideoReader {
             chroma: clip.chroma,
             has_alpha: clip.has_alpha,
             color: clip.color,
+            color_explicit: clip.color != disc_library::time_remap::ColorMetadata::bt709(),
+            icc_profile: None,
             is_native_yuv,
             audio_tracks: clip.audio.len(),
             audio_track_estimated_bytes: audio_track_estimated_bytes.clone(),
