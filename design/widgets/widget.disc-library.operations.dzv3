@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b6a12d8e089d5917d0fd6bd5423ea639e11d7647f0493f925eff645c812c2acd",
+  "content_digest": "sha256:86c09f9505cf9e6a2444b6c55789c52c7c0c48ced5c5b08f513124334a8b7589",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -225,6 +225,22 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "watercolor_effect": {
+      "label": "Watercolour painting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "wash_strength:float",
+        "edge_intensity:float",
+        "palette_detail:uint",
+        "paper_texture:float",
+        "blend:float",
+        "paper_color:text",
+        "temporal_smooth:float",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
