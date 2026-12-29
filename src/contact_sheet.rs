@@ -1496,6 +1496,7 @@ mod tests {
         use std::time::Duration;
 
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let saved = crate::memory_budget::shared_config();
         struct Restore(crate::memory_budget::BudgetConfig);
         impl Drop for Restore {

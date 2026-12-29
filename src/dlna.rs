@@ -5499,6 +5499,7 @@ mod tests {
     #[test]
     fn standard_connection_budget_refuses_excess_with_scoped_503_and_yolo_lifts_it() {
         let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let saved_budget = crate::memory_budget::shared_config();
         struct RestoreBudget(crate::memory_budget::BudgetConfig);
         impl Drop for RestoreBudget {
@@ -5667,6 +5668,7 @@ mod tests {
     #[test]
     fn http_connection_rejects_oversized_body_with_413_and_allows_yolo_uncapped() {
         let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let saved_budget = crate::memory_budget::shared_config();
         struct RestoreBudget(crate::memory_budget::BudgetConfig);
         impl Drop for RestoreBudget {
@@ -6461,6 +6463,7 @@ mod tests {
     #[test]
     fn runtime_configurable_resource_parameters_take_effect_without_hard_caps() {
         let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let saved_budget = crate::memory_budget::shared_config();
         struct RestoreBudget(crate::memory_budget::BudgetConfig);
         impl Drop for RestoreBudget {

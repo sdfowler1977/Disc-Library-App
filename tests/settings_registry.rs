@@ -2859,3 +2859,71 @@ fn jpeg_xl_sequence_export_read_cache_frames_setting_defaults_zero_and_round_tri
     );
     assert!(registry.audit().is_empty());
 }
+
+#[test]
+fn audio_visualization_fft_size_respects_memory_budget_and_yolo_uncapped() {
+    let mut registry = SettingsRegistry::new();
+
+    // No fixed 65,536 ceiling: 131,072 is accepted under ordinary host RAM.
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect("131072-point FFT should be accepted without a fixed 65536 ceiling");
+    assert_eq!(
+        registry.get_int("audio_visualization.fft_size").unwrap(),
+        131_072
+    );
+
+    // Non-power-of-two and below-64 values remain refused.
+    assert!(registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(100_000))
+        .is_err());
+    assert!(registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(32))
+        .is_err());
+
+    // Under a tight 2 MiB Standard ceiling, 131,072 (~3.67 MiB) is refused
+    // because it exceeds the active Standard budget.
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(2048))
+        .unwrap();
+    registry
+        .set_user(
+            "memory_budget.ceiling_bytes",
+            SettingValue::Int(2 * 1024 * 1024),
+        )
+        .unwrap();
+    let refused = registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect_err("over-budget FFT size must be refused in Standard mode");
+    assert!(
+        refused.to_string().contains("Standard"),
+        "refusal should name Standard budget: {refused}"
+    );
+
+    // Switching to YOLO lifts software memory budget caps.
+    registry
+        .set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+        .unwrap();
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect("YOLO mode lifts software FFT memory cap");
+    assert_eq!(
+        registry.get_int("audio_visualization.fft_size").unwrap(),
+        131_072
+    );
+
+    // Profile, H.264 rate control, multi-track, and worker settings are registered.
+    for (key, value) in [
+        ("audio_visualization.rdd36_profile", SettingValue::Text("4444".into())),
+        ("audio_visualization.h264_rate_control", SettingValue::Text("cqp".into())),
+        ("audio_visualization.h264_crf", SettingValue::Int(14)),
+        ("audio_visualization.h264_bitrate_kbps", SettingValue::Int(6000)),
+        ("audio_visualization.audio_track_mode", SettingValue::Text("mix".into())),
+        ("audio_visualization.audio_track", SettingValue::Int(2)),
+        ("audio_visualization.workers", SettingValue::Int(16)),
+    ] {
+        registry
+            .set_user(key, value)
+            .unwrap_or_else(|e| panic!("failed setting {key}: {e}"));
+    }
+}
