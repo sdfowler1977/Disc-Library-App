@@ -6784,9 +6784,19 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
     ),
     (
+        "library_search",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, min_duration_seconds, max_duration_seconds, has_duplicate, sort, limit, offset, saved, name)",
+        "{}",
+    ),
+    (
         "midi_control",
         "MIDI control-surface mapping for studio and library actions (devices, state, profiles, actions, profile_save, profile_delete, profile_activate, profile_export, profile_import, bind, unbind, learn_start, learn_cancel, feedback, run, listen)",
         "{}",
+    ),
+    (
+        "rolling_shutter",
+        "Rolling-shutter correction for video: measures the per-row shear and the inter-frame motion of the real pictures and de-skews, de-wobbles and removes partial-exposure distortion (analyze, correct or preview; source, output, report, correction_strength, wobble_strength, scan_direction, readout_ms, exposure_ms, smoothing_window, search_radius, shear_sample_rows, analysis_height, refinements, border, workers, bitrate_kbps, audio_bitrate_kbps, frame, timestamp_ms)",
+        r#"{"correction_strength":1,"wobble_strength":0.5,"scan_direction":"auto","readout_ms":0,"exposure_ms":0,"smoothing_window":0,"search_radius":0,"shear_sample_rows":24,"analysis_height":0,"refinements":4,"border":"reflect","workers":0,"bitrate_kbps":8000,"audio_bitrate_kbps":256}"#,
     ),
     (
         "timecode_slate",
@@ -12589,6 +12599,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("vhs.chroma_shift_x", "Analog chroma horizontal shift", 0, Unit::Pixels, Rule::AnyInt),
         ("vhs.chroma_shift_y", "Analog chroma vertical shift", 0, Unit::Pixels, Rule::AnyInt),
         ("compute.parallel_encodes", "Parallel encode workers (zero auto)", 0, Unit::Count, Rule::NonNegative),
+        ("compute.io_chunk_bytes", "Conversion I/O chunk size in bytes (zero auto)", 0, Unit::Bytes, Rule::NonNegative),
         ("compute.threads", "Software encoder threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.memory_budget_mb", "Working memory budget (zero auto)", 0, Unit::Megabytes, Rule::NonNegative),
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
@@ -12855,6 +12866,47 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.default_sort",
+        "Default sort field for library searches",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("title".to_owned()),
+        Rule::Choice(&[
+            "title",
+            "year",
+            "size",
+            "duration",
+            "path",
+            "modified",
+            "format",
+            "resolution",
+            "genre",
+            "collection",
+        ]),
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.saved_path",
+        "Library search saved-searches folder or file (empty for default)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.workers",
+        "Parallel container-probe workers for library search indexing (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
         BOTH_MODES,
         3,
     ));
