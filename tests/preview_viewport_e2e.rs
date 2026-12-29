@@ -2423,6 +2423,7 @@ fn concurrent_preview_inspect_enforces_shared_memory_budget_across_threads() {
             let _ = apply_shared_config(self.0);
         }
     }
+    let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
     let _restore = BudgetRestore(shared_config());
 
     let root = workspace("concurrent-inspect-budget");
