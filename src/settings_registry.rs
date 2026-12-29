@@ -6618,6 +6618,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
     ),
     (
+        "audio_vibrato",
+        "Vibrato for audio files and video soundtracks. Set waveform (sine, triangle or smoothed_square), rate_hz, depth_cents, phase_deg, fade_in_ms, stereo_offset_deg, mix (0 dry to 1 wet) and square_smoothing. Supply source and output. Track 0 processes all tracks in file order. The result reports compensated latency per track.",
+        r#"{"waveform":"sine","rate_hz":5,"depth_cents":35,"phase_deg":0,"fade_in_ms":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.1,"track":0,"format":"auto","bitrate_kbps":0,"buffer_frames":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
         "audio_reverb",
         "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
         r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,

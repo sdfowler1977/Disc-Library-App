@@ -919,6 +919,11 @@ fn scan_matroska_header_and_clusters(
     matroska_header(file, budget, None)
 }
 
+pub(crate) fn matroska_tracks(path: &Path) -> Result<Vec<MkvTrack>, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    Ok(scan_matroska_header_and_clusters(&mut file, &mut ParseBudget::system())?.tracks)
+}
+
 fn matroska_header(
     file: &mut File,
     budget: &mut ParseBudget,

@@ -7228,6 +7228,9 @@ pub fn help() -> String {
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
+         --audio-vibrato SOURCE OUTPUT [--waveform sine|triangle|smoothed_square] [--rate-hz HZ] [--depth-cents CENTS]\n\
+             [--phase-deg DEGREES] [--stereo-offset-deg DEGREES] [--fade-in-ms MS] [--mix WET] [--square-smoothing FRACTION]\n\
+             [--track NUMBER] [--format FORMAT] [--bitrate-kbps RATE] [--buffer-frames N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
@@ -7348,6 +7351,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "audio_vibrato" {
+        return crate::vibrato::arguments(args);
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -8011,6 +8017,9 @@ fn operation_defaults_inner(
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
+    if name == "audio_vibrato" {
+        crate::vibrato::validate_defaults(&values)?;
+    }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
@@ -8501,6 +8510,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "audio_vibrato" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::vibrato::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8674,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn vibrato_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_vibrato", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9062,7 +9080,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10390,6 +10408,10 @@ fn run_operation_inner(
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
+        }
+        "audio_vibrato" => {
+            sync_memory_budget_settings()?;
+            crate::vibrato::operation(&x, None)
         }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
