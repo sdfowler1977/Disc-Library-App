@@ -188,6 +188,38 @@ struct AudioTrackState {
     muted: bool,
     gain_db: f64,
     solo: bool,
+    balance: f64,
+    pan_law: disc_library::studio_audio_mixer::PanLaw,
+    mono_downmix: bool,
+    sync_offset_ms: f64,
+    smoothing_ms: f64,
+}
+
+impl Default for AudioTrackState {
+    fn default() -> Self {
+        Self {
+            muted: false,
+            gain_db: 0.0,
+            solo: false,
+            balance: 0.0,
+            pan_law: disc_library::studio_audio_mixer::PanLaw::Balance,
+            mono_downmix: false,
+            sync_offset_ms: 0.0,
+            smoothing_ms: 10.0,
+        }
+    }
+}
+
+impl AudioTrackState {
+    fn to_balance_sync(&self) -> disc_library::studio_audio_mixer::SourceBalanceSyncConfig {
+        disc_library::studio_audio_mixer::SourceBalanceSyncConfig {
+            balance: self.balance,
+            pan_law: self.pan_law,
+            mono_downmix: self.mono_downmix,
+            sync_offset_ms: self.sync_offset_ms,
+            smoothing_ms: self.smoothing_ms,
+        }
+    }
 }
 
 /// The encode profile the studio records with.
@@ -434,7 +466,17 @@ impl StudioState {
         self.audio.retain(|&id, _| id < 3 && id < new_first);
         for (i, input) in inputs.iter().enumerate() {
             self.audio.insert(i as u64 + 3, AudioTrackState {
-                muted: input.mute, gain_db: input.gain_db, solo: input.solo,
+                muted: input.mute,
+                gain_db: input.gain_db,
+                solo: input.solo,
+                balance: input.balance,
+                pan_law: input.pan_law,
+                mono_downmix: input.mono_downmix,
+                sync_offset_ms: input.sync_offset_ms,
+                smoothing_ms: limits
+                    .get_float("audio.transition_smoothing_ms")
+                    .unwrap_or(10.0)
+                    .max(0.0),
             });
         }
         for (id, state) in previous {
@@ -444,6 +486,11 @@ impl StudioState {
         }
         control.tracks = self.audio.iter().map(|(&id, s)| (id, (s.muted, s.gain_db))).collect();
         control.solo_tracks = self.audio.iter().filter_map(|(&id, s)| s.solo.then_some(id)).collect();
+        control.track_balance = self
+            .audio
+            .iter()
+            .map(|(&id, s)| (id, s.to_balance_sync()))
+            .collect();
         self.application_inputs = inputs;
         Ok(())
     }
@@ -1428,16 +1475,78 @@ fn find_scene(scenes: &SceneSet, target: &str) -> Option<usize> {
     scenes.scenes.iter().position(|s| s.name == target)
 }
 
+fn validate_live_track_sync_budget(
+    st: &StudioState,
+    policy: &disc_library::memory_budget::BudgetPolicy,
+    track: u64,
+    sync_offset_ms: f64,
+) -> R<()> {
+    let sample_rate = st
+        .limits
+        .get_int("audio.sample_rate_hz")
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(48_000);
+    let channels = match st.limits.get_text("audio.channels").ok().as_deref() {
+        Some("mono") => 1,
+        Some("surround_2_1") => 3,
+        Some("surround_4_0") => 4,
+        Some("surround_5_1") => 6,
+        Some("surround_7_1") => 8,
+        _ => 2,
+    };
+    let global_sync_ms = st.limits.get_int("audio.sync_offset_ms").unwrap_or(0) as f64;
+    let master_track_ms = if track == 1 {
+        sync_offset_ms
+    } else {
+        st.audio.get(&1).map_or(0.0, |s| s.sync_offset_ms)
+    };
+    let mut source_offsets: Vec<f64> = Vec::new();
+    let mut saw_target = track == 1;
+    for (&tid, state) in &st.audio {
+        if tid <= 1 {
+            continue;
+        }
+        if tid == track {
+            source_offsets.push(sync_offset_ms);
+            saw_target = true;
+        } else {
+            source_offsets.push(state.sync_offset_ms);
+        }
+    }
+    if !saw_target {
+        source_offsets.push(sync_offset_ms);
+    }
+    if source_offsets.iter().any(|&off| off < 0.0)
+        && !source_offsets.iter().any(|&off| off >= 0.0)
+    {
+        source_offsets.push(0.0);
+    }
+    disc_library::studio_audio_mixer::validate_sync_delay_group_against_budget(
+        &source_offsets,
+        global_sync_ms + master_track_ms,
+        sample_rate,
+        channels,
+        policy,
+    )?;
+    Ok(())
+}
+
 fn audio_track(st: &mut StudioState, track: u64) -> R<&mut AudioTrackState> {
     let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
     if track == 0 || (configured > 0 && track > st.track_count) {
         return Err(format!("The studio carries {} audio tracks numbered from 1", st.track_count));
     }
     if configured == 0 { st.track_count = st.track_count.max(track); }
+    let default_smoothing = st
+        .limits
+        .get_float("audio.transition_smoothing_ms")
+        .unwrap_or(10.0)
+        .max(0.0);
     Ok(st.audio.entry(track).or_insert(AudioTrackState {
-        muted: false,
-        gain_db: 0.0,
-        solo: false,
+        smoothing_ms: default_smoothing,
+        ..AudioTrackState::default()
     }))
 }
 
@@ -1485,6 +1594,13 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             let muted = state.is_some_and(|s| s.muted);
             let solo = state.is_some_and(|s| s.solo);
             let gain_db = state.map_or(0.0, |s| s.gain_db);
+            let balance = state.map_or(0.0, |s| s.balance);
+            let pan_law = state
+                .map(|s| s.pan_law)
+                .unwrap_or(disc_library::studio_audio_mixer::PanLaw::Balance);
+            let mono_downmix = state.is_some_and(|s| s.mono_downmix);
+            let sync_offset_ms = state.map_or(0.0, |s| s.sync_offset_ms);
+            let smoothing_ms = state.map_or(10.0, |s| s.smoothing_ms);
             let (lvl, pk) = if muted || (any_solo && !solo && track >= 2) {
                 (0.0f32, 0.0f32)
             } else {
@@ -1498,6 +1614,11 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
                 "muted": muted,
                 "solo": solo,
                 "gain_db": gain_db,
+                "balance": balance,
+                "pan_law": pan_law.as_str(),
+                "mono_downmix": mono_downmix,
+                "sync_offset_ms": sync_offset_ms,
+                "smoothing_ms": smoothing_ms,
                 "level": lvl,
                 "peak": pk,
             })
@@ -1831,6 +1952,64 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
                 if !parsed.is_finite() {
                     return Err(format!(
                         "line {}: 'audio_gain' gain_db must be finite",
+                        action.line
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "audio_balance" => {
+            check_allowed_keys(&["track", "balance", "pan_law", "smoothing_ms"])?;
+            require_static_u64("track", true)?;
+            let bal = require_non_empty("balance")?;
+            if !has_template_placeholder(bal) {
+                let parsed = bal.parse::<f64>().map_err(|_| {
+                    format!("line {}: 'audio_balance' balance='{bal}' must be a number", action.line)
+                })?;
+                if !parsed.is_finite() || !(-1.0..=1.0).contains(&parsed) {
+                    return Err(format!(
+                        "line {}: 'audio_balance' balance must be between -1.0 and 1.0",
+                        action.line
+                    ));
+                }
+            }
+            if let Some(law) = find("pan_law").filter(|v| !has_template_placeholder(v)) {
+                if disc_library::studio_audio_mixer::PanLaw::parse(law).is_none() {
+                    return Err(format!(
+                        "line {}: 'audio_balance' unknown pan_law '{law}'",
+                        action.line
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "audio_mono_downmix" => {
+            check_allowed_keys(&["track", "mono_downmix", "smoothing_ms"])?;
+            require_static_u64("track", true)?;
+            if let Some(m) = find("mono_downmix").filter(|v| !has_template_placeholder(v)) {
+                if !matches!(m, "true" | "false") {
+                    return Err(format!(
+                        "line {}: 'audio_mono_downmix' mono_downmix='{m}' must be true or false",
+                        action.line
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "audio_sync_offset" => {
+            check_allowed_keys(&["track", "sync_offset_ms", "smoothing_ms"])?;
+            require_static_u64("track", true)?;
+            let offset = require_non_empty("sync_offset_ms")?;
+            if !has_template_placeholder(offset) {
+                let parsed = offset.parse::<f64>().map_err(|_| {
+                    format!(
+                        "line {}: 'audio_sync_offset' sync_offset_ms='{offset}' must be a finite number",
+                        action.line
+                    )
+                })?;
+                if !parsed.is_finite() {
+                    return Err(format!(
+                        "line {}: 'audio_sync_offset' sync_offset_ms must be finite",
                         action.line
                     ));
                 }
@@ -2881,6 +3060,13 @@ impl Studio {
         let track1 = st.audio.get(&1);
         let audio_muted = track1.is_some_and(|t| t.muted);
         let audio_gain_db = track1.map_or(0.0, |t| t.gain_db);
+        let audio_balance = track1.map_or(0.0, |t| t.balance);
+        let audio_pan_law = track1
+            .map(|t| t.pan_law.as_str())
+            .unwrap_or("balance")
+            .to_owned();
+        let audio_mono_downmix = track1.is_some_and(|t| t.mono_downmix);
+        let audio_sync_offset_ms = track1.map_or(0.0, |t| t.sync_offset_ms);
         let replay = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
         let metrics = st
             .control
@@ -2937,6 +3123,16 @@ impl Studio {
         );
         let _ = variables.insert("audio.muted", PlaybookValue::Bool(audio_muted));
         let _ = variables.insert("audio.gain_db", PlaybookValue::Num(audio_gain_db));
+        let _ = variables.insert("audio.balance", PlaybookValue::Num(audio_balance));
+        let _ = variables.insert("audio.pan_law", PlaybookValue::Str(audio_pan_law));
+        let _ = variables.insert(
+            "audio.mono_downmix",
+            PlaybookValue::Bool(audio_mono_downmix),
+        );
+        let _ = variables.insert(
+            "audio.sync_offset_ms",
+            PlaybookValue::Num(audio_sync_offset_ms),
+        );
         if let Some(m) = metrics {
             let _ = variables.insert("audio.active", PlaybookValue::Bool(m.audio_active));
             let _ = variables.insert(
@@ -4695,6 +4891,331 @@ impl Studio {
         Ok(result)
     }
 
+    fn audio_balance(
+        &self,
+        track: u64,
+        balance: f64,
+        pan_law: Option<&str>,
+        smoothing_ms: Option<f64>,
+    ) -> R<V> {
+        if !balance.is_finite() || !(-1.0..=1.0).contains(&balance) {
+            return Err("The track balance must be a finite number between -1.0 and 1.0".into());
+        }
+        let parsed_law = match pan_law {
+            None => None,
+            Some(raw) => Some(
+                disc_library::studio_audio_mixer::PanLaw::parse(raw).ok_or_else(|| {
+                    format!(
+                        "Unknown pan_law '{raw}'; use one of: balance, constant_power, equal_power_balance"
+                    )
+                })?,
+            ),
+        };
+        if let Some(ms) = smoothing_ms {
+            if !ms.is_finite() || ms < 0.0 {
+                return Err("smoothing_ms must be a finite non-negative number".into());
+            }
+        }
+        let (result, event) = {
+            let mut st = self.lock();
+            let state = audio_track(&mut st, track)?;
+            state.balance = balance;
+            if let Some(law) = parsed_law {
+                state.pan_law = law;
+            }
+            if let Some(ms) = smoothing_ms {
+                state.smoothing_ms = ms;
+            }
+            let cfg = state.to_balance_sync();
+            let (muted, solo, gain_db) = (state.muted, state.solo, state.gain_db);
+            st.control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .track_balance
+                .insert(track, cfg);
+            let event = self.log(
+                &mut st,
+                "audio_track_changed",
+                &format!(
+                    "track={track} balance={} pan_law={} mono_downmix={} sync_offset_ms={}",
+                    cfg.balance,
+                    cfg.pan_law.as_str(),
+                    cfg.mono_downmix,
+                    cfg.sync_offset_ms
+                ),
+            );
+            (
+                json!({
+                    "track": track,
+                    "muted": muted,
+                    "solo": solo,
+                    "gain_db": gain_db,
+                    "balance": cfg.balance,
+                    "pan_law": cfg.pan_law.as_str(),
+                    "mono_downmix": cfg.mono_downmix,
+                    "sync_offset_ms": cfg.sync_offset_ms,
+                    "smoothing_ms": cfg.smoothing_ms,
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn audio_mono_downmix(
+        &self,
+        track: u64,
+        mono_downmix: Option<bool>,
+        smoothing_ms: Option<f64>,
+    ) -> R<V> {
+        if let Some(ms) = smoothing_ms {
+            if !ms.is_finite() || ms < 0.0 {
+                return Err("smoothing_ms must be a finite non-negative number".into());
+            }
+        }
+        let (result, event) = {
+            let mut st = self.lock();
+            let state = audio_track(&mut st, track)?;
+            state.mono_downmix = mono_downmix.unwrap_or(!state.mono_downmix);
+            if let Some(ms) = smoothing_ms {
+                state.smoothing_ms = ms;
+            }
+            let cfg = state.to_balance_sync();
+            let (muted, solo, gain_db) = (state.muted, state.solo, state.gain_db);
+            st.control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .track_balance
+                .insert(track, cfg);
+            let event = self.log(
+                &mut st,
+                "audio_track_changed",
+                &format!(
+                    "track={track} mono_downmix={} balance={} pan_law={} sync_offset_ms={}",
+                    cfg.mono_downmix,
+                    cfg.balance,
+                    cfg.pan_law.as_str(),
+                    cfg.sync_offset_ms
+                ),
+            );
+            (
+                json!({
+                    "track": track,
+                    "muted": muted,
+                    "solo": solo,
+                    "gain_db": gain_db,
+                    "balance": cfg.balance,
+                    "pan_law": cfg.pan_law.as_str(),
+                    "mono_downmix": cfg.mono_downmix,
+                    "sync_offset_ms": cfg.sync_offset_ms,
+                    "smoothing_ms": cfg.smoothing_ms,
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn audio_sync_offset(
+        &self,
+        track: u64,
+        sync_offset_ms: f64,
+        smoothing_ms: Option<f64>,
+    ) -> R<V> {
+        if !sync_offset_ms.is_finite() {
+            return Err("sync_offset_ms must be a finite number of milliseconds".into());
+        }
+        if let Some(ms) = smoothing_ms {
+            if !ms.is_finite() || ms < 0.0 {
+                return Err("smoothing_ms must be a finite non-negative number".into());
+            }
+        }
+        let policy = crate::engine_cli::effective_memory_budget_policy()
+            .unwrap_or_else(|_| disc_library::memory_budget::shared_system_policy());
+        let (result, event) = {
+            let mut st = self.lock();
+            let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
+            if track == 0 || (configured > 0 && track > st.track_count) {
+                return Err(format!("The studio carries {} audio tracks numbered from 1", st.track_count));
+            }
+            validate_live_track_sync_budget(&st, &policy, track, sync_offset_ms)?;
+            let state = audio_track(&mut st, track)?;
+            state.sync_offset_ms = sync_offset_ms;
+            if let Some(ms) = smoothing_ms {
+                state.smoothing_ms = ms;
+            }
+            let cfg = state.to_balance_sync();
+            let (muted, solo, gain_db) = (state.muted, state.solo, state.gain_db);
+            st.control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .track_balance
+                .insert(track, cfg);
+            let event = self.log(
+                &mut st,
+                "audio_track_changed",
+                &format!(
+                    "track={track} sync_offset_ms={} balance={} pan_law={} mono_downmix={}",
+                    cfg.sync_offset_ms,
+                    cfg.balance,
+                    cfg.pan_law.as_str(),
+                    cfg.mono_downmix
+                ),
+            );
+            (
+                json!({
+                    "track": track,
+                    "muted": muted,
+                    "solo": solo,
+                    "gain_db": gain_db,
+                    "balance": cfg.balance,
+                    "pan_law": cfg.pan_law.as_str(),
+                    "mono_downmix": cfg.mono_downmix,
+                    "sync_offset_ms": cfg.sync_offset_ms,
+                    "smoothing_ms": cfg.smoothing_ms,
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audio_source_mix(
+        &self,
+        track: u64,
+        gain_db: Option<f64>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+        balance: Option<f64>,
+        pan_law: Option<&str>,
+        mono_downmix: Option<bool>,
+        sync_offset_ms: Option<f64>,
+        smoothing_ms: Option<f64>,
+    ) -> R<V> {
+        if let Some(g) = gain_db {
+            if !g.is_finite() {
+                return Err("The track gain must be a finite number of decibels".into());
+            }
+        }
+        if let Some(b) = balance {
+            if !b.is_finite() || !(-1.0..=1.0).contains(&b) {
+                return Err("The track balance must be a finite number between -1.0 and 1.0".into());
+            }
+        }
+        let parsed_law = match pan_law {
+            None => None,
+            Some(raw) => Some(
+                disc_library::studio_audio_mixer::PanLaw::parse(raw).ok_or_else(|| {
+                    format!(
+                        "Unknown pan_law '{raw}'; use one of: balance, constant_power, equal_power_balance"
+                    )
+                })?,
+            ),
+        };
+        if let Some(off) = sync_offset_ms {
+            if !off.is_finite() {
+                return Err("sync_offset_ms must be a finite number of milliseconds".into());
+            }
+        }
+        if let Some(ms) = smoothing_ms {
+            if !ms.is_finite() || ms < 0.0 {
+                return Err("smoothing_ms must be a finite non-negative number".into());
+            }
+        }
+        let policy = if sync_offset_ms.is_some() {
+            Some(
+                crate::engine_cli::effective_memory_budget_policy()
+                    .unwrap_or_else(|_| disc_library::memory_budget::shared_system_policy()),
+            )
+        } else {
+            None
+        };
+        let (result, event) = {
+            let mut st = self.lock();
+            if let Some(g) = gain_db {
+                let defaults = st.limits.get_text("studio_audio_mixer").map_err(|e| e.to_string())?;
+                let options = serde_json::from_str(&defaults)
+                    .map_err(|e| format!("studio.json: studio_audio_mixer: {e}"))?;
+                crate::sound::check_gain(&options, g)?;
+            }
+            if let (Some(off), Some(policy)) = (sync_offset_ms, policy.as_ref()) {
+                let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
+                if track == 0 || (configured > 0 && track > st.track_count) {
+                    return Err(format!("The studio carries {} audio tracks numbered from 1", st.track_count));
+                }
+                validate_live_track_sync_budget(&st, policy, track, off)?;
+            }
+            let state = audio_track(&mut st, track)?;
+            if let Some(g) = gain_db {
+                state.gain_db = g;
+            }
+            if let Some(m) = mute {
+                state.muted = m;
+            }
+            if let Some(s) = solo {
+                state.solo = s;
+            }
+            if let Some(b) = balance {
+                state.balance = b;
+            }
+            if let Some(l) = parsed_law {
+                state.pan_law = l;
+            }
+            if let Some(md) = mono_downmix {
+                state.mono_downmix = md;
+            }
+            if let Some(off) = sync_offset_ms {
+                state.sync_offset_ms = off;
+            }
+            if let Some(ms) = smoothing_ms {
+                state.smoothing_ms = ms;
+            }
+            let cfg = state.to_balance_sync();
+            let (muted, now_solo, cur_gain) = (state.muted, state.solo, state.gain_db);
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.tracks.insert(track, (muted, cur_gain));
+                if now_solo {
+                    ctrl.solo_tracks.insert(track);
+                } else {
+                    ctrl.solo_tracks.remove(&track);
+                }
+                ctrl.track_balance.insert(track, cfg);
+            }
+            let event = self.log(
+                &mut st,
+                "audio_track_changed",
+                &format!(
+                    "track={track} muted={muted} solo={now_solo} gain_db={cur_gain} balance={} pan_law={} mono_downmix={} sync_offset_ms={}",
+                    cfg.balance,
+                    cfg.pan_law.as_str(),
+                    cfg.mono_downmix,
+                    cfg.sync_offset_ms
+                ),
+            );
+            (
+                json!({
+                    "track": track,
+                    "muted": muted,
+                    "solo": now_solo,
+                    "gain_db": cur_gain,
+                    "balance": cfg.balance,
+                    "pan_law": cfg.pan_law.as_str(),
+                    "mono_downmix": cfg.mono_downmix,
+                    "sync_offset_ms": cfg.sync_offset_ms,
+                    "smoothing_ms": cfg.smoothing_ms,
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
     fn encode_profile_select(&self, codec: &str, preference: Option<&str>) -> R<V> {
         let codec = codec.to_ascii_lowercase();
         if !CODECS.contains(&codec.as_str()) {
@@ -5435,6 +5956,10 @@ impl Studio {
             was_capturing: bool,
             was_streaming: bool,
             ctrl_tracks: std::collections::BTreeMap<u64, (bool, f64)>,
+            ctrl_track_balance: std::collections::BTreeMap<
+                u64,
+                disc_library::studio_audio_mixer::SourceBalanceSyncConfig,
+            >,
         }
         struct MacroDepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for MacroDepthGuard<'_> {
@@ -5461,6 +5986,7 @@ impl Studio {
                 was_capturing: st.capture_running(),
                 was_streaming: st.stream_running(),
                 ctrl_tracks: ctrl.tracks.clone(),
+                ctrl_track_balance: ctrl.track_balance.clone(),
             }
         };
         let deferred_start = self
@@ -5544,6 +6070,7 @@ impl Studio {
                     }
                     ctrl.selected_transition = st.transition.clone();
                     ctrl.tracks = snapshot.ctrl_tracks;
+                    ctrl.track_balance = snapshot.ctrl_track_balance;
                 }
                 Err(error)
             }
@@ -6738,6 +7265,32 @@ impl Studio {
                     .ok_or("Provide gain_db")?;
                 self.audio_gain(count("track")?, gain)
             }
+            "audio_balance" => {
+                let bal = find("balance")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .ok_or("Provide balance")?;
+                let smoothing = find("smoothing_ms").and_then(|v| v.parse::<f64>().ok());
+                self.audio_balance(count("track")?, bal, find("pan_law"), smoothing)
+            }
+            "audio_mono_downmix" => {
+                let mono = match find("mono_downmix") {
+                    None => None,
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    Some(other) => {
+                        return Err(format!("The mono_downmix flag '{other}' is not true or false"))
+                    }
+                };
+                let smoothing = find("smoothing_ms").and_then(|v| v.parse::<f64>().ok());
+                self.audio_mono_downmix(count("track")?, mono, smoothing)
+            }
+            "audio_sync_offset" => {
+                let offset = find("sync_offset_ms")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .ok_or("Provide sync_offset_ms")?;
+                let smoothing = find("smoothing_ms").and_then(|v| v.parse::<f64>().ok());
+                self.audio_sync_offset(count("track")?, offset, smoothing)
+            }
             "encode_profile" => self.encode_profile_select(required("codec")?, find("preference")),
             "replay_save" => self.replay_save(
                 count("duration_seconds")?,
@@ -7507,6 +8060,53 @@ impl State {
     pub(crate) fn studio_audio_gain(&self, track: u64, gain_db: f64) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.audio_gain(track, gain_db)
+    }
+    pub(crate) fn studio_audio_balance(
+        &self,
+        track: u64,
+        balance: f64,
+        pan_law: Option<&str>,
+        smoothing_ms: Option<f64>,
+    ) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared
+            .studio
+            .audio_balance(track, balance, pan_law, smoothing_ms)
+    }
+    pub(crate) fn studio_audio_mono_downmix(
+        &self,
+        track: u64,
+        mono_downmix: Option<bool>,
+        smoothing_ms: Option<f64>,
+    ) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared
+            .studio
+            .audio_mono_downmix(track, mono_downmix, smoothing_ms)
+    }
+    pub(crate) fn studio_audio_sync_offset(
+        &self,
+        track: u64,
+        sync_offset_ms: f64,
+        smoothing_ms: Option<f64>,
+    ) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared
+            .studio
+            .audio_sync_offset(track, sync_offset_ms, smoothing_ms)
+    }
+    pub(crate) fn studio_audio_balance_snapshot(
+        &self,
+    ) -> std::collections::BTreeMap<u64, disc_library::studio_audio_mixer::SourceBalanceSyncConfig>
+    {
+        if self.shared.studio.refresh_settings().is_err() {
+            return Default::default();
+        }
+        let st = self.shared.studio.lock();
+        st.audio
+            .iter()
+            .map(|(&t, s)| (t, s.to_balance_sync()))
+            .collect()
     }
     pub(crate) fn studio_set_mode(&self, mode: &str) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -8334,6 +8934,10 @@ impl Desktop {
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
  tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
+ tool("audio_balance","Set one audio track's left/right balance (-1.0 to 1.0) and optional pan_law (balance, constant_power, or equal_power_balance) with smooth runtime transitions.","track:n balance pan_law?:balance|constant_power|equal_power_balance smoothing_ms?"),
+ tool("audio_mono_downmix","Toggle or set stereo and multichannel-to-mono downmix on one live audio track with smooth transitions.","track:n mono_downmix?:b smoothing_ms?"),
+ tool("audio_sync_offset","Set one audio track's positive or negative synchronization offset in milliseconds consistently across preview monitoring, recording, and streaming.","track:n sync_offset_ms smoothing_ms?"),
+ tool("audio_source_mix","Atomically update gain, mute, solo, balance, pan_law, mono_downmix, and sync_offset_ms for one live audio track.","track:n gain_db? mute?:b solo?:b balance? pan_law?:balance|constant_power|equal_power_balance mono_downmix?:b sync_offset_ms? smoothing_ms?"),
  tool("recover_recording","Inspect or recover an interrupted crash-safe Hybrid MP4 recording in place.","path recover?:b"),
  tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
  tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas. container selects mp4, mkv or mov; output_dir and name_pattern override the configured replay folder and file name pattern.","duration_seconds:n width?:n height?:n name? source_wav? resource_mode?:standard|performance|yolo container?:mp4|mkv|mov output_dir? name_pattern?"),
@@ -11655,6 +12259,10 @@ impl App for Desktop {
                     | "audio_mute"
                     | "audio_solo"
                     | "audio_gain"
+                    | "audio_balance"
+                    | "audio_mono_downmix"
+                    | "audio_sync_offset"
+                    | "audio_source_mix"
                     | "encode_profile"
                     | "replay_save"
                     | "tray_replay"
@@ -12705,6 +13313,73 @@ impl App for Desktop {
                 let gain = x["gain_db"].as_f64().or_else(|| x["gain_db"].as_str().and_then(|v| v.parse::<f64>().ok()))
                     .ok_or("Provide the track gain")?;
                 self.studio.audio_gain(number(x, "track")?, gain)
+            }
+            "audio_balance" => {
+                let bal = x["balance"]
+                    .as_f64()
+                    .or_else(|| x["balance"].as_str().and_then(|v| v.parse::<f64>().ok()))
+                    .or_else(|| x["pan"].as_f64())
+                    .ok_or("Provide the track balance")?;
+                let smoothing = x.get("smoothing_ms").and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                });
+                self.studio.audio_balance(
+                    number(x, "track")?,
+                    bal,
+                    x["pan_law"].as_str(),
+                    smoothing,
+                )
+            }
+            "audio_mono_downmix" => {
+                let smoothing = x.get("smoothing_ms").and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                });
+                self.studio.audio_mono_downmix(
+                    number(x, "track")?,
+                    x["mono_downmix"].as_bool(),
+                    smoothing,
+                )
+            }
+            "audio_sync_offset" => {
+                let offset = x["sync_offset_ms"]
+                    .as_f64()
+                    .or_else(|| {
+                        x["sync_offset_ms"]
+                            .as_str()
+                            .and_then(|v| v.parse::<f64>().ok())
+                    })
+                    .ok_or("Provide sync_offset_ms")?;
+                let smoothing = x.get("smoothing_ms").and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                });
+                self.studio
+                    .audio_sync_offset(number(x, "track")?, offset, smoothing)
+            }
+            "audio_source_mix" => {
+                let opt_f64 = |key: &str| -> R<Option<f64>> {
+                    match x.get(key) {
+                        None | Some(V::Null) => Ok(None),
+                        Some(v) => v
+                            .as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                            .map(Some)
+                            .ok_or_else(|| format!("Invalid {key}")),
+                    }
+                };
+                self.studio.audio_source_mix(
+                    number(x, "track")?,
+                    opt_f64("gain_db")?,
+                    x["mute"].as_bool(),
+                    x["solo"].as_bool(),
+                    opt_f64("balance")?.or(opt_f64("pan")?),
+                    x["pan_law"].as_str(),
+                    x["mono_downmix"].as_bool(),
+                    opt_f64("sync_offset_ms")?,
+                    opt_f64("smoothing_ms")?,
+                )
             }
             "encode_profile" => self
                 .studio
