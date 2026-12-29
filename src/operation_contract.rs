@@ -17,9 +17,13 @@ fn properties(name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
     match name {
         "teleprompter_overlay" => {
-            for key in ["margin_left", "margin_right", "margin_top", "margin_bottom", "fps"] {
+            for key in ["margin_left", "margin_right", "margin_top", "margin_bottom", "fps", "workers"] {
                 props[key] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
             }
+            props["workers"]["description"] = json!("Worker count. Zero selects automatic scheduling.");
+            props["codec"]["description"] = json!("Output video codec. Soundtracks keep their original encoding.");
+            props["container"]["description"] = json!("Output container, independent of the filename.");
+            props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
             for key in ["fps_den", "bitrate_kbps", "width", "height", "font_size"] {
                 props[key] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             }

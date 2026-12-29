@@ -6904,8 +6904,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "teleprompter_overlay",
-        "Teleprompter overlay: scroll a script over video, preview it, or display a live session. Start and status publish transparent frames. Render keeps source timing unless a rate is selected (report, preview, render, start, pause, resume, restart, status, stop; source, output, text, script, session, action, font_size, line_spacing, speed, text_color, background_color, text_opacity, background_opacity, margin_left, margin_right, margin_top, margin_bottom, alignment, mirror, start_delay_ms, loop_script, at_ms, width, height, fps, fps_den, bitrate_kbps, quality, duration_ms, workers, overwrite, yolo)",
-        r##"{"font_size":6,"line_spacing":1.25,"speed":1.0,"text_color":"#FFFFFF","background_color":"#000000","text_opacity":1.0,"background_opacity":0.55,"margin_left":48,"margin_right":48,"margin_top":48,"margin_bottom":48,"alignment":"center","mirror":false,"start_delay_ms":0,"loop_script":false,"fps":0,"fps_den":1,"bitrate_kbps":8000}"##,
+        "Teleprompter overlay: scroll a script over video, preview it, or display a live session. Start and status publish transparent frames. Render keeps all soundtracks and source timing unless a rate is selected. Cancel a render with a console interrupt or notifications/cancelled using the request ID (report, preview, render, start, pause, resume, restart, status, stop; source, output, text, script, session, action, font_size, line_spacing, speed, text_color, background_color, text_opacity, background_opacity, margin_left, margin_right, margin_top, margin_bottom, alignment, mirror, start_delay_ms, loop_script, at_ms, width, height, fps, fps_den, codec, container, bitrate_kbps, quality, duration_ms, workers, overwrite, yolo)",
+        r##"{"font_size":6,"line_spacing":1.25,"speed":1.0,"text_color":"#FFFFFF","background_color":"#000000","text_opacity":1.0,"background_opacity":0.55,"margin_left":48,"margin_right":48,"margin_top":48,"margin_bottom":48,"alignment":"center","mirror":false,"start_delay_ms":0,"loop_script":false,"fps":0,"fps_den":1,"codec":"h264","container":"mp4","bitrate_kbps":8000}"##,
     ),
     (
         "iso_archive",
@@ -7414,6 +7414,15 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "frame_interpolation.preserve_alpha", "Preserve source alpha when supported", ValueType::Bool, Unit::None,
         SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
     ));
+    for (key, label, choices) in [
+        ("teleprompter_overlay.codec", "Video codec", &["h264", "hevc"][..]),
+        ("teleprompter_overlay.container", "Video container", &["mp4", "mov"][..]),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Text, Unit::Choice, SettingValue::Text(choices[0].into()),
+            Rule::Choice(choices), BOTH_MODES, 2,
+        ));
+    }
     for (key, label, unit, default, rule) in [
         ("teleprompter_overlay.margin_left", "Left margin", Unit::Pixels, 48, Rule::NonNegativeU32),
         ("teleprompter_overlay.margin_right", "Right margin", Unit::Pixels, 48, Rule::NonNegativeU32),

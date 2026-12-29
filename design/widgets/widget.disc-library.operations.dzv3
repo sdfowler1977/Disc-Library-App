@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f379d94a30c6e76527ec8c55cc6637cabe1c6a91411dfeebad6efdf667260535",
+  "content_digest": "sha256:b573429075f9abe3e0c73e24676a5bd190d7f9a8dc22b1963595539e2e8dd1e2",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -2849,6 +2849,7 @@
     },
     "teleprompter_overlay": {
       "label": "Teleprompter overlay",
+      "description": "Scroll a script over a video, preview a frame or present a live session. Render keeps all soundtracks.",
       "actions": [
         "report",
         "preview",
@@ -2866,6 +2867,8 @@
         "script:path",
         "session:text",
         "text:text",
+        "codec:choice:h264|hevc",
+        "container:choice:mp4|mov",
         "font_size:uint",
         "line_spacing:float",
         "speed:float",

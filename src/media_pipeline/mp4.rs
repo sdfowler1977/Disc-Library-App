@@ -417,8 +417,17 @@ struct SubtitleState {
     len_rel: u64,
 }
 
+enum AudioEntry {
+    Encoded { codec: AudioCodec, channels: u16 },
+    Copied(AccountedVec<u8>),
+}
+
 struct AudioState {
-    spec: AudioTrackSpec,
+    name: String,
+    language: [u8; 3],
+    timescale: u32,
+    alternate_group: u16,
+    entry: AudioEntry,
     sizes: AccountedVec<u32>,
     durations: AccountedVec<u32>,
     media_start: u64,
@@ -606,18 +615,18 @@ impl Mp4Writer {
         chapters: &[MarkerSpan],
         exclusive: bool,
     ) -> R<Self> {
-        let (video_scratch, scratch_file) = open_unique_scratch_file(target, "video")?;
         let quicktime_brand = target
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("mov"));
         if let Some(ref mut file) = output_file {
             let initial_brand = if quicktime_brand { Mp4Brand::QuickTime } else { Mp4Brand::Isom };
-            let ftyp = build_ftyp(initial_brand);
+            let ftyp = build_ftyp(initial_brand, b"avc1");
             file.write_all(&ftyp)
                 .and_then(|_| file.flush())
                 .map_err(|e| format!("Cannot write the initial file header: {e}"))?;
         }
+        let (video_scratch, scratch_file) = open_unique_scratch_file(target, "video")?;
         Ok(Self {
             target: target.to_path_buf(),
             output_file,
@@ -780,6 +789,91 @@ impl Mp4Writer {
     /// Declare an audio track. Every track must be declared before the first
     /// sample is written.
     pub fn add_audio(&mut self, spec: AudioTrackSpec) -> usize {
+        self.add_audio_entry(
+            spec.name, spec.language_iso639_2, spec.sample_rate, 1,
+            AudioEntry::Encoded { codec: spec.codec, channels: spec.channels },
+        )
+    }
+
+    /// Retain the sample descriptions of a picture-only edit. Rebuilding
+    /// them as AAC would lose extended decoder configurations, PCM byte
+    /// order and codecs that can be remuxed without an encoder.
+    pub fn add_source_audio(&mut self, moov: &[u8], tracks: &[Mp4Track]) -> R<Vec<usize>> {
+        let mut audio = tracks.iter().filter(|t| t.is_audio());
+        let mut indices = Vec::new();
+        for (code, (start, end)) in iter_boxes(moov) {
+            if &code != b"trak" {
+                continue;
+            }
+            let Some(mdia) = find_box(&moov[start..end], b"mdia") else { continue };
+            if find_box(mdia, b"hdlr").and_then(|h| h.get(8..12)) != Some(b"soun") {
+                continue;
+            }
+            let track = audio.next().ok_or("Cannot read all source audio tracks")?;
+            let stsd = find_box(mdia, b"minf")
+                .and_then(|m| find_box(m, b"stbl"))
+                .and_then(|s| find_box(s, b"stsd"))
+                .ok_or("Missing audio format")?;
+            if track.timescale == 0 || stsd.get(4..8) != Some(&1u32.to_be_bytes()) {
+                return Err("A sound track needs a valid clock and a single sample description".into());
+            }
+            let (kind, (a, b)) = iter_boxes(&stsd[8..]).next().ok_or("Invalid audio format")?;
+            let body = &stsd[8 + a..8 + b];
+            if body.len() < 28 || &kind == b"enca" {
+                return Err("Cannot copy an incomplete or protected audio format".into());
+            }
+            let mut entry = AccountedVec::try_with_exact_capacity(
+                8 + body.len(), "mp4_writer:audio_entry", "audio format", self.yolo,
+            )?;
+            let start = begin_box_into(&mut entry, &kind)?;
+            // Keep sound fields and playback extensions, omitting the old
+            // data reference, vendor ID and any embedded user metadata.
+            let header_len = match u16::from_be_bytes([body[8], body[9]]) {
+                1 => 44,
+                2 => 64,
+                _ => 28,
+            };
+            let header = body.get(..header_len).ok_or("Incomplete audio description")?;
+            entry.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1])?;
+            entry.extend_from_slice(&header[8..12])?;
+            entry.extend_from_slice(&[0; 4])?;
+            entry.extend_from_slice(&header[16..])?;
+            let extensions = &body[header_len..];
+            let mut offset = 0;
+            for (tag, (_, end)) in iter_boxes(extensions) {
+                if !super::metadata::FORBIDDEN_MP4_BOXES.contains(&&tag)
+                    && !matches!(&tag, b"udta" | b"meta")
+                {
+                    entry.extend_from_slice(&extensions[offset..end])?;
+                }
+                offset = end;
+            }
+            // Some sound formats include an unboxed decoder configuration.
+            entry.extend_from_slice(&extensions[offset..])?;
+            end_box_into(&mut entry, start)?;
+            let name = if super::metadata::looks_like_provenance(&track.name) {
+                String::new()
+            } else {
+                track.name.clone()
+            };
+            let index = self.add_audio_entry(
+                name, track.language, track.timescale, track.alternate_group, AudioEntry::Copied(entry),
+            );
+            self.set_audio_default(index, track.enabled);
+            self.set_audio_lead_ms(index, track.start_delay_ms);
+            self.set_audio_media_start(index, track.media_start)?;
+            indices.push(index);
+        }
+        if audio.next().is_some() {
+            return Err("Missing audio sample description".into());
+        }
+        Ok(indices)
+    }
+
+    fn add_audio_entry(
+        &mut self, name: String, language: [u8; 3], timescale: u32,
+        alternate_group: u16, entry: AudioEntry,
+    ) -> usize {
         let index = self.audio.len();
         match open_unique_scratch_file(&self.target, &format!("audio{index}")) {
             Ok((scratch, file)) => {
@@ -796,7 +890,11 @@ impl Mp4Writer {
         }
         let yolo = self.yolo;
         self.audio.push(AudioState {
-            spec,
+            name,
+            language,
+            timescale,
+            alternate_group,
+            entry,
             sizes: AccountedVec::new("mp4_writer:audio_sizes", yolo),
             durations: AccountedVec::new("mp4_writer:audio_durations", yolo),
             media_start: 0,
@@ -924,11 +1022,11 @@ impl Mp4Writer {
 
     /// Write numeric interleaved PCM with the same descriptor used by stsd.
     pub fn write_pcm_samples(&mut self, track: usize, samples: &[f32]) -> R<()> {
-        let spec = &self.audio.get(track).ok_or("Unknown audio track")?.spec;
-        let AudioCodec::Pcm { depth } = spec.codec else {
+        let entry = &self.audio.get(track).ok_or("Unknown audio track")?.entry;
+        let AudioEntry::Encoded { codec: AudioCodec::Pcm { depth }, channels } = *entry else {
             return Err("Expected a PCM track".into());
         };
-        let channels = usize::from(spec.channels);
+        let channels = usize::from(channels);
         if channels == 0 || samples.len() % channels != 0 {
             return Err("PCM data ends in a partial sample frame".into());
         }
@@ -944,11 +1042,11 @@ impl Mp4Writer {
 
     /// Write 64-bit IEEE floating-point interleaved PCM with the same descriptor used by stsd.
     pub fn write_pcm_samples_f64(&mut self, track: usize, samples: &[f64]) -> R<()> {
-        let spec = &self.audio.get(track).ok_or("Unknown audio track")?.spec;
-        let AudioCodec::Pcm { depth } = spec.codec else {
+        let entry = &self.audio.get(track).ok_or("Unknown audio track")?.entry;
+        let AudioEntry::Encoded { codec: AudioCodec::Pcm { depth }, channels } = *entry else {
             return Err("Expected a PCM track".into());
         };
-        let channels = usize::from(spec.channels);
+        let channels = usize::from(channels);
         if channels == 0 || samples.len() % channels != 0 {
             return Err("PCM data ends in a partial sample frame".into());
         }
@@ -1203,7 +1301,14 @@ impl Mp4Writer {
 
     /// Finish the file: build the header, lay the file out faststart and prove
     /// the result obeys the playback-only metadata rule.
-    pub fn finish(mut self) -> R<()> {
+    pub fn finish(self) -> R<()> {
+        self.finish_with_check(&|| Ok(()))
+    }
+
+    /// Poll the caller between stages and payload chunks, including large
+    /// copies that may take substantially longer than a single video frame.
+    pub fn finish_with_check(mut self, check: &dyn Fn() -> R<()>) -> R<()> {
+        check()?;
         let mut video_file = self
             .video_file
             .take()
@@ -1242,7 +1347,7 @@ impl Mp4Writer {
             Mp4Brand::Isom if self.quicktime_brand => Mp4Brand::QuickTime,
             explicit => explicit,
         };
-        let ftyp = build_ftyp(brand);
+        let ftyp = build_ftyp(brand, &self.video_fourcc);
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -1312,6 +1417,7 @@ impl Mp4Writer {
         verify_clean_metadata(&ftyp)?;
         verify_clean_metadata(moov.as_slice())?;
 
+        check()?;
         let final_file = match self.output_file.take() {
             Some(mut file) => {
                 file.seek(SeekFrom::Start(0))
@@ -1389,6 +1495,7 @@ impl Mp4Writer {
             let mut payload = File::open(path)
                 .map_err(|e| format!("Cannot read the scratch file: {e}"))?;
             loop {
+                check()?;
                 let read = payload
                     .read(buffer.as_mut_slice())
                     .map_err(|e| format!("Cannot read the scratch file: {e}"))?;
@@ -1438,7 +1545,7 @@ impl Mp4Writer {
         self.audio
             .iter()
             .map(|state| {
-                let sr = u64::from(state.spec.sample_rate.max(1));
+                let sr = u64::from(state.timescale.max(1));
                 let ticks: u64 = if state.durations.is_empty() {
                     (state.sizes.len() as u64) * u64::from(state.samples_per_channel.max(1))
                 } else {
@@ -1762,6 +1869,44 @@ impl Mp4Writer {
         end_box_into(out, trak_pos)
     }
 
+    fn audio_entry(codec: &AudioCodec, channels: u16, sr: u32, avg_bps: u32, header: &[u8]) -> Vec<u8> {
+        let (fourcc, sample_bits, codec_cfg) = match codec {
+            AudioCodec::Aac {
+                audio_specific_config,
+            } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
+            AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(header)),
+            AudioCodec::Alac { magic_cookie } => {
+                let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
+                (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
+            }
+            AudioCodec::Pcm { depth } => {
+                let fmt = PcmFormat::output(*depth);
+                let cfg = if matches!(
+                    fmt.depth,
+                    PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+                ) {
+                    let flag = u16::from(fmt.order == PcmOrder::Little);
+                    box_wrap(b"enda", &flag.to_be_bytes())
+                } else {
+                    Vec::new()
+                };
+                (fmt.entry, fmt.depth.bits(), cfg)
+            }
+        };
+
+        let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
+        entry_body.extend_from_slice(&[0u8; 6]);
+        entry_body.extend_from_slice(&1u16.to_be_bytes());
+        entry_body.extend_from_slice(&[0u8; 8]);
+        entry_body.extend_from_slice(&channels.to_be_bytes());
+        entry_body.extend_from_slice(&sample_bits.to_be_bytes());
+        entry_body.extend_from_slice(&0u16.to_be_bytes());
+        entry_body.extend_from_slice(&0u16.to_be_bytes());
+        entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
+        entry_body.extend_from_slice(&codec_cfg);
+        box_wrap(fourcc, &entry_body)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_audio_trak_into(
         &self,
@@ -1774,8 +1919,7 @@ impl Mp4Writer {
         use_co64: bool,
     ) -> R<()> {
         let state = &self.audio[track];
-        let spec = &state.spec;
-        let sr = spec.sample_rate.max(1);
+        let sr = state.timescale.max(1);
         let sample_count = state.sizes.len() as u32;
         let spf = state.samples_per_channel.max(1);
         let media_dur = if state.durations.is_empty() {
@@ -1805,7 +1949,7 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&track_dur_ms.to_be_bytes());
         tkhd_body.extend_from_slice(&[0u8; 8]);
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
-        tkhd_body.extend_from_slice(&1u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&state.alternate_group.to_be_bytes());
         tkhd_body.extend_from_slice(&0x0100u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&identity_matrix());
@@ -1818,58 +1962,25 @@ impl Mp4Writer {
         mdhd_body.extend_from_slice(&0u32.to_be_bytes());
         mdhd_body.extend_from_slice(&sr.to_be_bytes());
         mdhd_body.extend_from_slice(&media_dur.to_be_bytes());
-        mdhd_body.extend_from_slice(&pack_iso639_2(&spec.language_iso639_2).to_be_bytes());
+        mdhd_body.extend_from_slice(&pack_iso639_2(&state.language).to_be_bytes());
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
-        let hdlr = write_hdlr(b"soun", &spec.name);
+        let hdlr = write_hdlr(b"soun", &state.name);
         let smhd = full_box(b"smhd", 0, 0, &[0u8; 4]);
         let dinf = write_dinf();
 
-        let total_audio_bytes: u64 = state.sizes.iter().map(|s| u64::from(*s)).sum();
-        let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
-        let avg_bps = ((total_audio_bytes as f64 * 8.0) / dur_secs).clamp(64_000.0, 1_536_000.0) as u32;
-
-        let (fourcc, sample_bits, codec_cfg) = match &spec.codec {
-            AudioCodec::Aac {
-                audio_specific_config,
-            } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
-            AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(&state.header)),
-            AudioCodec::Alac { magic_cookie } => {
-                let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
-                (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
-            }
-            AudioCodec::Pcm { depth } => {
-                let fmt = PcmFormat::output(*depth);
-                let cfg = if matches!(
-                    fmt.depth,
-                    PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
-                ) {
-                    let flag = u16::from(fmt.order == PcmOrder::Little);
-                    box_wrap(b"enda", &flag.to_be_bytes())
-                } else {
-                    Vec::new()
-                };
-                (fmt.entry, fmt.depth.bits(), cfg)
+        let generated;
+        let sample_entry = match &state.entry {
+            AudioEntry::Copied(bytes) => bytes.as_slice(),
+            AudioEntry::Encoded { codec, channels } => {
+                let bytes: u64 = state.sizes.iter().map(|s| u64::from(*s)).sum();
+                let seconds = (f64::from(media_dur) / f64::from(sr)).max(0.1);
+                let bps = ((bytes as f64 * 8.0) / seconds).clamp(64_000.0, 1_536_000.0) as u32;
+                generated = Self::audio_entry(codec, *channels, sr, bps, &state.header);
+                generated.as_slice()
             }
         };
-
-        let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
-        entry_body.extend_from_slice(&[0u8; 6]);
-        entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&[0u8; 8]);
-        entry_body.extend_from_slice(&spec.channels.to_be_bytes());
-        entry_body.extend_from_slice(&sample_bits.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
-        entry_body.extend_from_slice(&codec_cfg);
-        let sample_entry = box_wrap(fourcc, &entry_body);
-
-        let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
-        stsd_body.extend_from_slice(&1u32.to_be_bytes());
-        stsd_body.extend_from_slice(&sample_entry);
-        let stsd = full_box(b"stsd", 0, 0, &stsd_body);
 
         let stsc = write_stsc_single_chunk(sample_count);
         let stco = write_stco_or_co64(chunk_offset, use_co64);
@@ -1903,7 +2014,11 @@ impl Mp4Writer {
         out.extend_from_slice(&smhd)?;
         out.extend_from_slice(&dinf)?;
         let stbl_pos = begin_box_into(out, b"stbl")?;
-        out.extend_from_slice(&stsd)?;
+        let stsd_pos = begin_box_into(out, b"stsd")?;
+        out.extend_from_slice(&0u32.to_be_bytes())?;
+        out.extend_from_slice(&1u32.to_be_bytes())?;
+        out.extend_from_slice(sample_entry)?;
+        end_box_into(out, stsd_pos)?;
         write_stts_into(out, state.durations.as_slice(), sample_count, spf)?;
         out.extend_from_slice(&stsc)?;
         write_stsz_into(out, state.sizes.as_slice())?;
@@ -2171,6 +2286,10 @@ impl Mp4Writer {
 
 impl Drop for Mp4Writer {
     fn drop(&mut self) {
+        // Release open handles before unlinking on early return.
+        self.video_file.take();
+        self.audio_files.clear();
+        self.subtitle_files.clear();
         for scratch in &self.scratches {
             let _ = std::fs::remove_file(scratch);
         }
@@ -2280,7 +2399,7 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &fb)
 }
 
-fn build_ftyp(brand: Mp4Brand) -> Vec<u8> {
+fn build_ftyp(brand: Mp4Brand, video: &[u8; 4]) -> Vec<u8> {
     let mut body = Vec::with_capacity(24);
     match brand {
         Mp4Brand::Isom => {
@@ -2288,7 +2407,7 @@ fn build_ftyp(brand: Mp4Brand) -> Vec<u8> {
             body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
             body.extend_from_slice(b"isom");
             body.extend_from_slice(b"iso2");
-            body.extend_from_slice(b"avc1");
+            body.extend_from_slice(if matches!(video, b"hvc1" | b"hev1") { video } else { b"avc1" });
             body.extend_from_slice(b"mp41");
         }
         Mp4Brand::M4a => {

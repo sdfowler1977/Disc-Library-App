@@ -24,7 +24,7 @@ use disc_library::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use disc_library::media_pipeline::analysis;
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{DecodedYuvFrame, H264EncoderConfig, RealH264Encoder};
-use disc_library::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+use disc_library::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Writer};
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
 
 const WIDTH: u32 = 640;
@@ -224,6 +224,10 @@ fn decode(path: &Path) -> analysis::VideoTrack {
 
 /// A dark, stationary picture makes the script the only source of movement.
 fn short_recording(dir: &Path, clock: u32, durations: &[u32]) -> PathBuf {
+    short_movie(dir, clock, durations, false)
+}
+
+fn short_movie(dir: &Path, clock: u32, durations: &[u32], sound: bool) -> PathBuf {
     let path = dir.join("clock.mp4");
     let (w, h) = (320, 180);
     let config = H264EncoderConfig::new_rational(w, h, clock, durations[0], 900);
@@ -254,6 +258,29 @@ fn short_recording(dir: &Path, clock: u32, durations: &[u32]) -> PathBuf {
         ticks += u64::from(delta);
     }
     writer.set_video_durations(durations).unwrap();
+    if sound {
+        let aac = AacEncoder::new(48_000, 1, 128);
+        let main = writer.add_audio(AudioTrackSpec::aac(
+            "Dialogue", *b"eng", 48_000, 1, aac.audio_specific_config(),
+        ));
+        writer.set_audio_default(main, false);
+        let mut stream = AacPcmStream::new(aac);
+        let mut packets = stream.push(&[750; 4096]);
+        packets.extend(stream.finish());
+        for packet in packets {
+            writer.set_audio_frame_samples(main, packet.samples_per_channel);
+            writer.write_audio_sample(main, &packet.data).unwrap();
+        }
+        let alternate = writer.add_audio(AudioTrackSpec::pcm(
+            "Commentary", *b"fra", 44_100, 2, mp4::PcmDepth::Bits24,
+        ));
+        writer.set_audio_default(alternate, true);
+        writer.set_audio_lead_ms(alternate, 7);
+        writer.set_audio_media_start(alternate, 10).unwrap();
+        for frames in [1000, 1010, 900] {
+            writer.write_pcm_samples(alternate, &vec![0.375; 2 * frames]).unwrap();
+        }
+    }
     writer.finish().unwrap();
     path
 }
@@ -330,7 +357,7 @@ impl Serve {
         Self { child, port, key }
     }
 
-    fn raw_rpc(&self, request: Value) -> Value {
+    fn exchange(&self, request: Value) -> Vec<u8> {
         let body = request.to_string();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
@@ -351,7 +378,11 @@ impl Serve {
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
             .expect("HTTP response header separator");
-        serde_json::from_slice(&response[split + 4..]).unwrap()
+        response[split + 4..].to_vec()
+    }
+
+    fn raw_rpc(&self, request: Value) -> Value {
+        serde_json::from_slice(&self.exchange(request)).unwrap()
     }
 
     fn rpc(&self, request: Value) -> Value {
@@ -407,6 +438,8 @@ fn the_operation_reports_its_configuration() {
         ])
     );
     assert_eq!(receipt["alignments"], json!(["left", "center", "right"]));
+    assert_eq!(receipt["codecs"], json!(["h264", "hevc"]));
+    assert_eq!(receipt["containers"], json!(["mp4", "mov"]));
     let config = &receipt["config"];
     assert_eq!(config["alignment"], json!("center"));
     assert_eq!(config["font_size"], json!(6));
@@ -554,6 +587,10 @@ fn the_prompter_is_burned_into_a_video_that_keeps_the_original() {
     assert_eq!(receipt["frames"], json!(FRAMES as u64));
     assert!(receipt["audio_samples"].as_u64().unwrap() > 0);
     assert_eq!(receipt["source_unchanged"], json!(true));
+    assert_eq!(receipt["source_bytes"], source_bytes.len());
+    assert_eq!(receipt["bytes"], fs::metadata(&output).unwrap().len());
+    assert_eq!(receipt["codec"], "h264");
+    assert_eq!(receipt["container"], "mp4");
     assert!(output.is_file(), "the rendered video must exist");
 
     // The original recording is untouched.
@@ -655,6 +692,203 @@ fn the_rendered_video_keeps_the_original_soundtrack() {
     );
     assert_eq!(rendered_audio.sample_rate, source_audio.sample_rate);
     assert_eq!(rendered_audio.channels, source_audio.channels);
+}
+
+#[test]
+fn export_preserves_each_soundtrack_and_its_clock() {
+    let dir = scratch("soundtracks");
+    let source = short_movie(&dir, 30, &[1, 1, 1], true);
+    let output = dir.join("overlay.mp4");
+    let result = operation(&dir, json!({
+        "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
+    }));
+    let sound = |path: &Path| mp4::read_tracks(path).unwrap().into_iter()
+        .filter(mp4::Mp4Track::is_audio).collect::<Vec<_>>();
+    let before = sound(&source);
+    let after = sound(&output);
+    assert_eq!(before.len(), 2);
+    assert_eq!(after.len(), before.len());
+    assert_eq!(result["audio_tracks"], before.len());
+    assert_eq!(result["audio_samples"], before.iter().map(|t| t.sizes.len()).sum::<usize>());
+    for (a, b) in before.iter().zip(&after) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.language, b.language);
+        assert_eq!(a.enabled, b.enabled);
+        assert_eq!(a.codec, b.codec);
+        assert_eq!(a.aac_config(), b.aac_config());
+        assert_eq!(a.pcm, b.pcm);
+        assert_eq!(a.channels, b.channels);
+        assert_eq!(a.sample_rate, b.sample_rate);
+        assert_eq!(a.timescale, b.timescale);
+        assert_eq!(a.start_delay_ms, b.start_delay_ms);
+        assert_eq!(a.media_start, b.media_start);
+        assert_eq!(a.sample_durations, b.sample_durations);
+        assert_eq!(a.sizes, b.sizes);
+    }
+    assert_eq!(analysis::audio_track_digests(&source).unwrap(),
+        analysis::audio_track_digests(&output).unwrap());
+}
+
+#[test]
+fn export_choices_control_the_bitstream_and_container() {
+    let dir = scratch("formats");
+    let source = short_movie(&dir, 600, &[20, 23, 17], true);
+    let server = Serve::start_in(&dir);
+    for (key, value) in [("codec", "hevc"), ("container", "mov")] {
+        let saved = process(&dir).arg("--settings-set")
+            .arg(format!("teleprompter_overlay.{key}={value}")).output().unwrap();
+        assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+        assert_eq!(operation(&dir, json!({}))["config"][key], value);
+    }
+    for (codec, container) in [("hevc","mov"), ("hevc","mp4"), ("h264","mov"), ("h264","mp4")] {
+        let output = dir.join(format!("{codec}.{container}"));
+        let mut request = json!({
+            "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
+            "quality":16,
+        });
+        let result = if codec == "hevc" && container == "mov" {
+            operation(&dir, request)
+        } else {
+            request["codec"] = json!(codec);
+            request["container"] = json!(container);
+            server.structured("teleprompter_overlay", request)
+        };
+        assert_eq!(result["codec"], codec);
+        assert_eq!(result["container"], container);
+        assert_eq!(result["bytes"], fs::metadata(&output).unwrap().len());
+        assert_eq!(&fs::read(&output).unwrap()[8..12],
+            if container == "mov" { b"qt  " } else { b"isom" });
+        let track = video_track(&output);
+        assert_eq!(track.codec, if codec == "hevc" { "hvc1" } else { "avc1" });
+        assert_eq!(track.sample_durations, [20, 23, 17]);
+        assert_eq!(track.timescale, 600);
+        let frames = disc_library::media_pipeline::video_track::decode_video(&output).unwrap().frames;
+        assert_eq!(frames.len(), 3);
+        assert!(frames[0].y.iter().filter(|&&v| v > 160).count() > 60);
+        assert_eq!(analysis::audio_track_digests(&source).unwrap(),
+            analysis::audio_track_digests(&output).unwrap());
+    }
+}
+
+#[test]
+fn export_refusals_are_local_and_never_replace_the_source() {
+    let dir = scratch("export-errors");
+    let source = short_recording(&dir, 30, &[1, 1]);
+    let original = fs::read(&source).unwrap();
+    let output = dir.join("result.mp4");
+    let server = Serve::start_in(&dir);
+    let request = json!({
+        "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
+    });
+    for (key, value) in [
+        ("workers", json!(u64::from(u32::MAX) + 1)),
+        ("workers", json!(u64::from(u32::MAX) + 4)),
+        ("codec", json!("unknown")),
+        ("container", json!("unknown")),
+    ] {
+        let mut invalid = request.clone();
+        invalid[key] = value;
+        let message = refused(&dir, invalid.clone());
+        assert!(message.contains(key), "{message}");
+        let result = server.call("teleprompter_overlay", json!({"input":invalid}));
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(result.to_string().contains(key), "{result}");
+        assert!(!output.exists());
+    }
+    let mut collision = request.clone();
+    collision["output"] = json!(source);
+    collision["overwrite"] = json!(true);
+    assert!(refused(&dir, collision).contains("source"));
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(server.structured("teleprompter_overlay", request)["frames"], 2);
+    assert_eq!(server.structured("settings_get", json!({"key":"teleprompter_overlay.fps"}))["value"], 0);
+}
+
+fn render_scratch(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir).unwrap().filter_map(|entry| {
+        let path = entry.unwrap().path();
+        path.file_name().unwrap().to_string_lossy().contains(".teleprompter-").then_some(path)
+    }).collect()
+}
+
+fn wait_for_staging(dir: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while render_scratch(dir).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "render never began staging");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn export_rechecks_the_source_content_before_replacing_output() {
+    let dir = scratch("source-integrity");
+    let source = short_recording(&dir, 1, &[1]);
+    let output = dir.join("held.mp4");
+    fs::write(&output, b"previous movie").unwrap();
+    let mut bytes = fs::read(&source).unwrap();
+    let request = json!({
+        "action":"render", "source":source, "output":output, "text":"CUE",
+        "font_size":3, "fps":24, "overwrite":true,
+    });
+    let child = process(&dir).args(["--teleprompter-overlay", &request.to_string()])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for_staging(&dir);
+    // Change a compatible-brand byte, leaving the size and decodable payload intact.
+    bytes[19] ^= 1;
+    let replacement = dir.join("replacement.mp4");
+    fs::write(&replacement, bytes).unwrap();
+    fs::rename(replacement, &source).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(!result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("source"));
+    assert_eq!(fs::read(output).unwrap(), b"previous movie");
+    assert!(render_scratch(&dir).is_empty());
+}
+
+#[test]
+fn export_audio_read_failure_cleans_all_staged_files() {
+    let dir = scratch("audio-error");
+    let source = short_movie(&dir, 30, &[1, 1, 1], true);
+    let file = fs::OpenOptions::new().write(true).open(&source).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+    drop(file);
+    let output = dir.join("overlay.mp4");
+    let error = refused(&dir, json!({
+        "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
+    }));
+    assert!(error.contains("audio"), "{error}");
+    assert!(!output.exists());
+    assert!(render_scratch(&dir).is_empty());
+}
+
+#[test]
+fn export_rpc_cancellation_preserves_the_destination_and_allows_retry() {
+    let dir = scratch("cancel");
+    let source = short_recording(&dir, 1, &[1]);
+    let output = dir.join("existing.mp4");
+    fs::write(&output, b"held").unwrap();
+    let server = Serve::start_in(&dir);
+    let request = json!({
+        "action":"render", "source":source, "output":output, "text":"CUE",
+        "font_size":3, "fps":240, "overwrite":true,
+    });
+    std::thread::scope(|scope| {
+        let render = scope.spawn(|| server.call("teleprompter_overlay", request.clone()));
+        wait_for_staging(&dir);
+        assert!(server.exchange(json!({
+            "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":1},
+        })).is_empty());
+        let result = render.join().unwrap();
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(result.to_string().contains("cancelled"), "{result}");
+    });
+    assert!(render_scratch(&dir).is_empty());
+    assert_eq!(fs::read(&output).unwrap(), b"held");
+    let mut retry = request;
+    retry["fps"] = json!(0);
+    assert_eq!(server.structured("teleprompter_overlay", retry)["frames"], 1);
+    assert_eq!(decode(&output).frames.len(), 1);
+    assert_eq!(server.structured("settings_get", json!({"key":"teleprompter_overlay.fps"}))["value"], 0);
 }
 
 #[test]
@@ -951,6 +1185,11 @@ fn the_operation_is_served_over_rpc() {
         );
     }
 
+    let properties = &tool["inputSchema"]["properties"];
+    assert_eq!(properties["workers"]["maximum"], u32::MAX);
+    assert_eq!(properties["codec"]["enum"], json!(["h264", "hevc"]));
+    assert_eq!(properties["container"]["enum"], json!(["mp4", "mov"]));
+
     // The served report is the report the command line gave.
     let served = server.structured(
         "teleprompter_overlay",
@@ -1119,6 +1358,8 @@ fn the_operations_widget_carries_the_operation() {
         "fps:uint",
         "fps_den:uint",
         "bitrate_kbps:uint",
+        "codec:choice:h264|hevc",
+        "container:choice:mp4|mov",
         "alignment:choice:left|center|right",
         "mirror:bool",
     ] {
@@ -1139,6 +1380,8 @@ fn the_settings_registry_carries_the_operation() {
     let defaults: Value = serde_json::from_str(operation.2).expect("the defaults parse");
     assert_eq!(defaults["font_size"], json!(6));
     assert_eq!(defaults["alignment"], json!("center"));
+    assert_eq!(defaults["codec"], "h264");
+    assert_eq!(defaults["container"], "mp4");
     assert_eq!(defaults["bitrate_kbps"], 8000);
     assert_eq!(defaults["fps"], 0);
     assert_eq!(defaults["fps_den"], 1);

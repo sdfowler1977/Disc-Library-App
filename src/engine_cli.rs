@@ -8507,6 +8507,9 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "teleprompter_overlay" => {
+            teleprompter_operation(&operation_input(name, input, false)?, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8532,6 +8535,14 @@ pub fn operation_cancellable(
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+pub(crate) fn teleprompter_operation(
+    fields: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    crate::teleprompter_overlay::operation_with_cancel(fields, cancel)
 }
 
 pub fn gui_watch_folder_auto_convert(
@@ -10559,10 +10570,7 @@ fn run_operation_inner(
             register_scope_codecs();
             caption_burn_in_operation(&x, caption_runtime)
         }
-        "teleprompter_overlay" => {
-            sync_memory_budget_settings()?;
-            crate::teleprompter_overlay::operation(&x)
-        }
+        "teleprompter_overlay" => teleprompter_operation(&x, crate::net::operation_token().as_deref()),
         "spherical_video" => {
             sync_memory_budget_settings()?;
             crate::spherical_video::operation(&x)

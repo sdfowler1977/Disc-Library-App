@@ -10,9 +10,12 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::media_pipeline::{compute::ComputeTopology, h264, hevc::HevcPrecisionIntraEncoder, mp4};
 use crate::motion_graphics::{self as lettering, Font, Glyph, GlyphCoverage};
 
 type R<T> = Result<T, String>;
@@ -51,6 +54,22 @@ const DEFAULT_FPS: u32 = 30;
 
 /// Directory under the data home that holds the live sessions.
 const SESSION_DIR: &str = "teleprompter-sessions";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Container {
+    #[default]
+    Mp4,
+    Mov,
+}
 
 /// One request field's value, kept as plain data so the same configuration
 /// serves the CLI, the served RPC and the native UI.
@@ -95,6 +114,10 @@ pub struct OverlayConfig {
     pub fps_den: u32,
     #[serde(default = "default_bitrate")]
     pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub codec: VideoCodec,
+    #[serde(default)]
+    pub container: Container,
 }
 
 fn default_denominator() -> u32 {
@@ -127,6 +150,8 @@ impl Default for OverlayConfig {
             fps: 0,
             fps_den: 1,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
+            codec: VideoCodec::default(),
+            container: Container::default(),
         }
     }
 }
@@ -155,6 +180,8 @@ impl OverlayConfig {
             "fps": self.fps,
             "fps_den": self.fps_den,
             "bitrate_kbps": self.bitrate_kbps,
+            "codec": self.codec,
+            "container": self.container,
         })
     }
 }
@@ -508,7 +535,13 @@ fn action_of(input: &Value) -> R<String> {
     Ok(action)
 }
 
-fn rate_settings(input: &Value, config: &mut OverlayConfig) -> R<()> {
+fn export_settings(input: &Value, config: &mut OverlayConfig) -> R<()> {
+    if let Some(codec) = input.get("codec") {
+        config.codec = serde_json::from_value(codec.clone()).map_err(|e| format!("Invalid codec: {e}"))?;
+    }
+    if let Some(container) = input.get("container") {
+        config.container = serde_json::from_value(container.clone()).map_err(|e| format!("Invalid container: {e}"))?;
+    }
     config.bitrate_kbps = positive_field(input, "bitrate_kbps", config.bitrate_kbps)?;
     config.fps = u32_field(input, "fps", config.fps)?;
     config.fps_den = positive_field(input, "fps_den", config.fps_den)?;
@@ -527,7 +560,7 @@ pub fn config_from_request(input: &Value) -> R<OverlayConfig> {
         config.text = body;
     }
     config.font_size = positive_field(input, "font_size", config.font_size)?;
-    rate_settings(input, &mut config)?;
+    export_settings(input, &mut config)?;
     if let Some(spacing) = number_field(input, "line_spacing")? {
         if !spacing.is_finite() || spacing <= 0.0 {
             return Err("line_spacing must be a positive number of glyph heights".into());
@@ -592,13 +625,10 @@ pub fn validate_request(input: &Value) -> R<String> {
         glyph_height(positive_field(input, "font_size", DEFAULT_FONT_SIZE)?)?;
     }
     if action == "render" {
-        let source = path_field(input, "source")?
-            .ok_or("The teleprompter overlay needs a source video to render over")?;
-        if !source.is_file() {
-            return Err(format!("The source {} does not exist", source.display()));
+        let options = render_options(input)?;
+        if !options.source.is_file() {
+            return Err(format!("The source {} does not exist", options.source.display()));
         }
-        path_field(input, "output")?
-            .ok_or("The teleprompter overlay needs an output path")?;
     }
     if action == "preview" {
         path_field(input, "output")?
@@ -1117,24 +1147,44 @@ impl Overlay {
         chroma_step_x: u32,
         chroma_step_y: u32,
         space: ColorSpace,
+        workers: usize,
     ) {
+        use crate::media_pipeline::compute::{active_pool_threads, parallel_for};
         self.draw(config, elapsed_ms);
-        composite(
-            y_plane,
-            u_plane,
-            v_plane,
-            chroma_step_x,
-            chroma_step_y,
-            &self.text_coverage,
-            &self.band_coverage,
-            self.picture_width,
-            self.picture_height,
-            config.text_opacity,
-            config.background_opacity,
-            space,
-            config.text_color,
-            config.background_color,
-        );
+        let width = self.picture_width as usize;
+        let height = self.picture_height as usize;
+        let blend = |start: usize, rows: u32, y: &mut [u8], u: &mut [u8], v: &mut [u8]| {
+            composite(
+                y, u, v, chroma_step_x, chroma_step_y,
+                &self.text_coverage[start..], &self.band_coverage[start..],
+                self.picture_width, rows, config.text_opacity, config.background_opacity,
+                space, config.text_color, config.background_color,
+            );
+        };
+        // Bands end on chroma row boundaries so adjacent jobs never share
+        // samples. The pool limits dispatch even for a large explicit request.
+        let step = chroma_step_y as usize;
+        let rows = height / step;
+        let jobs = active_pool_threads(workers.min(rows));
+        if jobs <= 1 || height % step != 0 || y_plane.len() != width * height
+            || u_plane.is_empty() || u_plane.len() != v_plane.len() || u_plane.len() % rows != 0
+        {
+            blend(0, self.picture_height, y_plane, u_plane, v_plane);
+            return;
+        }
+        let band = rows.div_ceil(jobs);
+        let luma = band * step * width;
+        let chroma = band * (u_plane.len() / rows);
+        let bands: Vec<_> = y_plane.chunks_mut(luma)
+            .zip(u_plane.chunks_mut(chroma))
+            .zip(v_plane.chunks_mut(chroma))
+            .map(std::sync::Mutex::new)
+            .collect();
+        parallel_for(bands.len(), |index| {
+            let mut planes = bands[index].lock().unwrap_or_else(|e| e.into_inner());
+            let ((y, u), v) = &mut *planes;
+            blend(index * luma, (y.len() / width) as u32, y, u, v);
+        });
     }
 }
 
@@ -1160,6 +1210,8 @@ fn report(config: &OverlayConfig) -> R<Value> {
     Ok(json!({
         "operation": OPERATION,
         "actions": ACTIONS,
+        "codecs": [VideoCodec::H264, VideoCodec::Hevc],
+        "containers": [Container::Mp4, Container::Mov],
         "alignments": ALIGNMENTS,
         "default_picture": {
             "width": DEFAULT_PICTURE_WIDTH,
@@ -1296,10 +1348,11 @@ fn preview(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> 
         chroma_step_x,
         chroma_step_y,
         space,
+        usize::MAX,
     );
     let frame = picture_to_frame(&picture, space, chroma_step_x, chroma_step_y)?;
     let bytes = crate::color_scopes::media::encode_png(&frame)?;
-    let written = write_output(&output, &bytes)?;
+    let written = write_output(&output, &bytes, false)?;
     Ok(json!({
         "operation": OPERATION,
         "action": "preview",
@@ -1359,24 +1412,12 @@ fn picture_to_frame(
     })
 }
 
-/// Write bytes to the output path, refusing to clobber an existing file.
-fn write_output(path: &Path, bytes: &[u8]) -> R<u64> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
-        }
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("Cannot sync {}: {error}", path.display()))?;
-    Ok(bytes.len() as u64)
+/// Publish the entire still or session only after the write completes.
+fn write_output(path: &Path, bytes: &[u8], overwrite: bool) -> R<u64> {
+    let mut stage = Stage::create(path)?;
+    stage.file.write_all(bytes).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+    stage.sync()?;
+    stage.publish(path, overwrite, None)
 }
 
 /// The options the render action reads.
@@ -1401,18 +1442,14 @@ fn render_options(input: &Value) -> R<RenderOptions> {
         Some(_) => return Err("quality must be between 0 and 51".into()),
         None => None,
     };
-    let workers = match uint_field(input, "workers")? {
-        Some(value) if value == 0 => None,
-        Some(value) => Some(value as u32),
-        None => None,
-    };
+    let workers = u32_field(input, "workers", 0)?;
     Ok(RenderOptions {
         source,
         output,
         quality,
         overwrite: bool_field(input, "overwrite")?.unwrap_or(false),
         duration_ms: uint_field(input, "duration_ms")?,
-        workers,
+        workers: (workers != 0).then_some(workers),
         yolo: bool_field(input, "yolo")?.unwrap_or(false),
     })
 }
@@ -1429,12 +1466,114 @@ fn timestamp_us(ticks: u64, clock: u32) -> R<u64> {
     u64::try_from(value).map_err(|_| "The video timestamp overflows".into())
 }
 
+/// The encoder and its working memory live only for the picture pass.
+enum Encoder {
+    H264(Box<h264::RealH264Encoder>),
+    Hevc(Box<HevcPrecisionIntraEncoder>),
+}
+
+impl Encoder {
+    fn new(
+        video: &mp4::Mp4Track,
+        rate: (u32, u32),
+        config: &OverlayConfig,
+        options: &RenderOptions,
+        topology: &ComputeTopology,
+        writer: &mut mp4::Mp4Writer,
+    ) -> R<(Self, crate::memory_budget::BudgetLease)> {
+        use crate::memory_budget::BudgetLease;
+        use crate::time_remap::{ChromaSubsampling, ColorMetadata};
+        let (width, height) = (video.width as usize, video.height as usize);
+        let space = ColorSpace::from_track(video.matrix_coefficients, video.full_range, video.width);
+        match config.codec {
+            VideoCodec::H264 => {
+                let mut settings = h264::H264EncoderConfig::new_rational(
+                    width, height, rate.0, rate.1, config.bitrate_kbps,
+                );
+                if let Some(crf) = options.quality {
+                    settings.rate_control = h264::RateControlMode::Crf { crf };
+                    settings.qp_min = 0;
+                    settings.qp_max = 51;
+                }
+                settings.color_primaries = video.color_primaries;
+                settings.transfer_characteristics = video.transfer_characteristics;
+                settings.matrix_coefficients = video.matrix_coefficients;
+                settings.full_range = space.full_range;
+                let bytes = h264::RealH264Encoder::streaming_working_bytes(&settings, topology)?;
+                let memory = BudgetLease::reserve("teleprompter encoder", bytes, options.yolo)?;
+                let encoder = Box::new(h264::RealH264Encoder::with_config(settings));
+                writer.set_video_config(encoder.avcc_record());
+                Ok((Self::H264(encoder), memory))
+            }
+            VideoCodec::Hevc => {
+                let color = ColorMetadata {
+                    primaries: video.color_primaries.map_or(space.matrix, u16::from),
+                    transfer_characteristics: video.transfer_characteristics.map_or(space.matrix, u16::from),
+                    matrix_coefficients: video.matrix_coefficients.map_or(space.matrix, u16::from),
+                    full_range: space.full_range,
+                };
+                // Three 16-bit 4:2:0 pictures (input, padded, reconstruction),
+                // prediction modes, transform scratch and escaped sample buffers.
+                let blocks = u64::from(video.width.div_ceil(16)) * u64::from(video.height.div_ceil(16));
+                let bytes = blocks.checked_mul(256 * 32).and_then(|n| n.checked_add(64 * 1024))
+                    .ok_or("HEVC workspace size overflow")?;
+                let memory = BudgetLease::reserve("teleprompter encoder", bytes, options.yolo)?;
+                let mode = options.quality.map_or(h264::RateControlMode::Vbr, |crf| {
+                    h264::RateControlMode::Crf { crf }
+                });
+                let encoder = Box::new(HevcPrecisionIntraEncoder::with_rate_control(
+                    width, height, rate, 8, ChromaSubsampling::Yuv420, color,
+                    config.bitrate_kbps, None, mode,
+                )?);
+                writer.set_video_codec(*b"hvc1", *b"hvcC", encoder.hvcc());
+                Ok((Self::Hevc(encoder), memory))
+            }
+        }
+    }
+
+    fn write_picture(
+        &mut self,
+        writer: &mut mp4::Mp4Writer,
+        topology: &ComputeTopology,
+        picture: &h264::DecodedYuvFrame,
+        pts_us: u64,
+        first: bool,
+    ) -> R<()> {
+        match self {
+            Self::H264(encoder) => {
+                let (sample, _) = encoder.try_encode_yuv420p(
+                    topology, &picture.y, &picture.u, &picture.v, pts_us, first,
+                )?;
+                writer.write_video_sample(&sample.avcc_sample, sample.keyframe)
+            }
+            Self::Hevc(encoder) => {
+                let (sample, _) = encoder.encode_yuv420p8_hvcc(&picture.y, &picture.u, &picture.v)?;
+                writer.write_video_sample(&sample, true)
+            }
+        }
+    }
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> R<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) || disc_os_ffi::fs::shutdown_requested() {
+        return Err("Teleprompter render cancelled".into());
+    }
+    Ok(())
+}
+
 /// A named session supplies the script and initial playhead. File export
 /// advances on media time, independently of how fast the encoder runs.
-fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R<Value> {
-    use crate::media_pipeline::mp4;
+fn render(
+    input: &Value,
+    config: &OverlayConfig,
+    session: Option<&Session>,
+    cancel: Option<&AtomicBool>,
+) -> R<Value> {
     use crate::media_pipeline::video_track;
+    use crate::memory_budget::AccountedVec;
+    use disc_library::content_fingerprint::content_digest_with_check;
 
+    let check = || check_cancelled(cancel);
     let options = render_options(input)?;
     if !options.source.is_file() {
         return Err(format!("The source {} does not exist", options.source.display()));
@@ -1445,22 +1584,23 @@ fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R
             options.output.display()
         ));
     }
-    let source_size = std::fs::metadata(&options.source)
-        .map_err(|error| format!("Cannot read {}: {error}", options.source.display()))?
-        .len();
-
-    let file = std::fs::File::open(&options.source)
-        .map_err(|error| format!("Cannot open {}: {error}", options.source.display()))?;
-    let tracks = mp4::read_tracks(&options.source)
-        .map_err(|error| format!("Cannot read {}: {error}", options.source.display()))?;
+    if disc_os_ffi::fs::same_file_identity(&options.source, &options.output) {
+        return Err("The output must be different from the source".into());
+    }
+    let source_size = || fs::metadata(&options.source)
+        .map(|meta| meta.len())
+        .map_err(|e| format!("Cannot measure the source {}: {e}", options.source.display()));
+    let source_bytes = source_size()?;
+    let digest = content_digest_with_check(&options.source, check)?;
+    let mut file = File::open(&options.source)
+        .map_err(|e| format!("Cannot open {}: {e}", options.source.display()))?;
+    let header = mp4::top_level_box_budgeted(&options.source, b"moov", options.yolo)?;
+    let tables = mp4::tracks_from_header_budgeted(header.as_slice(), options.yolo)?;
+    let tracks = tables.tracks();
     let video = tracks
         .iter()
         .find(|track| track.handler == *b"vide")
         .ok_or("The source does not hold a video track")?;
-    let audio = tracks
-        .iter()
-        .find(|track| track.handler == *b"soun")
-        .cloned();
     let width = video.width;
     let height = video.height;
     if width == 0 || height == 0 {
@@ -1498,26 +1638,7 @@ fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R
         (config.fps, config.fps_den)
     };
     let space = ColorSpace::from_track(video.matrix_coefficients, video.full_range, width);
-    let mut encoder_config = crate::media_pipeline::h264::H264EncoderConfig::new_rational(
-        width as usize,
-        height as usize,
-        clock,
-        delta,
-        config.bitrate_kbps,
-    );
-    let (fps_num, fps_den) = encoder_config.resolved_frame_rate();
-    let nominal_fps = encoder_config.fps;
-    if let Some(quality) = options.quality {
-        encoder_config.rate_control =
-            crate::media_pipeline::h264::RateControlMode::Crf { crf: quality };
-        encoder_config.qp_min = 0;
-        encoder_config.qp_max = 51;
-    }
-    encoder_config.color_primaries = video.color_primaries;
-    encoder_config.transfer_characteristics = video.transfer_characteristics;
-    encoder_config.matrix_coefficients = video.matrix_coefficients;
-    encoder_config.full_range = space.full_range;
-
+    let (fps_num, fps_den) = h264::normalize_frame_rate(clock, delta);
     let mut topology = crate::media_pipeline::active_topology(options.yolo);
     if let Some(workers) = options.workers {
         // An explicit worker count is honoured as asked; the pipeline bounds
@@ -1525,43 +1646,40 @@ fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R
         topology.default_workers = workers as usize;
     }
     let effective_workers = topology.default_workers.max(1);
-    let workspace = crate::media_pipeline::h264::RealH264Encoder::streaming_working_bytes(
-        &encoder_config,
-        &topology,
-    )?;
-    let _encoder_memory = crate::memory_budget::BudgetLease::reserve(
-        "teleprompter encoder",
-        workspace,
-        options.yolo,
-    )?;
-    let mut encoder = crate::media_pipeline::h264::RealH264Encoder::with_config(encoder_config);
-
-    let staged = staged_path(&options.output);
-    let mut writer = mp4::Mp4Writer::create_exclusive(
-        &staged,
+    check()?;
+    let stage = Stage::create(&options.output)?;
+    let mut writer = mp4::Mp4Writer::create_with_file(
+        &stage.path,
+        stage.file.try_clone().map_err(|e| format!("Cannot open the staged output: {e}"))?,
         width,
         height,
-        nominal_fps,
+        h264::rounded_fps(clock, delta),
         &crate::media_pipeline::types::MediaTags::default(),
         &[],
-    )
-    .map_err(|error| format!("Cannot create {}: {error}", staged.display()))?;
+    )?;
+    writer.set_yolo(options.yolo)?;
+    writer.set_brand(match config.container {
+        Container::Mp4 => mp4::Mp4Brand::Isom,
+        Container::Mov => mp4::Mp4Brand::QuickTime,
+    });
     writer.set_picture_rate(clock, delta)?;
-    writer.set_video_config(encoder.avcc_record());
+    let indices = writer.add_source_audio(header.as_slice(), tracks)?;
+    drop(header);
+    let (mut encoder, memory) = Encoder::new(
+        video, (fps_num, fps_den), config, &options, &topology, &mut writer,
+    )?;
 
     let start_ms = session.map_or(0, |s| s.elapsed_ms(now_ms()));
     let paused = session.is_some_and(|s| s.state == "paused");
-    let mut durations = Vec::new();
+    let mut durations = AccountedVec::new("teleprompter durations", options.yolo);
     let mut frames = 0u64;
-    let mut source_video = file
-        .try_clone()
-        .map_err(|error| format!("Cannot read {}: {error}", options.source.display()))?;
     let limit = options.duration_ms;
-    let render_result = video_track::stream_ordered_video_frames_from(
-        &mut source_video,
+    video_track::stream_ordered_video_frames_from(
+        &mut file,
         video,
         0,
         |index, mut frame| {
+            check()?;
             let source_time = timeline
                 .as_ref()
                 .map(|t| {
@@ -1587,6 +1705,7 @@ fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R
                 frame.u.len(),
             );
             while frames < end {
+                check()?;
                 let ticks = match source_time {
                     Some(time) if config.fps == 0 => time.pts,
                     _ => frames
@@ -1605,7 +1724,7 @@ fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R
                     durations.push(
                         u32::try_from(time.duration)
                             .map_err(|_| "Frame duration exceeds MP4 clock precision")?,
-                    );
+                    )?;
                 }
                 // Keep the unmodified source for any additional output instants.
                 let mut copy;
@@ -1628,59 +1747,58 @@ fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R
                     chroma_step_x,
                     chroma_step_y,
                     space,
+                    effective_workers,
                 );
-                let (encoded, _) = encoder.try_encode_yuv420p(
-                    &topology,
-                    &picture.y,
-                    &picture.u,
-                    &picture.v,
-                    pts_us,
-                    frames == 0,
-                )?;
-                writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
+                check()?;
+                encoder.write_picture(&mut writer, &topology, picture, pts_us, frames == 0)?;
                 frames += 1;
             }
             Ok(true)
         },
-    );
-    if let Err(error) = render_result {
-        let _ = std::fs::remove_file(&staged);
-        return Err(error);
-    }
+    )?;
+    drop(encoder);
+    drop(memory);
+    drop(overlay);
+    check()?;
     if frames == 0 {
-        let _ = std::fs::remove_file(&staged);
         return Err("The source does not hold a decodable picture".into());
     }
-    if durations.iter().any(|&duration| duration != delta) {
-        writer.set_video_durations_budgeted(&durations, options.yolo)?;
+    if durations.as_slice().iter().any(|&duration| duration != delta) {
+        let (values, lease) = durations.into_parts();
+        writer.take_video_durations(values, lease, options.yolo)?;
     }
 
-    // The original sound rides along untouched, so the rendered video keeps
-    // the audio of the input exactly.
+    let audio_tracks = indices.len();
     let mut audio_samples = 0u64;
-    if let Some(audio) = audio {
-        let mut audio_file = file
-            .try_clone()
-            .map_err(|error| format!("Cannot read {}: {error}", options.source.display()))?;
-        let spec = audio_track_spec(&audio)?;
-        let track = writer.add_audio(spec);
-        writer.set_audio_frame_samples(track, audio.sample_delta.max(1));
-        for index in 0..audio.sizes.len() {
-            let sample = mp4::read_sample(&mut audio_file, &audio, index)
-                .map_err(|error| format!("Cannot read the audio sample: {error}"))?;
-            writer.write_audio_sample(track, &sample)?;
+    for (audio, index) in tracks.iter().filter(|t| t.is_audio()).zip(indices) {
+        check()?;
+        if audio.sample_durations.len() != audio.sizes.len() {
+            return Err("Incomplete source audio timing".into());
+        }
+        let largest = audio.sizes.iter().copied().max().unwrap_or(0) as usize;
+        let _memory = crate::memory_budget::BudgetLease::reserve(
+            "teleprompter audio sample", largest as u64, options.yolo,
+        )?;
+        let mut sample = Vec::new();
+        sample.try_reserve_exact(largest).map_err(|e| format!("Cannot allocate audio: {e}"))?;
+        for (i, &duration) in audio.sample_durations.iter().enumerate() {
+            check()?;
+            mp4::read_sample_into(&mut file, audio, i, &mut sample)
+                .map_err(|e| format!("Cannot read the audio sample: {e}"))?;
+            writer.write_audio_sample_with_duration(index, &sample, duration)?;
             audio_samples += 1;
         }
     }
 
-    writer
-        .finish()
-        .map_err(|error| format!("Cannot finish {}: {error}", staged.display()))?;
-    publish(&staged, &options.output, options.overwrite)?;
-
-    let source_size_after = std::fs::metadata(&options.source)
-        .map(|meta| meta.len())
-        .unwrap_or(source_size);
+    writer.finish_with_check(&check)?;
+    check()?;
+    stage.sync()?;
+    let source_unchanged = source_bytes == source_size()?
+        && digest == content_digest_with_check(&options.source, check)?;
+    if !source_unchanged {
+        return Err("The source changed during the render".into());
+    }
+    let bytes = stage.publish(&options.output, options.overwrite, cancel)?;
     Ok(json!({
         "operation": OPERATION,
         "action": "render",
@@ -1692,85 +1810,101 @@ fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R
         "fps_num": fps_num,
         "fps_den": fps_den,
         "bitrate_kbps": config.bitrate_kbps,
+        "codec": config.codec,
+        "container": config.container,
         "frames": frames,
+        "audio_tracks": audio_tracks,
         "audio_samples": audio_samples,
         "workers": effective_workers,
-        "source_bytes": source_size,
-        "source_unchanged": source_size == source_size_after,
-        "bytes": std::fs::metadata(&options.output).map(|meta| meta.len()).unwrap_or(0),
+        "source_bytes": source_bytes,
+        "source_unchanged": source_unchanged,
+        "bytes": bytes,
     }))
 }
 
-/// Describe the source audio track so the encoded sound keeps its format.
-fn audio_track_spec(audio: &crate::media_pipeline::mp4::Mp4Track) -> R<crate::media_pipeline::mp4::AudioTrackSpec> {
-    use crate::media_pipeline::mp4::AudioTrackSpec;
-    let name = if audio.name.is_empty() {
-        "Sound 1".to_owned()
-    } else {
-        audio.name.clone()
-    };
-    let language = audio.language;
-    if audio.is_ac3 {
-        return Ok(AudioTrackSpec::ac3(
-            name,
-            language,
-            audio.sample_rate,
-            audio.channels,
-        ));
-    }
-    if !audio.alac_cookie.is_empty() {
-        return Ok(AudioTrackSpec::alac(
-            name,
-            language,
-            audio.sample_rate,
-            audio.channels,
-            audio.alac_cookie.clone(),
-        ));
-    }
-    if let Some(pcm) = audio.pcm {
-        return Ok(AudioTrackSpec::pcm(
-            name,
-            language,
-            audio.sample_rate,
-            audio.channels,
-            pcm.depth,
-        ));
-    }
-    Ok(AudioTrackSpec::aac(
-        name,
-        language,
-        audio.sample_rate,
-        audio.channels,
-        audio.audio_specific_config,
-    ))
+/// A stage owns only the file it created. Keep a handle across finalization
+/// so the byte count and the path we publish refer to the same output.
+struct Stage {
+    path: PathBuf,
+    file: File,
 }
 
-/// A scratch path beside the output that the finished file is published from.
-fn staged_path(target: &Path) -> PathBuf {
-    let mut nonce = [0u8; 16];
-    let _ = getrandom::fill(&mut nonce);
-    target.with_file_name(format!(
-        ".teleprompter-{}.part",
-        u128::from_ne_bytes(nonce)
-    ))
+impl Stage {
+    fn create(target: &Path) -> R<Self> {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+        }
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| format!("Cannot allocate a stage name: {e}"))?;
+        let path = target.with_file_name(format!(
+            ".teleprompter-{:032x}.part", u128::from_ne_bytes(nonce)
+        ));
+        let file = File::create_new(&path)
+            .map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
+        Ok(Self { path, file })
+    }
+
+    fn sync(&self) -> R<()> {
+        self.file.sync_all().map_err(|e| format!("Cannot sync the output: {e}"))
+    }
+
+    fn measured_bytes(&self) -> R<u64> {
+        let meta = self.file.metadata().map_err(|e| format!("Cannot measure the output: {e}"))?;
+        let stored = fs::symlink_metadata(&self.path)
+            .map_err(|e| format!("Cannot inspect the staged output: {e}"))?;
+        if !stored.is_file() || stored.len() != meta.len() {
+            return Err("The staged output was replaced".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != (stored.dev(), stored.ino()) {
+                return Err("The staged output was replaced".into());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use disc_os_ffi::fs::file_identity;
+            let named = File::open(&self.path).map_err(|e| format!("Cannot reopen the output: {e}"))?;
+            if !matches!((file_identity(&self.file), file_identity(&named)),
+                (Some(held), Some(current)) if held == current)
+            {
+                return Err("The staged output was replaced".into());
+            }
+        }
+        Ok(meta.len())
+    }
+
+    fn publish(mut self, target: &Path, overwrite: bool, cancel: Option<&AtomicBool>) -> R<u64> {
+        let bytes = self.measured_bytes()?;
+        if bytes == 0 {
+            return Err("The staged output is empty".into());
+        }
+        check_cancelled(cancel)?;
+        let result = if overwrite {
+            fs::rename(&self.path, target)
+        } else {
+            disc_os_ffi::fs::atomic_move_no_replace(&self.path, target)
+        };
+        match result {
+            Ok(()) => self.path.clear(),
+            Err(e) if !overwrite && e.kind() == std::io::ErrorKind::Unsupported => {
+                fs::hard_link(&self.path, target)
+                    .map_err(|e| format!("Cannot publish {}: {e}", target.display()))?;
+            }
+            Err(e) => return Err(format!("Cannot publish {}: {e}", target.display())),
+        }
+        Ok(bytes)
+    }
 }
 
-/// Publish a finished scratch file at the requested path.
-fn publish(staged: &Path, target: &Path, overwrite: bool) -> R<()> {
-    if target.exists() && !overwrite {
-        let _ = std::fs::remove_file(staged);
-        return Err(format!("The output {} already exists", target.display()));
-    }
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() && self.measured_bytes().is_ok() {
+            let _ = fs::remove_file(&self.path);
         }
     }
-    std::fs::rename(staged, target).map_err(|error| {
-        let _ = std::fs::remove_file(staged);
-        format!("Cannot publish {}: {error}", target.display())
-    })
 }
 
 fn session_name(input: &Value) -> R<String> {
@@ -1797,14 +1931,8 @@ fn read_session(id: &str) -> R<Session> {
     Ok(session)
 }
 
-/// Replace one whole frame or session so readers never see a partial write.
 fn replace_file(path: &Path, bytes: &[u8]) -> R<()> {
-    let staged = staged_path(path);
-    if let Err(error) = write_output(&staged, bytes) {
-        let _ = std::fs::remove_file(staged);
-        return Err(error);
-    }
-    publish(&staged, path, true)
+    write_output(path, bytes, true).map(|_| ())
 }
 
 /// The display and the headless frame sink share the same straight-alpha
@@ -2019,6 +2147,12 @@ fn playback(input: &Value, action: &str) -> R<Value> {
 
 /// Run the operation.
 pub fn operation(input: &Value) -> R<Value> {
+    operation_with_cancel(input, None)
+}
+
+/// A token belongs to one request. It never changes the live session clock.
+pub fn operation_with_cancel(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
+    check_cancelled(cancel)?;
     let action = validate_request(input)?;
     match action.as_str() {
         "report" => report(&config_from_request(input)?),
@@ -2033,7 +2167,7 @@ pub fn operation(input: &Value) -> R<Value> {
                     // The session owns the loaded text, even when the original
                     // script file is no longer present.
                     let mut config = s.config.clone();
-                    rate_settings(input, &mut config)?;
+                    export_settings(input, &mut config)?;
                     config
                 }
                 None => config_from_request(input)?,
@@ -2041,7 +2175,7 @@ pub fn operation(input: &Value) -> R<Value> {
             if action == "preview" {
                 preview(input, &config, session.as_ref())
             } else {
-                render(input, &config, session.as_ref())
+                render(input, &config, session.as_ref(), cancel)
             }
         }
         other => playback(input, other),
@@ -2057,6 +2191,95 @@ mod tests {
             text: text.to_owned(),
             ..OverlayConfig::default()
         }
+    }
+
+    #[test]
+    fn worker_counts_are_checked_before_conversion() {
+        let parse = |workers: u64| {
+            render_options(&json!({"source":"in.mp4", "output":"out.mp4", "workers":workers}))
+                .map(|options| options.workers)
+        };
+        assert_eq!(parse(0).unwrap(), None);
+        assert_eq!(parse(1).unwrap(), Some(1));
+        assert_eq!(parse(u64::from(u32::MAX)).unwrap(), Some(u32::MAX));
+        assert!(parse(u64::from(u32::MAX) + 1).unwrap_err().contains("workers"));
+        assert!(parse(u64::MAX).unwrap_err().contains("workers"));
+    }
+
+    #[test]
+    fn worker_bands_preserve_luma_and_chroma() {
+        let mut config = config_with("Scene change");
+        config.text_color = [244, 92, 26];
+        config.background_color = [20, 58, 115];
+        let mut overlay = Overlay::new(&config, 640, 362).unwrap();
+        for (sx, sy) in [(2, 2), (2, 1), (1, 1)] {
+            let mut draw = |workers| {
+                let mut y = vec![32; 640 * 362];
+                let mut u = vec![125; y.len() / (sx * sy) as usize];
+                let mut v = vec![127; u.len()];
+                overlay.apply(&config, 154, &mut y, &mut u, &mut v, sx, sy, ColorSpace::default(), workers);
+                (y, u, v)
+            };
+            let serial = draw(1);
+            let parallel = draw(7);
+            assert!(serial.0.iter().any(|&y| y != 32));
+            assert!(serial == parallel);
+        }
+    }
+
+    #[test]
+    fn old_sessions_keep_the_original_export_defaults() {
+        let mut saved = serde_json::to_value(config_with("CUE")).unwrap();
+        let fields = saved.as_object_mut().unwrap();
+        fields.remove("codec");
+        fields.remove("container");
+        let config: OverlayConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(config.codec, VideoCodec::H264);
+        assert_eq!(config.container, Container::Mp4);
+    }
+
+    #[test]
+    fn missing_and_empty_stages_never_report_success() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("prompter-publication");
+        let target = data.path.join("held.mov");
+        fs::write(&target, b"previous").unwrap();
+        let empty = Stage::create(&target).unwrap();
+        let path = empty.path.clone();
+        assert!(empty.publish(&target, true, None).unwrap_err().contains("empty"));
+        assert!(!path.exists());
+        let mut missing = Stage::create(&target).unwrap();
+        missing.file.write_all(b"movie").unwrap();
+        fs::rename(&missing.path, data.path.join("moved.mov")).unwrap();
+        assert!(missing.publish(&target, true, None).unwrap_err().contains("inspect"));
+        assert_eq!(fs::read(target).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn cancellation_during_payload_copy_removes_the_partial_movie() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("prompter-copy");
+        let target = data.path.join("held.mov");
+        fs::write(&target, b"previous").unwrap();
+        let stage = Stage::create(&target).unwrap();
+        let mut writer = mp4::Mp4Writer::create_with_file(
+            &stage.path, stage.file.try_clone().unwrap(), 320, 180, 30,
+            &crate::media_pipeline::types::MediaTags::default(), &[],
+        ).unwrap();
+        writer.set_video_codec(*b"raw ", *b"    ", Vec::new());
+        writer.write_video_sample(&vec![64; 320 * 180 * 3], true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = writer.finish_with_check(&|| {
+            if stage.file.metadata().unwrap().len() > 8192 {
+                cancel.store(true, Ordering::Release);
+            }
+            check_cancelled(Some(&cancel))
+        });
+        assert!(result.unwrap_err().contains("cancelled"));
+        drop(stage);
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&data.path).unwrap().count(), 1);
+        assert!(operation(&json!({"action":"report"})).is_ok());
     }
 
     #[test]
