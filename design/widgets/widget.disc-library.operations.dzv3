@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:733ec67ac0438c85f48a9390a8874329ed6f3d20caa026d3610e57cdd0dacc6f",
+  "content_digest": "sha256:4de1cb0af207869c79e1c0c51f3cba6d173fb2349b7a7d76036fe73c1a9b281b",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -612,6 +612,39 @@
         "overwrite:bool",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "psd_sequence": {
+      "label": "Layered document sequence",
+      "actions": [
+        "export",
+        "export_timeline",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "compression:choice:raw|rle|zip|zip_prediction",
+        "color_mode:choice:bitmap|grayscale|indexed|rgb|cmyk|multichannel|duotone|lab",
+        "alpha:choice:source|opaque",
+        "bit_depth:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "read_cache_frames:uint",
+        "queue_depth:uint",
+        "yolo:bool",
+        "codec:choice:lossless|h264",
+        "bitrate_kbps:uint"
       ]
     },
     "keyframe_motion": {
