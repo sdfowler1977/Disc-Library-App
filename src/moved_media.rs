@@ -161,21 +161,6 @@ impl ContentIdentity {
         })
     }
 
-    /// True when the saved source at `path` no longer matches this identity
-    /// by size or modification time, so it must be re-observed.
-    pub fn is_stale(&self, path: &Path) -> bool {
-        let Ok(meta) = fs::metadata(path) else {
-            return true;
-        };
-        if self.size != meta.len() {
-            return true;
-        }
-        match (self.modified_ms, mtime_ms(&meta)) {
-            (Some(saved), Some(now)) => saved != now,
-            _ => false,
-        }
-    }
-
     /// True when this identity carries no evidence yet.
     pub fn is_empty(&self) -> bool {
         self.fingerprint.is_empty() && self.size == 0
@@ -332,10 +317,6 @@ pub enum RecoveryState {
 }
 
 impl RecoveryState {
-    /// True when the item still asks the user for a decision.
-    pub fn actionable(self) -> bool {
-        matches!(self, RecoveryState::Missing | RecoveryState::Skipped)
-    }
     /// True when the item belongs in the recovery panel.
     pub fn visible(self) -> bool {
         matches!(
@@ -692,12 +673,6 @@ impl RecoveryStore {
         Ok(())
     }
 
-    /// Write the ledger atomically.
-    pub fn save(&self) -> R<()> {
-        let _lock = lock_store(&self.path)?;
-        self.save_unlocked()
-    }
-
     /// Insert or replace one record.
     pub fn upsert(&mut self, record: RecoveryRecord) {
         self.records.insert(record.id.clone(), record);
@@ -718,12 +693,6 @@ impl RecoveryStore {
     pub fn records_mut(&mut self) -> &mut BTreeMap<String, RecoveryRecord> {
         self.dirty.store(true, Ordering::Relaxed);
         &mut self.records
-    }
-
-    /// Remove one record, returning it.
-    pub fn remove_record(&mut self, id: &str) -> Option<RecoveryRecord> {
-        self.dirty.store(true, Ordering::Relaxed);
-        self.records.remove(id)
     }
 
     /// The records the recovery panel shows: the items still awaiting a
@@ -1771,7 +1740,7 @@ mod tests {
                 at_ms: 1_700_000_000_000,
             });
         }
-        store.save().unwrap();
+        store.save_unlocked().unwrap();
 
         let healed = scan(&mut store, &p).unwrap();
         assert_eq!(healed.missing, 2);
@@ -1946,7 +1915,7 @@ mod tests {
             resolution: None,
             updated_ms: 1_700_000_000_000,
         });
-        store.save().unwrap();
+        store.save_unlocked().unwrap();
 
         let p = policy(4, 16);
         let first = scan(&mut store, &p).unwrap();
@@ -2160,7 +2129,7 @@ mod tests {
         let mut store = RecoveryStore::open(&path).unwrap();
         assert!(store.record("batch:1700000000001-1").is_none());
         store.upsert(record.clone());
-        store.save().unwrap();
+        store.save_unlocked().unwrap();
         // A fresh open — as after an application restart — reads it back.
         let reopened = RecoveryStore::open(&path).unwrap();
         assert_eq!(reopened.record("batch:1700000000001-1"), Some(&record));

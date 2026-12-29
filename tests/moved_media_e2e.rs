@@ -136,7 +136,7 @@ impl Env {
 
     /// The stored record for one id, read straight from the ledger so the
     /// assertion never trusts a transient command result. The ledger is a
-    /// flat `{id: record}` map, exactly as RecoveryStore::save writes it.
+    /// flat `{id: record}` map, exactly as `RecoveryStore` writes it.
     fn record(&self, id: &str) -> Value {
         let ledger: Value =
             serde_json::from_str(&fs::read_to_string(self.data.join("moved-media.json")).unwrap())
