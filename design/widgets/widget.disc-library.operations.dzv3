@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:471b1118d9bb12d38da4a299eb9f4fed4a6c6eb16390a939a24fe58594d6afd2",
+  "content_digest": "sha256:bf4b2a29b21375489485f77fe843e668aae986ec3340640f38fd0930bb764d9e",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1230,6 +1230,7 @@
         "container:choice:mov|mkv|mp4|vc3",
         "frames:uint",
         "reference:path",
+        "raw_layout:choice:auto|u8|u16le",
         "family:choice:vc3_hd|vc3_hr",
         "profile:text",
         "width:uint",

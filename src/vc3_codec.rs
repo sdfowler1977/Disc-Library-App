@@ -5,14 +5,20 @@
 //! container (MOV, MKV, MP4), demuxes and decodes both product-authored and
 //! external SMPTE VC-3 files, and reports measured results.
 
-use std::path::Path;
-
+use crate::container_recording::{
+    ContainerEncodeOptions, ContainerMediaSink, RecordingContainer, RecordingVideoCodec,
+};
 use disc_library::media_pipeline::vc3_mezzanine::{
-    self as vc3, decode_vc3_frame, probe_vc3_frame, read_vc3_stream, vc3_access_unit_length,
-    write_vc3_access_units, DecodedVc3Frame, Vc3Chroma, Vc3Encoder, Vc3Family, Vc3FrameInfo,
+    self as vc3, probe_vc3_frame, DecodedVc3Frame, Vc3Chroma, Vc3Encoder, Vc3Family, Vc3FrameInfo,
     Vc3Picture, Vc3PlaneComponent, Vc3ProfileSpec, Vc3Settings,
 };
+use disc_library::media_pipeline::{mkv, mp4};
+use disc_library::memory_budget::BudgetLease;
 use serde_json::{json, Map, Value};
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type R<T> = Result<T, String>;
 
@@ -25,6 +31,7 @@ pub const VC3_OPERATION_FIELDS: &[&str] = &[
     "container",
     "frames",
     "reference",
+    "raw_layout",
     "family",
     "profile",
     "width",
@@ -86,196 +93,310 @@ fn vc3_settings_from_request(map: &Map<String, Value>) -> R<Vc3Settings> {
     Vc3Settings::from_json(&Value::Object(object))
 }
 
-fn lift_u8_plane(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, depth: u8) -> Vec<u16> {
-    let shift = u32::from(depth.saturating_sub(8));
-    let mut out = vec![0u16; dw.saturating_mul(dh)];
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return out;
-    }
-    for row in 0..dh {
-        let sy = ((row * sh) / dh).min(sh - 1);
-        let base = sy * sw;
-        for col in 0..dw {
-            let sx = ((col * sw) / dw).min(sw - 1);
-            let s = u16::from(src[base + sx]);
-            out[row * dw + col] = if shift >= 8 { (s << 8) | s } else { s << shift };
-        }
-    }
-    out
+/// Planar samples are either bytes or right-aligned little-endian words.
+/// Auto keeps byte sources usable when the encoder profile has a higher depth.
+#[derive(Clone, Copy, PartialEq)]
+enum RawLayout {
+    Auto,
+    Bytes,
+    Words,
 }
 
-/// Read real raw planar frames from `source` (plus optional `alpha_source`).
-///
-/// Refuses missing source with an explicit error (R5) and refuses `alpha=true`
-/// when neither `alpha_source` nor a 4-plane source is supplied.
-fn vc3_request_pictures(
-    source: Option<&str>,
-    alpha_source: Option<&str>,
-    settings: &Vc3Settings,
-    frames: usize,
-) -> R<Vec<Vc3Picture>> {
-    let path = source
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "vc3_codec encode requires a source file".to_string())?;
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path:?}: {e}"))?;
-
-    let w = settings.width as usize;
-    let h = settings.height as usize;
-    let y_bytes = w * h;
-    let cw420 = w / 2;
-    let ch420 = h / 2;
-    let c420 = cw420 * ch420;
-    let cw422 = w / 2;
-    let c422 = cw422 * h;
-    let c444 = w * h;
-
-    let per_420 = y_bytes + 2 * c420;
-    let per_422 = y_bytes + 2 * c422;
-    let per_444 = 3 * y_bytes;
-    let per_420a = per_420 + y_bytes;
-    let per_422a = per_422 + y_bytes;
-    let per_444a = 4 * y_bytes;
-
-    let alpha_file_bytes = match alpha_source.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(ap) => Some(std::fs::read(ap).map_err(|e| format!("cannot read alpha_source {ap:?}: {e}"))?),
-        None => None,
-    };
-
-    // Detect source planar layout from byte count and requested chroma/alpha.
-    #[derive(Clone, Copy)]
-    enum SrcLayout {
-        Yuv420,
-        Yuv422,
-        Yuv444,
-        Yuva420,
-        Yuva422,
-        Yuva444,
-    }
-
-    let layout = if settings.alpha && alpha_file_bytes.is_none() {
-        if bytes.len() >= frames * per_444a && (settings.chroma.is_wire_444() || bytes.len() % per_444a == 0) {
-            SrcLayout::Yuva444
-        } else if bytes.len() >= frames * per_422a && (settings.chroma == Vc3Chroma::Yuv422 || bytes.len() % per_422a == 0) {
-            SrcLayout::Yuva422
-        } else if bytes.len() >= frames * per_420a && bytes.len() % per_420a == 0 {
-            SrcLayout::Yuva420
-        } else if bytes.len() >= per_444a && frames == 1 && settings.chroma.is_wire_444() {
-            SrcLayout::Yuva444
-        } else if bytes.len() >= per_420a && frames == 1 {
-            SrcLayout::Yuva420
-        } else {
-            return Err(format!(
-                "vc3_codec: alpha=true requires an alpha_source file or a 4-plane source (got {} bytes for {w}x{h} x {frames} frames)",
-                bytes.len()
-            ));
+impl RawLayout {
+    fn from_request(map: &Map<String, Value>) -> R<Self> {
+        match map.get("raw_layout").map(Value::as_str) {
+            None | Some(Some("auto")) => Ok(Self::Auto),
+            Some(Some("u8")) => Ok(Self::Bytes),
+            Some(Some("u16le")) => Ok(Self::Words),
+            _ => Err("VC-3 raw_layout must be auto, u8 or u16le".into()),
         }
-    } else if settings.chroma.is_wire_444() && bytes.len() >= frames * per_444 && bytes.len() % per_444 == 0 && bytes.len() != frames * per_420 {
-        SrcLayout::Yuv444
-    } else if settings.chroma == Vc3Chroma::Yuv422 && bytes.len() >= frames * per_422 && bytes.len() % per_422 == 0 && bytes.len() != frames * per_420 {
-        SrcLayout::Yuv422
-    } else {
-        SrcLayout::Yuv420
-    };
-
-    let (per_frame, sw_c, sh_c, c_bytes, has_embedded_alpha) = match layout {
-        SrcLayout::Yuv420 => (per_420, cw420, ch420, c420, false),
-        SrcLayout::Yuv422 => (per_422, cw422, h, c422, false),
-        SrcLayout::Yuv444 => (per_444, w, h, c444, false),
-        SrcLayout::Yuva420 => (per_420a, cw420, ch420, c420, true),
-        SrcLayout::Yuva422 => (per_422a, cw422, h, c422, true),
-        SrcLayout::Yuva444 => (per_444a, w, h, c444, true),
-    };
-
-    let available = bytes.len() / per_frame.max(1);
-    let count = available.min(frames);
-    if count == 0 {
-        return Err(format!(
-            "{path:?} holds {} bytes, short of one {w}x{h} frame of {per_frame} bytes",
-            bytes.len(),
-        ));
     }
 
-    let dst_cw = w / settings.chroma.horizontal_divisor();
-    let dst_ch = h / settings.chroma.vertical_divisor();
-    let mut out = Vec::with_capacity(count);
-    for idx in 0..count {
-        let base = idx * per_frame;
-        let y_slice = &bytes[base..base + y_bytes];
-        let u_slice = &bytes[base + y_bytes..base + y_bytes + c_bytes];
-        let v_slice = &bytes[base + y_bytes + c_bytes..base + y_bytes + 2 * c_bytes];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bytes => "u8",
+            Self::Words => "u16le",
+        }
+    }
 
-        let luma = lift_u8_plane(y_slice, w, h, w, h, settings.bit_depth);
-        let cb = lift_u8_plane(u_slice, sw_c, sh_c, dst_cw, dst_ch, settings.bit_depth);
-        let cr = lift_u8_plane(v_slice, sw_c, sh_c, dst_cw, dst_ch, settings.bit_depth);
-
-        let alpha = if settings.alpha {
-            let a_slice: &[u8] = if let Some(ref abuf) = alpha_file_bytes {
-                let a_off = idx * y_bytes;
-                if a_off + y_bytes <= abuf.len() {
-                    &abuf[a_off..a_off + y_bytes]
-                } else if abuf.len() >= y_bytes {
-                    &abuf[0..y_bytes]
-                } else {
-                    return Err(format!(
-                        "alpha_source holds {} bytes, short of one {w}x{h} alpha plane ({y_bytes} bytes)",
-                        abuf.len()
-                    ));
-                }
-            } else if has_embedded_alpha {
-                &bytes[base + y_bytes + 2 * c_bytes..base + per_frame]
-            } else {
-                return Err("vc3_codec: alpha=true requires an alpha plane".into());
-            };
-            Some(lift_u8_plane(a_slice, w, h, w, h, settings.bit_depth))
+    fn bytes(self) -> usize {
+        if self == Self::Words {
+            2
         } else {
-            None
-        };
+            1
+        }
+    }
+}
 
-        out.push(Vc3Picture::new(
-            settings.width,
-            settings.height,
-            settings.bit_depth,
-            luma,
-            cb,
-            cr,
-            alpha,
-        ));
+fn check_cancel(stop: Option<&AtomicBool>) -> R<()> {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        Err("VC-3 operation cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn open_source(path: &str) -> R<File> {
+    File::open(path).map_err(|e| format!("Cannot read {path:?}: {e}"))
+}
+
+fn file_len(file: &File) -> R<usize> {
+    let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    usize::try_from(bytes).map_err(|_| "VC-3 file exceeds addressable size".into())
+}
+
+fn read_bytes(file: &mut File, count: usize, stop: Option<&AtomicBool>) -> R<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|e| e.to_string())?;
+    out.resize(count, 0);
+    for chunk in out.chunks_mut(64 * 1024) {
+        check_cancel(stop)?;
+        file.read_exact(chunk)
+            .map_err(|e| format!("Cannot read VC-3 plane: {e}"))?;
     }
     Ok(out)
 }
 
-/// Write decoded planes (Y, Cb, Cr, and Alpha when present) as planar 8-bit bytes.
-fn vc3_write_decoded_planes(path: &Path, frames: &[DecodedVc3Frame]) -> R<usize> {
-    let mut out = Vec::new();
-    for frame in frames {
-        let shift = u32::from(frame.bit_depth.saturating_sub(8));
-        let downscale = |plane: &[u16], dst: &mut Vec<u8>| {
-            dst.reserve(plane.len());
-            if shift == 0 {
-                for &s in plane {
-                    dst.push(s.min(255) as u8);
-                }
-            } else {
-                let round = 1u32 << (shift - 1);
-                for &s in plane {
-                    dst.push(((u32::from(s) + round) >> shift).min(255) as u8);
+struct PlanarSource {
+    file: File,
+    alpha: Option<File>,
+    layout: RawLayout,
+    geometry: PlanarFrameGeometry,
+    count: usize,
+    _lease: BudgetLease,
+}
+
+impl PlanarSource {
+    fn open(
+        path: &str,
+        alpha_path: Option<&str>,
+        layout: RawLayout,
+        settings: &Vc3Settings,
+        frames: usize,
+        reference: bool,
+    ) -> R<Self> {
+        let file = open_source(path)?;
+        let len = file_len(&file)?;
+        let w = settings.width as usize;
+        let h = settings.height as usize;
+        let alpha = alpha_path
+            .filter(|s| !s.trim().is_empty())
+            .map(open_source)
+            .transpose()?;
+        let embedded = settings.alpha && alpha.is_none();
+        let pixels = w * h;
+        let native = pixels * (1 + usize::from(embedded))
+            + 2 * (w / settings.chroma.horizontal_divisor())
+                * (h / settings.chroma.vertical_divisor());
+        let layout = match layout {
+            RawLayout::Auto
+                if settings.bit_depth > 8
+                    && len >= frames.saturating_mul(native * 2)
+                    && len % (native * 2) == 0 =>
+            {
+                RawLayout::Words
+            }
+            RawLayout::Auto => RawLayout::Bytes,
+            explicit => explicit,
+        };
+        let step = layout.bytes();
+        let mut geometry = detect_reference_planar_geometry(
+            len / step,
+            w,
+            h,
+            frames,
+            settings.chroma,
+            settings.alpha,
+            alpha.is_some(),
+        );
+        if reference && len == frames.saturating_mul(pixels * step) {
+            // A luma-only reference is sufficient for luma metrics.
+            geometry.per_frame = pixels;
+            geometry.chroma_bytes = 0;
+            geometry.has_embedded_alpha = false;
+        }
+        let frame_size = geometry.per_frame * step;
+        if !reference && embedded && !geometry.has_embedded_alpha {
+            return Err(
+                "VC-3 alpha=true requires an alpha_source file or a four-plane source".into(),
+            );
+        }
+        if len < frame_size || len % frame_size != 0 {
+            return Err(format!("{path:?} holds no complete sequence of {w}x{h} frames ({len} bytes, {frame_size} per frame)"));
+        }
+        let count = frames.min(len / frame_size);
+        if let Some(a) = &alpha {
+            let n = file_len(a)?;
+            let plane = pixels * step;
+            if n != plane && (n < count * plane || n % plane != 0) {
+                return Err(format!("VC-3 alpha_source needs one complete plane or one per frame ({plane} bytes each)"));
+            }
+        }
+        let lease = BudgetLease::reserve(
+            "VC-3 planar input",
+            (frame_size + pixels * (8 + if alpha.is_some() { step } else { 0 })) as u64,
+            false,
+        )?;
+        Ok(Self {
+            file,
+            alpha,
+            layout,
+            geometry,
+            count,
+            _lease: lease,
+        })
+    }
+
+    fn picture(&mut self, settings: &Vc3Settings, stop: Option<&AtomicBool>) -> R<Vc3Picture> {
+        let w = settings.width as usize;
+        let h = settings.height as usize;
+        let depth = settings.bit_depth;
+        let step = self.layout.bytes();
+        let geom = self.geometry;
+        let data = read_bytes(&mut self.file, step * geom.per_frame, stop)?;
+        let plane = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> R<Vec<u16>> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(dw * dh).map_err(|e| e.to_string())?;
+            for row in 0..dh {
+                check_cancel(stop)?;
+                let base = row * sh / dh * sw;
+                for col in 0..dw {
+                    let i = (base + col * sw / dw) * step;
+                    let sample = if step == 2 {
+                        let value = u16::from_le_bytes([src[i], src[i + 1]]);
+                        if u32::from(value) >= 1u32 << depth {
+                            return Err(format!("VC-3 sample {value} exceeds {depth}-bit range"));
+                        }
+                        value
+                    } else if depth == 16 {
+                        u16::from(src[i]) * 257
+                    } else {
+                        u16::from(src[i]) << (depth - 8)
+                    };
+                    out.push(sample);
                 }
             }
+            Ok(out)
         };
-        downscale(&frame.luma, &mut out);
-        downscale(&frame.cb, &mut out);
-        downscale(&frame.cr, &mut out);
-        if frame.alpha {
-            let alpha = frame
-                .alpha_plane
-                .as_deref()
-                .ok_or("decoded VC-3 frame flagged alpha=true but has no alpha plane")?;
-            downscale(alpha, &mut out);
+        let y = w * h * step;
+        let c = geom.chroma_bytes * step;
+        let luma = plane(&data[..y], w, h, w, h)?;
+        let chroma = |start| {
+            if c == 0 {
+                return Ok(Vec::new());
+            }
+            plane(
+                &data[start..start + c],
+                geom.chroma_w,
+                geom.chroma_h,
+                w / settings.chroma.horizontal_divisor(),
+                h / settings.chroma.vertical_divisor(),
+            )
+        };
+        let cb = chroma(y)?;
+        let cr = chroma(y + c)?;
+        let alpha = if let Some(file) = &mut self.alpha {
+            if file_len(file)? == y {
+                file.rewind().map_err(|e| e.to_string())?;
+            }
+            Some(plane(&read_bytes(file, y, stop)?, w, h, w, h)?)
+        } else if geom.has_embedded_alpha {
+            Some(plane(&data[y + 2 * c..], w, h, w, h)?)
+        } else {
+            None
+        };
+        Ok(Vc3Picture::new(
+            settings.width,
+            settings.height,
+            depth,
+            luma,
+            cb,
+            cr,
+            alpha,
+        ))
+    }
+}
+
+fn write_planes(
+    file: &mut File,
+    frame: &DecodedVc3Frame,
+    layout: RawLayout,
+    stop: Option<&AtomicBool>,
+) -> R<()> {
+    let mut buf = [0; 8192];
+    let shift = frame.bit_depth - 8;
+    let round = (1u32 << shift) / 2;
+    for plane in [&frame.luma, &frame.cb, &frame.cr]
+        .into_iter()
+        .chain(frame.alpha_plane.iter())
+    {
+        for samples in plane.chunks(buf.len() / layout.bytes()) {
+            check_cancel(stop)?;
+            if layout == RawLayout::Words {
+                for (out, v) in buf.chunks_exact_mut(2).zip(samples) {
+                    out.copy_from_slice(&v.to_le_bytes());
+                }
+            } else {
+                for (out, &v) in buf.iter_mut().zip(samples) {
+                    *out = ((u32::from(v) + round) >> shift).min(255) as u8;
+                }
+            }
+            file.write_all(&buf[..samples.len() * layout.bytes()])
+                .map_err(|e| e.to_string())?;
         }
     }
-    std::fs::write(path, &out).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    Ok(out.len())
+    Ok(())
+}
+
+/// The destination is replaced once, after all frames, references, container
+/// finalization, and cancellation checks have succeeded.
+struct Publication {
+    path: PathBuf,
+    destination: PathBuf,
+}
+
+impl Publication {
+    fn stage(destination: &Path) -> R<(Self, File)> {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let path =
+            destination.with_file_name(format!(".vc3-{}-{time}.partial", std::process::id()));
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("Cannot stage {}: {e}", destination.display()))?;
+        Ok((
+            Self {
+                path,
+                destination: destination.into(),
+            },
+            file,
+        ))
+    }
+
+    fn publish(mut self, file: File, stop: Option<&AtomicBool>) -> R<usize> {
+        let len = file_len(&file)?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        check_cancel(stop)?;
+        std::fs::rename(&self.path, &self.destination)
+            .map_err(|e| format!("Cannot publish {}: {e}", self.destination.display()))?;
+        self.path.clear();
+        Ok(len)
+    }
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Map a file extension to its container key.
@@ -296,6 +417,12 @@ fn container_extension_of(path: &Path) -> Option<&'static str> {
 
 /// Execute one `vc3_codec` operation.
 pub fn operation(input: &Value) -> R<Value> {
+    let token = crate::net::operation_token();
+    operation_with_cancel(input, token.as_deref())
+}
+
+pub fn operation_with_cancel(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
+    check_cancel(stop)?;
     let map = input
         .as_object()
         .ok_or_else(|| "vc3_codec: expected a JSON object".to_string())?;
@@ -304,7 +431,10 @@ pub fn operation(input: &Value) -> R<Value> {
             return Err(format!("vc3_codec: unknown field {key:?}"));
         }
     }
-    let action = map.get("action").and_then(Value::as_str).unwrap_or("profiles");
+    let action = map
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("profiles");
     match action {
         "profiles" => Ok(json!({
             "operation": "vc3_codec",
@@ -320,16 +450,17 @@ pub fn operation(input: &Value) -> R<Value> {
                 "operation": "vc3_codec",
                 "action": "settings",
                 "settings": settings.to_json(),
+                "raw_layout": RawLayout::from_request(map)?.label(),
             }))
         }
-        "encode" => vc3_encode_operation(map),
-        "decode" => vc3_decode_operation(map),
-        "probe" => vc3_probe_operation(map),
+        "encode" => vc3_encode_operation(map, stop),
+        "decode" => vc3_decode_operation(map, stop),
+        "probe" => vc3_probe_operation(map, stop),
         other => Err(format!("vc3_codec: unknown action {other:?}")),
     }
 }
 
-fn vc3_encode_operation(map: &Map<String, Value>) -> R<Value> {
+fn vc3_encode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> R<Value> {
     let settings = vc3_settings_from_request(map)?;
     let frames = match map.get("frames") {
         None | Some(Value::Null) => 1usize,
@@ -352,636 +483,312 @@ fn vc3_encode_operation(map: &Map<String, Value>) -> R<Value> {
         .and_then(Value::as_str)
         .ok_or("vc3_codec encode needs an output path".to_string())?;
 
-    // Validate container before encoding so unsupported containers refuse cleanly.
     let path = Path::new(output);
-    let container = map
+    let kind = map
         .get("container")
         .and_then(Value::as_str)
-        .or_else(|| container_extension_of(path));
-    if let Some(name) = container {
-        if crate::container_recording::RecordingContainer::parse(name).is_none() {
-            return Err(format!("vc3_codec: unsupported container {name:?}"));
-        }
-    }
-
-    let pictures = vc3_request_pictures(source, alpha_source, &settings, frames)?;
-
+        .or_else(|| container_extension_of(path))
+        .unwrap_or("vc3");
+    let kind = RecordingContainer::parse(kind)
+        .ok_or_else(|| format!("vc3_codec: unsupported container {kind:?}"))?;
+    let source = source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("vc3_codec encode requires a source file")?;
+    let mut input = PlanarSource::open(
+        source,
+        alpha_source,
+        RawLayout::from_request(map)?,
+        &settings,
+        frames,
+        false,
+    )?;
+    let (_report, mut infos) = report_storage(input.count)?;
+    check_cancel(stop)?;
     let started = std::time::Instant::now();
-    let written;
-    let infos: Vec<Vc3FrameInfo>;
+    let (stage, mut file) = Publication::stage(path)?;
     let active_slice_bands;
-    match container {
-        None | Some("vc3") => {
-            let mut encoder = Vc3Encoder::new(&settings)?;
-            let mut units = Vec::with_capacity(pictures.len());
-            let mut coded_infos = Vec::with_capacity(pictures.len());
-            for pic in &pictures {
-                let encoded = encoder.encode_frame(pic)?;
-                coded_infos.push(encoded.info);
-                units.push(encoded.bytes);
-            }
-            written = write_vc3_access_units(path, &units)?;
-            active_slice_bands = encoder.last_slice_bands();
-            infos = coded_infos;
+    if kind == RecordingContainer::Vc3 {
+        let mut encoder = Vc3Encoder::new(&settings)?;
+        for _ in 0..input.count {
+            let picture = input.picture(&settings, stop)?;
+            let frame = encoder.encode_frame_with_cancel(&picture, stop)?;
+            file.write_all(&frame.bytes).map_err(|e| e.to_string())?;
+            infos.push(frame.info);
         }
-        Some(name) => {
-            let (bytes_written, coded_infos) = vc3_write_container(path, name, &settings, &pictures)?;
-            written = bytes_written;
-            active_slice_bands = settings.coding_unit_slice_bands().len();
-            infos = coded_infos;
+        active_slice_bands = encoder.last_slice_bands();
+    } else {
+        let mut options = ContainerEncodeOptions::basic_default(
+            kind,
+            settings.width as usize,
+            settings.height as usize,
+            settings.frame_rate,
+            settings.bitrate_mbps.saturating_mul(1000),
+            None,
+        );
+        options.video_codec = match settings.effective_family() {
+            Vc3Family::Hd => RecordingVideoCodec::Vc3Hd,
+            Vc3Family::Hr => RecordingVideoCodec::Vc3Hr,
+        };
+        options.vc3 = Some(settings.clone());
+        let mut sink = ContainerMediaSink::create_with_file(&stage.path, file, options)?;
+        for _ in 0..input.count {
+            let picture = input.picture(&settings, stop)?;
+            infos.push(sink.push_vc3_picture_with_info(&picture, stop)?);
         }
+        check_cancel(stop)?;
+        sink.finish()?;
+        file = File::options()
+            .read(true)
+            .write(true)
+            .open(&stage.path)
+            .map_err(|e| e.to_string())?;
+        active_slice_bands = settings.coding_unit_slice_bands().len();
     }
+    let layout = input.layout;
+    drop(input);
     let elapsed = started.elapsed().as_micros() as u64;
+    let report = vc3::vc3_encode_report(&infos, elapsed);
+    let written = stage.publish(file, stop)?;
     Ok(json!({
         "operation": "vc3_codec",
         "action": "encode",
         "output": output,
+        "raw_layout": layout.label(),
         "bytes": written,
         "elapsed_us": elapsed,
         "slice_count": settings.slice_count,
         "slice_bands": active_slice_bands,
-        "report": vc3::vc3_encode_report(&infos, elapsed),
+        "report": report,
     }))
 }
 
-fn vc3_write_container(
-    path: &Path,
-    container: &str,
-    settings: &Vc3Settings,
-    pictures: &[Vc3Picture],
-) -> R<(usize, Vec<Vc3FrameInfo>)> {
-    let kind = crate::container_recording::RecordingContainer::parse(container)
-        .ok_or_else(|| format!("vc3_codec: unsupported container {container:?}"))?;
-    let mut options = crate::container_recording::ContainerEncodeOptions::basic_default(
-        kind,
-        settings.width as usize,
-        settings.height as usize,
-        settings.frame_rate,
-        settings.bitrate_mbps.saturating_mul(1000).max(64),
-        None,
-    );
-    options.video_codec = match settings.effective_family() {
-        Vc3Family::Hd => crate::container_recording::RecordingVideoCodec::Vc3Hd,
-        Vc3Family::Hr => crate::container_recording::RecordingVideoCodec::Vc3Hr,
-    };
-    options.vc3 = Some(settings.clone());
-    let mut sink = crate::container_recording::ContainerMediaSink::create(path, options)?;
-    for pic in pictures {
-        sink.push_vc3_picture(pic)?;
-    }
-    sink.finish()?;
-    let size = std::fs::metadata(path)
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-        .len() as usize;
-    let units = vc3_access_units_in(path)?;
-    let mut infos = Vec::with_capacity(units.len());
-    for (idx, unit) in units.iter().enumerate() {
-        let mut info = probe_vc3_frame(unit)?;
-        info.frame_number = idx as u32;
-        infos.push(info);
-    }
-    Ok((size, infos))
+// Per-frame details, JSON object storage and mux sample tables live longer than
+// the picture. Reserve those separately and never collect a sequence of planes.
+fn report_storage(count: usize) -> R<(BudgetLease, Vec<Vc3FrameInfo>)> {
+    let lease = BudgetLease::reserve("VC-3 report", (count as u64).saturating_mul(8192), false)?;
+    let mut infos = Vec::new();
+    infos.try_reserve_exact(count).map_err(|e| e.to_string())?;
+    Ok((lease, infos))
 }
 
-// ---------------------------------------------------------------------------
-// Unbounded Container Demuxer (MOV / MP4 / MKV) & Elementary Stream Scanner
-// ---------------------------------------------------------------------------
-
-/// Extract every VC-3 access unit from a bare stream or container without any frame cap.
-fn vc3_access_units_in(path: &Path) -> R<Vec<Vec<u8>>> {
-    match container_extension_of(path) {
-        None | Some("vc3") => read_vc3_stream(path, 0),
-        Some("mov" | "mp4" | "fmp4") => {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let units = extract_isobmff_vc3_samples(&bytes)?;
-            if !units.is_empty() {
-                return Ok(units);
-            }
-            let scanned = scan_smpte_vc3_units(&bytes);
-            if scanned.is_empty() {
-                return Err(format!("{} contains no SMPTE VC-3 video frames", path.display()));
-            }
-            Ok(scanned)
-        }
-        Some("mkv" | "webm") => {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let units = extract_mkv_vc3_samples(&bytes);
-            if !units.is_empty() {
-                return Ok(units);
-            }
-            let scanned = scan_smpte_vc3_units(&bytes);
-            if scanned.is_empty() {
-                return Err(format!("{} contains no SMPTE VC-3 video frames", path.display()));
-            }
-            Ok(scanned)
-        }
-        Some(_) => {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let scanned = scan_smpte_vc3_units(&bytes);
-            if scanned.is_empty() {
-                return Err(format!("{} contains no SMPTE VC-3 video frames", path.display()));
-            }
-            Ok(scanned)
-        }
-    }
+enum Index {
+    Raw(vc3::Vc3StreamIndex),
+    Movie(mp4::BudgetedMp4Tracks, usize),
+    Matroska(mkv::BudgetedMkvVideoStreamIndex),
 }
 
-/// Parse QuickTime / ISO BMFF `moov/trak/mdia/minf/stbl` sample tables to extract
-/// every VC-3 video frame cleanly (no artificial frame cap).
-fn extract_isobmff_vc3_samples(bytes: &[u8]) -> R<Vec<Vec<u8>>> {
-    let Some(moov) = find_box(bytes, *b"moov") else {
-        return Ok(Vec::new());
-    };
-    let mut best_samples = Vec::new();
-    for trak in iter_boxes(moov) {
-        if trak.kind != *b"trak" {
-            continue;
-        }
-        let Some(mdia) = find_box(trak.payload, *b"mdia") else {
-            continue;
-        };
-        let Some(minf) = find_box(mdia, *b"minf") else {
-            continue;
-        };
-        let Some(stbl) = find_box(minf, *b"stbl") else {
-            continue;
-        };
-        // Identify video tracks carrying VC-3 sample entries (or validate first sample).
-        let is_vc3_stsd = find_box(stbl, *b"stsd").is_some_and(|stsd| {
-            stsd.windows(4)
-                .any(|w| w == b"AVdn" || w == b"AVdh")
-        });
-
-        let sizes = match find_box(stbl, *b"stsz") {
-            Some(stsz) => parse_stsz(stsz),
-            None => Vec::new(),
-        };
-        if sizes.is_empty() {
-            continue;
-        }
-        let chunk_offsets: Vec<u64> = if let Some(co64) = find_box(stbl, *b"co64") {
-            parse_co64(co64)
-        } else if let Some(stco) = find_box(stbl, *b"stco") {
-            parse_stco(stco)
-        } else {
-            Vec::new()
-        };
-        if chunk_offsets.is_empty() {
-            continue;
-        }
-        let stsc = match find_box(stbl, *b"stsc") {
-            Some(b) => parse_stsc(b),
-            None => vec![(1u32, 1u32)],
-        };
-
-        let mut samples = Vec::with_capacity(sizes.len());
-        let mut sample_idx = 0usize;
-        let num_chunks = chunk_offsets.len();
-        for (chunk_zero_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
-            let chunk_one_idx = (chunk_zero_idx + 1) as u32;
-            let spc = samples_per_chunk(&stsc, chunk_one_idx) as usize;
-            let mut pos = chunk_off as usize;
-            for _ in 0..spc {
-                if sample_idx >= sizes.len() {
-                    break;
-                }
-                let sz = sizes[sample_idx] as usize;
-                sample_idx += 1;
-                if pos.saturating_add(sz) > bytes.len() {
-                    return Err(format!(
-                        "MOV/MP4 sample {sample_idx} at offset {pos} length {sz} exceeds file size {}",
-                        bytes.len()
-                    ));
-                }
-                samples.push(bytes[pos..pos + sz].to_vec());
-                pos += sz;
-            }
-            if sample_idx >= sizes.len() {
-                break;
-            }
-        }
-        let _ = num_chunks;
-        if !samples.is_empty() && (is_vc3_stsd || probe_vc3_frame(&samples[0]).is_ok()) {
-            best_samples = samples;
-            break;
-        }
-    }
-    Ok(best_samples)
+struct Stream {
+    file: File,
+    index: Index,
+    packet_lease: BudgetLease,
 }
 
-struct IsoBox<'a> {
-    kind: [u8; 4],
-    payload: &'a [u8],
-}
-
-fn iter_boxes(data: &[u8]) -> Vec<IsoBox<'_>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 8 <= data.len() {
-        let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as u64;
-        let kind = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
-        let (hdr, total) = if size32 == 1 {
-            if pos + 16 > data.len() {
-                break;
-            }
-            let size64 = u64::from_be_bytes([
-                data[pos + 8],
-                data[pos + 9],
-                data[pos + 10],
-                data[pos + 11],
-                data[pos + 12],
-                data[pos + 13],
-                data[pos + 14],
-                data[pos + 15],
-            ]);
-            (16usize, size64 as usize)
-        } else if size32 == 0 {
-            (8usize, data.len() - pos)
-        } else {
-            (8usize, size32 as usize)
-        };
-        if total < hdr || pos.saturating_add(total) > data.len() {
-            break;
-        }
-        out.push(IsoBox {
-            kind,
-            payload: &data[pos + hdr..pos + total],
-        });
-        pos += total;
-    }
-    out
-}
-
-fn find_box(data: &[u8], target: [u8; 4]) -> Option<&[u8]> {
-    iter_boxes(data)
-        .into_iter()
-        .find(|b| b.kind == target)
-        .map(|b| b.payload)
-}
-
-fn parse_stsz(payload: &[u8]) -> Vec<u32> {
-    if payload.len() < 12 {
-        return Vec::new();
-    }
-    let uniform = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let count = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]) as usize;
-    if uniform != 0 {
-        return vec![uniform; count];
-    }
-    let mut out = Vec::with_capacity(count);
-    let mut pos = 12usize;
-    for _ in 0..count {
-        if pos + 4 > payload.len() {
-            break;
-        }
-        out.push(u32::from_be_bytes([
-            payload[pos],
-            payload[pos + 1],
-            payload[pos + 2],
-            payload[pos + 3],
-        ]));
-        pos += 4;
-    }
-    out
-}
-
-fn parse_stco(payload: &[u8]) -> Vec<u64> {
-    if payload.len() < 8 {
-        return Vec::new();
-    }
-    let count = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-    let mut out = Vec::with_capacity(count);
-    let mut pos = 8usize;
-    for _ in 0..count {
-        if pos + 4 > payload.len() {
-            break;
-        }
-        out.push(u64::from(u32::from_be_bytes([
-            payload[pos],
-            payload[pos + 1],
-            payload[pos + 2],
-            payload[pos + 3],
-        ])));
-        pos += 4;
-    }
-    out
-}
-
-fn parse_co64(payload: &[u8]) -> Vec<u64> {
-    if payload.len() < 8 {
-        return Vec::new();
-    }
-    let count = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-    let mut out = Vec::with_capacity(count);
-    let mut pos = 8usize;
-    for _ in 0..count {
-        if pos + 8 > payload.len() {
-            break;
-        }
-        out.push(u64::from_be_bytes([
-            payload[pos],
-            payload[pos + 1],
-            payload[pos + 2],
-            payload[pos + 3],
-            payload[pos + 4],
-            payload[pos + 5],
-            payload[pos + 6],
-            payload[pos + 7],
-        ]));
-        pos += 8;
-    }
-    out
-}
-
-fn parse_stsc(payload: &[u8]) -> Vec<(u32, u32)> {
-    if payload.len() < 8 {
-        return Vec::new();
-    }
-    let count = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-    let mut out = Vec::with_capacity(count);
-    let mut pos = 8usize;
-    for _ in 0..count {
-        if pos + 12 > payload.len() {
-            break;
-        }
-        let first_chunk = u32::from_be_bytes([payload[pos], payload[pos + 1], payload[pos + 2], payload[pos + 3]]);
-        let spc = u32::from_be_bytes([payload[pos + 4], payload[pos + 5], payload[pos + 6], payload[pos + 7]]);
-        out.push((first_chunk, spc));
-        pos += 12;
-    }
-    out
-}
-
-fn samples_per_chunk(stsc: &[(u32, u32)], chunk_one_idx: u32) -> u32 {
-    let mut current = 1u32;
-    for &(first_chunk, spc) in stsc {
-        if first_chunk <= chunk_one_idx {
-            current = spc.max(1);
-        } else {
-            break;
-        }
-    }
-    current
-}
-
-/// Extract VC-3 video packets from EBML/Matroska `SimpleBlock` / `Block` elements (no frame cap).
-fn extract_mkv_vc3_samples(bytes: &[u8]) -> Vec<Vec<u8>> {
-    fn read_vint_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
-        let first = *data.get(pos)?;
-        if first == 0 {
-            return None;
-        }
-        let len = first.leading_zeros() as usize + 1;
-        if len > 4 || pos + len > data.len() {
-            return None;
-        }
-        let mut id = 0u32;
-        for i in 0..len {
-            id = (id << 8) | u32::from(data[pos + i]);
-        }
-        Some((id, len))
-    }
-
-    fn read_vint_size(data: &[u8], pos: usize) -> Option<(u64, usize)> {
-        let first = *data.get(pos)?;
-        if first == 0 {
-            return None;
-        }
-        let len = first.leading_zeros() as usize + 1;
-        if len > 8 || pos + len > data.len() {
-            return None;
-        }
-        let mask = if len >= 8 { 0 } else { 0xFFu8 >> len };
-        let mut val = u64::from(first & mask);
-        for i in 1..len {
-            val = (val << 8) | u64::from(data[pos + i]);
-        }
-        let all_ones = (1u64 << (7 * len)) - 1;
-        if val == all_ones {
-            return Some((u64::MAX, len));
-        }
-        Some((val, len))
-    }
-
-    fn walk(data: &[u8], out: &mut Vec<Vec<u8>>) {
-        let mut pos = 0usize;
-        while pos < data.len() {
-            let Some((id, id_len)) = read_vint_id(data, pos) else {
-                break;
-            };
-            let Some((size, sz_len)) = read_vint_size(data, pos + id_len) else {
-                break;
-            };
-            let body_start = pos + id_len + sz_len;
-            let body_end = if size == u64::MAX {
-                data.len()
-            } else {
-                body_start.saturating_add(size as usize).min(data.len())
-            };
-            let body = &data[body_start..body_end];
-            match id {
-                0x1853_8067 | 0x1F43_B675 | 0xA0 => {
-                    // Segment, Cluster, BlockGroup: recurse
-                    walk(body, out);
-                }
-                0xA3 | 0xA1 => {
-                    // SimpleBlock or Block: [track_vint][timecode: i16][flags: u8][payload...]
-                    if let Some((_, track_len)) = read_vint_size(body, 0) {
-                        let pay_start = track_len + 3;
-                        if pay_start < body.len() {
-                            let payload = &body[pay_start..];
-                            if probe_vc3_frame(payload).is_ok() {
-                                out.push(payload.to_vec());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if body_end <= pos {
-                break;
-            }
-            pos = body_end;
-        }
-    }
-
-    let mut out = Vec::new();
-    walk(bytes, &mut out);
-    out
-}
-
-/// Unbounded fallback scanner for SMPTE VC-3 access units inside raw byte buffers.
-fn scan_smpte_vc3_units(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut units = Vec::new();
-    let mut pos = 0usize;
-    while pos + 0x280 <= bytes.len() {
-        // Quick prefix check: bytes[pos..pos+8] matches 00 00 xx xx (01|02|03) (01|02|03) 80 a0
-        if bytes[pos] == 0x00
-            && bytes[pos + 1] == 0x00
-            && matches!(bytes[pos + 4], 0x01 | 0x02 | 0x03)
-            && matches!(bytes[pos + 5], 0x01 | 0x02 | 0x03)
-            && bytes[pos + 6] == 0x80
-            && (bytes[pos + 7] & 0xF8) == 0xA0
-        {
-            if let Ok(len) = vc3_access_unit_length(&bytes[pos..]) {
-                if len >= 0x280 && pos + len <= bytes.len() {
-                    units.push(bytes[pos..pos + len].to_vec());
-                    pos += len;
-                    continue;
+impl Stream {
+    fn open(source: &str, stop: Option<&AtomicBool>) -> R<Self> {
+        check_cancel(stop)?;
+        let mut file = open_source(source)?;
+        let path = Path::new(source);
+        let ext = container_extension_of(path);
+        let index = match ext {
+            Some("mov" | "mp4" | "fmp4") => {
+                let tracks = mp4::read_tracks_budgeted(path, false)?;
+                if let Some(i) = tracks.iter().position(|t| {
+                    matches!(t.codec.as_str(), "AVdn" | "AVdh") && !t.sizes.is_empty()
+                }) {
+                    Index::Movie(tracks, i)
+                } else {
+                    // Fragmented tracks may carry the sample lengths only in moof.
+                    Index::Raw(vc3::Vc3StreamIndex::read(&mut file, true, 0, stop)?)
                 }
             }
+            Some("mkv" | "webm") => {
+                let index = mkv::index_mkv_video_streaming_budgeted(path, false)?
+                    .ok_or("Container holds no VC-3 video track")?;
+                Index::Matroska(index)
+            }
+            _ => Index::Raw(vc3::Vc3StreamIndex::read(
+                &mut file,
+                !matches!(ext, None | Some("vc3")),
+                0,
+                stop,
+            )?),
+        };
+        let stream = Self {
+            file,
+            index,
+            packet_lease: BudgetLease::empty(),
+        };
+        if stream.len() == 0 {
+            return Err("Source contains no VC-3 frames".into());
         }
-        pos += 1;
+        Ok(stream)
     }
-    units
+
+    fn len(&self) -> usize {
+        match &self.index {
+            Index::Raw(index) => index.len(),
+            Index::Movie(tracks, i) => tracks[*i].sizes.len(),
+            Index::Matroska(index) => index.track().packets.len(),
+        }
+    }
+
+    fn rate(&self, frame: usize) -> Option<(u32, u32)> {
+        match &self.index {
+            Index::Raw(_) => None,
+            Index::Movie(tracks, i) => {
+                let track = &tracks[*i];
+                let ticks = track
+                    .sample_durations
+                    .get(frame)
+                    .copied()
+                    .unwrap_or(track.sample_delta);
+                (ticks != 0 && track.timescale != 0).then_some((track.timescale, ticks))
+            }
+            Index::Matroska(index) => index.measured_rate(),
+        }
+    }
+
+    fn sample(&mut self, frame: usize, stop: Option<&AtomicBool>) -> R<Vec<u8>> {
+        check_cancel(stop)?;
+        let bytes = match &self.index {
+            Index::Raw(index) => index.sample_size(frame) as u64,
+            Index::Movie(tracks, i) => u64::from(tracks[*i].sizes[frame]),
+            Index::Matroska(index) => index.track().packets[frame].byte_len.saturating_mul(2),
+        };
+        self.packet_lease
+            .resize("VC-3 video packet", bytes, false)?;
+        match &self.index {
+            Index::Raw(index) => index.sample(&mut self.file, frame),
+            Index::Movie(tracks, i) => mp4::read_sample(&mut self.file, &tracks[*i], frame),
+            Index::Matroska(index) => mkv::read_mkv_video_packet_budgeted(
+                &mut self.file,
+                index.track(),
+                frame,
+                Some(bytes),
+            ),
+        }
+    }
 }
 
-fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
+fn vc3_decode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> R<Value> {
     let source = map
         .get("source")
         .and_then(Value::as_str)
-        .ok_or("vc3_codec decode needs a source VC-3 stream".to_string())?;
-    let units = vc3_access_units_in(Path::new(source))?;
-    if units.is_empty() {
-        return Err(format!("vc3_codec decode: {source:?} contains no VC-3 frames"));
-    }
-    let mut frames = Vec::with_capacity(units.len());
-    for (idx, unit) in units.iter().enumerate() {
-        let mut frame = decode_vc3_frame(unit)?;
-        frame.frame_number = idx as u32;
-        frames.push(frame);
-    }
-    let width = frames[0].width as usize;
-    let height = frames[0].height as usize;
-
-    // Read reference before writing output so same-path output does not clobber reference.
+        .ok_or("vc3_codec decode needs a source VC-3 stream")?;
+    let mut stream = Stream::open(source, stop)?;
+    let count = stream.len();
+    let first = probe_vc3_frame(&stream.sample(0, stop)?)?;
+    let settings = Vc3Settings {
+        width: first.width,
+        height: first.height,
+        bit_depth: first.bit_depth,
+        chroma: first.chroma,
+        alpha: first.alpha,
+        ..Vc3Settings::default()
+    };
+    let layout = match RawLayout::from_request(map)? {
+        RawLayout::Auto if first.bit_depth > 8 => RawLayout::Words,
+        RawLayout::Auto => RawLayout::Bytes,
+        layout => layout,
+    };
     let reference = map.get("reference").and_then(Value::as_str);
-    let reference_bytes = match reference {
-        Some(path) => Some(std::fs::read(path).map_err(|e| format!("cannot read {path:?}: {e}"))?),
-        None => None,
-    };
-    let alpha_ref = map.get("alpha_source").and_then(Value::as_str);
-    let alpha_ref_bytes = match alpha_ref {
-        Some(path) => Some(std::fs::read(path).map_err(|e| format!("cannot read {path:?}: {e}"))?),
-        None => None,
-    };
-
-    let mut report = json!({
-        "operation": "vc3_codec",
-        "action": "decode",
-        "source": source,
-        "frames": frames.len(),
-        "width": width,
-        "height": height,
-        "bit_depth": frames[0].bit_depth,
-        "cid": frames[0].cid,
-        "chroma": frames[0].chroma.label(),
-        "alpha": frames[0].alpha,
-        "interlaced": frames[0].interlaced,
-    });
-    if let Some(path) = map.get("output").and_then(Value::as_str) {
-        let bytes = vc3_write_decoded_planes(Path::new(path), &frames)?;
-        report["output"] = json!(path);
-        report["bytes"] = json!(bytes);
-    }
-    if let (Some(reference), Some(bytes)) = (reference, reference_bytes) {
-        let depth = frames[0].bit_depth;
-        let luma_bytes = width * height;
-        let ref_geom = detect_reference_planar_geometry(
-            bytes.len(),
-            width,
-            height,
-            frames.len(),
-            frames[0].chroma,
-            frames[0].alpha,
-            alpha_ref_bytes.is_some(),
-        );
-        let dst_cw = width / frames[0].chroma.horizontal_divisor();
-        let dst_ch = height / frames[0].chroma.vertical_divisor();
-
-        let mut luma_worst = f64::INFINITY;
-        let mut luma_sum = 0.0f64;
-        let mut chroma_worst = f64::INFINITY;
-        let mut chroma_measured = false;
-        let mut alpha_worst = f64::INFINITY;
-        let mut alpha_measured = false;
-        let mut measured = 0usize;
-
-        for (idx, frame) in frames.iter().enumerate() {
-            let base = idx * ref_geom.per_frame;
-            if base + luma_bytes > bytes.len() {
-                break;
-            }
-            let luma = lift_u8_plane(&bytes[base..base + luma_bytes], width, height, width, height, depth);
-            let lp = frame.psnr(&luma, Vc3PlaneComponent::Luma);
-            luma_sum += lp;
-            luma_worst = luma_worst.min(lp);
-
-            let u_start = base + luma_bytes;
-            let u_end = u_start + ref_geom.chroma_bytes;
-            if u_end <= bytes.len() {
-                let cb_ref = lift_u8_plane(
-                    &bytes[u_start..u_end],
-                    ref_geom.chroma_w,
-                    ref_geom.chroma_h,
-                    dst_cw,
-                    dst_ch,
-                    depth,
-                );
-                chroma_worst = chroma_worst.min(frame.psnr(&cb_ref, Vc3PlaneComponent::Cb));
-                chroma_measured = true;
-            }
-
-            if frame.alpha {
-                if let Some(ref abuf) = alpha_ref_bytes {
-                    let a_off = idx * luma_bytes;
-                    let a_slice = if a_off + luma_bytes <= abuf.len() {
-                        &abuf[a_off..a_off + luma_bytes]
-                    } else {
-                        &abuf[0..luma_bytes.min(abuf.len())]
-                    };
-                    if a_slice.len() == luma_bytes {
-                        let a_ref = lift_u8_plane(a_slice, width, height, width, height, depth);
-                        alpha_worst = alpha_worst.min(frame.psnr(&a_ref, Vc3PlaneComponent::Alpha));
-                        alpha_measured = true;
-                    }
-                } else if ref_geom.has_embedded_alpha {
-                    let a_start = base + luma_bytes + 2 * ref_geom.chroma_bytes;
-                    let a_end = a_start + luma_bytes;
-                    if a_end <= bytes.len() {
-                        let a_ref = lift_u8_plane(
-                            &bytes[a_start..a_end],
-                            width,
-                            height,
-                            width,
-                            height,
-                            depth,
-                        );
-                        alpha_worst = alpha_worst.min(frame.psnr(&a_ref, Vc3PlaneComponent::Alpha));
-                        alpha_measured = true;
-                    }
-                }
-            }
-            measured += 1;
+    let alpha = map.get("alpha_source").and_then(Value::as_str);
+    let mut comparison = reference
+        .map(|path| PlanarSource::open(path, alpha, RawLayout::Auto, &settings, count, true))
+        .transpose()?;
+    if comparison.is_none() {
+        if let Some(path) = alpha {
+            open_source(path)?;
         }
-        if measured == 0 {
+    }
+    let output = map.get("output").and_then(Value::as_str);
+    let mut staged = output
+        .map(|s| Publication::stage(Path::new(s)))
+        .transpose()?;
+    let mut sum = 0.0;
+    let mut worst = [f64::INFINITY; 4];
+    let mut measured = [0; 4];
+    let mut retained = BudgetLease::empty();
+    for index in 0..count {
+        let sample = stream.sample(index, stop)?;
+        let info = probe_vc3_frame(&sample)?;
+        if comparison.is_some()
+            && (
+                info.width,
+                info.height,
+                info.bit_depth,
+                info.chroma,
+                info.alpha,
+            ) != (
+                first.width,
+                first.height,
+                first.bit_depth,
+                first.chroma,
+                first.alpha,
+            )
+        {
             return Err(format!(
-                "{reference:?} holds no frame of {width}x{height} media"
+                "VC-3 frame {index} differs from the reference layout"
             ));
         }
+        retained.resize(
+            "VC-3 decoded planes",
+            u64::from(info.width) * u64::from(info.height) * 8,
+            false,
+        )?;
+        let frame = vc3::decode_vc3_frame_with_cancel(&sample, stop)?;
+        if let Some(reader) = comparison.as_mut().filter(|r| index < r.count) {
+            let pic = reader.picture(&settings, stop)?;
+            for (i, (plane, component)) in [
+                (pic.luma.as_slice(), Vc3PlaneComponent::Luma),
+                (&pic.cb, Vc3PlaneComponent::Cb),
+                (&pic.cr, Vc3PlaneComponent::Cr),
+                (
+                    pic.alpha.as_deref().unwrap_or_default(),
+                    Vc3PlaneComponent::Alpha,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !plane.is_empty() {
+                    let psnr = frame.psnr(plane, component);
+                    if i == 0 {
+                        sum += psnr;
+                    }
+                    worst[i] = worst[i].min(psnr);
+                    measured[i] += 1;
+                }
+            }
+        }
+        if let Some((_, file)) = &mut staged {
+            write_planes(file, &frame, layout, stop)?;
+        }
+    }
+    drop(stream);
+    drop(comparison);
+    let mut report = json!({
+        "operation": "vc3_codec", "action": "decode", "source": source,
+        "frames": count, "width": first.width, "height": first.height,
+        "bit_depth": first.bit_depth, "wire_bit_depth": first.wire_bit_depth,
+        "raw_layout": layout.label(), "cid": first.cid, "chroma": first.chroma.label(),
+        "alpha": first.alpha, "interlaced": first.interlaced,
+    });
+    if let Some(reference) = reference {
         report["reference"] = json!(reference);
-        report["reference_frames"] = json!(measured);
-        report["psnr_luma_mean_db"] = json!(round3(luma_sum / measured as f64));
-        report["psnr_luma_worst_db"] = json!(round3(luma_worst));
-        if chroma_measured {
-            report["psnr_cb_worst_db"] = json!(round3(chroma_worst));
+        report["reference_frames"] = json!(measured[0]);
+        report["psnr_luma_mean_db"] = json!(round3(sum / measured[0] as f64));
+        for (i, name) in ["luma", "cb", "cr", "alpha"].into_iter().enumerate() {
+            if measured[i] > 0 {
+                report[format!("psnr_{name}_worst_db")] = json!(round3(worst[i]));
+            }
         }
-        if alpha_measured {
-            report["psnr_alpha_worst_db"] = json!(round3(alpha_worst));
-        }
+    }
+    check_cancel(stop)?;
+    if let Some((stage, file)) = staged {
+        report["bytes"] = json!(stage.publish(file, stop)?);
+        report["output"] = json!(output);
     }
     Ok(report)
 }
@@ -1158,16 +965,28 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-fn vc3_probe_operation(map: &Map<String, Value>) -> R<Value> {
+fn vc3_probe_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> R<Value> {
     let source = map
         .get("source")
         .and_then(Value::as_str)
         .ok_or("vc3_codec probe needs a source VC-3 stream".to_string())?;
-    let units = vc3_access_units_in(Path::new(source))?;
-    let mut infos = Vec::with_capacity(units.len());
-    for (idx, unit) in units.iter().enumerate() {
-        let mut info = probe_vc3_frame(unit)?;
+    let mut stream = Stream::open(source, stop)?;
+    let rate = if map.get("frame_rate").is_some_and(|v| !v.is_null()) {
+        let mut clock = Map::new();
+        for key in ["frame_rate", "frame_rate_denominator"] {
+            if let Some(v) = map.get(key) {
+                clock.insert(key.into(), v.clone());
+            }
+        }
+        Some(vc3_settings_from_request(&clock)?.frame_rate)
+    } else {
+        None
+    };
+    let (_report, mut infos) = report_storage(stream.len())?;
+    for idx in 0..stream.len() {
+        let mut info = probe_vc3_frame(&stream.sample(idx, stop)?)?;
         info.frame_number = idx as u32;
+        info.set_frame_rate(stream.rate(idx).or(rate));
         infos.push(info);
     }
     Ok(json!({
@@ -1184,6 +1003,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vc3_movies_reach_footage_and_keep_precision_and_alpha_on_seek() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("vc3-footage");
+        let raw = dir.path.join("motion.raw");
+        let movie = dir.path.join("motion.mov");
+        let mut bytes = Vec::new();
+        for y in [333u16, 701] {
+            for (sample, count) in [(y, 4096), (512, 4096), (255, 4096)] {
+                bytes.extend(sample.to_le_bytes().repeat(count));
+            }
+        }
+        std::fs::write(&raw, bytes).unwrap();
+        operation(&json!({"action":"encode", "source":raw, "output":movie,
+            "width":64, "height":64, "frames":2, "frame_rate":50,
+            "bit_depth":10, "alpha":true,"chroma":"422","raw_layout":"u16le"}))
+        .unwrap();
+        let clip = crate::footage::read_picture_only(&movie).unwrap();
+        assert_eq!(clip.frames.len(), 2);
+        assert!(clip.frames[0][0] < clip.frames[1][0]);
+        let rgba = crate::footage::read_rgba(&movie, false).unwrap();
+        assert!(rgba.frames[0][3].abs_diff(64) <= 1);
+        let full = crate::footage::read_precision(&movie).unwrap();
+        assert_eq!(full.bit_depth, 10);
+        assert!(full.has_alpha);
+        let mut reader = crate::footage::PrecisionVideoReader::open(&movie, 2).unwrap();
+        for (index, level) in [(1, 701), (0, 333)] {
+            let crate::footage::PrecisionFrame::Yuv(frame) = reader.load_frame(index).unwrap()
+            else {
+                panic!("VC-3 footage lost its source planes");
+            };
+            assert_eq!(frame.bit_depth(), 10);
+            assert_eq!(frame.y()[0], level);
+            assert_eq!(frame.alpha().unwrap()[0], 255);
+        }
+    }
+
+    #[test]
+    fn vc3_publication_refuses_late_cancellation() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("vc3-publication");
+        let dest = dir.path.join("output.raw");
+        std::fs::write(&dest, b"prior").unwrap();
+        let (stage, mut file) = Publication::stage(&dest).unwrap();
+        file.write_all(b"replacement").unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(stage
+            .publish(file, Some(&stop))
+            .unwrap_err()
+            .contains("cancel"));
+        assert_eq!(std::fs::read(dest).unwrap(), b"prior");
+    }
+
+    #[test]
     fn reference_planar_geometry_is_format_aware_across_chroma_and_alpha() {
         let w = 320usize;
         let h = 240usize;
@@ -1196,14 +1068,19 @@ mod tests {
         let f444a = 4 * y;
 
         // 2-frame 4:2:2 reference for a 4:2:2 decoded stream.
-        let g = detect_reference_planar_geometry(2 * f422, w, h, 2, Vc3Chroma::Yuv422, false, false);
+        let g =
+            detect_reference_planar_geometry(2 * f422, w, h, 2, Vc3Chroma::Yuv422, false, false);
         assert_eq!(g.layout, PlanarLayout::Yuv422);
         assert_eq!(g.per_frame, f422);
-        assert_eq!((g.chroma_w, g.chroma_h, g.chroma_bytes), (w / 2, h, (w / 2) * h));
+        assert_eq!(
+            (g.chroma_w, g.chroma_h, g.chroma_bytes),
+            (w / 2, h, (w / 2) * h)
+        );
         assert!(!g.has_embedded_alpha);
 
         // 2-frame 4:2:0 reference for a 4:2:2 decoded stream (cross-chroma source).
-        let g = detect_reference_planar_geometry(2 * f420, w, h, 2, Vc3Chroma::Yuv422, false, false);
+        let g =
+            detect_reference_planar_geometry(2 * f420, w, h, 2, Vc3Chroma::Yuv422, false, false);
         assert_eq!(g.layout, PlanarLayout::Yuv420);
         assert_eq!(g.per_frame, f420);
         assert_eq!((g.chroma_w, g.chroma_h), (w / 2, h / 2));
@@ -1223,17 +1100,20 @@ mod tests {
         }
 
         // Embedded alpha 4-plane references (4:2:2+a, 4:4:4+a, 4:2:0+a).
-        let g = detect_reference_planar_geometry(2 * f422a, w, h, 2, Vc3Chroma::Yuv422, true, false);
+        let g =
+            detect_reference_planar_geometry(2 * f422a, w, h, 2, Vc3Chroma::Yuv422, true, false);
         assert_eq!(g.layout, PlanarLayout::Yuva422);
         assert_eq!(g.per_frame, f422a);
         assert!(g.has_embedded_alpha);
 
-        let g = detect_reference_planar_geometry(2 * f444a, w, h, 2, Vc3Chroma::Yuv444, true, false);
+        let g =
+            detect_reference_planar_geometry(2 * f444a, w, h, 2, Vc3Chroma::Yuv444, true, false);
         assert_eq!(g.layout, PlanarLayout::Yuva444);
         assert_eq!(g.per_frame, f444a);
         assert!(g.has_embedded_alpha);
 
-        let g = detect_reference_planar_geometry(2 * f420a, w, h, 2, Vc3Chroma::Yuv420, true, false);
+        let g =
+            detect_reference_planar_geometry(2 * f420a, w, h, 2, Vc3Chroma::Yuv420, true, false);
         assert_eq!(g.layout, PlanarLayout::Yuva420);
         assert_eq!(g.per_frame, f420a);
         assert!(g.has_embedded_alpha);

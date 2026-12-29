@@ -6,16 +6,14 @@
 
 use serde_json::{json, Value};
 
-#[path = "../src/media_pipeline/vc3_tables.rs"]
-#[allow(dead_code)]
-mod smpte_vc3_tables;
+#[path = "support/vc3_reference.rs"]
+mod reference;
 use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -38,17 +36,15 @@ struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "disc-library-vc3-codec-e2e-{tag}-{}-{seq}-{nanos}",
+            "disc-library-vc3-codec-e2e-{tag}-{}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
         Self(dir)
     }
 
@@ -72,6 +68,7 @@ impl Drop for ScratchDir {
 
 fn bin_cmd(data_dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    cmd.current_dir(data_dir);
     cmd.env("DISC_LIBRARY_DATA", data_dir);
     cmd.env("CUDA_VISIBLE_DEVICES", "");
     cmd
@@ -276,6 +273,10 @@ impl ServedServer {
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).unwrap();
         let text = String::from_utf8_lossy(&raw).to_string();
+        if payload["method"] == "notifications/cancelled" {
+            assert!(text.starts_with("HTTP/1.1 2"), "{text}");
+            return Value::Null;
+        }
         let start = text.find('\n').map(|i| i + 1).unwrap_or(0);
         let body = &text[start..];
         let body = match body.find("\r\n\r\n") {
@@ -549,6 +550,232 @@ fn the_operation_refuses_a_bad_request_and_reports_what_it_coded() {
     assert_eq!(detail["frame_number"], json!(0));
 }
 
+fn product(data: &Path, flag: &str, request: Value) -> Value {
+    let response = bin_cmd(data).args([flag, &request.to_string()]).output().unwrap();
+    assert!(response.status.success(), "{flag} {request}: {}", String::from_utf8_lossy(&response.stderr));
+    serde_json::from_slice(&response.stdout).unwrap()
+}
+
+#[test]
+fn failed_reference_and_late_decode_preserve_the_destination() {
+    let dir = ScratchDir::new("publication");
+    let source = dir.join("motion.yuv");
+    let stream = dir.join("motion.vc3");
+    let reference = dir.join("short.yuv");
+    let dest = dir.join("previous.yuv");
+    write_planar_422_picture(&source, 64, 64, 2);
+    cli_ok(&dir, &json!({"action":"encode", "source":source, "output":stream,
+        "width":64, "height":64, "frames":2, "bit_depth":8}));
+    fs::write(&reference, b"short").unwrap();
+    fs::write(&dest, b"prior output").unwrap();
+    let err = cli_err(&dir, &json!({"action":"decode", "source":stream, "output":dest, "reference":reference}));
+    assert!(err.contains("frame"), "{err}");
+    assert_eq!(fs::read(&dest).unwrap(), b"prior output");
+
+    // The second frame has an invalid internal row offset. The first one
+    // has already been decoded and staged when this error occurs.
+    let mut coded = fs::read(&stream).unwrap();
+    let second = coded.len()/2;
+    coded[second + 0x174..second + 0x178].copy_from_slice(&u32::MAX.to_be_bytes());
+    fs::write(&stream, coded).unwrap();
+    assert!(cli_err(&dir, &json!({"action":"decode","source":stream,"output":dest})).contains("row"));
+    assert_eq!(fs::read(&dest).unwrap(), b"prior output");
+    assert!(!fs::read_dir(&*dir).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|s| s == "partial")));
+}
+
+#[test]
+fn high_depth_words_distinguish_chroma_and_preserve_sub_byte_precision() {
+    let dir = ScratchDir::new("chroma");
+    const PIXELS: usize = 64 * 64;
+    let mut earlier = Vec::new();
+    for (tag, depth, cb, cr) in [
+        ("warm",10,880u16,144u16), ("cool",10,144,880),
+        ("deep",12,3461,709), ("full",16,53659,10991),
+    ] {
+        let source = dir.join(format!("{tag}.yuv"));
+        let stream = dir.join(format!("{tag}.vc3"));
+        let output = dir.join(format!("{tag}.raw"));
+        // Constant patches at non-byte-aligned levels. The low bits of
+        // adjacent patches alternate even where their top eight are identical.
+        let y: Vec<u16> = (0..PIXELS).map(|i| (1 << (depth-1)) + if (i/8)%2 == 0 { 1 } else { 3 }).collect();
+        let samples: Vec<_> = y.iter().copied()
+            .chain(std::iter::repeat_n(cb, PIXELS/2)).chain(std::iter::repeat_n(cr, PIXELS/2)).collect();
+        fs::write(&source, samples.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        let mut request = json!({"action":"encode","source":source,"output":stream,
+            "bit_depth":depth,"width":64,"height":64,"chroma":"422","frames":1});
+        if depth > 10 { request["raw_layout"] = json!("u16le"); }
+        let encoded = cli_ok(&dir, &request);
+        assert_eq!(encoded["raw_layout"], "u16le");
+        assert_eq!(encoded["report"]["frames_detail"][0]["wire_bit_depth"], depth.min(12));
+        let wire = fs::read(&stream).unwrap();
+        assert_eq!(wire[0x21] >> 5, if depth == 10 { 2 } else { 3 });
+        if depth == 10 {
+            assert_ne!(wire, earlier);
+            let independent = smpte_vc3_ref::decode_vc3_stream(&wire).unwrap();
+            assert!(independent[0].cb_u8[0].abs_diff((cb >> 2) as u8) < 3);
+            assert!(independent[0].cr_u8[0].abs_diff((cr >> 2) as u8) < 3);
+            earlier = wire;
+        }
+        let report = cli_ok(&dir, &json!({"action":"decode","source":stream,"output":output,"reference":source}));
+        assert_eq!(report["raw_layout"], "u16le");
+        assert_eq!(report["wire_bit_depth"], depth.min(12));
+        assert_eq!(report["bytes"], PIXELS * 4);
+        for metric in ["psnr_luma_worst_db","psnr_cb_worst_db","psnr_cr_worst_db"] {
+            assert!(report[metric].as_f64().unwrap() > 48.0, "{tag} {report}");
+        }
+        let raw = fs::read(&output).unwrap();
+        let words: Vec<_> = raw.chunks_exact(2).map(|p| u16::from_le_bytes([p[0],p[1]])).collect();
+        let tolerance = if depth == 16 { 9 } else { 1 };
+        for (&got, &expected) in words.iter().zip(&samples) {
+            assert!(got.abs_diff(expected) <= tolerance, "{tag} {got} vs {expected}");
+        }
+        if depth != 16 { assert_ne!(words[0], words[8]); }
+    }
+
+    let dest = dir.join("invalid.vc3");
+    let source = dir.join("invalid.yuv");
+    fs::write(&source, vec![255u8; PIXELS * 4]).unwrap();
+    assert!(cli_err(&dir, &json!({"action":"encode","source":source,"output":dest,
+        "width":64,"height":64,"raw_layout":"u16le","bit_depth":10})).contains("range"));
+    assert!(!dest.exists());
+}
+
+#[test]
+fn container_clocks_and_explicit_probe_rates_have_distinct_targets() {
+    let dir = ScratchDir::new("clock");
+    let source = dir.join("motion.yuv");
+    write_planar_422_picture(&source, 64, 64, 2);
+    for ext in ["vc3", "mov", "mp4", "mkv"] {
+        let output = dir.join(format!("moving.{ext}"));
+        let enc = cli_ok(&dir, &json!({"action":"encode","source":source,"output":output,
+            "frames":2,"width":64,"height":64,"bit_depth":8,"frame_rate":50,"bitrate_mbps":36}));
+        let info = &enc["report"]["frames_detail"][0];
+        assert_eq!(info["target_bitrate_mbps"], 36, "{ext}");
+        assert_eq!(info["achieved_bitrate_mbps"], 3.277, "{ext}");
+        assert_eq!(enc["report"]["mean_bitrate_mbps"], 3.277);
+        let probe = cli_ok(&dir, &json!({"action":"probe","source":output}));
+        let details = &probe["report"]["frames_detail"][0];
+        assert!(details["target_bitrate_mbps"].is_null());
+        if ext == "vc3" {
+            assert!(details["achieved_bitrate_mbps"].is_null());
+            assert!(probe["report"]["mean_bitrate_mbps"].is_null());
+            for (n,d,expected) in [(50,1,3.277),(30000,1001,1.964)] {
+                let explicit = cli_ok(&dir,&json!({"action":"probe","source":output,
+                    "frame_rate":n,"frame_rate_denominator":d}));
+                assert_eq!(explicit["report"]["mean_bitrate_mbps"], expected);
+                assert!(explicit["report"]["frames_detail"][0]["target_bitrate_mbps"].is_null());
+            }
+        } else {
+            assert_eq!(details["achieved_bitrate_mbps"], 3.277, "{ext}: {probe}");
+        }
+    }
+}
+
+#[test]
+fn single_matroska_picture_without_timing_has_no_implied_bitrate() {
+    let dir = ScratchDir::new("untimed");
+    let source = dir.join("single.yuv");
+    let output = dir.join("single.mkv");
+    write_planar_422_picture(&source, 64, 64, 1);
+    cli_ok(&dir, &json!({"action":"encode","source":source,"output":output,
+        "width":64,"height":64,"bit_depth":8,"frame_rate":50}));
+    let mut bytes = fs::read(&output).unwrap();
+    // Replace the track DefaultDuration ID with an unknown element of equal width.
+    let offset = bytes.windows(3).position(|x| x == [0x23,0xe3,0x83]).unwrap();
+    bytes[offset + 2] = 0x84;
+    fs::write(&output, bytes).unwrap();
+    let no_rate = cli_ok(&dir, &json!({"action":"probe","source":output}));
+    assert!(no_rate["report"]["mean_bitrate_mbps"].is_null());
+    let given = cli_ok(&dir, &json!({"action":"probe","source":output,"frame_rate":50}));
+    assert_eq!(given["report"]["mean_bitrate_mbps"], 3.277);
+}
+
+#[test]
+fn default_low_bandwidth_and_hq_frames_reach_conversion_and_cpu_preview() {
+    let dir = ScratchDir::new("consumers");
+    let source = dir.join("motion.yuv");
+    write_planar_422_picture(&source, 64, 64, 2);
+    for (tag, cid, rate, ext) in [("default",1271,0,"mov"),("low",1274,36,"mov"),
+        ("hq",1272,145,"mov"),("bare",1274,36,"vc3"),("matroska",1271,0,"mkv")] {
+        let movie = dir.join(format!("{tag}.{ext}"));
+        let mut request = json!({"action":"encode","source":source,"output":movie,
+            "frames":2,"width":64,"height":64,"frame_rate":50});
+        if rate != 0 {
+            request["bit_depth"] = json!(8);
+            request["bitrate_mbps"] = json!(rate);
+        }
+        let result = cli_ok(&dir, &request);
+        assert_eq!(result["report"]["frames_detail"][0]["cid"], cid);
+        let preview = product(&dir, "--preview-viewport", json!({"action":"inspect",
+            "source":movie,"frame":1,"accelerator":"cpu"}));
+        assert_eq!(preview["picture"]["width"],64, "{tag}: {preview}");
+        assert_eq!(preview["picture"]["height"],64);
+        if ext != "vc3" {
+            let output = dir.join(format!("{tag}.mp4"));
+            let converted = product(&dir,"--conversion-profiles",json!({"action":"apply",
+                "profile":"share","source":movie,"output":output,
+                "overrides":{"rate_control":"vbr_1pass","sidecars":false}}));
+            assert_eq!(converted["frames"], 2, "{tag}: {converted}");
+            let tracks = disc_library::media_pipeline::mp4::read_tracks(&output).unwrap();
+            let video = tracks.iter().find(|t| t.is_video()).unwrap();
+            assert_eq!(video.sizes.len(), 2);
+            assert_eq!(video.timescale, 50 * video.sample_delta);
+        }
+    }
+}
+
+#[test]
+fn direct_saved_and_memory_limits_refuse_without_publishing() {
+    let dir = ScratchDir::new("limits");
+    let source = dir.join("motion.yuv");
+    let dest = dir.join("limited.mov");
+    write_planar_422_picture(&source, 64, 64, 2);
+    fs::write(&dest, b"previous").unwrap();
+    let req = json!({"action":"encode","source":source,"output":dest,
+        "width":64,"height":64,"frames":2,"bit_depth":8,"rate_control":true});
+    let mut tight = req.clone();
+    tight["max_slice_bytes"] = json!(1);
+    assert!(cli_err(&dir,&tight).contains("max_slice_bytes"));
+    settings_set(&dir, "vc3.max_slice_bytes", "32");
+    assert!(cli_err(&dir,&req).contains("max_slice_bytes"));
+    assert_eq!(fs::read(&dest).unwrap(), b"previous");
+    settings_set(&dir, "vc3.max_slice_bytes", "1048576");
+    settings_set(&dir, "memory_budget.ceiling_bytes", "4096");
+    assert!(cli_err(&dir,&req).contains("memory budget"));
+    assert_eq!(fs::read(&dest).unwrap(), b"previous");
+    settings_set(&dir, "memory_budget.ceiling_bytes", "16777216");
+    let report = cli_ok(&dir,&req);
+    assert_eq!(report["report"]["frames"], 2);
+    settings_set(&dir, "memory_budget.ceiling_bytes", "4096");
+    assert!(cli_err(&dir, &json!({"action":"decode","source":dest,"output":source})).contains("budget"));
+    assert_eq!(fs::metadata(&source).unwrap().len(), 16384);
+}
+
+#[test]
+fn pictures_stream_through_a_budget_smaller_than_the_raw_media() {
+    let dir = ScratchDir::new("streaming");
+    let source = dir.join("input.yuv");
+    let stream = dir.join("movie.vc3");
+    let output = dir.join("decoded.yuv");
+    let (w, h, frames) = (192usize, 128usize, 192usize);
+    let mut raw = fs::File::create(&source).unwrap();
+    for i in 0..frames {
+        raw.write_all(&vec![i as u8 + 16; w * h]).unwrap();
+        raw.write_all(&vec![128; w * h]).unwrap();
+    }
+    drop(raw);
+    assert_eq!(fs::metadata(&source).unwrap().len(), 9 * 1024 * 1024);
+    settings_set(&dir, "memory_budget.ceiling_bytes", "6291456");
+    let enc = cli_ok(&dir,&json!({"action":"encode","source":source,"output":stream,
+        "frames":frames,"width":w,"height":h,"bit_depth":8,"chroma":"422"}));
+    assert_eq!(enc["report"]["frames"], frames);
+    let decoded = cli_ok(&dir, &json!({"action":"decode","source":stream,
+        "reference":source,"output":output}));
+    assert_eq!(decoded["reference_frames"], frames);
+    assert_eq!(decoded["bytes"], w*h*2*frames);
+    assert!(decoded["psnr_luma_worst_db"].as_f64().unwrap() > 45.0);
+}
+
 /// The `vc3_codec` operation is served over MCP RPC with full parity.
 #[test]
 fn the_operation_is_served_over_mcp_rpc() {
@@ -585,6 +812,21 @@ fn the_operation_is_served_over_mcp_rpc() {
     );
     assert!(stream.metadata().unwrap().len() >= 644);
 
+    let previous = scratch.path().join("previous.yuv");
+    fs::write(&previous, b"prior").unwrap();
+    let failure = server.call(json!({"input":{"action":"decode","source":stream,
+        "reference":previous,"output":previous}}));
+    assert_eq!(failure["result"]["isError"], true, "{failure}");
+    assert_eq!(fs::read(&previous).unwrap(), b"prior");
+    let decoded = server.call(json!({"input":{"action":"decode","source":stream,
+        "output":previous,"reference":source}}));
+    assert_ne!(decoded["result"]["isError"], true, "{decoded}");
+    let cli = scratch.path().join("cli.yuv");
+    cli_ok(&scratch, &json!({"action":"decode","source":stream,"output":cli}));
+    assert_eq!(fs::read(&previous).unwrap(), fs::read(cli).unwrap());
+    let status = server.rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"memory_budget","arguments":{"input":{"action":"status"}}}}));
+    assert!(status["result"]["structuredContent"]["mode"].is_string(), "{status}");
     let probe = server.call(json!({
         "input": json!({"action": "probe", "source": stream.to_string_lossy()})
     }));
@@ -592,6 +834,41 @@ fn the_operation_is_served_over_mcp_rpc() {
         probe.to_string().contains("\"probe\""),
         "served probe did not report: {probe}"
     );
+}
+
+#[test]
+fn served_cancellation_stops_running_encode_without_replacing_media() {
+    let dir = ScratchDir::new("cancel");
+    let server = ServedServer::start("cancel-service");
+    let source = dir.join("motion.yuv");
+    let dest = dir.join("existing.vc3");
+    write_planar_422_picture(&source, 320, 240, 48);
+    fs::write(&dest, b"prior").unwrap();
+    let result = std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.call(json!({"input":{
+            "action":"encode","source":source,"output":dest,
+            "frames":48,"width":320,"height":240,"bit_depth":8,"raw_layout":"u8"
+        }})));
+        // Wait for real coded bytes, so pre-dispatch cancellation cannot pass.
+        let start = std::time::Instant::now();
+        loop {
+            if fs::read_dir(&*dir).unwrap().flatten().any(|entry| {
+                entry.path().extension().is_some_and(|v| v == "partial")
+                    && entry.metadata().is_ok_and(|m| m.len() > 0)
+            }) { break; }
+            if request.is_finished() || start.elapsed() > Duration::from_secs(30) {
+                panic!("No in-flight coded frame: {:?}", request.join().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.rpc(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
+        request.join().unwrap()
+    });
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    assert!(result.to_string().to_lowercase().contains("cancel"), "{result}");
+    assert_eq!(fs::read(&dest).unwrap(), b"prior");
+    let healthy = server.call(json!({"input":{"action":"profiles"}}));
+    assert_eq!(healthy["result"]["isError"], false);
 }
 
 /// Bare VC-3 streams and MOV containers carry identical SMPTE VC-3 frames and alpha.
@@ -636,7 +913,7 @@ fn the_coded_stream_survives_a_container_round_trip() {
     assert_eq!(decode["frames"], json!(3));
     assert_eq!(decode["alpha"], json!(true));
     assert_eq!(decode["chroma"], json!("444"));
-    assert_eq!(decoded.metadata().unwrap().len(), (3 * 4 * 320 * 240) as u64);
+    assert_eq!(decoded.metadata().unwrap().len(), (3 * 4 * 320 * 240 * 2) as u64);
     assert!(decode["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
     assert!(decode["psnr_alpha_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
 
@@ -777,6 +1054,7 @@ fn alpha_preserves_independent_alpha_plane_and_writes_four_planes_on_decode() {
             "action": "decode",
             "source": stream.to_string_lossy(),
             "output": decoded_path.to_string_lossy(),
+            "raw_layout": "u8",
         }),
     );
     assert_eq!(decode["alpha"], json!(true));
@@ -854,7 +1132,7 @@ fn container_vc3_max_slice_bytes_extended_formats_and_over_4096_frames() {
             "bit_depth": 8,
             "chroma": "422",
             "bitrate_mbps": 145,
-            "max_slice_bytes": 64,
+            "max_slice_bytes": 512,
         }),
     );
     let _ = cli_ok(
@@ -877,6 +1155,13 @@ fn container_vc3_max_slice_bytes_extended_formats_and_over_4096_frames() {
         fs::read(&loose).unwrap(),
         "max_slice_bytes had no effect on encoded output"
     );
+
+    let data = fs::read(&tight).unwrap();
+    let offsets: Vec<_> = data[0x170..0x170 + 15 * 4].chunks_exact(4)
+        .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize).collect();
+    assert!(offsets.windows(2).all(|pair| (1..=512).contains(&(pair[1] - pair[0]))));
+    // The last scan line is followed by zero stuffing and the terminal marker.
+    assert!(data[0x280 + offsets[14] + 512..data.len()-4].iter().all(|&v| v == 0));
 
     // 16-bit, 4:2:0, and RGB settings must be accepted
     let s16 = cli_ok(scratch.path(), &json!({"action": "settings", "bit_depth": 16}));
@@ -957,7 +1242,7 @@ fn write_interlaced_picture(path: &Path, width: usize, height: usize, frames: us
 /// MOV box parser, and 1080i CID 1243 reference writer for cross-verification
 /// without any external tools.
 mod smpte_vc3_ref {
-    use super::smpte_vc3_tables as tables;
+    use super::reference as tables;
     use std::f64::consts::{FRAC_1_SQRT_2, PI};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -2560,7 +2845,7 @@ fn alpha_uses_normative_header_bit_and_inline_layout_visible_to_independent_deco
         }),
     );
     assert_eq!(dec["alpha"], json!(true));
-    assert_eq!(decoded.metadata().unwrap().len(), (4 * width * height) as u64);
+    assert_eq!(decoded.metadata().unwrap().len(), (4 * width * height * 2) as u64);
     assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
     assert!(dec["psnr_alpha_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
 

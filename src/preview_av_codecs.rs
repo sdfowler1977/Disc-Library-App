@@ -1487,7 +1487,7 @@ pub fn read_avi_frame(
                 ..Default::default()
             },
         )?
-    } else if &upper == b"AVDN" {
+    } else if matches!(&upper, b"AVDN" | b"AVDH") {
         let dec = mezzanine_codecs::decode_dnx_frame_within_budget(pkt, res_with_pkt)?;
         FrameData::from_rgba16(
             dec.width,

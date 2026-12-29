@@ -36480,17 +36480,27 @@ mod operation_tests {
         app.draw(&mut canvas);
 
         // Locate slice_count across operation field pages to confirm it is UI-exposed.
+        let mut saw_layout = false;
         let mut saw_slice_count = false;
         for page in 0..8 {
             if page > 0 {
                 let _ = app.action(&format!("op:fields:{page}"));
                 app.draw(&mut canvas);
             }
+            if app.hits.iter().any(|h| h.action.starts_with("op:choice:raw_layout:")) {
+                saw_layout = true;
+                if let Some(dir) = std::env::var_os("DISC_VC3_SNAPSHOTS") {
+                    fs::write(PathBuf::from(dir).join("layout.png"),
+                        crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+                }
+            }
             if app.hits.iter().any(|h| h.action == "op:field:slice_count") {
                 saw_slice_count = true;
                 break;
             }
         }
+        assert!(saw_layout);
+        app.action("op:choice:raw_layout:u8").unwrap();
         assert!(saw_slice_count, "vc3_codec GUI must expose op:field:slice_count");
 
         app.action("op:field:source").unwrap();
@@ -36512,6 +36522,7 @@ mod operation_tests {
         let payload = app.operation.payload().unwrap();
         let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
         assert_eq!(parsed["slice_count"], 5);
+        assert_eq!(parsed["raw_layout"], "u8");
 
         execute(&mut app, &mut canvas);
         let response = app
@@ -36523,6 +36534,7 @@ mod operation_tests {
         assert_eq!(response["action"], "encode");
         assert_eq!(response["slice_count"], 5);
         assert_eq!(response["slice_bands"], 5);
+        assert_eq!(response["raw_layout"], "u8");
         assert!(output.is_file(), "GUI vc3_codec encode must write the .vc3 file");
     }
 

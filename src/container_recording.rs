@@ -35,7 +35,7 @@ use crate::media_pipeline::{
     ac3,
     color::{rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709},
     compute::ComputeTopology,
-    vc3_mezzanine::{Vc3Chroma, Vc3Family, Vc3MezzanineEncoder, Vc3Picture, Vc3Settings},
+    vc3_mezzanine::{Vc3FrameInfo, Vc3Family, Vc3MezzanineEncoder, Vc3Picture, Vc3Settings},
     ffv1::Ffv1Encoder,
     h264::{
         analyze_frame_pass1, EncoderPreference as H264Pref, EnhancementMode, H264EncoderConfig,
@@ -282,8 +282,8 @@ impl RecordingVideoCodec {
             "dnxhd" | "dnxhd_145" => Ok(Self::Dnx(DnxProfile::Dnxhd145)),
             "dnxhd_220x" => Ok(Self::Dnx(DnxProfile::Dnxhd220x)),
             "ffv1" | "v_ffv1" => Ok(Self::Ffv1),
-            "vc3_hd" | "dnx_hd" => Ok(Self::Vc3Hd),
-            "vc3" | "vc3_hr" | "dnx_hr" | "avdh" => Ok(Self::Vc3Hr),
+            "vc3_hd" => Ok(Self::Vc3Hd),
+            "vc3" | "vc3_hr" | "avdh" => Ok(Self::Vc3Hr),
             "mjpeg" | "jpeg" | "mjpg" => Ok(Self::Mjpeg),
             other => Err(format!(
                 "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, vp8, prores_proxy, prores_lt, prores, prores_422, prores_hq, prores_4444, prores_4444_xq, dnxhr_lb/sq/hq/hqx/444, ffv1, vc3, vc3_hd, vc3_hr, or mjpeg)"
@@ -373,108 +373,78 @@ impl RecordingVideoCodec {
 fn vc3_settings_from_registry(
     options: &ContainerEncodeOptions,
     reg: &disc_library::settings_registry::SettingsRegistry,
-) -> Vc3Settings {
-    let mut settings = options.vc3.clone().unwrap_or_default();
-    if let Ok(family) = reg.get_text("vc3.family") {
-        if let Some(parsed) = Vc3Family::from_label(&family) {
-            settings.family = parsed;
+) -> R<Vc3Settings> {
+    use disc_library::settings_registry::Origin;
+    let mut base = vc3_settings_for(options);
+    let profile = reg.get_text("vc3.profile").map_err(|e| e.to_string())?;
+    if !profile.trim().is_empty() {
+        base = Vc3Settings::from_json(&serde_json::json!({"profile": profile}))?;
+        base.frame_rate = options.fps;
+    }
+    // A profile supplies the defaults. Only a setting actually selected by
+    // the user can override them. Keep the tier even for overlapping rates.
+    let mut fields = base.to_json();
+    fields.as_object_mut().unwrap().remove("profile");
+    fields["frame_rate"] = base.frame_rate.0.into();
+    fields["frame_rate_denominator"] = base.frame_rate.1.into();
+    for descriptor in reg.descriptors() {
+        let Some(field) = descriptor.key.strip_prefix("vc3.") else { continue };
+        let (value, origin) = reg.get_with_origin(descriptor.key).map_err(|e| e.to_string())?;
+        if field == "profile" || matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) {
+            continue;
         }
-    }
-    if let Ok(profile) = reg.get_text("vc3.profile") {
-        if !profile.trim().is_empty() {
-            if let Some(spec) = crate::media_pipeline::vc3_mezzanine::vc3_profile_by_name(&profile) {
-                settings.family = spec.family;
-                settings.width = u32::from(spec.width);
-                settings.height = u32::from(spec.height);
-                settings.bitrate_mbps = spec.bitrate_mbps;
-                settings.bit_depth = spec.bit_depth;
-                settings.chroma = spec.chroma;
-                settings.alpha = spec.alpha;
-                settings.interlaced = spec.interlaced;
-            }
+        let value = value.to_json();
+        if matches!(field, "width" | "height") && value == 0 {
+            continue;
         }
+        fields[field] = value;
     }
-    if let Ok(depth) = reg.get_int("vc3.bit_depth") {
-        if matches!(depth, 8 | 10 | 12 | 16) {
-            settings.bit_depth = depth as u8;
-        }
-    }
-    if let Ok(chroma) = reg.get_text("vc3.chroma") {
-        if let Some(parsed) = Vc3Chroma::from_label(&chroma) {
-            settings.chroma = parsed;
-        }
-    }
-    if let Ok(alpha) = reg.get_bool("vc3.alpha") {
-        settings.alpha = alpha;
-    }
-    if let Ok(interlaced) = reg.get_bool("vc3.interlaced") {
-        settings.interlaced = interlaced;
-    }
-    if let Ok(width) = reg.get_int("vc3.width") {
-        if width > 0 {
-            settings.width = (width as u32) & !1;
-        }
-    }
-    if let Ok(height) = reg.get_int("vc3.height") {
-        if height > 0 {
-            settings.height = (height as u32) & !1;
-        }
-    }
-    if let Ok(rate) = reg.get_int("vc3.bitrate_mbps") {
-        if rate > 0 {
-            settings.bitrate_mbps = rate as u32;
-        }
-    }
-    if let Ok(rate) = reg.get_int("vc3.frame_rate") {
-        if rate > 0 {
-            settings.frame_rate.0 = rate as u32;
-        }
-    }
-    if let Ok(rate) = reg.get_int("vc3.frame_rate_denominator") {
-        if rate > 0 {
-            settings.frame_rate.1 = rate as u32;
-        }
-    }
-    if let Ok(scale) = reg.get_int("vc3.quantisation_scale") {
-        settings.quantisation_scale =
-            (scale > 0).then_some(scale.clamp(1, u16::MAX as i64) as u16);
-    }
-    if let Ok(bias) = reg.get_int("vc3.intra_quantisation_bias") {
-        settings.intra_quantisation_bias = bias.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-            as i32;
-    }
-    if let Ok(slices) = reg.get_int("vc3.slice_count") {
-        if slices > 0 {
-            settings.slice_count = slices as usize;
-        }
-    }
-    if let Ok(control) = reg.get_bool("vc3.rate_control") {
-        settings.rate_control = control;
-    }
-    if let Ok(limit) = reg.get_int("vc3.max_slice_bytes") {
-        if limit > 0 {
-            settings.max_slice_bytes = limit.clamp(1, u32::MAX as i64) as u32;
-        }
-    }
-    settings
+    let mut settings = Vc3Settings::from_json(&fields)?;
+    settings.profile_tier = base.profile_tier;
+    settings.validate()?;
+    Ok(settings)
 }
 
-/// Settle VC-3 description against the recorded picture geometry and rate.
 fn vc3_settings_for(options: &ContainerEncodeOptions) -> Vc3Settings {
-    let mut settings = options.vc3.clone().unwrap_or_default();
-    if options.vc3.is_none() {
-        settings.family = match options.video_codec {
+    options.vc3.clone().unwrap_or_else(|| Vc3Settings {
+        family: match options.video_codec {
             RecordingVideoCodec::Vc3Hd => Vc3Family::Hd,
             _ => Vc3Family::Hr,
-        };
-    }
-    settings.width = options.width.max(16) as u32 & !1;
-    settings.height = options.height.max(2) as u32 & !1;
-    settings.frame_rate = options.fps;
-    if options.vc3.is_none() && options.video_bitrate_kbps > 0 {
-        settings.bitrate_mbps = (u64::from(options.video_bitrate_kbps) / 1000).max(1) as u32;
-    }
-    settings
+        },
+        width: options.width as u32,
+        height: options.height as u32,
+        frame_rate: options.fps,
+        bitrate_mbps: (options.video_bitrate_kbps / 1000).max(1),
+        ..Vc3Settings::default()
+    })
+}
+
+fn vc3_rgba_picture(
+    pixels: &[[u16; 4]], settings: &Vc3Settings, options: &ContainerEncodeOptions,
+) -> R<Vc3Picture> {
+    use crate::media_pipeline::vc3_mezzanine::Vc3Chroma;
+    use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, Colour, Picture, YuvPicture};
+    let (width, height, depth) = (settings.width, settings.height, settings.bit_depth);
+    let max = (1u32 << depth) - 1;
+    let plane = |c: usize| pixels.iter()
+        .map(|px| ((u32::from(px[c]) * max + 32767) / 65535) as u16).collect();
+    let alpha = settings.alpha.then(|| plane(3));
+    let chroma = match settings.chroma {
+        Vc3Chroma::Rgb => return Ok(Vc3Picture::new(width, height, depth, plane(1), plane(2), plane(0), alpha)),
+        Vc3Chroma::Yuv444 => ChromaSubsampling::Yuv444,
+        Vc3Chroma::Yuv422 => ChromaSubsampling::Yuv422,
+        Vc3Chroma::Yuv420 => ChromaSubsampling::Yuv420,
+    };
+    let color = ColorMetadata {
+        primaries: options.color_primaries,
+        transfer_characteristics: options.transfer_characteristics,
+        matrix_coefficients: options.matrix_coefficients,
+        full_range: options.full_range,
+    };
+    let rgb = pixels.iter().map(|p| Colour::new(p[0], p[1], p[2])).collect();
+    let picture = Picture::with_alpha(width, height, rgb, None).map_err(|e| e.to_string())?;
+    let yuv = YuvPicture::from_picture(&picture, depth, chroma, color);
+    Ok(Vc3Picture::new(width, height, depth, yuv.y().to_vec(), yuv.cb().to_vec(), yuv.cr().to_vec(), alpha))
 }
 
 /// Truthful summary returned by [`ContainerMediaSink::finish_with_report`].
@@ -901,7 +871,15 @@ impl ContainerEncodeOptions {
             self.video_codec,
             RecordingVideoCodec::Vc3Hd | RecordingVideoCodec::Vc3Hr
         ) {
-            self.vc3 = Some(vc3_settings_from_registry(self, reg));
+            let settings = vc3_settings_from_registry(self, reg)?;
+            self.width = settings.width as usize;
+            self.height = settings.height as usize;
+            self.fps = settings.frame_rate;
+            self.video_codec = match settings.family {
+                Vc3Family::Hd => RecordingVideoCodec::Vc3Hd,
+                Vc3Family::Hr => RecordingVideoCodec::Vc3Hr,
+            };
+            self.vc3 = Some(settings);
         }
         if let Ok(rc) = reg.get_text("output.rate_control") {
             self.rate_control = rc;
@@ -5803,6 +5781,15 @@ impl ContainerMediaSink {
         audio_only: bool,
     ) -> R<Self> {
         if !audio_only {
+            if matches!(options.video_codec, RecordingVideoCodec::Vc3Hd | RecordingVideoCodec::Vc3Hr) {
+                let settings = vc3_settings_for(&options);
+                settings.validate()?;
+                if (settings.width as usize, settings.height as usize, settings.frame_rate)
+                    != (options.width, options.height, options.fps)
+                {
+                    return Err("VC-3 picture geometry or timebase differs from the recording track".into());
+                }
+            }
             if options.width < 16 || options.height < 16 || options.width % 2 != 0 || options.height % 2 != 0 {
                 return Err("Video capture requires even dimensions of at least 16x16".into());
             }
@@ -7335,16 +7322,21 @@ impl ContainerMediaSink {
     /// Encode and mux one explicit SMPTE VC-3 picture (preserving bit depth,
     /// chroma sampling, RGB, and independent alpha).
     pub fn push_vc3_picture(&mut self, picture: &Vc3Picture) -> R<()> {
-        let seg_pts_us = (u128::from(self.segment_submitted_frames)
-            * 1_000_000
-            * u128::from(self.options.fps.1)
-            / u128::from(self.options.fps.0)) as u64;
-        self.segment_submitted_frames += 1;
-        let sample_bytes = match &mut self.video_coder {
-            VideoCoder::Vc3Mezzanine(enc) => enc.encode_picture(picture)?,
+        self.push_vc3_picture_with_info(picture, None).map(|_| ())
+    }
+
+    pub fn push_vc3_picture_with_info(
+        &mut self, picture: &Vc3Picture, stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> R<Vc3FrameInfo> {
+        let frame = match &mut self.video_coder {
+            VideoCoder::Vc3Mezzanine(enc) => enc.encode_with_info(picture, stop)?,
             _ => return Err("push_vc3_picture requires a VC-3 video coder".into()),
         };
-        self.write_video_sample_to_backend(&sample_bytes, true, seg_pts_us, self.options.fps.1)
+        let seg_pts_us = (u128::from(self.segment_submitted_frames)
+            * 1_000_000 * u128::from(self.options.fps.1) / u128::from(self.options.fps.0)) as u64;
+        self.write_video_sample_to_backend(&frame.bytes, true, seg_pts_us, self.options.fps.1)?;
+        self.segment_submitted_frames += 1;
+        Ok(frame.info)
     }
 
     /// Encode and mux one planar YUV420p frame directly with zero RGB/BGRA round-trip,
@@ -7419,6 +7411,12 @@ impl ContainerMediaSink {
         seg_pts_us: u64,
         force_idr: bool,
     ) -> R<()> {
+        if let VideoCoder::Vc3Mezzanine(enc) = &mut self.video_coder {
+            let sample = enc.encode_yuv420p(y, u, v)?;
+            self.write_video_sample_to_backend(&sample, true, seg_pts_us, self.options.fps.1)?;
+            self.segment_submitted_frames += 1;
+            return Ok(());
+        }
         self.segment_submitted_frames += 1;
         if self.multipass_staging.is_some() {
             return self.push_two_pass_pass1_frame(y, u, v, seg_pts_us, self.options.fps.1, force_idr);
@@ -7516,7 +7514,7 @@ impl ContainerMediaSink {
                 (pkt, true)
             }
             VideoCoder::Ffv1(enc) => (enc.encode_yuv420p(y, u, v), true),
-            VideoCoder::Vc3Mezzanine(enc) => (enc.encode_yuv420p(y, u, v), true),
+            VideoCoder::Vc3Mezzanine(_) => unreachable!("VC-3 handled before submission"),
             VideoCoder::Mjpeg(enc) => (enc.encode_frame(y, u, v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe_checked(y, u, v)?, true),
         };
@@ -7611,6 +7609,18 @@ impl ContainerMediaSink {
                 bgra.len(),
                 pixels * 4
             ));
+        }
+        if matches!(self.video_coder, VideoCoder::Vc3Mezzanine(_)) {
+            let _input = disc_library::memory_budget::BudgetLease::reserve(
+                "VC-3 BGRA conversion", pixels as u64 * 8, false,
+            )?;
+            if self.options.split_mode != "none" {
+                self.last_bgra = Some(bgra.to_vec());
+            }
+            let rgba: Vec<_> = bgra.chunks_exact(4).map(|px| {
+                [px[2], px[1], px[0], px[3]].map(|v| u16::from(v) * 257)
+            }).collect();
+            return self.push_rgba16(&rgba);
         }
         // True 4:4:4 (+ alpha) mezzanine path: bypass 4:2:0 subsampling completely.
         if matches!(&self.video_coder, VideoCoder::ProRes4444 { .. }) {
@@ -7713,6 +7723,7 @@ impl ContainerMediaSink {
         if matches!(
             self.video_coder,
             VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) | VideoCoder::ProRes4444 { .. }
+                | VideoCoder::Vc3Mezzanine(_)
         ) {
             let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
                 / u128::from(self.options.fps.0)) as u64;
@@ -7735,6 +7746,15 @@ impl ContainerMediaSink {
                 / u128::from(self.options.fps.0)) as u64;
             self.force_keyframe_next = false;
             let sample_bytes = match &mut self.video_coder {
+                VideoCoder::Vc3Mezzanine(enc) => {
+                    let _input = disc_library::memory_budget::BudgetLease::reserve(
+                        "VC-3 RGBA planes", pixels as u64 * 24, false,
+                    )?;
+                    let picture = vc3_rgba_picture(rgba16, enc.settings(), &self.options)?;
+                    let sample = enc.encode_picture(&picture)?;
+                    self.segment_submitted_frames += 1;
+                    sample
+                }
                 VideoCoder::ProRes(enc) => enc.encode_rgba16(rgba16)?,
                 VideoCoder::ProRes422(enc) => enc.encode_rgba16(rgba16)?,
                 VideoCoder::ProRes4444 { profile, last_sample } => {
@@ -7786,6 +7806,7 @@ impl ContainerMediaSink {
         if matches!(
             self.video_coder,
             VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) | VideoCoder::ProRes4444 { .. }
+                | VideoCoder::Vc3Mezzanine(_)
         ) {
             let split_due = self.segment_frames > 0
                 && (self.split_requested()
@@ -7811,6 +7832,15 @@ impl ContainerMediaSink {
                 .clamp(1, u128::from(u32::MAX)) as u32;
             self.force_keyframe_next = false;
             let sample_bytes = match &mut self.video_coder {
+                VideoCoder::Vc3Mezzanine(enc) => {
+                    let _input = disc_library::memory_budget::BudgetLease::reserve(
+                        "VC-3 RGBA planes", pixels as u64 * 24, false,
+                    )?;
+                    let picture = vc3_rgba_picture(rgba16, enc.settings(), &self.options)?;
+                    let sample = enc.encode_picture(&picture)?;
+                    self.segment_submitted_frames += 1;
+                    sample
+                }
                 VideoCoder::ProRes(enc) => enc.encode_rgba16(rgba16)?,
                 VideoCoder::ProRes422(enc) => enc.encode_rgba16(rgba16)?,
                 VideoCoder::ProRes4444 { profile, last_sample } => {
@@ -8022,6 +8052,18 @@ impl ContainerMediaSink {
                 pixels * 4
             ));
         }
+        if matches!(self.video_coder, VideoCoder::Vc3Mezzanine(_)) {
+            let _input = disc_library::memory_budget::BudgetLease::reserve(
+                "VC-3 BGRA conversion", pixels as u64 * 8, false,
+            )?;
+            if self.options.split_mode != "none" {
+                self.last_bgra = Some(bgra.to_vec());
+            }
+            let rgba: Vec<_> = bgra.chunks_exact(4).map(|px| {
+                [px[2], px[1], px[0], px[3]].map(|v| u16::from(v) * 257)
+            }).collect();
+            return self.push_rgba16_vfr(&rgba, pts_us, duration_us);
+        }
         // True 4:4:4 (+ alpha) mezzanine path: bypass 4:2:0 subsampling completely.
         if matches!(&self.video_coder, VideoCoder::ProRes4444 { .. }) {
             if self.options.split_mode != "none" {
@@ -8145,6 +8187,14 @@ impl ContainerMediaSink {
         let force_idr = self.segment_submitted_frames == 0 || self.force_keyframe_next;
         self.force_keyframe_next = false;
 
+        if let VideoCoder::Vc3Mezzanine(enc) = &mut self.video_coder {
+            let sample = enc.encode_yuv420p(y, u, v)?;
+            self.write_video_sample_to_backend(&sample, true, seg_pts_us, duration_90k)?;
+            self.segment_submitted_frames += 1;
+            self.vfr_durations.push(duration_90k);
+            self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
+            return Ok(());
+        }
         self.segment_submitted_frames += 1;
         if self.multipass_staging.is_some() {
             self.vfr_durations.push(duration_90k);
@@ -8234,7 +8284,7 @@ impl ContainerMediaSink {
                 (pkt, true)
             }
             VideoCoder::Ffv1(enc) => (enc.encode_yuv420p(&y, &u, &v), true),
-            VideoCoder::Vc3Mezzanine(enc) => (enc.encode_yuv420p(&y, &u, &v), true),
+            VideoCoder::Vc3Mezzanine(_) => unreachable!("VC-3 handled before submission"),
             VideoCoder::Mjpeg(enc) => (enc.encode_frame(&y, &u, &v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
         };
@@ -8972,7 +9022,10 @@ impl ContainerMediaSink {
         let container = self.options.container.key().to_owned();
         let video_codec = self.options.video_codec.key().to_owned();
         let rate_control = self.options.rate_control.clone();
-        let profile = self.options.profile.clone();
+        let profile = match &self.video_coder {
+            VideoCoder::Vc3Mezzanine(enc) => enc.settings().profile_name(),
+            _ => self.options.profile.clone(),
+        };
         let profile_idc = match &self.video_coder {
             VideoCoder::H264(enc) => Some(enc.config.resolved_profile_idc()),
             _ => None,
@@ -8981,6 +9034,7 @@ impl ContainerMediaSink {
         let sample_bit_depth = match &self.video_coder {
             VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) => 10,
             VideoCoder::ProRes4444 { profile, .. } => profile.bit_depth(),
+            VideoCoder::Vc3Mezzanine(enc) => enc.settings().wire_bit_depth(),
             _ => 8,
         };
         let high_depth_preserved = sample_bit_depth > 8;
@@ -9200,14 +9254,25 @@ impl ContainerMediaSink {
                     rate_control: enc.rate_controller().mode,
                 },
                 _ => {
-                    let dur_sec = (total_video_ms / 1_000.0).max(0.001);
+                    let (target_bitrate_kbps, dur_sec) = match &self.video_coder {
+                        VideoCoder::Vc3Mezzanine(enc) => {
+                            let seconds = if !self.options.cfr && self.vfr_total_us != 0 {
+                                self.vfr_total_us as f64 / 1_000_000.0
+                            } else {
+                                let (n, d) = enc.settings().frame_rate;
+                                self.segment_frames as f64 * f64::from(d) / f64::from(n)
+                            };
+                            (enc.settings().bitrate_mbps.saturating_mul(1000), seconds.max(f64::EPSILON))
+                        }
+                        _ => (self.options.video_bitrate_kbps, (total_video_ms / 1_000.0).max(0.001)),
+                    };
                     let kbps =
                         (((self.segment_bytes as f64) * 8.0) / (dur_sec * 1000.0)).round() as u32;
                     TwoPassTelemetry {
                         passes_executed: 1,
                         pass1_frames_analyzed: 0,
                         quarter_res_analysis: false,
-                        target_bitrate_kbps: self.options.video_bitrate_kbps,
+                        target_bitrate_kbps,
                         max_bitrate_kbps: self.options.max_bitrate_kbps,
                         achieved_bitrate_kbps: kbps,
                         peak_1s_bitrate_kbps: kbps,
@@ -16509,15 +16574,103 @@ mod tests {
     }
 
     #[test]
+    fn vc3_profile_and_explicit_clock_reach_the_recorded_track() {
+        use disc_library::settings_registry::{SettingsRegistry, SettingValue};
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("vc3-recording");
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("output.video_encoder", SettingValue::Text("vc3_hr".into())).unwrap();
+        reg.set_user("vc3.profile", SettingValue::Text("vc3_hr_lb_185M".into())).unwrap();
+        let base = ContainerEncodeOptions::basic_default(
+            RecordingContainer::QuickTime, 160, 90, (24, 1), 2000, None);
+        let mut profile = base.clone();
+        profile.apply_registry(&reg).unwrap();
+        assert_eq!((profile.width, profile.height, profile.fps), (1920, 1080, (24, 1)));
+        let settings = profile.vc3.unwrap();
+        assert_eq!(settings.bit_depth, 8);
+        assert_eq!(settings.selected_cid(), 1274);
+        assert_eq!(settings.profile_tier.as_deref(), Some("vc3_hr_lb_185M"));
+
+        for (key, value) in [("vc3.width", 64), ("vc3.height", 48),
+                             ("vc3.frame_rate", 50000), ("vc3.frame_rate_denominator", 1001)] {
+            reg.set_user(key, SettingValue::Int(value)).unwrap();
+        }
+        let mut opts = base;
+        opts.apply_registry(&reg).unwrap();
+        assert_eq!((opts.width, opts.height, opts.fps), (64, 48, (50000, 1001)));
+        let path = dir.path.join("profile.mov");
+        let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+        sink.push_yuv420p(&[95; 64 * 48], &[115; 32 * 24], &[150; 32 * 24]).unwrap();
+        let report = sink.finish_with_report().unwrap();
+        assert_eq!(report.fps, (50000, 1001));
+        assert_eq!(report.target_bitrate_kbps, 185000);
+        assert_eq!(report.achieved_bitrate_kbps, 3274);
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&path).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!((video.width, video.height), (64, 48));
+        assert_eq!(u64::from(video.timescale) * 1001, u64::from(video.sample_delta) * 50000);
+        let frame = disc_library::media_pipeline::mp4::read_sample(&mut File::open(path).unwrap(), video, 0).unwrap();
+        assert_eq!(u32::from_be_bytes(frame[40..44].try_into().unwrap()), 1274);
+    }
+
+    #[test]
+    fn vc3_recording_rejects_missing_alpha_or_oversize_rows_without_a_packet() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("vc3-recording-errors");
+        let (y, u, v) = ([100; 4096], [125; 1024], [135; 1024]);
+        for alpha in [false, true] {
+            let path = dir.path.join(if alpha { "alpha.vc3" } else { "limit.vc3" });
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Vc3, 64, 64, (25, 1), 145000, None);
+            opts.vc3 = Some(Vc3Settings { width:64, height:64, alpha,
+                max_slice_bytes: if alpha { 1024 } else { 1 }, ..Vc3Settings::default() });
+            let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+            let reason = if alpha { "alpha" } else { "max_slice_bytes" };
+            assert!(sink.push_yuv420p(&y, &u, &v).unwrap_err().contains(reason));
+            assert!(sink.push_yuv420p_timed(&y, &u, &v, 0, 40_000_000).unwrap_err().contains(reason));
+            assert_eq!(sink.segment_submitted_frames, 0);
+            assert_eq!(sink.frame_index, 0);
+            assert!(sink.vfr_durations.is_empty());
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+            if alpha {
+                let rgba = [[5000, 20000, 32000, 16500]; 4096];
+                sink.push_rgba16(&rgba).unwrap();
+                sink.push_bgra_vfr(&[20, 60, 90, 192].repeat(4096), 40000, 40000).unwrap();
+                let report = sink.finish_with_report().unwrap();
+                assert_eq!(report.sample_bit_depth, 10);
+                let frames = crate::media_pipeline::vc3_mezzanine::read_vc3_stream(&path, 0).unwrap();
+                assert_eq!(frames.len(), 2);
+                for (bytes, expected) in frames.iter().zip([258u16, 770]) {
+                    let f = crate::media_pipeline::vc3_mezzanine::decode_vc3_frame(bytes).unwrap();
+                    assert!(f.alpha_plane.unwrap().iter().all(|&a| a.abs_diff(expected) < 4));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vc3_retired_recording_labels_only_migrate_from_saved_settings() {
+        use disc_library::settings_registry::SettingsRegistry;
+        for (old, current) in [("dnx_hd", "vc3_hd"), ("dnx_hr", "vc3_hr")] {
+            assert!(RecordingVideoCodec::parse(old).is_err());
+            let reg = SettingsRegistry::from_json_value(&serde_json::json!({
+                "overrides": {"output.video_encoder": old}
+            })).unwrap();
+            assert_eq!(reg.get_text("output.video_encoder").unwrap(), current);
+            assert_eq!(reg.to_json()["overrides"]["output.video_encoder"], current);
+        }
+    }
+
+    #[test]
     fn vc3_and_avdh_aliases_select_vc3_hr_and_record_valid_vc3_container() {
-        for alias in ["vc3", "VC3", "avdh", "AVdh", "vc3_hr", "dnx_hr"] {
+        for alias in ["vc3", "VC3", "avdh", "AVdh", "vc3_hr"] {
             assert_eq!(
                 RecordingVideoCodec::parse(alias).unwrap(),
                 RecordingVideoCodec::Vc3Hr,
                 "alias {alias:?} must route to RecordingVideoCodec::Vc3Hr"
             );
         }
-        for alias in ["vc3_hd", "dnx_hd"] {
+        for alias in ["vc3_hd"] {
             assert_eq!(
                 RecordingVideoCodec::parse(alias).unwrap(),
                 RecordingVideoCodec::Vc3Hd,

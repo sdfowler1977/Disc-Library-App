@@ -5755,6 +5755,15 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
+                // Retired encoder labels are accepted only while reading saved state.
+                let migrated;
+                let value = match (descriptor.key, value.as_str()) {
+                    ("output.video_encoder", Some("dnx_hd" | "dnx_hr")) => {
+                        migrated = Value::from(if value == "dnx_hd" { "vc3_hd" } else { "vc3_hr" });
+                        &migrated
+                    }
+                    _ => value,
+                };
                 let parsed = canonicalize_setting_value(
                     descriptor.key,
                     setting_value_from_json(descriptor.key, value, descriptor.kind)?,

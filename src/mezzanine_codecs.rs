@@ -1460,6 +1460,57 @@ pub fn decode_prores_frame_within_budget(
 // SMPTE VC-3 (DNxHD / DNxHR, `AVdn`) Encoder & Decoder
 // ---------------------------------------------------------------------------
 
+/// The standard VC-3 streams keep their coded planes until the consumer
+/// selects an output format. RGB and independent alpha stay at full depth.
+pub enum Vc3Planes {
+    Yuv(crate::time_remap::YuvPicture),
+    Rgb(crate::time_remap::Picture),
+}
+
+impl Vc3Planes {
+    pub fn into_rgb(self) -> crate::time_remap::Picture {
+        match self {
+            Self::Yuv(planes) => planes.to_picture16(),
+            Self::Rgb(rgb) => rgb,
+        }
+    }
+
+    pub fn into_yuv(self) -> crate::time_remap::YuvPicture {
+        use crate::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+        match self {
+            Self::Yuv(planes) => planes,
+            Self::Rgb(rgb) => YuvPicture::from_picture(&rgb, 16, ChromaSubsampling::Yuv444, ColorMetadata::bt709()),
+        }
+    }
+}
+
+pub fn decode_vc3_planes(
+    sample: &[u8], width: usize, height: usize, color: crate::time_remap::ColorMetadata,
+) -> Result<Vc3Planes, String> {
+    use crate::media_pipeline::vc3_mezzanine::{decode_vc3_frame, Vc3Chroma};
+    use crate::time_remap::{ChromaSubsampling, Colour, Picture, YuvPicture};
+    let f = decode_vc3_frame(sample)?;
+    if (f.width as usize, f.height as usize) != (width, height) {
+        return Err("VC-3 picture size differs from track".into());
+    }
+    let chroma = match f.chroma {
+        Vc3Chroma::Yuv420 => ChromaSubsampling::Yuv420,
+        Vc3Chroma::Yuv422 => ChromaSubsampling::Yuv422,
+        Vc3Chroma::Yuv444 => ChromaSubsampling::Yuv444,
+        Vc3Chroma::Rgb => {
+            let max = (1u32 << f.bit_depth) - 1;
+            let expand = |v: u16| ((u32::from(v) * 65535 + max / 2) / max) as u16;
+            let rgb = f.luma.into_iter().zip(f.cb).zip(f.cr)
+                .map(|((g, b), r)| Colour::new(expand(r), expand(g), expand(b))).collect();
+            let alpha = f.alpha_plane.map(|plane| plane.into_iter().map(expand).collect());
+            return Picture::with_alpha(f.width, f.height, rgb, alpha)
+                .map(Vc3Planes::Rgb).map_err(|e| e.to_string());
+        }
+    };
+    YuvPicture::new(f.width, f.height, f.bit_depth, chroma, color, f.luma, f.cb, f.cr, f.alpha_plane)
+        .map(Vc3Planes::Yuv).map_err(|e| e.to_string())
+}
+
 /// Standard VC-3 header prefix bytes (`00 00 02 80 01`).
 const VC3_HEADER_PREFIX: [u8; 5] = [0x00, 0x00, 0x02, 0x80, 0x01];
 
@@ -1650,6 +1701,25 @@ pub fn decode_dnx_frame_within_budget(
     bytes: &[u8],
     resident_bytes: usize,
 ) -> Result<DecodedMezzanineFrame, String> {
+    use crate::media_pipeline::vc3_mezzanine::{has_vc3_prefix, probe_vc3_frame};
+    if has_vc3_prefix(bytes) {
+        let info = probe_vc3_frame(bytes)?;
+        let (w, h) = (info.width as usize, info.height as usize);
+        check_mezzanine_decode_budget(w, h, info.chroma.is_wire_444(), info.alpha, true, resident_bytes)?;
+        let _planes = crate::memory_budget::BudgetLease::reserve("VC-3 preview",
+            (w * h) as u64 * 24, false)?;
+        let rgb = decode_vc3_planes(bytes, w, h, crate::time_remap::ColorMetadata::bt709())?.into_rgb();
+        let mut rgba16 = try_alloc_vec(w * h * 4, 0u16, "VC-3 preview")?;
+        for (i, pixel) in rgb.pixels().iter().enumerate() {
+            let a = rgb.alpha().map_or(u16::MAX, |plane| plane[i]);
+            rgba16[4*i..4*i+4].copy_from_slice(&[pixel.r, pixel.g, pixel.b, a]);
+        }
+        return Ok(DecodedMezzanineFrame {
+            width: info.width, height: info.height, rgba16, bit_depth: info.bit_depth,
+            has_alpha: info.alpha, codec: "vc3".into(), primaries: 1, transfer: 1,
+            matrix: 1, full_range: false, interlaced: info.interlaced,
+        });
+    }
     if bytes.len() < 644 || bytes[0..5] != VC3_HEADER_PREFIX {
         return Err("Invalid VC-3 / DNxHD / DNxHR frame header".into());
     }

@@ -1807,6 +1807,27 @@ pub fn read_source_frame_with_chunk(
         frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
         return Ok(frame);
     }
+    if crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&magic[..head_len]) {
+        let mut file = std::fs::File::open(path).map_err(io_error)?;
+        let index = crate::media_pipeline::vc3_mezzanine::Vc3StreamIndex::read(
+            &mut file, false, 0, None,
+        )?;
+        // An elementary stream has no clock. Use the viewport's standalone
+        // playback cadence solely for time seeking and timeline labels.
+        let fps = (24, 1);
+        let frame = resolve_frame_index(selector, fps, index.len(), None)?;
+        let cadence = Cadence::from_parts(fps.0, fps.1);
+        let size = index.sample_size(frame);
+        check_preview_allocation(size, resident_bytes)?;
+        let _sample = crate::memory_budget::BudgetLease::reserve("VC-3 preview packet", size as u64, false)?;
+        let bytes = index.sample(&mut file, frame)?;
+        let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(
+            &bytes, resident_bytes.saturating_add(size),
+        )?;
+        let count = index.len() as u64;
+        return mezzanine_to_frame(dec, "vc3", frame as u64, count, fps,
+            cadence.time_at(frame as u64), cadence.time_at(count), resident_bytes);
+    }
     if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
         let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
@@ -2337,7 +2358,7 @@ fn read_mp4_frame(
                 resident_bytes,
             );
         }
-        "AVdn" => {
+        "AVdn" | "AVdh" => {
             let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(
                 &sample,
@@ -2999,7 +3020,8 @@ fn read_mkv_frame(
                     resident_bytes,
                 );
             }
-            if qt_fourcc.as_ref() == Some(b"AVdn")
+            if matches!(qt_fourcc.as_ref(), Some(b"AVdn" | b"AVdh"))
+                || crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&pkt)
                 || (pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01])
             {
                 let dec =
@@ -3190,7 +3212,8 @@ fn read_mkv_frame(
         "V_MS/VFW/FOURCC" => {
             let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let res_with_pkt = resident_bytes.saturating_add(pkt.len());
-            if pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
+            if crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&pkt)
+                || (pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01]) {
                 let dec =
                     crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
                 drop(pkt);

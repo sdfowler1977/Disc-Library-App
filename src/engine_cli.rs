@@ -9595,6 +9595,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
                 }
+                None if name == "vc3_codec" && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) => {
+                    // The encoder supplies its own defaults. In particular, a raw
+                    // probe must be able to distinguish an unknown clock from 25 fps.
+                    continue
+                }
                 None if prefix == "audio."
                     && field == "bitrate_kbps"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
