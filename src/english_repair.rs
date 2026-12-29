@@ -228,7 +228,9 @@ impl Job {
 
     fn restore_sound(&mut self, tx: &Sender<Job>, cfg: &Config, d: &Drive) -> R<()> {
         let requests = sound_requests(d);
-        let permit = READER.lock().map_err(|_| "Reader unavailable")?;
+        let reader = reader_lock(d);
+        let permit = crate::queue::lock_reader(&reader, &self.stop)
+            .map_err(|_| "Reader unavailable")?;
         if !drives().contains(d) {
             return Err("Insert the original DVD".into());
         }

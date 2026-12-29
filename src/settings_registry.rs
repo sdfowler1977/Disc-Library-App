@@ -6327,6 +6327,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "parallel_disc_intake",
+        "Read independent optical drives and DVD or Blu-ray images or folders concurrently (action detect|start, drives, all_drives, workers; each drives item has drive_id or source and optional title, feature, height, bitrate, cleanup, eject, hardware, engine, device and output_dir)",
+        r#"{}"#,
+    ),
+    (
         "network_delivery",
         "Deliver a file to a network or local destination (deliver, verify, recover; source, output, file_name, chunk_bytes, max_attempts, retry_backoff_ms, reserve_bytes)",
         r#"{}"#,
@@ -11614,6 +11619,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.transition_audio_fade_out_ms", "Sound fade out in ms (−1 to cut)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
         ("video.transition_audio_fade_in_ms", "Sound fade in in ms (−1 to end)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
         ("disc.optical_read_retries", "Optical sector read retries", 4, Unit::Count, Rule::NonNegative),
+        ("disc.parallel_workers", "Concurrent independent disc jobs (zero uses available CPU cores)", 0, Unit::Count, Rule::NonNegative),
         ("disc.drive_speed_limit", "Optical drive speed limit (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("vhs.chroma_shift_x", "Analog chroma horizontal shift", 0, Unit::Pixels, Rule::AnyInt),
         ("vhs.chroma_shift_y", "Analog chroma vertical shift", 0, Unit::Pixels, Rule::AnyInt),

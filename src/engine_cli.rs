@@ -7129,6 +7129,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "dlna"
             | "memory_budget"
             | "legacy_intake"
+            | "parallel_disc_intake"
             | "radio_podcast"
             | "preview_viewport"
             | "output_projector"
@@ -8106,6 +8107,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::tiff_sequence::operation_with_cancel(&x, Some(cancel))
         }
+        crate::parallel_disc::OPERATION => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::parallel_disc::run_sync(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
@@ -8558,6 +8564,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "timecode_slate"
                 | "disc_mastering"
                 | "legacy_intake"
+                | "parallel_disc_intake"
                 | "preview_viewport"
                 | "photo_slideshow"
                 | "recording_recovery_prompt"
@@ -9702,6 +9709,7 @@ fn run_operation_inner(
         "drive_health" => drive_health_operation(&x),
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
+        crate::parallel_disc::OPERATION => crate::parallel_disc::run_sync(&x, None),
         "network_delivery" => network_delivery_operation(&x),
         "output_projector" => crate::output_projector::operation(&x),
         "memory_budget" => memory_budget_operation(&x),

@@ -77,6 +77,33 @@ fn properties(name: &str, props: &mut Value) {
             props["required_capabilities"] = json!({"type":"array","items":{"type":"string","minLength":1}});
             props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
         }
+        "parallel_disc_intake" => {
+            props["action"] = json!({"type":"string","enum":["detect","start"]});
+            props["all_drives"] = json!({"type":"boolean"});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["drives"] = json!({"type":"array","items":{
+                "type":"object",
+                "properties":{
+                    "drive_id":{"type":"string","minLength":1},
+                    "source":{"type":"string","minLength":1},
+                    "title":{"type":"string","minLength":1},
+                    "feature":{"type":"integer","minimum":1},
+                    "height":{"type":"integer","enum":[0,1080,2160]},
+                    "bitrate":{"type":"string","minLength":1},
+                    "cleanup":{"type":"string","minLength":1},
+                    "eject":{"type":"boolean"},
+                    "hardware":{"type":"boolean"},
+                    "engine":{"type":"string","enum":["standard","adaptive","queen"]},
+                    "device":{"type":"string","minLength":1},
+                    "output_dir":{"type":"string","minLength":1}
+                },
+                "oneOf":[
+                    {"required":["drive_id"],"not":{"required":["source"]}},
+                    {"required":["source"],"not":{"required":["drive_id"]}}
+                ],
+                "additionalProperties":false
+            }});
+        }
         "capture_studio_widgets" => capture::properties(props),
         "hotkey_macros" => shortcuts::properties(props),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {

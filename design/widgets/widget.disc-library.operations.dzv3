@@ -1554,6 +1554,15 @@
         "volume_label:text"
       ]
     },
+    "parallel_disc_intake": {
+      "label": "Parallel disc intake",
+      "actions": ["detect", "start"],
+      "fields": [
+        "drives:list",
+        "all_drives:bool",
+        "workers:uint"
+      ]
+    },
     "preview_viewport": {
       "label": "Preview viewport",
       "actions": [

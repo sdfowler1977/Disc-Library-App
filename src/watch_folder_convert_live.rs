@@ -1489,7 +1489,7 @@ fn select_main_title(root: &Path) -> R<(u8, u8, usize)> {
 
 /// Stage the VIDEO_TS tree of an ISO image into `stage`, reading every file
 /// under VIDEO_TS/ at its ISO extent. Returns the staged root.
-fn stage_iso(iso: &Path, stage: &Path) -> R<PathBuf> {
+pub(crate) fn stage_iso(iso: &Path, stage: &Path) -> R<PathBuf> {
     let report = crate::disc_mastering::iso_udf::verify_iso_image(iso)?;
     let files = if report.joliet_files.is_empty() {
         &report.iso_files
@@ -1499,19 +1499,53 @@ fn stage_iso(iso: &Path, stage: &Path) -> R<PathBuf> {
     stage_iso_files(iso, stage, files)
 }
 
+/// Stage an ISO image carrying either a DVD-Video or Blu-ray file tree.
+/// Optical-drive jobs already read their source directly; this helper gives
+/// image jobs the same directory layout that the disc scanner expects.
+pub(crate) fn stage_disc_image(iso: &Path, stage: &Path) -> R<PathBuf> {
+    let report = crate::disc_mastering::iso_udf::verify_iso_image(iso)?;
+    let files = if report.joliet_files.is_empty() {
+        &report.iso_files
+    } else {
+        &report.joliet_files
+    };
+    let root = if files.keys().any(|path| {
+        path.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("VIDEO_TS"))
+    }) {
+        "VIDEO_TS"
+    } else if files.keys().any(|path| {
+        path.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("BDMV"))
+    }) {
+        "BDMV"
+    } else {
+        return Err(format!("{} carries no VIDEO_TS or BDMV folder", iso.display()));
+    };
+    stage_iso_tree(iso, stage, files, root)
+}
+
 fn stage_iso_files(
     iso: &Path,
     stage: &Path,
     files: &std::collections::BTreeMap<String, (u32, u64, String)>,
 ) -> R<PathBuf> {
+    stage_iso_tree(iso, stage, files, "VIDEO_TS")
+}
+
+fn stage_iso_tree(
+    iso: &Path,
+    stage: &Path,
+    files: &std::collections::BTreeMap<String, (u32, u64, String)>,
+    root: &str,
+) -> R<PathBuf> {
     // Validate the entire map before creating anything. DVD names are ASCII,
-    // and the uppercase spelling is the lookup spelling used by the reader.
+    // as are the standard Blu-ray tree names. Uppercase spelling is the
+    // lookup spelling used by the readers.
     let mut selected = Vec::new();
     let mut targets = std::collections::BTreeSet::new();
     for (name, extent) in files {
         let mut parts = name.split('/');
         let Some(first) = parts.next() else { continue };
-        if !first.eq_ignore_ascii_case("VIDEO_TS") {
+        if !first.eq_ignore_ascii_case(root) {
             continue;
         }
         let segments: Vec<_> = parts.collect();
@@ -1557,24 +1591,24 @@ fn stage_iso_files(
                         | "LPT9"
                 )
             {
-                return Err(format!("Unsafe VIDEO_TS path {name:?}"));
+                return Err(format!("Unsafe {root} path {name:?}"));
             }
         }
         let relative = segments.join("/").to_ascii_uppercase();
         if !targets.insert(relative.clone()) {
-            return Err(format!("Colliding VIDEO_TS path {name:?}"));
+            return Err(format!("Colliding {root} path {name:?}"));
         }
         selected.push((relative, extent));
     }
     if selected.is_empty() {
-        return Err(format!("{} carries no VIDEO_TS folder", iso.display()));
+        return Err(format!("{} carries no files under {root}", iso.display()));
     }
     fs::create_dir(stage).map_err(|e| format!("create {}: {e}", stage.display()))?;
-    let video_ts = stage.join("VIDEO_TS");
-    fs::create_dir(&video_ts).map_err(|e| format!("create {}: {e}", video_ts.display()))?;
+    let tree = stage.join(root);
+    fs::create_dir(&tree).map_err(|e| format!("create {}: {e}", tree.display()))?;
     let mut image = fs::File::open(iso).map_err(|e| format!("open {}: {e}", iso.display()))?;
     for (relative, (lba, len, _digest)) in selected {
-        let target = video_ts.join(&relative);
+        let target = tree.join(&relative);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }

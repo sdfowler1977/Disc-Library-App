@@ -857,7 +857,11 @@ impl Job {
             0.,
             "Comparing the second copy against all readable sectors",
         );
-        let _guard = READER.lock().map_err(|_| "Drive interrupted")?;
+        let reader = self.drive.as_ref().map(reader_lock);
+        let _guard = reader
+            .as_ref()
+            .map(|lock| lock_reader(lock, &self.stop).map_err(|_| "Drive interrupted"))
+            .transpose()?;
         let mut map = Map::open(&data, tag, total, || self.check())?;
         let mut last = Instant::now();
         compare_known(&mut map, &title, |at| {

@@ -42,7 +42,8 @@ fn eject_original(
 }
 fn release_disc(d: &Drive) -> &'static str {
     for _ in 0..20 {
-        if let Ok(_permit) = READER.try_lock() {
+        let lock = crate::queue::reader_lock(d);
+        if let Ok(_permit) = lock.try_lock() {
             return eject_original(d, drives, eject, || {
                 thread::sleep(Duration::from_millis(250))
             });

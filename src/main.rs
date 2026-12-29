@@ -96,6 +96,7 @@ use screen_capture::studio::program_camera;
 mod disc;
 mod bdmv_reader;
 mod disc_identity;
+mod parallel_disc;
 mod file_intake;
 mod file_convert;
 #[allow(dead_code)]

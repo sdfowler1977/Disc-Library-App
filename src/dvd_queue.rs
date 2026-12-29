@@ -288,7 +288,9 @@ impl Job {
             }
         }
         self.event(tx, "Queued", 0., "Waiting for DVD drive");
-        let permit = READER.lock().map_err(|_| "Reader interrupted")?;
+        let reader = crate::queue::reader_lock(&drive);
+        let permit = crate::queue::lock_reader(&reader, &self.stop)
+            .map_err(|_| "Reader interrupted")?;
         self.check()?;
         let started = Instant::now();
         while !drives().contains(&drive) && started.elapsed() < Duration::from_secs(12) {
@@ -452,7 +454,9 @@ impl Job {
             }
         }
         self.event(tx, "Queued", 0., "Waiting for DVD drive");
-        let permit = READER.lock().map_err(|_| "Reader interrupted")?;
+        let reader = crate::queue::reader_lock(&drive);
+        let permit = crate::queue::lock_reader(&reader, &self.stop)
+            .map_err(|_| "Reader interrupted")?;
         self.check()?;
         let started = Instant::now();
         while !drives().contains(&drive) && started.elapsed() < Duration::from_secs(12) {

@@ -1,12 +1,13 @@
 use crate::{disc::*, media};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
-        Arc, Mutex,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -31,6 +32,114 @@ pub fn id() -> String {
     )
 }
 static NEXT_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A physical drive is exclusive while it is being read or ejected. Locks
+/// are keyed by device path, so distinct drives can make progress together.
+pub(crate) fn reader_lock(drive: &Drive) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let path = drive
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| drive.root.clone())
+        .to_string_lossy()
+        .into_owned();
+    let key = if cfg!(windows) { path.to_lowercase() } else { path };
+    let mut locks = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+/// Wait for a physical drive without pinning a worker slot and remain
+/// cancellable while another task is using that device.
+pub(crate) fn lock_reader<'a>(lock: &'a Mutex<()>, stop: &AtomicBool) -> R<MutexGuard<'a, ()>> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("Drive worker interrupted".into());
+        }
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => return Err("Drive worker interrupted".into()),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// A fixed limit for independent disc jobs. A zero limit is never constructed.
+pub(crate) struct JobScheduler {
+    limit: usize,
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+impl JobScheduler {
+    pub(crate) fn new(limit: usize) -> R<Arc<Self>> {
+        if limit == 0 {
+            return Err("Disc worker count must be positive".into());
+        }
+        Ok(Arc::new(Self {
+            limit,
+            active: Mutex::new(0),
+            available: Condvar::new(),
+        }))
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub(crate) fn acquire(self: &Arc<Self>, stop: &AtomicBool) -> Option<JobPermit> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
+            if *active < self.limit {
+                *active += 1;
+                return Some(JobPermit(Arc::clone(self)));
+            }
+            let waited = self.available.wait_timeout(active, Duration::from_millis(100));
+            active = match waited {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+}
+
+pub(crate) struct JobPermit(Arc<JobScheduler>);
+
+impl Drop for JobPermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        self.0.available.notify_one();
+    }
+}
+
+pub(crate) fn default_job_scheduler() -> Arc<JobScheduler> {
+    static SCHEDULER: OnceLock<Arc<JobScheduler>> = OnceLock::new();
+    Arc::clone(SCHEDULER.get_or_init(|| {
+        let workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1);
+        JobScheduler::new(workers).expect("the detected worker count is positive")
+    }))
+}
 
 pub fn save(path: &Path, data: &str) -> R<()> {
     let (tmp, mut f) = (|| -> std::io::Result<(PathBuf, File)> {
@@ -210,6 +319,9 @@ pub(crate) fn drive_title(root: &Path, label: &str, drive: &Drive) -> String {
             }
         }
     }
+    drive_fallback_title(drive)
+}
+fn drive_fallback_title(drive: &Drive) -> String {
     let serial = drive.key.split('-').next().unwrap_or("").trim();
     let serial: String = serial
         .chars()
@@ -412,13 +524,16 @@ pub(crate) fn unique_side_by_side_title(root: &Path, base_name: &str, cfg: &Conf
     if find_existing_copy(root, &first)?.is_none() {
         return Ok(first);
     }
-    for n in 2..=99 {
+    let mut n = 2u128;
+    loop {
         let candidate = format!("{base} (Copy {n})");
         if find_existing_copy(root, &candidate)?.is_none() {
             return Ok(candidate);
         }
+        n = n
+            .checked_add(1)
+            .ok_or("Could not allocate another side-by-side title")?;
     }
-    Err("Too many side-by-side copies of this title already exist".into())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -460,19 +575,28 @@ impl Job {
                 .to_string_lossy()
                 .into_owned()
         };
-        Self {
-            id: id(),
-            name: if d
-                .as_ref()
-                .is_some_and(|drive| drive.key == "abed7703-ALICE_IN_WONDERLAND" || (cfg!(target_os="linux") && drive.label=="ALICE_IN_WONDERLAND"))
-                && lookup(&label) == guess(&label)
+        let name = if let Some(drive) = d.as_ref() {
+            let named = lookup(&label);
+            if (drive.key == "abed7703-ALICE_IN_WONDERLAND"
+                || (cfg!(target_os = "linux") && drive.label == "ALICE_IN_WONDERLAND"))
+                && named == guess(&label)
             {
                 "Alice in Wonderland (1951)".into()
-            } else if let Some(drive) = d.as_ref() {
-                drive_title(&p, &label, drive)
+            } else if !named.is_empty() {
+                named
             } else {
-                lookup(&label)
-            },
+                let reader = reader_lock(drive);
+                match reader.try_lock() {
+                    Ok(_permit) => drive_title(&p, &label, drive),
+                    Err(_) => drive_fallback_title(drive),
+                }
+            }
+        } else {
+            lookup(&label)
+        };
+        Self {
+            id: id(),
+            name,
             label,
             source: p,
             drive: d,
@@ -619,78 +743,131 @@ impl Job {
         let _ = tx.send(self.clone());
     }
     pub fn spawn(mut self, tx: Sender<Job>, cfg: Config, approve: bool) {
-        thread::spawn(move || {
-            let _owner = match self.own_job() {
-                Ok(v)=>v,
-                Err(e)=>{
-                    self.phase="Attention".into();
-                    self.note=e;
-                    let _=tx.send(background_job(&self.local()).unwrap_or(self));
+        let mut fallback = self.clone();
+        if let Err(error) = self.spawn_with_scheduler(
+            tx.clone(),
+            cfg,
+            approve,
+            default_job_scheduler(),
+        ) {
+            fallback.phase = "Attention".into();
+            fallback.note = format!("Cannot start disc worker: {error}");
+            let _ = tx.send(fallback);
+        }
+    }
+
+    pub(crate) fn spawn_with_scheduler(
+        mut self,
+        tx: Sender<Job>,
+        cfg: Config,
+        approve: bool,
+        scheduler: Arc<JobScheduler>,
+    ) -> R<()> {
+        thread::Builder::new()
+            .name("disc-worker".into())
+            .spawn(move || {
+                let permit = match scheduler.acquire(&self.stop) {
+                    Some(permit) => permit,
+                    None => {
+                        self.event(&tx, "Stopped", 0., "Stopped before a worker became available");
+                        let _ = self.persist();
+                        return;
+                    }
+                };
+                let _owner = match self.own_job() {
+                    Ok(v)=>v,
+                    Err(e)=>{
+                        self.phase="Attention".into();
+                        self.note=e;
+                        let _=tx.send(background_job(&self.local()).unwrap_or(self));
+                        return;
+                    }
+                };
+                // A completed recovery may have been published between opening
+                // the job dialog and clicking Retry. Never overwrite that receipt.
+                if let Some(done) = saved_job(&self.local()) {
+                    let _ = tx.send(done);
                     return;
                 }
-            };
-            // A completed recovery may have been published between opening
-            // the job dialog and clicking Retry. Never overwrite that receipt.
-            if let Some(done) = saved_job(&self.local()) {
-                let _ = tx.send(done);
-                return;
-            }
-            crate::reliability::begin(&mut self,&cfg,approve);
-            // Record the attempt before any drive, network, or engine access.
-            if let Err(e) = self.persist() {
-                self.event(&tx, "Attention", 0., &format!("Cannot write local job history. {e}"));
-                crate::reliability::finish(&self);
-                return;
-            }
-            let outcome = self.run(&tx, &cfg, approve);
-            if let Err(e) = outcome {
-                let phase = if self.check().is_err() || e=="DVD menu cancelled" {
-                    "Stopped"
-                } else if e.contains("-2147286263") || e.contains("Protected") {
-                    "Needs file"
-                } else if e.ends_with("Choose DVD menu to select Play manually.") {
-                    "Needs selection"
-                } else if e.starts_with("Existing") {
-                    "Duplicate"
-                } else {
-                    "Attention"
-                };
-                let msg = if phase == "Needs file" {
-                    "Encrypted disc. Pair a playable video file or use the intake folder."
-                } else {
-                    &e
-                };
-                let idle;
-                let msg=if phase=="Attention" && msg.starts_with("Incomplete DVD") && self.recovery_preview_path().is_some(){
-                    idle=format!("{msg} Safe to eject.");
-                    &idle
-                }else{msg};
-                self.event(&tx, phase, 0.0, msg)
-            }
-            let _ = self.persist();
-            if self.drive.is_some() {
-                crate::reliability::finish(&self);
-            }
-        });
+                crate::reliability::begin(&mut self,&cfg,approve);
+                // Record the attempt before any drive, network, or engine access.
+                if let Err(e) = self.persist() {
+                    self.event(&tx, "Attention", 0., &format!("Cannot write local job history. {e}"));
+                    crate::reliability::finish(&self);
+                    return;
+                }
+                let outcome = self.run(&tx, &cfg, approve, &scheduler, permit);
+                if let Err(e) = outcome {
+                    let phase = if self.check().is_err() || e=="DVD menu cancelled" {
+                        "Stopped"
+                    } else if e.contains("-2147286263") || e.contains("Protected") {
+                        "Needs file"
+                    } else if e.ends_with("Choose DVD menu to select Play manually.") {
+                        "Needs selection"
+                    } else if e.starts_with("Existing") {
+                        "Duplicate"
+                    } else {
+                        "Attention"
+                    };
+                    let msg = if phase == "Needs file" {
+                        "Encrypted disc. Pair a playable video file or use the intake folder."
+                    } else {
+                        &e
+                    };
+                    let idle;
+                    let msg=if phase=="Attention" && msg.starts_with("Incomplete DVD") && self.recovery_preview_path().is_some(){
+                        idle=format!("{msg} Safe to eject.");
+                        &idle
+                    }else{msg};
+                    self.event(&tx, phase, 0.0, msg)
+                }
+                let _ = self.persist();
+                if self.drive.is_some() {
+                    crate::reliability::finish(&self);
+                }
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
-    fn run(&mut self, tx: &Sender<Job>, cfg: &Config, approve: bool) -> R<()> {
+    fn run(
+        &mut self,
+        tx: &Sender<Job>,
+        cfg: &Config,
+        approve: bool,
+        scheduler: &Arc<JobScheduler>,
+        mut permit: JobPermit,
+    ) -> R<()> {
         self.check()?;
         if let Some(d)=self.drive.clone().filter(|d|self.ready.as_os_str().is_empty() && self.donor.is_none() && sound_pending(d)){
+            drop(permit);
             return self.restore_sound(tx,cfg,&d);
         }
         if self.trigger=="auto" && !self.manual.load(Ordering::Relaxed) && self.donor.is_none()
             && self.ready.as_os_str().is_empty() {
-            if let Some(d)=self.drive.clone().filter(|d|crate::playback::bonus_disc(d)) {
-                self.check()?;
-                if !self.manual.load(Ordering::Relaxed) && drives().contains(&d) {
-                    let mut note="Insert the movie disc. This DVD contains special features.";
-                    if cfg.eject {
-                        let result=release_disc(&d);
-                        crate::reliability::step(self,result,"");
-                        if matches!(result,"eject_busy"|"eject_failed"){note="Bonus DVD. Eject it and insert the movie disc.";}
+            if let Some(d) = self.drive.clone() {
+                drop(permit);
+                let reader = reader_lock(&d);
+                let _reader = lock_reader(&reader, &self.stop)?;
+                let bonus = crate::playback::bonus_disc(&d);
+                drop(_reader);
+                permit = scheduler
+                    .acquire(&self.stop)
+                    .ok_or("Stopped before a disc worker became available")?;
+                if bonus {
+                    self.check()?;
+                    if !self.manual.load(Ordering::Relaxed) && drives().contains(&d) {
+                        let mut note = "Insert the movie disc. This DVD contains special features.";
+                        if cfg.eject {
+                            drop(permit);
+                            let result = release_disc(&d);
+                            crate::reliability::step(self, result, "");
+                            if matches!(result, "eject_busy" | "eject_failed") {
+                                note = "Bonus DVD. Eject it and insert the movie disc.";
+                            }
+                        }
+                        self.event(tx, "Bonus disc", 0., note);
+                        return Ok(());
                     }
-                    self.event(tx,"Bonus disc",0.,note);
-                    return Ok(())
                 }
             }
         }
@@ -702,6 +879,7 @@ impl Job {
             }
         }
         if cfg.queen && self.drive.as_ref().is_some_and(|d|d.kind=="DVD") && self.ready.as_os_str().is_empty() {
+            drop(permit);
             return self.queen_dvd(tx, cfg);
         }
         if self.ready.as_os_str().is_empty() {
@@ -710,10 +888,59 @@ impl Job {
                     return Err("Reinsert the original disc to continue".into());
                 }
             }
+            let disc_image = self.source.is_file()
+                && matches!(
+                    self.source
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "iso" | "img" | "udf" | "iso9660"
+                );
+            let source_root = if disc_image {
+                let staged = self.local().join("disc-image");
+                if !staged.join("VIDEO_TS").is_dir() && !staged.join("BDMV").is_dir() {
+                    crate::watch_folder_convert_live::stage_disc_image(&self.source, &staged)?;
+                }
+                staged
+            } else if self.drive.is_none()
+                && self.source.is_dir()
+                && self.source.file_name().is_some_and(|name| {
+                    name.to_string_lossy().eq_ignore_ascii_case("VIDEO_TS")
+                        || name.to_string_lossy().eq_ignore_ascii_case("BDMV")
+                })
+            {
+                self.source
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.source.clone())
+            } else {
+                self.source.clone()
+            };
             if self.options.is_empty() {
-                self.options = scan(&self.source)?;
+                let reader = self.drive.as_ref().map(reader_lock);
+                if reader.is_some() {
+                    drop(permit);
+                }
+                let _scan_guard = reader
+                    .as_ref()
+                    .map(|lock| lock_reader(lock, &self.stop))
+                    .transpose()?;
+                if reader.is_some() {
+                    permit = scheduler
+                        .acquire(&self.stop)
+                        .ok_or("Stopped before a disc worker became available")?;
+                }
+                self.check()?;
+                if let Some(drive) = &self.drive {
+                    if !drives().contains(drive) {
+                        return Err("Reinsert the original disc to continue".into());
+                    }
+                }
+                self.options = scan(&source_root)?;
             }
-            let is_disc = self.source.is_dir();
+            let is_disc = disc_image || self.source.is_dir();
             if !approve && (self.name.is_empty() || is_disc && review(&self.options)) {
                 self.event(
                     tx,
@@ -744,7 +971,19 @@ impl Job {
             self.check_destination(tx,cfg)?;
             if is_disc {
                 self.event(tx, "Queued", 0.0, "Waiting for the disc reader");
-                let _permit = READER.lock().map_err(|_| "Drive worker interrupted")?;
+                let drive_lock = self.drive.as_ref().map(reader_lock);
+                if drive_lock.is_some() {
+                    drop(permit);
+                }
+                let _permit = drive_lock
+                    .as_ref()
+                    .map(|lock| lock_reader(lock, &self.stop))
+                    .transpose()?;
+                if drive_lock.is_some() {
+                    permit = scheduler
+                        .acquire(&self.stop)
+                        .ok_or("Stopped before a disc worker became available")?;
+                }
                 self.check()?;
                 if let Some(d) = &self.drive {
                     if !drives().contains(d) {
@@ -1211,6 +1450,7 @@ impl Job {
             // Keep this drive occupied until the verified save and tray check
             // are both finished. The next insertion must get its own job.
             self.event(tx,"Saving",1.,"Movie verified · Ejecting the original disc");
+            drop(permit);
             let result=release_disc(&d);
             crate::reliability::step(self,result,"");
             if matches!(result,"eject_failed"|"eject_busy"){
@@ -1222,7 +1462,6 @@ impl Job {
         Ok(())
     }
 }
-static READER: Mutex<()> = Mutex::new(());
 #[path="recovery.rs"]
 mod recovery;
 pub(crate) use recovery::{check_sector_receipt,verify_sector_bytes};
