@@ -9,7 +9,7 @@
 //! One physical capture device is shared by every device-dependent test, so the
 //! tests hold a process-wide lock and never overlap. A v4l2loopback device only
 //! reports frame sizes and only streams while a writer is attached, so the
-//! tests that configure or record attach an `ffmpeg` writer for their duration
+//! tests that configure or record attach an in-house writer for their duration
 //! and drop it afterwards. A real UVC webcam or HDMI/USB capture card needs no
 //! writer; the attach is best-effort and simply writes into the card.
 
@@ -19,7 +19,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -34,7 +34,7 @@ fn device_lock() -> MutexGuard<'static, ()> {
 
 /// The shared writer is attached once for the whole test binary and lives until
 /// the process exits; re-attaching per test would thrash the device format.
-static WRITER: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+static WRITER: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
 
 struct Work(PathBuf);
 
@@ -189,50 +189,143 @@ fn deliverable_selection(work: &Work, path: &str) -> (u64, u64, String) {
     (640, 480, "yuyv".to_owned())
 }
 
-/// Attach an `ffmpeg` writer so a v4l2loopback device has a live source: it then
-/// reports a concrete frame size and streams on demand. Attached once for the
-/// whole binary; a real capture card ignores it. Returns the device path used.
+/// Attach an in-house writer so a v4l2loopback device has a live source: it
+/// then reports a concrete frame size and streams on demand. Attached once for
+/// the whole binary; a real capture card ignores it. Returns the device path used.
 ///
-/// The writer drives 512x256 because a 512x256 YUYV frame is exactly 262144
-/// bytes, the chunk size the writer's stream layer cuts at: every write then
-/// lands as one whole frame and the loopback device reports it complete. A
+/// The writer drives 256x256 packed BGRA because that picture is exactly
+/// 262144 bytes, the chunk size the writer's stream layer cuts at: every write
+/// then lands as one whole frame and the loopback device reports it complete. A
 /// larger picture makes the device forward the writer's buffer chunks as short
 /// frames instead, which the product pads — the module's unit tests cover that
-/// path. `-re` paces the writer to the frame rate instead of burning a core.
+/// path. The writer locks the device format through the product's own V4L2
+/// output writer before the first picture goes out, and paces itself to the
+/// frame rate instead of burning a core.
 fn ensure_writer(device: &Value) -> String {
     let path = device["path"].as_str().expect("a device names a path").to_owned();
     let cell = WRITER.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.is_none() {
-        let spawned = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-re",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=512x256:rate=30",
-                "-pix_fmt",
-                "yuyv422",
-                "-f",
-                "rawvideo",
-                &path,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match spawned {
-            Ok(child) => *guard = Some(child),
-            Err(error) => eprintln!("no ffmpeg writer attached ({error}); a real capture card still streams"),
+        match spawn_loopback_writer(&path) {
+            Ok(handle) => *guard = Some(handle),
+            Err(error) => eprintln!("no in-house writer attached ({error}); a real capture card still streams"),
         }
         // Give the writer time to attach and lock the device format before the
         // operation enumerates or streams.
         thread::sleep(Duration::from_millis(1500));
     }
     path
+}
+
+/// Spawn the writer thread that feeds the loopback device. The thread lives
+/// until the process exits; a host without a V4L2 video output driver simply
+/// reports no writer and the tests fall through to a real capture card.
+fn spawn_loopback_writer(path: &str) -> std::io::Result<JoinHandle<()>> {
+    #[cfg(target_os = "linux")]
+    {
+        let device = path.to_owned();
+        thread::Builder::new()
+            .name("loopback-writer".to_owned())
+            .spawn(move || {
+                if let Err(error) = drive_loopback_source(&device) {
+                    eprintln!(
+                        "the in-house loopback writer stopped ({error}); a real capture card still streams"
+                    );
+                }
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no V4L2 video output driver on this platform",
+        ))
+    }
+}
+
+/// Drive one loopback device: lock its format through the product's own V4L2
+/// output writer, then push a whole 262144-byte picture every 33 ms so the
+/// device reports a concrete frame size and streams on demand.
+#[cfg(target_os = "linux")]
+fn drive_loopback_source(path: &str) -> Result<(), String> {
+    use std::time::Instant;
+    // 256x256 packed BGRA is exactly 262144 bytes, so every write lands as one
+    // whole frame instead of a short chunk.
+    let width = 256u32;
+    let height = 256u32;
+    let mut file = disc_os_ffi::camera_output::open(std::path::Path::new(path), width, height)?;
+    let mut picture = vec![0u8; (width as usize) * (height as usize) * 4];
+    let interval = Duration::from_millis(1000 / 30);
+    let mut next = Instant::now() + interval;
+    let mut index = 0u64;
+    loop {
+        paint_loopback_picture(&mut picture, index);
+        let mut offset = 0usize;
+        while offset < picture.len() {
+            match file.write(&picture[offset..]) {
+                Ok(0) => return Err("the loopback device accepted no picture bytes".to_owned()),
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    // The device buffer is full: hold the picture and retry
+                    // until a reader drains it.
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        index = index.wrapping_add(1);
+        let now = Instant::now();
+        if next > now {
+            thread::sleep(next - now);
+        }
+        // Resynchronise after a stall instead of bursting the backlog out.
+        next = std::cmp::max(next + interval, now + interval);
+    }
+}
+
+/// Paint one test pattern picture: studio-range colour bars over a luma ramp
+/// with a moving window, so every frame the device delivers differs. The bars
+/// sit in packed BGRA order — [B, G, R, X] in memory — which the product's own
+/// reader accepts.
+#[cfg(target_os = "linux")]
+fn paint_loopback_picture(picture: &mut [u8], index: u64) {
+    const WIDTH: usize = 256;
+    const HEIGHT: usize = 256;
+    debug_assert_eq!(picture.len(), WIDTH * HEIGHT * 4);
+    const BARS: [[u8; 3]; 8] = [
+        [235, 235, 235], // white
+        [16, 235, 235],  // yellow
+        [235, 235, 16],  // cyan
+        [16, 235, 16],   // green
+        [235, 16, 235],  // magenta
+        [16, 16, 235],   // red
+        [235, 16, 16],   // blue
+        [16, 16, 16],    // black
+    ];
+    for row in 0..HEIGHT {
+        for column in 0..WIDTH {
+            let offset = (row * WIDTH + column) * 4;
+            let pixel = if row < HEIGHT / 2 {
+                BARS[column * BARS.len() / WIDTH]
+            } else {
+                let ramp = 16 + (column * 219 / WIDTH) as u8;
+                let window_row = row - HEIGHT / 2;
+                let moving = window_row >= 32
+                    && window_row < 96
+                    && (column + index as usize / 4) % WIDTH < 48;
+                if moving {
+                    [250, 250, 250]
+                } else {
+                    [ramp, ramp, ramp]
+                }
+            };
+            picture[offset] = pixel[0];
+            picture[offset + 1] = pixel[1];
+            picture[offset + 2] = pixel[2];
+            picture[offset + 3] = 255;
+        }
+    }
 }
 
 #[test]
