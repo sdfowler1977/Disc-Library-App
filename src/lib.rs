@@ -80,6 +80,7 @@ pub mod color_scopes;
 pub mod halftone_print;
 pub mod overrides;
 pub mod render_delay_filter;
+pub mod source_scroll_filter;
 pub mod pgs_subtitles;
 pub mod ui_font;
 pub mod premiere_ingest;

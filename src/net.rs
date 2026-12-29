@@ -556,6 +556,13 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             }
         }
         match name.as_str() {
+            "source_scroll" => {
+                // A null bound axis leaves the bound the scroll already
+                // carries; only a supplied object replaces it.
+                for key in ["bounds_x", "bounds_y"] {
+                    props[key] = json!({"type":["object","null"]});
+                }
+            }
             "preview_viewport" => {
                 for key in ["width", "height"] {
                     props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});

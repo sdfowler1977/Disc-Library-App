@@ -2181,4 +2181,414 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A one-layer session over a registered real-media source. The source
+    /// sits behind the registry's scroll wrapper, so any scroll given to it
+    /// reaches the compositor on the next step.
+    fn scroll_test_session(source: &Path, step_ms: u64, layer: (i32, i32, u32, u32)) -> StudioSession {
+        let mut settings = EngineSettings::default();
+        settings.studio.fps = 25;
+        let mut scene = Scene::new("Scroll", 64, 48);
+        let mut source_layer = Layer::full_canvas(
+            "Source",
+            SourceSpec {
+                kind: StudioSourceKind::MediaFile,
+                id: PROOF_SOURCE_ID.to_string(),
+            },
+            layer.2,
+            layer.3,
+        );
+        source_layer.transform.x = layer.0;
+        source_layer.transform.y = layer.1;
+        scene.layers.push(source_layer);
+        let mut session = StudioSession::new(
+            &settings,
+            SceneSet {
+                scenes: vec![scene],
+                active: 0,
+            },
+        )
+        .expect("session");
+        let decoder = Decoder::open(source, &SourceFileKind::Mp4).expect("open");
+        session.registry_mut().register(
+            PROOF_SOURCE_ID,
+            Box::new(DecodedSource {
+                decoder,
+                pts_ms: 0,
+                step_ms,
+                drained: Rc::new(Cell::new(false)),
+                read: Rc::new(Cell::new(0)),
+            }),
+        );
+        session
+    }
+
+    /// Real decoded MP4 frames pushed through the registry's scroll wrapper
+    /// travel across the canvas at the rate the timeline dictates: the
+    /// picture on screen at time T is the source picture displaced by
+    /// speed times T, in both axes and directions, at whole and fractional
+    /// frame rates alike, because the scroll integrates elapsed time and
+    /// never counts frames.
+    #[test]
+    fn source_scroll_carries_real_media_pictures_across_the_canvas() {
+        use disc_library::source_scroll_filter::{scroll_pixels, ScrollEdgeMode, ScrollSpec};
+
+        let dir = scratch_dir("source-scroll");
+        let source = dir.join("source.mp4");
+        let count = 24usize;
+        write_marked_source(&source, count, 64, 48);
+        let pictures = decoded_pictures(&source);
+        assert_eq!(pictures.len(), count, "the file must hold every picture");
+
+        // A diagonal wrap scroll over a whole 25 fps timeline.
+        let step_ms = 40u64;
+        let mut spec = ScrollSpec::new(125.0, -75.0);
+        spec.edge_mode = ScrollEdgeMode::Wrap;
+        let seconds = step_ms as f64 / 1000.0;
+
+        let mut session = scroll_test_session(&source, step_ms, (0, 0, 64, 48));
+        assert!(
+            session.registry_mut().set_scroll(PROOF_SOURCE_ID, &spec),
+            "the source must take the scroll"
+        );
+        let mut off_x = 0.0f64;
+        let mut off_y = 0.0f64;
+        for index in 0..12u64 {
+            if index > 0 {
+                off_x += spec.speed_x * seconds;
+                off_y += spec.speed_y * seconds;
+            }
+            let result = session.step(index * step_ms, None).expect("step");
+            let expected =
+                scroll_pixels(&pictures[index as usize].bgra, 64, 48, &spec, (off_x, off_y));
+            assert_eq!(
+                result.canvas.bgra, expected,
+                "step {index}: the canvas must be the picture the scroll carries at ({off_x}, {off_y})"
+            );
+            if index == 8 {
+                // The displaced picture is plainly not the plain one.
+                let cost = picture_cost(&pictures[8], &result.canvas);
+                assert!(
+                    cost > 50_000,
+                    "step 8: the scroll must visibly move the picture, cost {cost}"
+                );
+            }
+        }
+
+        // The report names the scrolling source and its true position.
+        let report = session
+            .registry_mut()
+            .scroll_reports()
+            .into_iter()
+            .find(|r| r.source == PROOF_SOURCE_ID)
+            .expect("scroll report");
+        assert!(
+            (report.offset_x - off_x).abs() < 1e-9,
+            "the report must carry the true horizontal position"
+        );
+        assert!(
+            (report.offset_y - off_y).abs() < 1e-9,
+            "the report must carry the true vertical position"
+        );
+        assert_eq!(
+            report.elapsed_ms,
+            11 * step_ms,
+            "the elapsed clock must have carried the picture"
+        );
+        assert!(!report.paused, "the scroll runs");
+        assert_eq!(report.edge_mode, ScrollEdgeMode::Wrap);
+
+        // The same filter over a fractional timeline: 36 ms steps are
+        // 27.8 pictures per second, and the picture still lands where the
+        // clock says it should.
+        let frac_step = 36u64;
+        let mut frac = ScrollSpec::new(100.0, 0.0);
+        frac.edge_mode = ScrollEdgeMode::Wrap;
+        let frac_seconds = frac_step as f64 / 1000.0;
+        let mut session = scroll_test_session(&source, frac_step, (0, 0, 64, 48));
+        assert!(session.registry_mut().set_scroll(PROOF_SOURCE_ID, &frac));
+        let mut off = 0.0f64;
+        for index in 0..10u64 {
+            if index > 0 {
+                off += frac.speed_x * frac_seconds;
+            }
+            let result = session.step(index * frac_step, None).expect("step");
+            let expected =
+                scroll_pixels(&pictures[index as usize].bgra, 64, 48, &frac, (off, 0.0));
+            assert_eq!(
+                result.canvas.bgra, expected,
+                "fractional step {index}: the canvas must be the picture the clock carries at {off}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Scrolls the filter cannot carry are refused and the source keeps its
+    /// plain picture; a bounded scroll stops at its bounds on every axis and
+    /// stays there.
+    #[test]
+    fn source_scroll_refuses_scrolls_it_cannot_carry_and_bounds_clamp_real_media() {
+        use disc_library::source_scroll_filter::{
+            scroll_pixels, ScrollAxisBounds, ScrollEdgeMode, ScrollSpec,
+        };
+
+        let dir = scratch_dir("source-scroll-bounds");
+        let source = dir.join("source.mp4");
+        let count = 12usize;
+        write_marked_source(&source, count, 64, 48);
+        let pictures = decoded_pictures(&source);
+        let step_ms = 40u64;
+
+        let mut session = scroll_test_session(&source, step_ms, (0, 0, 64, 48));
+
+        // A speed past the expressible range is refused, and so is a bound
+        // that runs backwards; the source keeps showing its plain picture.
+        let mut too_fast = ScrollSpec::new(5000.0, 0.0);
+        too_fast.edge_mode = ScrollEdgeMode::Wrap;
+        assert!(
+            !session.registry_mut().set_scroll(PROOF_SOURCE_ID, &too_fast),
+            "a speed past the limit must be refused"
+        );
+        let mut backwards = ScrollSpec::new(100.0, 0.0);
+        backwards.edge_mode = ScrollEdgeMode::Wrap;
+        backwards.bounds.x = Some(ScrollAxisBounds {
+            min: 10.0,
+            max: 2.0,
+        });
+        assert!(
+            !session.registry_mut().set_scroll(PROOF_SOURCE_ID, &backwards),
+            "a backwards bound must be refused"
+        );
+        for index in 0..4u64 {
+            let result = session.step(index * step_ms, None).expect("step");
+            assert_eq!(
+                result.canvas.bgra, pictures[index as usize].bgra,
+                "step {index}: a refused scroll must leave the picture alone"
+            );
+        }
+        assert!(
+            session.registry_mut().scroll_reports().is_empty(),
+            "a refused scroll must not report"
+        );
+
+        // A bounded scroll stops at its bounds on both axes and stays there.
+        let mut bounded = ScrollSpec::new(600.0, -600.0);
+        bounded.edge_mode = ScrollEdgeMode::Wrap;
+        bounded.bounds.x = Some(ScrollAxisBounds {
+            min: 0.0,
+            max: 6.0,
+        });
+        bounded.bounds.y = Some(ScrollAxisBounds {
+            min: -4.0,
+            max: 0.0,
+        });
+        assert!(
+            session.registry_mut().set_scroll(PROOF_SOURCE_ID, &bounded),
+            "the bounded scroll must be accepted"
+        );
+        for index in 4..12u64 {
+            let result = session.step(index * step_ms, None).expect("step");
+            let expected =
+                scroll_pixels(&pictures[index as usize].bgra, 64, 48, &bounded, (6.0, -4.0));
+            assert_eq!(
+                result.canvas.bgra, expected,
+                "step {index}: the bounded scroll must sit at its bounds"
+            );
+        }
+        let report = session
+            .registry_mut()
+            .scroll_reports()
+            .into_iter()
+            .find(|r| r.source == PROOF_SOURCE_ID)
+            .expect("scroll report");
+        assert!(
+            (report.offset_x - 6.0).abs() < 1e-9,
+            "the horizontal bound must hold the picture"
+        );
+        assert!(
+            (report.offset_y + 4.0).abs() < 1e-9,
+            "the vertical bound must hold the picture"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A paused scroll holds its position, a resumed one continues from it
+    /// without a jump, a reset takes the picture back to its start and keeps
+    /// the scroll, and a transparent scroll leaves the canvas showing
+    /// through where the picture has travelled away.
+    #[test]
+    fn source_scroll_pause_reset_and_transparent_edges_hold_real_media() {
+        use disc_library::source_scroll_filter::{
+            scroll_pixels, ScrollAxisBounds, ScrollEdgeMode, ScrollSpec,
+        };
+
+        let dir = scratch_dir("source-scroll-pause");
+        let source = dir.join("source.mp4");
+        let count = 16usize;
+        write_marked_source(&source, count, 64, 48);
+        let pictures = decoded_pictures(&source);
+        let step_ms = 40u64;
+        let seconds = step_ms as f64 / 1000.0;
+
+        let mut session = scroll_test_session(&source, step_ms, (0, 0, 64, 48));
+        let mut spec = ScrollSpec::new(100.0, 0.0);
+        spec.edge_mode = ScrollEdgeMode::Wrap;
+        spec.bounds.x = Some(ScrollAxisBounds {
+            min: 0.0,
+            max: 1000.0,
+        });
+        assert!(
+            session.registry_mut().set_scroll(PROOF_SOURCE_ID, &spec),
+            "the source must take the scroll"
+        );
+
+        // Five steps carry the picture to 16 pixels.
+        let mut off = 0.0f64;
+        for index in 0..5u64 {
+            if index > 0 {
+                off += spec.speed_x * seconds;
+            }
+            let result = session.step(index * step_ms, None).expect("step");
+            let expected =
+                scroll_pixels(&pictures[index as usize].bgra, 64, 48, &spec, (off, 0.0));
+            assert_eq!(
+                result.canvas.bgra, expected,
+                "step {index}: the picture must travel at the set speed"
+            );
+        }
+        assert!((off - 16.0).abs() < 1e-9, "five steps at 100 px per second");
+
+        // Pausing holds the picture where it stands: the speed stays, the
+        // position does not move, and the report says so.
+        let mut paused_spec = spec;
+        paused_spec.paused = true;
+        assert!(
+            session.registry_mut().set_scroll(PROOF_SOURCE_ID, &paused_spec),
+            "the pause must be accepted where the picture stands"
+        );
+        for index in 5..8u64 {
+            let result = session.step(index * step_ms, None).expect("step");
+            let expected =
+                scroll_pixels(&pictures[index as usize].bgra, 64, 48, &spec, (16.0, 0.0));
+            assert_eq!(
+                result.canvas.bgra, expected,
+                "paused step {index}: the picture must hold at 16 pixels"
+            );
+        }
+        let report = session
+            .registry_mut()
+            .scroll_reports()
+            .into_iter()
+            .find(|r| r.source == PROOF_SOURCE_ID)
+            .expect("scroll report");
+        assert!(report.paused, "the report must say the scroll stands still");
+        assert!(
+            (report.offset_x - 16.0).abs() < 1e-9,
+            "a paused scroll holds its position"
+        );
+
+        // Resuming continues from where the picture stands: no jump back to
+        // the start, no jump forward.
+        assert!(
+            session.registry_mut().set_scroll(PROOF_SOURCE_ID, &spec),
+            "the resume must be accepted"
+        );
+        let mut off = 16.0f64;
+        for index in 8..11u64 {
+            off += spec.speed_x * seconds;
+            let result = session.step(index * step_ms, None).expect("step");
+            let expected =
+                scroll_pixels(&pictures[index as usize].bgra, 64, 48, &spec, (off, 0.0));
+            assert_eq!(
+                result.canvas.bgra, expected,
+                "resumed step {index}: the picture must continue from 16 pixels at {off}"
+            );
+        }
+
+        // A reset takes the picture back to its start and keeps the scroll:
+        // the next step starts over, and the one after carries on from the
+        // start at the set speed.
+        assert!(
+            session.registry_mut().reset_scroll(PROOF_SOURCE_ID),
+            "the reset must be accepted"
+        );
+        let result = session.step(11 * step_ms, None).expect("step");
+        assert_eq!(
+            result.canvas.bgra, pictures[11].bgra,
+            "the reset picture must start over"
+        );
+        let result = session.step(12 * step_ms, None).expect("step");
+        let expected = scroll_pixels(&pictures[12].bgra, 64, 48, &spec, (4.0, 0.0));
+        assert_eq!(
+            result.canvas.bgra, expected,
+            "the scroll must carry on from the start"
+        );
+        let report = session
+            .registry_mut()
+            .scroll_reports()
+            .into_iter()
+            .find(|r| r.source == PROOF_SOURCE_ID)
+            .expect("scroll report");
+        assert!(!report.paused, "the scroll runs after the reset");
+        assert!(
+            (report.offset_x - 4.0).abs() < 1e-9,
+            "the report must carry the position after the reset"
+        );
+
+        // A transparent scroll over a smaller canvas: the picture is finite,
+        // and the canvas shows through where the scroll has carried it away.
+        let transparent_source = dir.join("transparent.mp4");
+        write_marked_source(&transparent_source, 8, 32, 24);
+        let pictures = decoded_pictures(&transparent_source);
+        let mut session = scroll_test_session(&transparent_source, step_ms, (16, 12, 32, 24));
+        let mut transparent = ScrollSpec::new(200.0, 0.0);
+        transparent.edge_mode = ScrollEdgeMode::Transparent;
+        assert!(
+            session.registry_mut().set_scroll(PROOF_SOURCE_ID, &transparent),
+            "the transparent scroll must be accepted"
+        );
+        for index in 0..4u64 {
+            let result = session.step(index * step_ms, None).expect("step");
+            let off = 8.0 * index as f64;
+            let expected =
+                scroll_pixels(&pictures[index as usize].bgra, 32, 24, &transparent, (off, 0.0));
+            let crop = result
+                .canvas
+                .crop(Rect::new(16, 12, 32, 24))
+                .expect("crop the layer");
+            for (canvas_px, expected_px) in
+                crop.bgra.chunks_exact(4).zip(expected.chunks_exact(4))
+            {
+                if expected_px[3] == 0 {
+                    assert_eq!(
+                        &canvas_px[..3],
+                        &[0u8, 0, 0][..],
+                        "step {index}: the uncovered canvas must show through as black"
+                    );
+                    assert_eq!(canvas_px[3], 255, "the canvas is opaque black");
+                } else {
+                    assert_eq!(
+                        canvas_px, expected_px,
+                        "step {index}: the picture must land where the scroll carries it"
+                    );
+                }
+            }
+            if index == 3 {
+                // Direct checks on the finished canvas: the picture's first
+                // columns sit 24 pixels to the right, and the canvas shows
+                // through where they have left.
+                assert_eq!(
+                    result.canvas.pixel(44, 14),
+                    pictures[3].pixel(4, 2),
+                    "the picture must land 24 pixels to the right"
+                );
+                assert_eq!(
+                    result.canvas.pixel(18, 14),
+                    [0, 0, 0, 255],
+                    "the canvas must show through where the picture has left"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
