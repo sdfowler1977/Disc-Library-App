@@ -39,6 +39,7 @@ mod drive_widgets;
 mod color_scopes;
 mod halftone_print;
 mod pencil_sketch;
+mod watercolor_effect;
 mod motion_tracking_masks;
 mod loudness_normalizer;
 mod audio_reverb;
