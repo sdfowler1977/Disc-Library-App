@@ -128,6 +128,7 @@ pub fn cli(a: &[String]) -> R<String> {
     a = capture_cli_overrides(&a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
     if a.iter().any(|v| v == "--accel-bench") { return crate::engine_cli::accelerator_bench(&a); }
+    if a.iter().any(|v| v == "--accel-decode") { return crate::engine_cli::accelerator_decode(&a); }
     let guided_dvd = a.get(1).is_some_and(|s| s == "--guided-dvd");
     if guided_dvd {
         a[1] = "--queen-dvd".into();
@@ -1091,5 +1092,117 @@ fn watch_drives(a: &[String]) -> R<String> {
             return Ok("Watch stopped".into());
         }
         thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod hw_decode_cli_tests {
+    use super::*;
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::RealH264Encoder,
+        hardware_decode::{
+            hardware_decode_config, set_hardware_decode_config, HardwareDecodeConfig,
+        },
+        hw_decode::{self, DecoderChoice},
+        mp4::Mp4Writer,
+        types::{MediaTags, MemoryPolicy},
+    };
+    use disc_os_ffi::video_decode::{BitDepth, VideoCodec};
+    use serde_json::Value;
+
+    #[test]
+    fn no_hw_decode_cli_flag_disables_d3d11va_on_auto_policy_and_decodes_real_media() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("no-hw-decode-cli");
+        crate::overrides::clear_cli_overrides();
+        let prev_cfg = hardware_decode_config();
+        set_hardware_decode_config(HardwareDecodeConfig::default());
+        hw_decode::set_session_accelerator(Some("auto"));
+
+        let dir = crate::queue::home().join("cli-no-hw-decode");
+        fs::create_dir_all(&dir).unwrap();
+        let mp4_path = dir.join("real_clip.mp4");
+        let out_dir = dir.join("decoded");
+
+        let (w, h) = (64usize, 48usize);
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut enc = RealH264Encoder::new(w, h, 24, 600);
+        let mut writer =
+            Mp4Writer::create(&mp4_path, w as u32, h as u32, 24, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        for f in 0..3usize {
+            let mut y = vec![0u8; w * h];
+            for row in 0..h {
+                for col in 0..w {
+                    y[row * w + col] = (24 + ((row * 3 + col * 5 + f * 17) % 190)) as u8;
+                }
+            }
+            let u = vec![104u8; (w / 2) * (h / 2)];
+            let v = vec![152u8; (w / 2) * (h / 2)];
+            let (pkt, _) = enc.encode_yuv420p(&topology, &y, &u, &v, f as u64 * 41_667, f == 0);
+            writer
+                .write_video_sample_at(&pkt.avcc_sample, pkt.keyframe, 0)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let args: Vec<String> = [
+            "disc-library",
+            "--no-hw-decode",
+            "--accel-decode",
+            mp4_path.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--max-frames",
+            "2",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let raw = cli(&args).expect("--no-hw-decode --accel-decode must succeed");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid JSON decode report");
+
+        assert_eq!(hw_decode::active_accelerator_policy(), "auto");
+        assert_eq!(
+            hw_decode::plan(VideoCodec::H264, BitDepth::Eight).choice,
+            DecoderChoice::Software
+        );
+        assert_eq!(
+            hw_decode::plan(VideoCodec::Hevc, BitDepth::Eight).choice,
+            DecoderChoice::Software
+        );
+        assert_eq!(
+            hw_decode::plan(VideoCodec::Av1, BitDepth::Eight).choice,
+            DecoderChoice::Software
+        );
+        assert_eq!(parsed["requested_policy"], "auto", "{parsed}");
+        assert_eq!(parsed["planned_decoder"], "software", "{parsed}");
+        assert_eq!(parsed["actual_decoder"], "software", "{parsed}");
+        assert_eq!(parsed["bytes_read_back"], 0, "{parsed}");
+        assert_eq!(parsed["host_transfers"], 0, "{parsed}");
+        assert_eq!(parsed["frames_decoded"], 2, "{parsed}");
+        let written = parsed["written_frames"].as_array().expect("written_frames");
+        assert_eq!(written.len(), 2);
+        for frame_path in written {
+            let p = Path::new(frame_path.as_str().expect("ppm path"));
+            let bytes = fs::read(p).expect("read ppm");
+            assert!(bytes.starts_with(b"P6\n"), "expected P6 PPM header");
+        }
+
+        // Passing `--hw-decode` restores runtime hardware decode enablement cleanly.
+        let reenable_args: Vec<String> = ["disc-library", "--hw-decode"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        crate::engine_cli::configure_and_strip_hardware_decode_cli(&reenable_args)
+            .expect("--hw-decode must succeed");
+        assert!(hardware_decode_config().enabled);
+        assert!(hw_decode::disabled_reason().is_none());
+
+        crate::overrides::clear_cli_overrides();
+        set_hardware_decode_config(prev_cfg);
+        hw_decode::set_session_accelerator(None);
     }
 }
