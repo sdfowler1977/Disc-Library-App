@@ -11057,6 +11057,18 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "fanart_name": {"type": "string"},
                     "banner_name": {"type": "string"}
                 });
+            } else if name == "smart_collections" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::smart_collections::ACTIONS},
+                    "name": {"type": "string", "minLength": 1},
+                    "new_name": {"type": "string", "minLength": 1},
+                    "rules": {"type": "object"},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": crate::smart_collections::EXPORT_FORMATS},
+                    "overwrite": {"type": "boolean"}
+                });
             } else if name == "broadcast_capture" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut bc_props = serde_json::Map::new();

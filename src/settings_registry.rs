@@ -6249,6 +6249,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "smart_collections",
+        "Rule-based smart collections over the library catalog (action status, list, describe, create, update, delete, refresh, members, convert or export; name, new_name, rules, output, format, overwrite)",
+        r#"{"action":"list"}"#,
+    ),
+    (
         "per_app_audio",
         "Record labeled application tracks (action list_sessions, start, stop or status; label, pid or window or executable, match_priority, mode, audio_source, format, output, overwrite, sample_rate, channels, channel_layout, channel_map, bit_depth, bitrate_kbps, mute_speakers, duration_ms)",
         "{}",
@@ -12409,6 +12414,56 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Boolean,
         BOTH_MODES,
         3,
+    ));
+    entries.push(descriptor(
+        "library.smart_collections_dir",
+        "Smart collection store folder (empty for the product data folder)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "library.smart_collections_auto_refresh",
+        "Refresh smart collection membership whenever the library catalog changes",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "library.smart_collections_export_format",
+        "The playlist format a collection export writes when the request names none",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("m3u".to_owned()),
+        Rule::Choice(&["m3u", "pls", "json"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "library.smart_collections_max_rules",
+        "The most conditions one rule tree may hold; zero removes the ceiling",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "library.smart_collections_max_depth",
+        "The deepest one rule tree may nest; zero removes the ceiling",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
     ));
     entries.push(descriptor(
         "web_page.transparent",

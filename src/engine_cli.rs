@@ -2232,6 +2232,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "smart_collections" => {
+            crate::smart_collections::validate_request_fields(fields)?;
+        }
         "output_projector" => {
             crate::output_projector::validate_request_fields(fields)?;
         }
@@ -7249,6 +7252,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "smart_collections"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -7912,6 +7916,9 @@ fn operation_defaults_inner(
     if name == "library_export" {
         crate::library_export::validate_defaults(&values)?;
     }
+    if name == "smart_collections" {
+        crate::smart_collections::validate_defaults(&values)?;
+    }
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8299,8 +8306,8 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
-        "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
-            validate_strict_operation_fields(name, fields),
+        "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export"
+        | "smart_collections" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "watch_folder_auto_convert" => {
@@ -8478,6 +8485,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "smart_collections"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -8599,6 +8607,17 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("scan");
         let allowed = crate::library_export::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    let smart_collections_allowed = if name == "smart_collections" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let allowed = crate::smart_collections::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -9921,7 +9940,16 @@ fn run_operation_inner(
             edit::operation(name, &x)
         }
         "autopilot" => autopilot::operation(&x),
-        "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "library_catalog" => {
+            let result = library_catalog::operation(&x, &library_catalog_config());
+            let action = x.get("action").and_then(Value::as_str).unwrap_or_default();
+            if result.is_ok() && matches!(action, "scan" | "save" | "restore") {
+                // Smart collection membership follows the library without a
+                // request; a failure here never fails the catalog operation.
+                let _ = crate::smart_collections::refresh_all_stale(&smart_collections_config());
+            }
+            result
+        }
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
@@ -10129,6 +10157,7 @@ fn run_operation_inner(
             crate::clip_color_match::operation(&x)
         }
         "library_export" => crate::library_export::operation(&x),
+        "smart_collections" => crate::smart_collections::operation(&x, &smart_collections_config()),
         "captions" => crate::captions_operation::operation(&x),
         "ad_breaks" => {
             sync_memory_budget_settings()?;
@@ -10787,6 +10816,38 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
         digest_content: settings
             .get_bool("library.digest_content")
             .unwrap_or(true),
+    }
+}
+
+pub(crate) fn smart_collections_config() -> crate::smart_collections::Config {
+    let catalog = library_catalog_config();
+    let settings = runtime_settings().unwrap_or_default();
+    let store_dir = settings
+        .get_text("library.smart_collections_dir")
+        .ok()
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::queue::home().join("smart-collections"));
+    let export_format = settings
+        .get_text("library.smart_collections_export_format")
+        .ok()
+        .map(|format| format.trim().to_ascii_lowercase())
+        .filter(|format| !format.is_empty())
+        .unwrap_or_else(|| "m3u".to_owned());
+    crate::smart_collections::Config {
+        catalog_dir: catalog.catalog_dir,
+        store_dir,
+        auto_refresh: settings
+            .get_bool("library.smart_collections_auto_refresh")
+            .unwrap_or(true),
+        export_format,
+        max_rules: settings
+            .get_u64("library.smart_collections_max_rules")
+            .unwrap_or(0),
+        max_depth: settings
+            .get_u64("library.smart_collections_max_depth")
+            .unwrap_or(0),
     }
 }
 /// Run one streaming_outputs action over the persisted state under `studio.lock`
