@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7e618e1b0e66d9e0b34ca4bb04f8a51cf26d2c2e09be23dfd84bf41be5ee47b3",
+  "content_digest": "sha256:6fdcb895d19f556d2662e6c10050e075809841a60b67f25f934b07e50d109eee",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -3305,6 +3305,54 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "studio_compositor": {
+      "label": "Studio compositor",
+      "actions": [
+        "status",
+        "render"
+      ],
+      "fields": [
+        "show_file:path",
+        "show:text",
+        "scene:text",
+        "output:path",
+        "sources_file:path",
+        "sources:text",
+        "width:uint",
+        "height:uint",
+        "bit_depth:choice:8|16",
+        "transparent:bool",
+        "cancel_file:path",
+        "accelerator:choice:auto|cpu|gpu|npu",
+        "workers:uint",
+        "layout:choice:program|studio_mode|multiview",
+        "transition:choice:cut|fade|swipe|slide|luma_wipe",
+        "transition_to_scene:text",
+        "transition_progress:float",
+        "frames:uint",
+        "fps:uint",
+        "fps_num:uint",
+        "fps_den:uint",
+        "cfr:bool",
+        "frame_durations_ms:text",
+        "codec:choice:h264|h264_intra|hevc|hevc_intra",
+        "rate_control:choice:vbr|cbr|cqp|crf|lossless",
+        "passes:choice:1|2",
+        "bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "qp:uint",
+        "crf:uint",
+        "keyframe_interval:uint",
+        "b_frames:uint",
+        "profile:choice:baseline|main|high|mezzanine",
+        "color_space:choice:bt709|bt601|bt2020_pq|bt2020_hlg",
+        "full_range:bool",
+        "audio_source:path",
+        "audio_tracks:text",
+        "audio_bitrate_kbps:uint",
+        "audio_resync:text"
       ]
     }
   }

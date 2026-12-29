@@ -1363,7 +1363,7 @@ impl HevcBitWriter {
 
 /// Real ITU-T H.265 / ISO 23008-2 intra encoder using 16x16 PCM coding units
 /// (`CtbLog2SizeY = 4`, `pcm_enabled_flag = 1`, `EncodeTerminate` CABAC coding).
-struct HevcIntraEncoder {
+pub(crate) struct HevcIntraEncoder {
     coded_w: usize,
     coded_h: usize,
     display_w: usize,
@@ -1375,7 +1375,7 @@ struct HevcIntraEncoder {
 }
 
 impl HevcIntraEncoder {
-    fn new(width: usize, height: usize, fps: (u32, u32)) -> Self {
+    pub(crate) fn new(width: usize, height: usize, fps: (u32, u32)) -> Self {
         let coded_w = width.div_ceil(16) * 16;
         let coded_h = height.div_ceil(16) * 16;
         let vps = Self::build_vps();
@@ -1555,8 +1555,12 @@ impl HevcIntraEncoder {
         Self::wrap_nal(crate::hevc_av1::PICTURE_PARAMETER_SET, &b.finish_rbsp())
     }
 
+    pub(crate) fn hvcc(&self) -> &[u8] {
+        &self.hvcc
+    }
+
     /// Encode one YUV420p picture into a 4-byte-length-prefixed `hvc1` IDR sample.
-    fn encode_idr_hvcc(&self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+    pub(crate) fn encode_idr_hvcc(&self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
         let nal = self.encode_idr_nal(y, u, v);
         let mut out = Vec::with_capacity(4 + nal.len());
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());

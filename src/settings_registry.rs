@@ -6513,6 +6513,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "studio_compositor",
+        "Report compositor status or render a show or live scene set to a still image or video (action status or render, show or show_file, scene, sources or sources_file, output, width, height, bit_depth, transparent, cancel_file, accelerator, workers, layout, transition, transition_to_scene, transition_progress, frames, fps, fps_num, fps_den, cfr, frame_durations_ms, codec, rate_control, passes, bitrate_kbps, max_bitrate_kbps, qp, crf, keyframe_interval, b_frames, profile, color_space, full_range, audio_source, audio_tracks, audio_bitrate_kbps, audio_resync)",
+        "{}",
+    ),
+    (
         "captions",
         "Closed captions (source, output, format, frame rates, offset, overlap policy, line limits, CEA channel)",
         r#"{}"#,

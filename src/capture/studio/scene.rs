@@ -42,6 +42,16 @@ pub struct Layer {
     pub fit: FitMode,
     pub chroma_key: Option<ChromaKey>,
     pub color: Option<ColorCorrection>,
+    /// How the layer is laid over the layers below it, by the name the
+    /// compositor module writes ("normal", "add", "multiply", ...).
+    pub blend_mode: String,
+    /// The share of the layer that is drawn, from 0 to 1.
+    pub opacity: f32,
+    /// The turn of the layer about its centre, in degrees.
+    pub rotation: f32,
+    /// The filter chain the layer's picture passes through before it is
+    /// placed: luma keys, 3D LUTs, crop and pad, sharpen, scale.
+    pub filters: Vec<crate::studio_compositor::Filter>,
 }
 
 impl Layer {
@@ -60,12 +70,31 @@ impl Layer {
             fit: FitMode::Fit,
             chroma_key: None,
             color: None,
+            blend_mode: crate::studio_compositor::BlendMode::Normal.name().to_string(),
+            opacity: 1.0,
+            rotation: 0.0,
+            filters: Vec::new(),
         }
     }
 
     pub fn validate(&self) -> R<()> {
         if self.transform.width == 0 || self.transform.height == 0 {
             return Err(format!("The layer '{}' has no extent", self.name));
+        }
+        if crate::studio_compositor::BlendMode::parse(&self.blend_mode).is_none() {
+            return Err(format!(
+                "The layer '{}' names an unknown blend: {}",
+                self.name, self.blend_mode
+            ));
+        }
+        if !self.opacity.is_finite() || self.opacity < 0.0 || self.opacity > 1.0 {
+            return Err(format!(
+                "The layer '{}' opacity is outside 0 to 1",
+                self.name
+            ));
+        }
+        if !self.rotation.is_finite() {
+            return Err(format!("The layer '{}' rotation is not a number", self.name));
         }
         if let Some(key) = &self.chroma_key {
             key.validate()?;
@@ -265,20 +294,23 @@ impl Scene {
         let width = value
             .get("width")
             .and_then(Value::as_u64)
-            .ok_or(format!("The scene '{name}' holds no width"))? as u32;
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(format!("The scene '{name}' holds no valid width"))?;
         let height = value
             .get("height")
             .and_then(Value::as_u64)
-            .ok_or(format!("The scene '{name}' holds no height"))? as u32;
-        let layers = match value.get("layers").and_then(Value::as_array) {
-            Some(array) => {
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(format!("The scene '{name}' holds no valid height"))?;
+        let layers = match value.get("layers") {
+            Some(Value::Array(array)) => {
                 let mut out = Vec::with_capacity(array.len());
                 for layer_value in array {
                     out.push(Layer::from_json(layer_value, width, height)?);
                 }
                 out
             }
-            None => Vec::new(),
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => return Err(format!("The scene '{name}' layers must be an array")),
         };
         let scene = Self {
             name,
@@ -322,7 +354,7 @@ impl Layer {
                 "saturation": cc.saturation,
             })
         });
-        json!({
+        let mut out = json!({
             "name": self.name,
             "source": {
                 "kind": self.source.kind.name(),
@@ -336,7 +368,25 @@ impl Layer {
             "fit": self.fit.name(),
             "chroma_key": chroma_key,
             "color": color,
-        })
+        });
+        if self.blend_mode != crate::studio_compositor::BlendMode::Normal.name() {
+            out["blend_mode"] = json!(self.blend_mode);
+        }
+        if self.opacity != 1.0 {
+            out["opacity"] = json!(self.opacity);
+        }
+        if self.rotation != 0.0 {
+            out["rotation"] = json!(self.rotation);
+        }
+        if !self.filters.is_empty() {
+            out["filters"] = Value::Array(
+                self.filters
+                    .iter()
+                    .map(crate::studio_compositor::filter_to_json)
+                    .collect(),
+            );
+        }
+        out
     }
 
     pub fn from_json(value: &Value, canvas_width: u32, canvas_height: u32) -> R<Self> {
@@ -574,6 +624,47 @@ impl Layer {
                 })
             }
         };
+        let blend_mode = match value.get("blend_mode") {
+            Some(Value::Null) | None => {
+                crate::studio_compositor::BlendMode::Normal.name().to_string()
+            }
+            Some(blend_value) => {
+                let blend_name = blend_value
+                    .as_str()
+                    .ok_or(format!("The layer '{name}' blend mode is not a name"))?;
+                if crate::studio_compositor::BlendMode::parse(blend_name).is_none() {
+                    return Err(format!(
+                        "The layer '{name}' names an unknown blend: {blend_name}"
+                    ));
+                }
+                blend_name.to_string()
+            }
+        };
+        let opacity = match value.get("opacity") {
+            Some(Value::Null) | None => 1.0,
+            Some(opacity_value) => opacity_value
+                .as_f64()
+                .ok_or(format!("The layer '{name}' opacity is not a number"))?
+                as f32,
+        };
+        let rotation = match value.get("rotation") {
+            Some(Value::Null) | None => 0.0,
+            Some(rotation_value) => rotation_value
+                .as_f64()
+                .ok_or(format!("The layer '{name}' rotation is not a number"))?
+                as f32,
+        };
+        let filters = match value.get("filters") {
+            Some(Value::Array(array)) => {
+                let mut out = Vec::with_capacity(array.len());
+                for filter_value in array {
+                    out.push(crate::studio_compositor::filter_from_json(filter_value)?);
+                }
+                out
+            }
+            Some(Value::Null) | None => Vec::new(),
+            Some(_) => return Err(format!("The layer '{name}' filters must be an array")),
+        };
         let layer = Self {
             name,
             source: SourceSpec { kind, id },
@@ -582,6 +673,10 @@ impl Layer {
             fit,
             chroma_key,
             color,
+            blend_mode,
+            opacity,
+            rotation,
+            filters,
         };
         layer.validate()?;
         Ok(layer)

@@ -8910,6 +8910,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
+            } else if name == "studio_compositor" {
+                entry["inputSchema"] = crate::engine_cli::studio_compositor_input_schema();
             } else if name == "scene_collections" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
