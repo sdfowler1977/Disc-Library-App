@@ -207,6 +207,33 @@ fn properties(name: &str, props: &mut Value) {
             props["memory_budget_mb"] = uint.clone();
             props["folder"] = text.clone();
         }
+        "stream_broadcast_delay" => {
+            props["action"] = json!({
+                "type":"string",
+                "enum":["stream","configure","status","reset"]
+            });
+            props["source"] = text.clone();
+            props["audio_source"] = text.clone();
+            props["endpoint"] = text.clone();
+            props["stream_key"] = text.clone();
+            props["recording_output"] = text.clone();
+            props["preview_output"] = text.clone();
+            props["enabled"] = json!({"type":"boolean"});
+            props["delay_ms"] = uint.clone();
+            props["memory_limit_mb"] = uint.clone();
+            props["memory_limit_bytes"] = uint.clone();
+            props["stop_behavior"] = json!({"type":"string","enum":["flush","discard"]});
+            props["flush_pace"] = json!({"type":"string","enum":["realtime","fast"]});
+            props["preserve_sync"] = json!({"type":"boolean"});
+            props["fps"] = uint.clone();
+            props["frame_count"] = uint.clone();
+            props["pacing_ms"] = uint.clone();
+            props["video_bitrate_kbps"] = json!({"type":"integer","minimum":1});
+            props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1});
+            props["keyframe_interval_seconds"] = json!({"type":"integer","minimum":1});
+            props["workers"] = uint.clone();
+            props["yolo"] = json!({"type":"boolean"});
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));

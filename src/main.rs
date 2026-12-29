@@ -99,6 +99,7 @@ mod dlna;
 mod engine_cli;
 mod operation_contract;
 mod streaming_backend;
+mod stream_broadcast_delay_op;
 mod studio_remote;
 use screen_capture::studio::program_camera;
 mod disc;

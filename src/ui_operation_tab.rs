@@ -2423,6 +2423,182 @@ fn format_dds_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Format live stream broadcast delay status lines from an active snapshot.
+fn format_stream_broadcast_delay_live_lines(
+    status: &disc_library::stream_broadcast_delay::BroadcastDelayStatus,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mode = if status.enabled { "Enabled" } else { "Disabled" };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Status {}  ·  {}  ·  Target delay {} ms  ·  Buffered {} ms",
+            status.state.label(),
+            mode,
+            status.configured_delay_ms,
+            status.buffered_duration_ms
+        ),
+    );
+    let limit_desc = if status.yolo {
+        "uncapped (YOLO)".to_owned()
+    } else if status.effective_memory_limit_bytes > 0 {
+        format_byte_count(status.effective_memory_limit_bytes)
+    } else {
+        "automatic budget".to_owned()
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Buffer {} ({} video, {} audio pkts)  ·  Peak {}  ·  Limit {}",
+            format_byte_count(status.buffered_bytes),
+            status.buffered_video_packets,
+            status.buffered_audio_packets,
+            format_byte_count(status.peak_buffered_bytes),
+            limit_desc
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "On stop {} ({})  ·  A/V sync {}  ·  Local preview & recording immediate",
+            status.stop_behavior.id(),
+            status.flush_pace.id(),
+            if status.preserve_sync { "locked" } else { "unlocked" }
+        ),
+    );
+    lines
+}
+
+/// Format a `stream_broadcast_delay` operation response into human-readable lines.
+fn format_stream_broadcast_delay_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let status = &response["status"];
+    let config = &response["config"];
+    let state_label = status["state_label"]
+        .as_str()
+        .or_else(|| status["state"].as_str())
+        .unwrap_or("Ready");
+    let enabled = config["enabled"]
+        .as_bool()
+        .or_else(|| status["enabled"].as_bool())
+        .unwrap_or(false);
+    let delay_ms = config["delay_ms"]
+        .as_u64()
+        .or_else(|| status["configured_delay_ms"].as_u64())
+        .unwrap_or(0);
+    let buffered_ms = status["buffered_duration_ms"].as_u64().unwrap_or(0);
+    let peak_buffered_ms = status["peak_buffered_duration_ms"].as_u64().unwrap_or(buffered_ms);
+    let buffered_bytes = status["buffered_bytes"].as_u64().unwrap_or(0);
+    let peak_bytes = status["peak_buffered_bytes"].as_u64().unwrap_or(buffered_bytes);
+    let limit_bytes = status["effective_memory_limit_bytes"]
+        .as_u64()
+        .or_else(|| config["effective_memory_limit_bytes"].as_u64())
+        .unwrap_or(0);
+    let yolo = config["yolo"].as_bool().unwrap_or(false);
+    let stop_behavior = config["stop_behavior"]
+        .as_str()
+        .or_else(|| status["stop_behavior"].as_str())
+        .unwrap_or("flush");
+    let flush_pace = config["flush_pace"]
+        .as_str()
+        .or_else(|| status["flush_pace"].as_str())
+        .unwrap_or("realtime");
+    let sync_locked = config["preserve_sync"].as_bool().unwrap_or(true);
+
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Status {state_label}  ·  {}  ·  Delay {delay_ms} ms  ·  Buffered {buffered_ms} ms (peak {peak_buffered_ms} ms)",
+            if enabled { "Enabled" } else { "Disabled" }
+        ),
+    );
+    let limit_label = if yolo {
+        "uncapped (YOLO)".to_owned()
+    } else if limit_bytes > 0 {
+        format_byte_count(limit_bytes)
+    } else {
+        "automatic budget".to_owned()
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Memory {} buffered  ·  Peak {}  ·  Limit {limit_label}  ·  On stop {stop_behavior} ({flush_pace})",
+            format_byte_count(buffered_bytes),
+            format_byte_count(peak_bytes)
+        ),
+    );
+
+    if let Some(delivery) = response.get("stream_delivery").filter(|v| v.is_object()) {
+        let proto = delivery["protocol"].as_str().unwrap_or("stream");
+        let ep = delivery["endpoint"].as_str().unwrap_or("");
+        let observed = delivery["observed_delay_ms"].as_u64().unwrap_or(0);
+        let vid_sent = delivery["video_packets_sent"].as_u64().unwrap_or(0);
+        let aud_sent = delivery["audio_packets_sent"].as_u64().unwrap_or(0);
+        let flushed = delivery["packets_flushed"].as_u64().unwrap_or(0);
+        let discarded = delivery["packets_discarded"].as_u64().unwrap_or(0);
+        let evicted = delivery["packets_evicted"].as_u64().unwrap_or(0);
+        let drift = delivery["max_av_sync_drift_ms"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Stream {proto} {ep}  ·  Observed delay {observed} ms  ·  {vid_sent} video, {aud_sent} audio pkts"
+            ),
+        );
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Flushed {flushed}  ·  Discarded {discarded}  ·  Evicted {evicted}  ·  A/V sync {} (max drift {drift} ms)",
+                if sync_locked { "locked" } else { "unlocked" }
+            ),
+        );
+        if let Some(prev) = response.get("preview_immediate").filter(|v| v.is_object()) {
+            let p_frames = prev["frames"].as_u64().unwrap_or(0);
+            let p_first = prev["first_frame_offset_ms"].as_u64().unwrap_or(0);
+            let rec_enabled = response["recording_immediate"]["enabled"].as_bool().unwrap_or(false);
+            if rec_enabled {
+                let r_first = response["recording_immediate"]["first_packet_offset_ms"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let r_bytes = response["recording_immediate"]["bytes_written"]
+                    .as_u64()
+                    .unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Immediate local preview ({p_frames} frames @ {p_first} ms)  ·  Local recording ({} @ {r_first} ms)",
+                        format_byte_count(r_bytes)
+                    ),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("Immediate local preview ({p_frames} frames @ {p_first} ms)"),
+                );
+            }
+        }
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "A/V sync {}  ·  Local preview & recording immediate  ·  Unrelated sources unblocked",
+                if sync_locked { "locked" } else { "unlocked" }
+            ),
+        );
+    }
+
+    if let Some(workers) = response["effective_workers"].as_u64() {
+        let mode = response["resource_mode"].as_str().unwrap_or("standard");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Workers {workers}  ·  {mode} mode{}",
+                if yolo { " (YOLO)" } else { "" }
+            ),
+        );
+    }
+    lines
+}
+
 /// Turn a layered document sequence result into the lines the operations page
 /// shows.
 fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
@@ -10295,6 +10471,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "stream_broadcast_delay" {
+            let lines = format_stream_broadcast_delay_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Status"));
+            }
+        }
         if kind == "pcx_sequence" {
             let lines = format_pcx_sequence_lines(resp);
             if !lines.is_empty() {
@@ -10928,6 +11110,7 @@ fn operation_result_lines(
                 | "animated_gif"
                 | "render_delay"
                 | "streaming_outputs"
+                | "stream_broadcast_delay"
                 | "transport_rist"
                 | "stream_health"
                 | "jpeg2000"
@@ -10972,6 +11155,21 @@ fn operation_result_lines(
             push_wrapped(&mut lines, line);
         }
         return Some((lines, "Readout"));
+    }
+    if kind == "stream_broadcast_delay" && response.is_none() && raw_result.is_empty() {
+        let live = disc_library::stream_broadcast_delay::live_status_snapshot();
+        let status = if live.packets_enqueued > 0
+            || live.buffered_packets > 0
+            || live.configured_delay_ms > 0
+            || live.enabled
+        {
+            live
+        } else {
+            let cfg = crate::stream_broadcast_delay_op::current_delay_config();
+            disc_library::stream_broadcast_delay::BroadcastDelayStatus::from_config(&cfg)
+        };
+        let lines = format_stream_broadcast_delay_live_lines(&status);
+        return Some((lines, "Status"));
     }
     None
 }
@@ -12748,6 +12946,16 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "stream_broadcast_delay" {
+            if let Ok(allowed) =
+                disc_library::stream_broadcast_delay::allowed_fields_for_action(self.action)
+            {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -12906,6 +13114,7 @@ impl OperationPanel {
                 | "psd_sequence"
                 | "farbfeld_sequence"
                 | "dds_sequence"
+                | "stream_broadcast_delay"
                 | "contact_sheet"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
@@ -14790,6 +14999,8 @@ impl App {
                 "export"
             } else if value == "dds_sequence" {
                 "export"
+            } else if value == "stream_broadcast_delay" {
+                "stream"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
@@ -17131,6 +17342,8 @@ impl App {
                             format_farbfeld_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dds_sequence" {
                             format_dds_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "stream_broadcast_delay" {
+                            format_stream_broadcast_delay_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
                         } else {
@@ -17963,6 +18176,9 @@ impl App {
                 ("farbfeld_sequence", "import") => "Import pictures",
                 ("dds_sequence", "export") => "Export textures",
                 ("dds_sequence", "import") => "Import textures",
+                ("stream_broadcast_delay", "stream") => "Start stream",
+                ("stream_broadcast_delay", "configure") => "Save settings",
+                ("stream_broadcast_delay", "reset") => "Reset delay",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -35829,6 +36045,99 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn stream_broadcast_delay_gui_shows_live_status_and_scopes_action_fields() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("stream-broadcast-delay-gui");
+
+        // Publish a live buffering snapshot and confirm the Operations UI displays
+        // live buffered duration and status immediately when the operation opens.
+        let mut live = disc_library::stream_broadcast_delay::BroadcastDelayStatus::default();
+        live.state = disc_library::stream_broadcast_delay::DelayState::Buffering;
+        live.enabled = true;
+        live.configured_delay_ms = 5_000;
+        live.buffered_duration_ms = 2_350;
+        live.buffered_packets = 48;
+        live.buffered_video_packets = 24;
+        live.buffered_audio_packets = 24;
+        live.buffered_bytes = 262_144;
+        live.peak_buffered_bytes = 262_144;
+        live.effective_memory_limit_bytes = 64 * 1024 * 1024;
+        disc_library::stream_broadcast_delay::update_live_status(live);
+
+        let (live_lines, live_label) =
+            operation_result_lines("stream_broadcast_delay", None, "")
+                .expect("live broadcast delay status renders before running an action");
+        assert_eq!(live_label, "Status");
+        assert!(
+            live_lines.iter().any(|l| l.contains("Buffering delay") && l.contains("2350 ms")),
+            "live UI must display buffered duration and status: {live_lines:?}"
+        );
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:stream_broadcast_delay").unwrap();
+        assert_eq!(app.operation.kind, "stream_broadcast_delay");
+        assert_eq!(app.operation.action, "stream");
+        app.draw(&mut canvas);
+
+        // Stream action exposes media source, endpoint, delay, stop behavior, and recording/preview outputs.
+        assert!(app.hits.iter().any(|h| h.action == "op:field:source"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:endpoint"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:delay_ms"));
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:stop_behavior:discard"));
+
+        // Configure action drops stream-only path/endpoint fields while keeping operational parameters.
+        app.action("op:action:configure").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:delay_ms"));
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:stop_behavior:flush"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:source"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:endpoint"));
+
+        // Configure and run via the native Operations UI.
+        app.action("op:toggle:enabled").unwrap();
+        app.action("op:field:delay_ms").unwrap();
+        app.input("1500");
+        app.action("op:choice:stop_behavior:discard").unwrap();
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(resp["action"], "configure");
+        assert_eq!(resp["config"]["delay_ms"], 1500);
+        assert_eq!(resp["config"]["stop_behavior"], "discard");
+
+        let (lines, label) = operation_result_lines("stream_broadcast_delay", Some(resp), "")
+            .expect("formatted broadcast delay status lines");
+        assert_eq!(label, "Status");
+        assert!(lines.iter().any(|l| l.contains("Delay 1500 ms")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("On stop discard")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "must never render raw JSON: {lines:?}"
+        );
+
+        // Status action asks for no input fields and succeeds.
+        app.action("op:action:status").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:delay_ms"));
+        execute(&mut app, &mut canvas);
+        let status_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(status_resp["action"], "status");
+        assert_eq!(status_resp["config"]["delay_ms"], 1500);
+        disc_library::stream_broadcast_delay::reset_live_status(
+            &disc_library::stream_broadcast_delay::BroadcastDelayConfig::default(),
         );
     }
 }

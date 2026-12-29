@@ -674,6 +674,33 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["folder"] = json!({"type":"string"});
                 props["output"] = json!({"type":"string"});
             }
+            "stream_broadcast_delay" => {
+                props["action"] = json!({
+                    "type":"string",
+                    "enum":["stream","configure","status","reset"]
+                });
+                props["source"] = json!({"type":"string"});
+                props["audio_source"] = json!({"type":"string"});
+                props["endpoint"] = json!({"type":"string"});
+                props["stream_key"] = json!({"type":"string"});
+                props["recording_output"] = json!({"type":"string"});
+                props["preview_output"] = json!({"type":"string"});
+                props["enabled"] = json!({"type":"boolean"});
+                props["delay_ms"] = json!({"type":"integer","minimum":0});
+                props["memory_limit_mb"] = json!({"type":"integer","minimum":0});
+                props["memory_limit_bytes"] = json!({"type":"integer","minimum":0});
+                props["stop_behavior"] = json!({"type":"string","enum":["flush","discard"]});
+                props["flush_pace"] = json!({"type":"string","enum":["realtime","fast"]});
+                props["preserve_sync"] = json!({"type":"boolean"});
+                props["fps"] = json!({"type":"integer","minimum":0});
+                props["frame_count"] = json!({"type":"integer","minimum":0});
+                props["pacing_ms"] = json!({"type":"integer","minimum":0});
+                props["video_bitrate_kbps"] = json!({"type":"integer","minimum":1});
+                props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1});
+                props["keyframe_interval_seconds"] = json!({"type":"integer","minimum":1});
+                props["workers"] = json!({"type":"integer","minimum":0});
+                props["yolo"] = json!({"type":"boolean"});
+            }
             "cineon_sequence_export" => {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});

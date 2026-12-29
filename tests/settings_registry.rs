@@ -13,6 +13,7 @@ pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
+pub use disc_library::stream_broadcast_delay;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -33,6 +34,79 @@ use settings_registry::{
 /// A key that only the basic mode shows and that no preset holds, so every
 /// layer of it can be walked one after another.
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
+
+#[test]
+fn the_stream_broadcast_delay_settings_are_read_and_validated() {
+    let mut registry = SettingsRegistry::new();
+
+    // Defaults keep stream broadcast delay disabled with flush + sync preserved.
+    let cfg = settings_registry::stream_broadcast_delay_config(&registry)
+        .expect("default broadcast delay config reads");
+    assert!(!cfg.enabled);
+    assert_eq!(cfg.effective_delay_ms(), 0);
+    assert_eq!(cfg.stop_behavior, stream_broadcast_delay::StopBehavior::Flush);
+    assert_eq!(cfg.flush_pace, stream_broadcast_delay::FlushPace::Realtime);
+    assert!(cfg.preserve_sync);
+    assert!(!cfg.yolo);
+
+    // User overrides update delay, memory limit, stop behavior, workers, and YOLO cleanly.
+    registry
+        .set_user("stream_broadcast_delay.enabled", SettingValue::Bool(true))
+        .unwrap();
+    registry
+        .set_user("stream_broadcast_delay.delay_ms", SettingValue::Int(12_500))
+        .unwrap();
+    registry
+        .set_user("stream_broadcast_delay.memory_limit_mb", SettingValue::Int(256))
+        .unwrap();
+    registry
+        .set_user(
+            "stream_broadcast_delay.stop_behavior",
+            SettingValue::Text("discard".into()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "stream_broadcast_delay.flush_pace",
+            SettingValue::Text("fast".into()),
+        )
+        .unwrap();
+    registry
+        .set_user("stream_broadcast_delay.workers", SettingValue::Int(6))
+        .unwrap();
+    let cfg = settings_registry::stream_broadcast_delay_config(&registry).unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.effective_delay_ms(), 12_500);
+    assert_eq!(cfg.memory_limit_bytes, 256 * 1024 * 1024);
+    assert_eq!(cfg.stop_behavior, stream_broadcast_delay::StopBehavior::Discard);
+    assert_eq!(cfg.flush_pace, stream_broadcast_delay::FlushPace::Fast);
+    assert_eq!(registry.get_int("stream_broadcast_delay.workers").unwrap(), 6);
+
+    // Exact byte limit overrides MiB limit when non-zero.
+    registry
+        .set_user(
+            "stream_broadcast_delay.memory_limit_bytes",
+            SettingValue::Int(4_194_304),
+        )
+        .unwrap();
+    let cfg = settings_registry::stream_broadcast_delay_config(&registry).unwrap();
+    assert_eq!(cfg.memory_limit_bytes, 4_194_304);
+
+    // Invalid choices and negative durations are refused.
+    assert!(registry
+        .set_user(
+            "stream_broadcast_delay.stop_behavior",
+            SettingValue::Text("pause".into()),
+        )
+        .is_err());
+    assert!(registry
+        .set_user("stream_broadcast_delay.delay_ms", SettingValue::Int(-5))
+        .is_err());
+    assert_eq!(
+        settings_registry::setting_category("stream_broadcast_delay.delay_ms"),
+        "broadcast_output"
+    );
+}
 
 #[test]
 fn the_render_delay_settings_are_read_back() {

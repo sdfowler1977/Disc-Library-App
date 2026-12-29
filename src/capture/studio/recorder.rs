@@ -2336,7 +2336,7 @@ fn run(
                 Some(b_url) => Some(Endpoint::parse(b_url)?),
                 None => None,
             };
-            let sink: Box<dyn PacketSink> = match &endpoint {
+            let sink: Box<dyn SendPacketSink> = match &endpoint {
                 Endpoint::Srt { .. } => {
                     let primary_pass = matched_record
                         .map(|t| t.stream_key.clone())
@@ -2388,6 +2388,12 @@ fn run(
                     whip_feedback.clone(),
                     Duration::from_secs(12),
                 )?),
+            };
+            let delay_cfg = active_studio_delay_config();
+            let sink: Box<dyn PacketSink> = if delay_cfg.enabled && delay_cfg.delay_ms > 0 {
+                Box::new(DelayedPacketSink::new(sink, delay_cfg, true)?)
+            } else {
+                sink
             };
             Ok(sink)
         })();
@@ -8175,6 +8181,312 @@ impl ResilientSink {
             }
         }
     }
+}
+
+/// A [`PacketSink`] that can be driven from a dedicated non-blocking broadcast
+/// delay dispatch thread.
+pub(crate) trait SendPacketSink: PacketSink + Send {}
+impl<T: PacketSink + Send> SendPacketSink for T {}
+
+fn to_delayed_packet_kind(kind: super::encoder::PacketKind) -> disc_library::stream_broadcast_delay::DelayedPacketKind {
+    match kind {
+        super::encoder::PacketKind::Config => disc_library::stream_broadcast_delay::DelayedPacketKind::Config,
+        super::encoder::PacketKind::KeyFrame => disc_library::stream_broadcast_delay::DelayedPacketKind::KeyFrame,
+        super::encoder::PacketKind::DeltaFrame => disc_library::stream_broadcast_delay::DelayedPacketKind::DeltaFrame,
+        super::encoder::PacketKind::Audio => disc_library::stream_broadcast_delay::DelayedPacketKind::Audio,
+    }
+}
+
+fn from_delayed_packet_kind(kind: disc_library::stream_broadcast_delay::DelayedPacketKind) -> super::encoder::PacketKind {
+    match kind {
+        disc_library::stream_broadcast_delay::DelayedPacketKind::Config => super::encoder::PacketKind::Config,
+        disc_library::stream_broadcast_delay::DelayedPacketKind::KeyFrame => super::encoder::PacketKind::KeyFrame,
+        disc_library::stream_broadcast_delay::DelayedPacketKind::DeltaFrame => super::encoder::PacketKind::DeltaFrame,
+        disc_library::stream_broadcast_delay::DelayedPacketKind::Audio
+        | disc_library::stream_broadcast_delay::DelayedPacketKind::AudioAux(_) => super::encoder::PacketKind::Audio,
+    }
+}
+
+struct SharedDelayState {
+    buffer: disc_library::stream_broadcast_delay::BroadcastDelayBuffer,
+    started_at: Instant,
+    stop_requested: bool,
+    transport_error: Option<String>,
+    worker_done: bool,
+    first_send_offset_ms: Option<u64>,
+    first_video_send_offset_ms: Option<u64>,
+    first_audio_send_offset_ms: Option<u64>,
+    last_send_offset_ms: Option<u64>,
+}
+
+impl SharedDelayState {
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+}
+
+/// Non-blocking [`PacketSink`] wrapper that buffers encoded streaming packets
+/// in a [`disc_library::stream_broadcast_delay::BroadcastDelayBuffer`] and
+/// releases them from a dedicated dispatcher thread so local preview, local
+/// recording, and unrelated sources stay immediate.
+pub(crate) struct DelayedPacketSink {
+    shared: Arc<(Mutex<SharedDelayState>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    publish_global: bool,
+    finished: bool,
+}
+
+impl DelayedPacketSink {
+    pub(crate) fn new(
+        inner: Box<dyn SendPacketSink>,
+        config: disc_library::stream_broadcast_delay::BroadcastDelayConfig,
+        publish_global: bool,
+    ) -> R<Self> {
+        use disc_library::stream_broadcast_delay::{
+            update_live_status, BroadcastDelayBuffer, BroadcastDelayStatus, DelayedPacketKind,
+            StopBehavior,
+        };
+        if publish_global {
+            update_live_status(BroadcastDelayStatus::from_config(&config));
+        }
+        let shared = Arc::new((
+            Mutex::new(SharedDelayState {
+                buffer: BroadcastDelayBuffer::new(config),
+                started_at: Instant::now(),
+                stop_requested: false,
+                transport_error: None,
+                worker_done: false,
+                first_send_offset_ms: None,
+                first_video_send_offset_ms: None,
+                first_audio_send_offset_ms: None,
+                last_send_offset_ms: None,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let mut inner = inner;
+        let worker = std::thread::Builder::new()
+            .name("stream-delay-tx".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let (batch, stop_now) = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let now_ms = st.elapsed_ms();
+                            if st.stop_requested {
+                                match st.buffer.begin_stop() {
+                                    StopBehavior::Discard => {
+                                        let _ = st.buffer.discard_remaining(now_ms);
+                                        if publish_global {
+                                            update_live_status(st.buffer.status_at(now_ms));
+                                        }
+                                        break (Vec::new(), true);
+                                    }
+                                    StopBehavior::Flush => {
+                                        let drained = st.buffer.drain_flush_step(now_ms);
+                                        if !drained.is_empty() {
+                                            if publish_global {
+                                                update_live_status(st.buffer.status_at(now_ms));
+                                            }
+                                            break (drained, false);
+                                        }
+                                        if st.buffer.is_empty() {
+                                            st.buffer.mark_stopped(now_ms);
+                                            if publish_global {
+                                                update_live_status(st.buffer.status_at(now_ms));
+                                            }
+                                            break (Vec::new(), true);
+                                        }
+                                        let wait_ms = st
+                                            .buffer
+                                            .next_release_ms()
+                                            .map(|due| due.saturating_sub(now_ms))
+                                            .unwrap_or(5)
+                                            .max(1);
+                                        if publish_global {
+                                            update_live_status(st.buffer.status_at(now_ms));
+                                        }
+                                        let (guard, _) = cvar
+                                            .wait_timeout(st, Duration::from_millis(wait_ms.min(50)))
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        st = guard;
+                                        continue;
+                                    }
+                                }
+                            }
+                            let ready = st.buffer.drain_ready(now_ms);
+                            if !ready.is_empty() {
+                                if publish_global {
+                                    update_live_status(st.buffer.status_at(now_ms));
+                                }
+                                break (ready, false);
+                            }
+                            if let Some(due_ms) = st.buffer.next_release_ms() {
+                                let wait_ms = due_ms.saturating_sub(now_ms).max(1);
+                                if publish_global {
+                                    update_live_status(st.buffer.status_at(now_ms));
+                                }
+                                let (guard, _) = cvar
+                                    .wait_timeout(st, Duration::from_millis(wait_ms.min(50)))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st = guard;
+                            } else {
+                                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                    };
+                    if !batch.is_empty() {
+                        let mut first_err: Option<String> = None;
+                        for pkt in batch {
+                            let kind = from_delayed_packet_kind(pkt.kind);
+                            let send_offset = {
+                                let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                st.elapsed_ms()
+                            };
+                            let wire_pkt = Packet {
+                                kind,
+                                pts_ms: pkt.pts_ms,
+                                bytes: pkt.payload,
+                            };
+                            if let Err(err) = inner.write_packet(&wire_pkt) {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                break;
+                            }
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if pkt.kind != DelayedPacketKind::Config {
+                                if st.first_send_offset_ms.is_none() {
+                                    st.first_send_offset_ms = Some(send_offset);
+                                }
+                                st.last_send_offset_ms = Some(send_offset);
+                            }
+                            if pkt.kind.is_video() && st.first_video_send_offset_ms.is_none() {
+                                st.first_video_send_offset_ms = Some(send_offset);
+                            }
+                            if pkt.kind.is_audio() && st.first_audio_send_offset_ms.is_none() {
+                                st.first_audio_send_offset_ms = Some(send_offset);
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            st.transport_error = Some(err.clone());
+                            st.buffer.record_error(err);
+                            if publish_global {
+                                let now_ms = st.elapsed_ms();
+                                update_live_status(st.buffer.status_at(now_ms));
+                            }
+                            let _ = inner.finish();
+                            st.worker_done = true;
+                            cvar.notify_all();
+                            return;
+                        }
+                    }
+                    if stop_now {
+                        let finish_res = inner.finish();
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(err) = finish_res {
+                            if st.transport_error.is_none() {
+                                st.transport_error = Some(err.clone());
+                                st.buffer.record_error(err);
+                            }
+                        }
+                        if publish_global {
+                            let now_ms = st.elapsed_ms();
+                            update_live_status(st.buffer.status_at(now_ms));
+                        }
+                        st.worker_done = true;
+                        cvar.notify_all();
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn stream broadcast delay worker: {e}"))?;
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+            publish_global,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn status_snapshot(&self) -> disc_library::stream_broadcast_delay::BroadcastDelayStatus {
+        let (lock, _) = &*self.shared;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now_ms = st.elapsed_ms();
+        st.buffer.status_at(now_ms)
+    }
+
+    pub(crate) fn delivery_timings(&self) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+        let (lock, _) = &*self.shared;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.first_send_offset_ms,
+            st.first_video_send_offset_ms,
+            st.first_audio_send_offset_ms,
+            st.last_send_offset_ms,
+        )
+    }
+}
+
+impl PacketSink for DelayedPacketSink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = st.transport_error {
+            return Err(err.clone());
+        }
+        let now_ms = st.elapsed_ms();
+        let encoded = disc_library::stream_broadcast_delay::EncodedPacket::new(
+            to_delayed_packet_kind(packet.kind),
+            packet.pts_ms,
+            packet.bytes.clone(),
+        )?;
+        st.buffer.enqueue(encoded, now_ms)?;
+        if self.publish_global {
+            disc_library::stream_broadcast_delay::update_live_status(st.buffer.status_at(now_ms));
+        }
+        cvar.notify_all();
+        Ok(())
+    }
+
+    fn finish(&mut self) -> R<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop_requested = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        let (lock, _) = &*self.shared;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = st.transport_error {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DelayedPacketSink {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+pub(crate) fn active_studio_delay_config() -> disc_library::stream_broadcast_delay::BroadcastDelayConfig {
+    if let Ok(reg) = crate::engine_cli::runtime_settings() {
+        if let Ok(cfg) = disc_library::settings_registry::stream_broadcast_delay_config(&reg) {
+            return cfg;
+        }
+    }
+    disc_library::stream_broadcast_delay::BroadcastDelayConfig::default()
 }
 
 /// Recording sink wrapper implementing commercial ad auto-skip:

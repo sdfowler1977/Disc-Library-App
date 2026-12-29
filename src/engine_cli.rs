@@ -2075,6 +2075,21 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "stream_broadcast_delay" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The stream_broadcast_delay action must be text")?,
+            };
+            let allowed =
+                disc_library::stream_broadcast_delay::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown stream_broadcast_delay field {key:?}"));
+                }
+            }
+        }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
@@ -8525,6 +8540,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "psd_sequence"
             | "farbfeld_sequence"
             | "dds_sequence"
+            | "stream_broadcast_delay"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8570,6 +8586,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("export");
         let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else if name == "stream_broadcast_delay" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        let allowed =
+            disc_library::stream_broadcast_delay::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -8814,6 +8839,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "psd_sequence"
                 | "farbfeld_sequence"
                 | "dds_sequence"
+                | "stream_broadcast_delay"
                 | "audials_autotag"
         ) {
             // Keep the panel's request alongside the built fields instead of
@@ -9024,6 +9050,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "psd_sequence" => Some("psd_sequence."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
         "dds_sequence" => Some("dds_sequence."),
+        "stream_broadcast_delay" => Some("stream_broadcast_delay."),
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
@@ -9949,6 +9976,7 @@ fn run_operation_inner(
         "psd_sequence" => crate::psd_sequence::operation(&x),
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "dds_sequence" => crate::dds_sequence::operation(&x),
+        "stream_broadcast_delay" => crate::stream_broadcast_delay_op::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;

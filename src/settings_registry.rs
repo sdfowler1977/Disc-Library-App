@@ -4351,6 +4351,67 @@ pub fn render_delay_spec(
     Ok(spec)
 }
 
+/// Resolve the live stream broadcast delay policy configured inside `registry`.
+pub fn stream_broadcast_delay_config(
+    registry: &SettingsRegistry,
+) -> Result<crate::stream_broadcast_delay::BroadcastDelayConfig, String> {
+    use crate::stream_broadcast_delay::{BroadcastDelayConfig, FlushPace, StopBehavior};
+    let enabled = registry
+        .get_bool("stream_broadcast_delay.enabled")
+        .map_err(|err| err.to_string())?;
+    let delay_ms = u64::try_from(
+        registry
+            .get_int("stream_broadcast_delay.delay_ms")
+            .map_err(|err| err.to_string())?
+            .max(0),
+    )
+    .map_err(|_| "stream_broadcast_delay.delay_ms does not fit".to_owned())?;
+    let limit_bytes = u64::try_from(
+        registry
+            .get_int("stream_broadcast_delay.memory_limit_bytes")
+            .map_err(|err| err.to_string())?
+            .max(0),
+    )
+    .map_err(|_| "stream_broadcast_delay.memory_limit_bytes does not fit".to_owned())?;
+    let limit_mb = u64::try_from(
+        registry
+            .get_int("stream_broadcast_delay.memory_limit_mb")
+            .map_err(|err| err.to_string())?
+            .max(0),
+    )
+    .map_err(|_| "stream_broadcast_delay.memory_limit_mb does not fit".to_owned())?;
+    let memory_limit_bytes = if limit_bytes > 0 {
+        limit_bytes
+    } else {
+        limit_mb.saturating_mul(1024 * 1024)
+    };
+    let stop_behavior = StopBehavior::parse(
+        &registry
+            .get_text("stream_broadcast_delay.stop_behavior")
+            .map_err(|err| err.to_string())?,
+    )?;
+    let flush_pace = FlushPace::parse(
+        &registry
+            .get_text("stream_broadcast_delay.flush_pace")
+            .map_err(|err| err.to_string())?,
+    )?;
+    let preserve_sync = registry
+        .get_bool("stream_broadcast_delay.preserve_sync")
+        .map_err(|err| err.to_string())?;
+    let yolo = registry
+        .get_bool("stream_broadcast_delay.yolo")
+        .map_err(|err| err.to_string())?;
+    Ok(BroadcastDelayConfig {
+        enabled,
+        delay_ms,
+        memory_limit_bytes,
+        stop_behavior,
+        flush_pace,
+        preserve_sync,
+        yolo,
+    })
+}
+
 /// Build the R16 memory budget policy configured inside `registry` over a
 /// fresh host system-memory measurement.
 pub fn memory_budget_policy(registry: &SettingsRegistry) -> crate::memory_budget::BudgetPolicy {
@@ -6595,6 +6656,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "stream_broadcast_delay",
+        "Buffer encoded live video and synchronized audio packets for a configurable delay before sending to streaming outputs while keeping local preview and local recording immediate (stream, configure, status, reset; source, audio_source, endpoint, stream_key, recording_output, preview_output, enabled, delay_ms, memory_limit_mb, memory_limit_bytes, stop_behavior, flush_pace, preserve_sync, fps, frame_count, pacing_ms, video_bitrate_kbps, audio_bitrate_kbps, keyframe_interval_seconds, workers, yolo)",
+        r#"{"enabled":false,"delay_ms":0,"memory_limit_mb":0,"memory_limit_bytes":0,"stop_behavior":"flush","flush_pace":"realtime","preserve_sync":true,"fps":0,"frame_count":0,"pacing_ms":0,"video_bitrate_kbps":1500,"audio_bitrate_kbps":128,"keyframe_interval_seconds":1,"workers":0,"yolo":false}"#,
+    ),
+    (
         "stream_health",
         "Live network stream health over SRT, RTMP, RTMPS and WHIP (status, sample, ladder, thresholds, evaluate, window, protocol, clear, reset); a telemetry ring of round-trip time, jitter, packet loss, delivered bitrate and dropped frames drives the adaptive bitrate ladder",
         "{}",
@@ -8121,6 +8187,66 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "dds_sequence.memory_budget_mb", "Optional resident memory budget cap in MiB (0 = active mode default; ignored in YOLO)", ValueType::Int, Unit::None,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.enabled", "Enable or disable broadcast delay on live streaming outputs while keeping preview and recording immediate", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.delay_ms", "Live streaming broadcast delay duration in milliseconds (0 = immediate)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.memory_limit_mb", "Resident memory limit in MiB for buffered encoded stream packets (0 = active mode policy; ignored in YOLO)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.memory_limit_bytes", "Exact resident memory limit in bytes for buffered encoded stream packets (0 = use MiB or active mode policy; ignored in YOLO)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.stop_behavior", "Whether remaining buffered stream packets are flushed or discarded when stopping", ValueType::Text, Unit::Choice,
+        SettingValue::Text("flush".into()), Rule::Choice(&["flush", "discard"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.flush_pace", "Pacing applied when flushing buffered stream packets on stop", ValueType::Text, Unit::Choice,
+        SettingValue::Text("realtime".into()), Rule::Choice(&["realtime", "fast"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.preserve_sync", "Preserve audio and video synchronization across buffering and memory-limit eviction", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.fps", "Target frame rate for delayed media streaming (0 = follow source or 15 fps for photos)", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.frame_count", "Maximum frames to stream in one broadcast delay run (0 = entire source or 12 for photos)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.pacing_ms", "Inter-frame pacing interval in milliseconds (0 = real-time 1000/fps cadence)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.video_bitrate_kbps", "Target H.264 video bitrate in kbps for delayed live streaming", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(1500), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.audio_bitrate_kbps", "Target AAC audio bitrate in kbps for delayed live streaming", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(128), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.keyframe_interval_seconds", "Seconds between video keyframes for delayed live streaming", ValueType::Int, Unit::Seconds,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.workers", "Worker threads for parallel frame preparation and encoding (0 = automatic multicore)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.yolo", "Lift software memory caps for stream broadcast delay packet buffering", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -12843,6 +12969,8 @@ fn midi_entries(entries: &mut Vec<SettingDescriptor>) {
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
         || key.starts_with("stream_health.")
+        || key == "stream_broadcast_delay"
+        || key.starts_with("stream_broadcast_delay.")
         || key.starts_with("output.")
         || key.starts_with("broadcast_capture.")
         || key.starts_with("srt.")
