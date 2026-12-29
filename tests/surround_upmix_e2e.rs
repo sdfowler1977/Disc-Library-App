@@ -1440,3 +1440,350 @@ fn single_source_respects_runtime_workers_and_is_bit_exact() {
         json!(host_cores)
     );
 }
+
+#[test]
+fn passthrough_mode_leaves_front_channels_intact_and_non_front_channels_silent() {
+    let scratch = Scratch::new("passthrough");
+    let data = scratch.data();
+    let root = scratch.path();
+    let source = programme_wav(root);
+    let src_wav = read_wav(&source);
+    let src_l = src_wav.channel(0);
+    let src_r = src_wav.channel(1);
+
+    let pt_out = root.join("passthrough.wav");
+    let pt_result = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": pt_out,
+            "layout": "5.1",
+            "mode": "passthrough",
+            "lfe_source": "off",
+            "bass_management": false,
+            "limiter": false,
+        }),
+    );
+    assert_eq!(pt_result["mode"], json!("passthrough"));
+    assert_eq!(
+        pt_result["files"][0]["report"]["center_level_dbfs"],
+        json!(-120.0)
+    );
+    assert_eq!(
+        pt_result["files"][0]["report"]["lfe_level_dbfs"],
+        json!(-120.0)
+    );
+
+    let mat_out = root.join("matrix.wav");
+    let mat_result = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": mat_out,
+            "layout": "5.1",
+            "mode": "matrix",
+            "lfe_source": "off",
+            "bass_management": false,
+            "limiter": false,
+        }),
+    );
+    assert_eq!(mat_result["mode"], json!("matrix"));
+
+    let dpl_out = root.join("dpl.wav");
+    upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": dpl_out,
+            "layout": "5.1",
+            "mode": "dpl",
+            "lfe_source": "off",
+            "bass_management": false,
+            "limiter": false,
+        }),
+    );
+
+    let pt_bytes = fs::read(&pt_out).expect("passthrough WAV bytes");
+    let mat_bytes = fs::read(&mat_out).expect("matrix WAV bytes");
+    let dpl_bytes = fs::read(&dpl_out).expect("dpl WAV bytes");
+    assert_ne!(pt_bytes, mat_bytes, "passthrough must not be identical to matrix");
+    assert_ne!(pt_bytes, dpl_bytes, "passthrough must not be identical to dpl");
+    assert_ne!(mat_bytes, dpl_bytes, "matrix must differ from decorrelated dpl");
+
+    let pt_wav = read_wav(&pt_out);
+    assert_eq!(pt_wav.channels, 6);
+    assert_eq!(pt_wav.frames(), FRAMES);
+    let fl = pt_wav.channel(0);
+    let fr = pt_wav.channel(1);
+    for i in 0..FRAMES {
+        assert!(
+            (fl[i] - src_l[i]).abs() < 1e-4,
+            "passthrough FL drifted from source at frame {i}: {} vs {}",
+            fl[i],
+            src_l[i]
+        );
+        assert!(
+            (fr[i] - src_r[i]).abs() < 1e-4,
+            "passthrough FR drifted from source at frame {i}: {} vs {}",
+            fr[i],
+            src_r[i]
+        );
+    }
+    for (idx, name) in [(2, "FC"), (3, "LFE"), (4, "SL"), (5, "SR")] {
+        let level = rms_dbfs(&pt_wav.channel(idx));
+        assert!(
+            level <= -119.0,
+            "passthrough {name} channel must be silent, measured {level} dBFS"
+        );
+    }
+
+    // Matrix mode must actually populate center and surround channels.
+    let mat_wav = read_wav(&mat_out);
+    assert!(
+        rms_dbfs(&mat_wav.channel(2)) > -35.0,
+        "matrix FC must carry extracted centre: {}",
+        rms_dbfs(&mat_wav.channel(2))
+    );
+    assert!(
+        rms_dbfs(&mat_wav.channel(4)) > -45.0 && rms_dbfs(&mat_wav.channel(5)) > -45.0,
+        "matrix SL/SR must carry surround signal"
+    );
+
+    // Passthrough on 7.1.4 with default LFE/bass management enabled must still
+    // leave all 10 non-front channels completely silent.
+    let pt_714 = root.join("passthrough-714.wav");
+    upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": pt_714,
+            "layout": "7.1.4",
+            "mode": "passthrough",
+            "limiter": false,
+        }),
+    );
+    let wav_714 = read_wav(&pt_714);
+    assert_eq!(wav_714.channels, 12);
+    assert!(rms_dbfs(&wav_714.channel(0)) > -20.0);
+    assert!(rms_dbfs(&wav_714.channel(1)) > -20.0);
+    for ch in 2..12 {
+        assert!(
+            rms_dbfs(&wav_714.channel(ch)) <= -119.0,
+            "7.1.4 passthrough channel {ch} must be silent"
+        );
+    }
+}
+
+#[test]
+fn dsp_parameters_are_configurable_across_cli_settings_and_served_mcp() {
+    let scratch = Scratch::new("dsp-config");
+    let data = scratch.data();
+    let root = scratch.path();
+
+    // Rich stereo fixture with low bass, mid dialogue, stereo side, and high air.
+    let mut samples = Vec::with_capacity(FRAMES * 2);
+    for i in 0..FRAMES {
+        let t = i as f64 / f64::from(RATE);
+        let env = if (i / 4_800) % 2 == 0 { 1.0 } else { 0.25 };
+        let low = 0.35 * (std::f64::consts::TAU * 75.0 * t).sin();
+        let mid = 0.30 * env * (std::f64::consts::TAU * 330.0 * t).sin();
+        let high = 0.25 * (std::f64::consts::TAU * 4_500.0 * t).sin();
+        let side = 0.25 * (std::f64::consts::TAU * 1_200.0 * t).sin();
+        samples.push(((low + mid + high) * 32_767.0).round() as i16);
+        samples.push(((low + mid + high + side) * 32_767.0).round() as i16);
+    }
+    let source = root.join("rich.wav");
+    write_wav(&source, &samples, 2, RATE);
+
+    let default_out = root.join("dsp-default.wav");
+    let default_res = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": default_out,
+            "layout": "7.1.6",
+            "lfe_source": "synthesize",
+            "peak_ceiling_db": -6.0,
+            "limiter": true,
+        }),
+    );
+    let default_wav = read_wav(&default_out);
+
+    let tuned_out = root.join("dsp-tuned.wav");
+    let tuned_res = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": tuned_out,
+            "layout": "7.1.6",
+            "lfe_source": "synthesize",
+            "peak_ceiling_db": -6.0,
+            "limiter": true,
+            "center_gain_db": -9.0,
+            "correlation_window_ms": 10.0,
+            "correlation_smooth_ms": 5.0,
+            "surround_side_gain": 1.6,
+            "modulation_depth_ms": 10.0,
+            "modulation_hz": 3.5,
+            "surround_side_offset_ms": 6.5,
+            "back_delay_ms": 22.0,
+            "back_share": 1.3,
+            "height_delay_ms": 16.0,
+            "height_corner_hz": 5000.0,
+            "height_front_share": 0.4,
+            "height_middle_share": 1.4,
+            "height_rear_share": 1.2,
+            "sub_fundamental_min_hz": 30.0,
+            "sub_fundamental_max_hz": 200.0,
+            "sub_envelope_ms": 180.0,
+            "limiter_lookahead_ms": 18.0,
+            "limiter_release_ms": 300.0,
+        }),
+    );
+    let report = &tuned_res["files"][0]["report"];
+    assert_eq!(report["center_gain_db"], json!(-9.0));
+    assert_eq!(report["correlation_window_ms"], json!(10.0));
+    assert_eq!(report["correlation_smooth_ms"], json!(5.0));
+    assert_eq!(report["surround_side_gain"], json!(1.6));
+    assert_eq!(report["modulation_depth_ms"], json!(10.0));
+    assert_eq!(report["modulation_hz"], json!(3.5));
+    assert_eq!(report["surround_side_offset_ms"], json!(6.5));
+    assert_eq!(report["back_delay_ms"], json!(22.0));
+    assert_eq!(report["back_share"], json!(1.3));
+    assert_eq!(report["height_delay_ms"], json!(16.0));
+    assert_eq!(report["height_corner_hz"], json!(5000.0));
+    assert_eq!(report["height_front_share"], json!(0.4));
+    assert_eq!(report["height_middle_share"], json!(1.4));
+    assert_eq!(report["height_rear_share"], json!(1.2));
+    assert_eq!(report["sub_fundamental_min_hz"], json!(30.0));
+    assert_eq!(report["sub_fundamental_max_hz"], json!(200.0));
+    assert_eq!(report["sub_envelope_ms"], json!(180.0));
+    assert_eq!(report["limiter_lookahead_ms"], json!(18.0));
+    assert_eq!(report["limiter_release_ms"], json!(300.0));
+
+    let tuned_wav = read_wav(&tuned_out);
+    assert_eq!(tuned_wav.channels, 14);
+    assert_ne!(
+        default_wav.samples, tuned_wav.samples,
+        "configured DSP parameters must produce audibly distinct output"
+    );
+    // Center gain of -9 dB must lower reported and delivered center level.
+    assert!(
+        report["center_level_dbfs"].as_f64().unwrap()
+            < default_res["files"][0]["report"]["center_level_dbfs"]
+                .as_f64()
+                .unwrap()
+                - 6.0,
+        "center_gain_db=-9 must reduce centre level"
+    );
+    // Height rear share increased (0.4 -> 1.2) vs front share reduced (1.0 -> 0.4)
+    // must invert the rear/front height RMS relationship.
+    let def_hf = rms_dbfs(&default_wav.channel(8));
+    let def_hr = rms_dbfs(&default_wav.channel(12));
+    let tun_hf = rms_dbfs(&tuned_wav.channel(8));
+    let tun_hr = rms_dbfs(&tuned_wav.channel(12));
+    assert!(def_hf > def_hr, "default HFL ({def_hf}) > HRL ({def_hr})");
+    assert!(tun_hr > tun_hf, "tuned HRL ({tun_hr}) > HFL ({tun_hf})");
+
+    // Saved settings persist the new DSP parameters and apply them to runs.
+    settings_set(
+        &data,
+        r#"surround_upmix={"back_delay_ms":19.0,"height_corner_hz":3200.0,"limiter_release_ms":140.0}"#,
+    );
+    let from_settings_out = root.join("from-dsp-settings.wav");
+    let from_settings = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": from_settings_out,
+            "layout": "7.1.2",
+        }),
+    );
+    let rep_s = &from_settings["files"][0]["report"];
+    assert_eq!(rep_s["back_delay_ms"], json!(19.0));
+    assert_eq!(rep_s["height_corner_hz"], json!(3200.0));
+    assert_eq!(rep_s["limiter_release_ms"], json!(140.0));
+
+    // Invalid inverted sub search range is refused cleanly without writing output.
+    let bad_sub_out = root.join("bad-sub.wav");
+    let bad_err = cli_fails(
+        &data,
+        &[
+            "--surround-upmix",
+            &json!({
+                "source": source,
+                "output": bad_sub_out,
+                "sub_fundamental_min_hz": 200.0,
+                "sub_fundamental_max_hz": 100.0,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        bad_err.contains("sub_fundamental_min_hz"),
+        "expected sub range refusal: {bad_err}"
+    );
+    assert!(!bad_sub_out.exists());
+
+    // Served MCP surface publishes all new DSP properties and accepts them in calls.
+    let server = Server::start(&data);
+    let tools = server.tools_list();
+    let tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == json!("surround_upmix"))
+        .unwrap();
+    let props = tool["inputSchema"]["properties"].as_object().unwrap();
+    for key in [
+        "correlation_window_ms",
+        "correlation_smooth_ms",
+        "surround_side_gain",
+        "modulation_depth_ms",
+        "modulation_hz",
+        "surround_side_offset_ms",
+        "back_delay_ms",
+        "back_share",
+        "height_delay_ms",
+        "height_corner_hz",
+        "height_front_share",
+        "height_middle_share",
+        "height_rear_share",
+        "sub_fundamental_min_hz",
+        "sub_fundamental_max_hz",
+        "sub_envelope_ms",
+        "binaural_notch_depth",
+        "limiter_lookahead_ms",
+        "limiter_release_ms",
+    ] {
+        assert!(props.contains_key(key), "MCP schema missing {key}");
+    }
+    let mcp_out = root.join("mcp-dsp.wav");
+    let mcp_ans = server.call(
+        "surround_upmix",
+        json!({
+            "source": source,
+            "output": mcp_out,
+            "layout": "5.1.2",
+            "modulation_depth_ms": 8.0,
+            "modulation_hz": 2.0,
+            "surround_side_offset_ms": 4.0,
+            "height_corner_hz": 3500.0,
+            "limiter_lookahead_ms": 12.0,
+            "limiter_release_ms": 150.0,
+        }),
+    );
+    assert_ne!(mcp_ans["isError"], json!(true), "{mcp_ans}");
+    let mcp_payload: Value =
+        serde_json::from_str(mcp_ans["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        mcp_payload["files"][0]["report"]["modulation_depth_ms"],
+        json!(8.0)
+    );
+    assert_eq!(
+        mcp_payload["files"][0]["report"]["limiter_lookahead_ms"],
+        json!(12.0)
+    );
+    assert!(mcp_out.exists());
+}

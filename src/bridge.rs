@@ -9594,6 +9594,14 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "number", "minimum": -60, "maximum": 12}),
                 );
                 props.insert(
+                    "correlation_window_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 1000}),
+                );
+                props.insert(
+                    "correlation_smooth_ms".into(),
+                    json!({"type": "number", "minimum": 0.1, "maximum": 1000}),
+                );
+                props.insert(
                     "surround_level".into(),
                     json!({"type": "number", "minimum": 0, "maximum": 2}),
                 );
@@ -9606,12 +9614,56 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "number", "minimum": 0, "maximum": 120}),
                 );
                 props.insert(
+                    "surround_side_gain".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 4}),
+                );
+                props.insert(
                     "surround_crossfeed".into(),
                     json!({"type": "number", "minimum": 0, "maximum": 1}),
                 );
                 props.insert(
                     "ambience".into(),
                     json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "modulation_depth_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "modulation_hz".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 20}),
+                );
+                props.insert(
+                    "surround_side_offset_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "back_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 250}),
+                );
+                props.insert(
+                    "back_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 250}),
+                );
+                props.insert(
+                    "height_corner_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 20000}),
+                );
+                props.insert(
+                    "height_front_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_middle_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_rear_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
                 );
                 props.insert(
                     "crossover_hz".into(),
@@ -9624,6 +9676,18 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert(
                     "sub_amount".into(),
                     json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "sub_fundamental_min_hz".into(),
+                    json!({"type": "number", "minimum": 15, "maximum": 500}),
+                );
+                props.insert(
+                    "sub_fundamental_max_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                props.insert(
+                    "sub_envelope_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 1000}),
                 );
                 props.insert(
                     "bass_rolloff_hz".into(),
@@ -9648,8 +9712,20 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "number", "minimum": 0.25, "maximum": 2}),
                 );
                 props.insert(
+                    "binaural_notch_depth".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
                     "peak_ceiling_db".into(),
                     json!({"type": "number", "minimum": -24, "maximum": 0}),
+                );
+                props.insert(
+                    "limiter_lookahead_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "limiter_release_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 5000}),
                 );
                 for flag_key in ["bass_management", "binaural", "limiter", "overwrite", "strip_metadata"] {
                     props.insert(flag_key.into(), json!({"type": "boolean"}));

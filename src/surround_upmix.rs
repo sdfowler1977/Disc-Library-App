@@ -143,6 +143,9 @@ const SUB_DECIMATION: usize = 4;
 /// The window the sub generator reads the envelope over, in milliseconds.
 const SUB_ENVELOPE_MS: f64 = 50.0;
 
+/// The default depth of the binaural pinna notch filter.
+const BINAURAL_NOTCH_DEPTH: f64 = 0.35;
+
 // ---------------------------------------------------------------------------
 // The fields the operation reads
 // ---------------------------------------------------------------------------
@@ -162,15 +165,31 @@ pub const FIELDS: &[&str] = &[
     "mode",
     "center_extract",
     "center_gain_db",
+    "correlation_window_ms",
+    "correlation_smooth_ms",
     "surround_level",
     "surround_width",
     "surround_delay_ms",
+    "surround_side_gain",
     "surround_crossfeed",
     "ambience",
+    "modulation_depth_ms",
+    "modulation_hz",
+    "surround_side_offset_ms",
+    "back_delay_ms",
+    "back_share",
+    "height_delay_ms",
+    "height_corner_hz",
+    "height_front_share",
+    "height_middle_share",
+    "height_rear_share",
     "lfe_source",
     "crossover_hz",
     "lfe_gain_db",
     "sub_amount",
+    "sub_fundamental_min_hz",
+    "sub_fundamental_max_hz",
+    "sub_envelope_ms",
     "bass_management",
     "bass_rolloff_hz",
     "front_left_gain_db",
@@ -182,8 +201,11 @@ pub const FIELDS: &[&str] = &[
     "height_gain_db",
     "binaural",
     "binaural_distance",
+    "binaural_notch_depth",
     "peak_ceiling_db",
     "limiter",
+    "limiter_lookahead_ms",
+    "limiter_release_ms",
     "overwrite",
     "strip_metadata",
     "workers",
@@ -196,15 +218,31 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "mode",
     "center_extract",
     "center_gain_db",
+    "correlation_window_ms",
+    "correlation_smooth_ms",
     "surround_level",
     "surround_width",
     "surround_delay_ms",
+    "surround_side_gain",
     "surround_crossfeed",
     "ambience",
+    "modulation_depth_ms",
+    "modulation_hz",
+    "surround_side_offset_ms",
+    "back_delay_ms",
+    "back_share",
+    "height_delay_ms",
+    "height_corner_hz",
+    "height_front_share",
+    "height_middle_share",
+    "height_rear_share",
     "lfe_source",
     "crossover_hz",
     "lfe_gain_db",
     "sub_amount",
+    "sub_fundamental_min_hz",
+    "sub_fundamental_max_hz",
+    "sub_envelope_ms",
     "bass_management",
     "bass_rolloff_hz",
     "front_left_gain_db",
@@ -216,8 +254,11 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "height_gain_db",
     "binaural",
     "binaural_distance",
+    "binaural_notch_depth",
     "peak_ceiling_db",
     "limiter",
+    "limiter_lookahead_ms",
+    "limiter_release_ms",
     "format",
     "bitrate_kbps",
     "overwrite",
@@ -663,15 +704,31 @@ pub struct UpmixConfig {
     pub mode: Mode,
     pub center_extract: f64,
     pub center_gain_db: f64,
+    pub correlation_window_ms: f64,
+    pub correlation_smooth_ms: f64,
     pub surround_level: f64,
     pub surround_width: f64,
     pub surround_delay_ms: f64,
+    pub surround_side_gain: f64,
     pub surround_crossfeed: f64,
     pub ambience: f64,
+    pub modulation_depth_ms: f64,
+    pub modulation_hz: f64,
+    pub surround_side_offset_ms: f64,
+    pub back_delay_ms: f64,
+    pub back_share: f64,
+    pub height_delay_ms: f64,
+    pub height_corner_hz: f64,
+    pub height_front_share: f64,
+    pub height_middle_share: f64,
+    pub height_rear_share: f64,
     pub lfe_source: LfeSource,
     pub crossover_hz: f64,
     pub lfe_gain_db: f64,
     pub sub_amount: f64,
+    pub sub_fundamental_min_hz: f64,
+    pub sub_fundamental_max_hz: f64,
+    pub sub_envelope_ms: f64,
     pub bass_management: bool,
     pub bass_rolloff_hz: f64,
     pub front_left_gain_db: f64,
@@ -683,8 +740,11 @@ pub struct UpmixConfig {
     pub height_gain_db: f64,
     pub binaural: bool,
     pub binaural_distance: f64,
+    pub binaural_notch_depth: f64,
     pub peak_ceiling_db: f64,
     pub limiter: bool,
+    pub limiter_lookahead_ms: f64,
+    pub limiter_release_ms: f64,
 }
 
 impl Default for UpmixConfig {
@@ -694,15 +754,31 @@ impl Default for UpmixConfig {
             mode: Mode::Dpl,
             center_extract: 0.5,
             center_gain_db: 0.0,
+            correlation_window_ms: CORRELATION_WINDOW_MS,
+            correlation_smooth_ms: CORRELATION_SMOOTH_MS,
             surround_level: 0.35,
             surround_width: 0.6,
             surround_delay_ms: 12.0,
+            surround_side_gain: SIDE_GAIN,
             surround_crossfeed: 0.25,
             ambience: AMBIENCE_SHARE,
+            modulation_depth_ms: MODULATION_DEPTH_MS,
+            modulation_hz: MODULATION_HZ,
+            surround_side_offset_ms: SURROUND_SIDE_OFFSET_MS,
+            back_delay_ms: BACK_DELAY_MS,
+            back_share: BACK_SHARE,
+            height_delay_ms: HEIGHT_DELAY_MS,
+            height_corner_hz: HEIGHT_CORNER_HZ,
+            height_front_share: HEIGHT_FRONT_SHARE,
+            height_middle_share: HEIGHT_MIDDLE_SHARE,
+            height_rear_share: HEIGHT_REAR_SHARE,
             lfe_source: LfeSource::Extract,
             crossover_hz: 120.0,
             lfe_gain_db: -6.0,
             sub_amount: 0.35,
+            sub_fundamental_min_hz: SUB_FUNDAMENTAL_MIN_HZ,
+            sub_fundamental_max_hz: SUB_FUNDAMENTAL_MAX_HZ,
+            sub_envelope_ms: SUB_ENVELOPE_MS,
             bass_management: true,
             bass_rolloff_hz: 200.0,
             front_left_gain_db: 0.0,
@@ -714,8 +790,11 @@ impl Default for UpmixConfig {
             height_gain_db: 0.0,
             binaural: false,
             binaural_distance: 1.0,
+            binaural_notch_depth: BINAURAL_NOTCH_DEPTH,
             peak_ceiling_db: -1.0,
             limiter: true,
+            limiter_lookahead_ms: LIMITER_LOOKAHEAD_MS,
+            limiter_release_ms: LIMITER_RELEASE_MS,
         }
     }
 }
@@ -755,18 +834,34 @@ pub struct UpmixReport {
     pub mode: String,
     pub center_extract: f64,
     pub center_gain_db: f64,
+    pub correlation_window_ms: f64,
+    pub correlation_smooth_ms: f64,
     pub measured_correlation: f64,
     pub center_level_dbfs: f64,
     pub surround_level: f64,
     pub surround_width: f64,
     pub surround_delay_ms: f64,
+    pub surround_side_gain: f64,
     pub surround_crossfeed: f64,
     pub ambience: f64,
+    pub modulation_depth_ms: f64,
+    pub modulation_hz: f64,
+    pub surround_side_offset_ms: f64,
+    pub back_delay_ms: f64,
+    pub back_share: f64,
+    pub height_delay_ms: f64,
+    pub height_corner_hz: f64,
+    pub height_front_share: f64,
+    pub height_middle_share: f64,
+    pub height_rear_share: f64,
     pub measured_surround_correlation: f64,
     pub lfe_source: String,
     pub crossover_hz: f64,
     pub lfe_gain_db: f64,
     pub lfe_level_dbfs: f64,
+    pub sub_fundamental_min_hz: f64,
+    pub sub_fundamental_max_hz: f64,
+    pub sub_envelope_ms: f64,
     pub sub_fundamental_hz: Option<f64>,
     pub sub_level_dbfs: f64,
     pub bass_management: bool,
@@ -775,9 +870,12 @@ pub struct UpmixReport {
     pub channel_groups: Map<String, Value>,
     pub binaural: bool,
     pub binaural_distance: f64,
+    pub binaural_notch_depth: f64,
     pub binaural_channels: usize,
     pub peak_ceiling_db: f64,
     pub limiter: bool,
+    pub limiter_lookahead_ms: f64,
+    pub limiter_release_ms: f64,
     pub input_peak_dbfs: f64,
     pub output_peak_dbfs: f64,
     pub limiter_reduction_db: f64,
@@ -790,49 +888,131 @@ pub struct UpmixReport {
 impl UpmixReport {
     /// The report as the JSON document the operation writes.
     pub fn to_json(&self) -> Value {
-        json!({
-            "layout": self.layout,
-            "channels": self.channels,
-            "channel_order": self.channel_order,
-            "channel_mask": self.channel_mask,
-            "source_channels": self.source_channels,
-            "source_frames": self.source_frames,
-            "output_frames": self.output_frames,
-            "sample_rate": self.sample_rate,
-            "mode": self.mode,
-            "center_extract": self.center_extract,
-            "center_gain_db": self.center_gain_db,
-            "measured_correlation": self.measured_correlation,
-            "center_level_dbfs": self.center_level_dbfs,
-            "surround_level": self.surround_level,
-            "surround_width": self.surround_width,
-            "surround_delay_ms": self.surround_delay_ms,
-            "surround_crossfeed": self.surround_crossfeed,
-            "ambience": self.ambience,
-            "measured_surround_correlation": self.measured_surround_correlation,
-            "lfe_source": self.lfe_source,
-            "crossover_hz": self.crossover_hz,
-            "lfe_gain_db": self.lfe_gain_db,
-            "lfe_level_dbfs": self.lfe_level_dbfs,
-            "sub_fundamental_hz": self.sub_fundamental_hz,
-            "sub_level_dbfs": self.sub_level_dbfs,
-            "bass_management": self.bass_management,
-            "bass_rolloff_hz": self.bass_rolloff_hz,
-            "channel_gains_db": self.channel_gains_db,
-            "channel_groups": self.channel_groups,
-            "binaural": self.binaural,
-            "binaural_distance": self.binaural_distance,
-            "binaural_channels": self.binaural_channels,
-            "peak_ceiling_db": self.peak_ceiling_db,
-            "limiter": self.limiter,
-            "input_peak_dbfs": self.input_peak_dbfs,
-            "output_peak_dbfs": self.output_peak_dbfs,
-            "limiter_reduction_db": self.limiter_reduction_db,
-            "resource_mode": self.resource_mode,
-            "workers": self.workers,
-            "processing_workers": self.processing_workers,
-            "memory_budget_bytes": self.memory_budget_bytes,
-        })
+        let mut map = Map::new();
+        map.insert("layout".into(), json!(self.layout));
+        map.insert("channels".into(), json!(self.channels));
+        map.insert("channel_order".into(), json!(self.channel_order));
+        map.insert("channel_mask".into(), json!(self.channel_mask));
+        map.insert("source_channels".into(), json!(self.source_channels));
+        map.insert("source_frames".into(), json!(self.source_frames));
+        map.insert("output_frames".into(), json!(self.output_frames));
+        map.insert("sample_rate".into(), json!(self.sample_rate));
+        map.insert("mode".into(), json!(self.mode));
+        map.insert("center_extract".into(), json!(self.center_extract));
+        map.insert("center_gain_db".into(), json!(self.center_gain_db));
+        map.insert(
+            "correlation_window_ms".into(),
+            json!(self.correlation_window_ms),
+        );
+        map.insert(
+            "correlation_smooth_ms".into(),
+            json!(self.correlation_smooth_ms),
+        );
+        map.insert(
+            "measured_correlation".into(),
+            json!(self.measured_correlation),
+        );
+        map.insert("center_level_dbfs".into(), json!(self.center_level_dbfs));
+        map.insert("surround_level".into(), json!(self.surround_level));
+        map.insert("surround_width".into(), json!(self.surround_width));
+        map.insert("surround_delay_ms".into(), json!(self.surround_delay_ms));
+        map.insert(
+            "surround_side_gain".into(),
+            json!(self.surround_side_gain),
+        );
+        map.insert(
+            "surround_crossfeed".into(),
+            json!(self.surround_crossfeed),
+        );
+        map.insert("ambience".into(), json!(self.ambience));
+        map.insert(
+            "modulation_depth_ms".into(),
+            json!(self.modulation_depth_ms),
+        );
+        map.insert("modulation_hz".into(), json!(self.modulation_hz));
+        map.insert(
+            "surround_side_offset_ms".into(),
+            json!(self.surround_side_offset_ms),
+        );
+        map.insert("back_delay_ms".into(), json!(self.back_delay_ms));
+        map.insert("back_share".into(), json!(self.back_share));
+        map.insert("height_delay_ms".into(), json!(self.height_delay_ms));
+        map.insert("height_corner_hz".into(), json!(self.height_corner_hz));
+        map.insert(
+            "height_front_share".into(),
+            json!(self.height_front_share),
+        );
+        map.insert(
+            "height_middle_share".into(),
+            json!(self.height_middle_share),
+        );
+        map.insert("height_rear_share".into(), json!(self.height_rear_share));
+        map.insert(
+            "measured_surround_correlation".into(),
+            json!(self.measured_surround_correlation),
+        );
+        map.insert("lfe_source".into(), json!(self.lfe_source));
+        map.insert("crossover_hz".into(), json!(self.crossover_hz));
+        map.insert("lfe_gain_db".into(), json!(self.lfe_gain_db));
+        map.insert("lfe_level_dbfs".into(), json!(self.lfe_level_dbfs));
+        map.insert(
+            "sub_fundamental_min_hz".into(),
+            json!(self.sub_fundamental_min_hz),
+        );
+        map.insert(
+            "sub_fundamental_max_hz".into(),
+            json!(self.sub_fundamental_max_hz),
+        );
+        map.insert("sub_envelope_ms".into(), json!(self.sub_envelope_ms));
+        map.insert(
+            "sub_fundamental_hz".into(),
+            json!(self.sub_fundamental_hz),
+        );
+        map.insert("sub_level_dbfs".into(), json!(self.sub_level_dbfs));
+        map.insert("bass_management".into(), json!(self.bass_management));
+        map.insert("bass_rolloff_hz".into(), json!(self.bass_rolloff_hz));
+        map.insert(
+            "channel_gains_db".into(),
+            Value::Object(self.channel_gains_db.clone()),
+        );
+        map.insert(
+            "channel_groups".into(),
+            Value::Object(self.channel_groups.clone()),
+        );
+        map.insert("binaural".into(), json!(self.binaural));
+        map.insert("binaural_distance".into(), json!(self.binaural_distance));
+        map.insert(
+            "binaural_notch_depth".into(),
+            json!(self.binaural_notch_depth),
+        );
+        map.insert("binaural_channels".into(), json!(self.binaural_channels));
+        map.insert("peak_ceiling_db".into(), json!(self.peak_ceiling_db));
+        map.insert("limiter".into(), json!(self.limiter));
+        map.insert(
+            "limiter_lookahead_ms".into(),
+            json!(self.limiter_lookahead_ms),
+        );
+        map.insert(
+            "limiter_release_ms".into(),
+            json!(self.limiter_release_ms),
+        );
+        map.insert("input_peak_dbfs".into(), json!(self.input_peak_dbfs));
+        map.insert("output_peak_dbfs".into(), json!(self.output_peak_dbfs));
+        map.insert(
+            "limiter_reduction_db".into(),
+            json!(self.limiter_reduction_db),
+        );
+        map.insert("resource_mode".into(), json!(self.resource_mode));
+        map.insert("workers".into(), json!(self.workers));
+        map.insert(
+            "processing_workers".into(),
+            json!(self.processing_workers),
+        );
+        map.insert(
+            "memory_budget_bytes".into(),
+            json!(self.memory_budget_bytes),
+        );
+        Value::Object(map)
     }
 }
 
@@ -952,6 +1132,8 @@ fn compute_correlation_gate(
     left: &[f64],
     right: &[f64],
     rate: u32,
+    window_ms: f64,
+    smooth_ms: f64,
     workers: usize,
     trace: ThreadTrace<'_>,
 ) -> R<Vec<f64>> {
@@ -960,7 +1142,7 @@ fn compute_correlation_gate(
     if frames == 0 {
         return Ok(gate);
     }
-    let window = (((CORRELATION_WINDOW_MS / 1000.0) * f64::from(rate)).round() as usize).max(8);
+    let window = (((window_ms.max(0.0) / 1000.0) * f64::from(rate)).round() as usize).max(8);
     let num_blocks = frames.div_ceil(CORR_BLOCK_FRAMES);
     let block_workers = workers.max(1).min(num_blocks);
 
@@ -1038,7 +1220,8 @@ fn compute_correlation_gate(
         }
     }
 
-    let smoothing = (-1.0 / ((CORRELATION_SMOOTH_MS / 1000.0) * f64::from(rate))).exp();
+    let smooth_samples = ((smooth_ms.max(1e-3) / 1000.0) * f64::from(rate)).max(1e-6);
+    let smoothing = (-1.0 / smooth_samples).exp();
     let mut smoothed = gate[0];
     gate[0] = smoothed.max(0.0);
     for slot in gate.iter_mut().skip(1) {
@@ -1141,22 +1324,20 @@ fn forward_window_extreme(values: &[f64], window: usize, largest: bool) -> R<Vec
 /// The search reads the decimated low band, so the lags it walks are the
 /// ones the fundamental lives in, and the peak of the normalised
 /// autocorrelation names the period.
-fn detect_fundamental(band: &[f64], rate: u32) -> Option<f64> {
-    if band.len() < SUB_WINDOW * 2 {
-        return None;
-    }
+fn detect_fundamental(band: &[f64], rate: u32, min_hz: f64, max_hz: f64) -> Option<f64> {
     let decimated_rate = f64::from(rate) / SUB_DECIMATION as f64;
-    let lowest_lag = (decimated_rate / SUB_FUNDAMENTAL_MAX_HZ).floor() as usize;
-    let highest_lag = (decimated_rate / SUB_FUNDAMENTAL_MIN_HZ).ceil() as usize;
-    if highest_lag <= lowest_lag || highest_lag >= SUB_WINDOW {
+    let lowest_lag = ((decimated_rate / max_hz.max(1.0)).floor() as usize).max(1);
+    let highest_lag = (decimated_rate / min_hz.max(1.0)).ceil() as usize;
+    let window = SUB_WINDOW.max(highest_lag + 64);
+    if band.len() < window * 2 || highest_lag <= lowest_lag || highest_lag >= window {
         return None;
     }
     let mut best_lag = lowest_lag;
     let mut best_score = 0.0;
-    for start in (0..band.len().saturating_sub(SUB_WINDOW * SUB_DECIMATION)).step_by(SUB_WINDOW) {
-        let mut decimated = Vec::with_capacity(SUB_WINDOW);
+    for start in (0..band.len().saturating_sub(window * SUB_DECIMATION)).step_by(window) {
+        let mut decimated = Vec::with_capacity(window);
         let mut index = start;
-        while decimated.len() < SUB_WINDOW && index < band.len() {
+        while decimated.len() < window && index < band.len() {
             let mut sum = 0.0;
             for tap in 0..SUB_DECIMATION {
                 if index + tap < band.len() {
@@ -1166,7 +1347,7 @@ fn detect_fundamental(band: &[f64], rate: u32) -> Option<f64> {
             decimated.push(sum / SUB_DECIMATION as f64);
             index += SUB_DECIMATION;
         }
-        if decimated.len() < SUB_WINDOW {
+        if decimated.len() < window {
             break;
         }
         let mut energy = 0.0;
@@ -1180,7 +1361,7 @@ fn detect_fundamental(band: &[f64], rate: u32) -> Option<f64> {
         let mut best_local_lag = lowest_lag;
         for lag in lowest_lag..=highest_lag {
             let mut sum = 0.0;
-            for offset in 0..SUB_WINDOW - lag {
+            for offset in 0..window - lag {
                 sum += decimated[offset] * decimated[offset + lag];
             }
             let score = sum / energy;
@@ -1201,8 +1382,8 @@ fn detect_fundamental(band: &[f64], rate: u32) -> Option<f64> {
 }
 
 /// The envelope of the low band, smoothed over one window.
-fn band_envelope(band: &[f64], rate: u32) -> Vec<f64> {
-    let window = ((SUB_ENVELOPE_MS / 1000.0) * f64::from(rate)).round() as usize;
+fn band_envelope(band: &[f64], rate: u32, envelope_ms: f64) -> Vec<f64> {
+    let window = ((envelope_ms.max(0.0) / 1000.0) * f64::from(rate)).round() as usize;
     let window = window.max(1);
     let mut out = vec![0.0; band.len()];
     let mut sum = 0.0;
@@ -1484,46 +1665,66 @@ pub fn estimate_working_bytes(
         0
     };
 
-    // Stage 1: left, right, mid, side, gate (+ transient stereo fold when > 2ch).
-    let stage1 = 5u64
+    let is_passthrough = config.mode == Mode::Passthrough;
+
+    // Stage 1: source stereo extraction (+ mid/side/gate for upmix modes).
+    let stage1_bufs = if is_passthrough { 2u64 } else { 5u64 };
+    let stage1 = stage1_bufs
         .checked_mul(f64_bytes)
         .and_then(|v| v.checked_add(fold_bytes))
         .ok_or_else(|| "surround_upmix: stage 1 byte count overflow".to_string())?;
 
     // Stage 2: left, right, mid, side, gate + center, front_left, front_right (peak 8 buffers)
     // plus decorrelator delay lines.
-    let depth = MODULATION_DEPTH_MS * config.surround_width.clamp(0.0, 1.0);
-    let delay_len = (((config.surround_delay_ms.max(0.0) + depth + 2.0) / 1000.0)
-        * f64::from(rate.max(1)))
-    .ceil() as u64
-        + 4;
-    let decorrelate_delay_bytes = delay_len.saturating_mul(2 * std::mem::size_of::<f64>() as u64);
-    let stage2 = 8u64
-        .checked_mul(f64_bytes)
-        .and_then(|v| v.checked_add(decorrelate_delay_bytes))
-        .ok_or_else(|| "surround_upmix: stage 2 byte count overflow".to_string())?;
+    let stage2 = if is_passthrough {
+        0
+    } else {
+        let depth = config.modulation_depth_ms.max(0.0) * config.surround_width.clamp(0.0, 1.0);
+        let delay_len = (((config.surround_delay_ms.max(0.0)
+            + depth
+            + config.surround_side_offset_ms.max(0.0)
+            + 1.0)
+            / 1000.0)
+            * f64::from(rate.max(1)))
+        .ceil() as u64
+            + 4;
+        let decorrelate_delay_bytes =
+            delay_len.saturating_mul(2 * std::mem::size_of::<f64>() as u64);
+        8u64.checked_mul(f64_bytes)
+            .and_then(|v| v.checked_add(decorrelate_delay_bytes))
+            .ok_or_else(|| "surround_upmix: stage 2 byte count overflow".to_string())?
+    };
 
     // Stage 3: mid, center, front_left, front_right, surround_left, surround_right (6)
     // + optional backs + optional heights + LFE/sub envelope.
-    let back_bufs = (if has_back_lr { 2u64 } else { 0 }) + (if has_back_c { 1 } else { 0 });
-    let height_bufs =
-        (has_h_front as u64) + (has_h_mid as u64) + (has_h_rear as u64);
-    let lfe_bufs = match config.lfe_source {
-        LfeSource::Off => has_lfe as u64,
-        LfeSource::Extract => 1,
-        LfeSource::Synthesize => 2,
+    let height_bufs = if is_passthrough {
+        0
+    } else {
+        (has_h_front as u64) + (has_h_mid as u64) + (has_h_rear as u64)
     };
-    let back_delay_len =
-        (((BACK_DELAY_MS / 1000.0) * f64::from(rate.max(1))).round() as u64) + 4;
-    let height_delay_len =
-        (((HEIGHT_DELAY_MS / 1000.0) * f64::from(rate.max(1))).round() as u64) + 4;
-    let stage3_delay_bytes = (back_delay_len.saturating_mul(2)
-        + height_delay_len.saturating_mul(3))
-    .saturating_mul(std::mem::size_of::<f64>() as u64);
-    let stage3 = (6u64 + back_bufs + height_bufs + lfe_bufs)
-        .checked_mul(f64_bytes)
-        .and_then(|v| v.checked_add(stage3_delay_bytes))
-        .ok_or_else(|| "surround_upmix: stage 3 byte count overflow".to_string())?;
+    let stage3 = if is_passthrough {
+        0
+    } else {
+        let back_bufs = (if has_back_lr { 2u64 } else { 0 }) + (if has_back_c { 1 } else { 0 });
+        let lfe_bufs = match config.lfe_source {
+            LfeSource::Off => has_lfe as u64,
+            LfeSource::Extract => 1,
+            LfeSource::Synthesize => 2,
+        };
+        let back_delay_len =
+            (((config.back_delay_ms.max(0.0) / 1000.0) * f64::from(rate.max(1))).round() as u64)
+                + 4;
+        let height_delay_len =
+            (((config.height_delay_ms.max(0.0) / 1000.0) * f64::from(rate.max(1))).round() as u64)
+                + 4;
+        let stage3_delay_bytes = (back_delay_len.saturating_mul(2)
+            + height_delay_len.saturating_mul(3))
+        .saturating_mul(std::mem::size_of::<f64>() as u64);
+        (6u64 + back_bufs + height_bufs + lfe_bufs)
+            .checked_mul(f64_bytes)
+            .and_then(|v| v.checked_add(stage3_delay_bytes))
+            .ok_or_else(|| "surround_upmix: stage 3 byte count overflow".to_string())?
+    };
 
     // Stage 4: layout speaker buses (+ optional chunked binaural render).
     let non_lfe_speakers = config
@@ -1551,7 +1752,8 @@ pub fn estimate_working_bytes(
 
     // Stage 5: output channels + limiter envelope, gain, and single forward-window buffer.
     let lookahead =
-        (((LIMITER_LOOKAHEAD_MS / 1000.0) * f64::from(rate.max(1))).round() as u64).max(1);
+        (((config.limiter_lookahead_ms.max(0.0) / 1000.0) * f64::from(rate.max(1))).round() as u64)
+            .max(1);
     let limiter_queue_bytes = if config.limiter {
         lookahead.saturating_mul(std::mem::size_of::<usize>() as u64)
     } else {
@@ -1638,261 +1840,333 @@ fn apply_leased(
         estimate_working_bytes(frames, source_channels, rate, config, include_source_bytes)?;
     let mut lease = reserve_for_policy(policy, working_bytes, "surround upmix render")?;
 
-    // Stage 1: source stereo extraction, mid/side split, correlation gate,
-    // and full-programme correlation measurement.
+    // Stage 1: source stereo extraction and full-programme correlation measurement.
     let (left, right) = source_stereo(track, proc_workers, trace)?;
-    let (mid, side) = compute_mid_side(&left, &right, proc_workers, trace)?;
     let measured_correlation = correlation_of_parallel(&left, &right, proc_workers, trace);
-    let gate = compute_correlation_gate(&left, &right, rate, proc_workers, trace)?;
 
-    // Stage 2: centre extraction, front left/right, and surround matrix.
-    let (mut center, mut front_left, mut front_right) = extract_fronts_and_center(
-        &left,
-        &right,
-        &mid,
-        &gate,
-        config.center_extract,
-        proc_workers,
-        trace,
-    )?;
-    drop(left);
-    drop(right);
-    drop(gate);
-
-    let (mut surround_left, mut surround_right) = build_surround_pair(
-        &mid,
-        &side,
-        config.surround_level,
-        config.surround_crossfeed,
-        config.ambience,
-        proc_workers,
-        trace,
-    )?;
-    drop(side);
-
-    // Stage 2b: in-place surround decorrelation (parallel across L/R).
-    if config.mode == Mode::Dpl {
-        decorrelate_in_place(
-            &mut surround_left,
-            &mut surround_right,
-            rate,
-            config.surround_delay_ms,
-            config.surround_width,
-            proc_workers,
-            trace,
-        );
-    }
-
-    // Stage 3: independent DSP buses (optional backs, optional heights, LFE/sub,
-    // and front/centre bass management) executed concurrently up to `proc_workers`.
-    let has_back_lr = config
-        .layout
-        .speakers
-        .iter()
-        .any(|s| matches!(s, Speaker::BackLeft | Speaker::BackRight));
-    let has_back_c = config
-        .layout
-        .speakers
-        .iter()
-        .any(|s| matches!(s, Speaker::BackCenter));
-    let has_h_front = config
-        .layout
-        .speakers
-        .iter()
-        .any(|s| matches!(s, Speaker::HeightFrontLeft | Speaker::HeightFrontRight));
-    let has_h_mid = config
-        .layout
-        .speakers
-        .iter()
-        .any(|s| matches!(s, Speaker::HeightMiddleLeft | Speaker::HeightMiddleRight));
-    let has_h_rear = config
-        .layout
-        .speakers
-        .iter()
-        .any(|s| matches!(s, Speaker::HeightRearLeft | Speaker::HeightRearRight));
-    let has_lfe = config
-        .layout
-        .speakers
-        .iter()
-        .any(|s| matches!(s, Speaker::LowFrequency));
-    let do_bass_mgmt = config.bass_management && config.lfe_source != LfeSource::Off;
-
-    let mut back_left: Option<Vec<f64>> = None;
-    let mut back_right: Option<Vec<f64>> = None;
-    let mut back_center: Option<Vec<f64>> = None;
-    let mut height_front: Option<Vec<f64>> = None;
-    let mut height_middle: Option<Vec<f64>> = None;
-    let mut height_rear: Option<Vec<f64>> = None;
-    let mut lfe_vec: Option<Vec<f64>> = None;
     let mut lfe_level_dbfs = -120.0f64;
     let mut sub_fundamental: Option<f64> = None;
     let mut sub_level_dbfs = -120.0f64;
+    let center_level_dbfs: f64;
+    let surround_correlation: f64;
+    let mut buses: Vec<(Speaker, Vec<f64>)> = Vec::with_capacity(config.layout.speakers.len());
 
-    {
-        let mid_ref = &mid;
-        let sl_ref = &surround_left;
-        let sr_ref = &surround_right;
-        let mut tasks: Vec<Box<dyn FnOnce() -> R<()> + Send + '_>> = Vec::new();
+    if config.mode == Mode::Passthrough {
+        // Passthrough mode: leave the source audio untouched in the front
+        // left/right channels and leave every other channel in the layout silent.
+        let mut opt_fl = Some(left);
+        let mut opt_fr = Some(right);
+        for speaker in config.layout.speakers.iter().copied() {
+            let signal = match speaker {
+                Speaker::FrontLeft => opt_fl.take().unwrap_or_default(),
+                Speaker::FrontRight => opt_fr.take().unwrap_or_default(),
+                _ => try_vec_zeroed(frames, 0.0f64, "passthrough silent speaker bus")?,
+            };
+            buses.push((speaker, signal));
+        }
+        drop(opt_fl);
+        drop(opt_fr);
+        center_level_dbfs = -120.0;
+        surround_correlation = 0.0;
+    } else {
+        let (mid, side) = compute_mid_side(&left, &right, proc_workers, trace)?;
+        let gate = compute_correlation_gate(
+            &left,
+            &right,
+            rate,
+            config.correlation_window_ms,
+            config.correlation_smooth_ms,
+            proc_workers,
+            trace,
+        )?;
 
-        if has_back_lr || has_back_c {
-            let bl_slot = &mut back_left;
-            let br_slot = &mut back_right;
-            let bc_slot = &mut back_center;
-            tasks.push(Box::new(move || {
-                let (bl, br, bc) =
-                    build_backs(sl_ref, sr_ref, rate, has_back_lr, has_back_c)?;
-                *bl_slot = bl;
-                *br_slot = br;
-                *bc_slot = bc;
-                Ok(())
-            }));
+        // Stage 2: centre extraction, front left/right, and surround matrix.
+        let (mut center, mut front_left, mut front_right) = extract_fronts_and_center(
+            &left,
+            &right,
+            &mid,
+            &gate,
+            config.center_extract,
+            db_to_gain(config.center_gain_db),
+            proc_workers,
+            trace,
+        )?;
+        drop(left);
+        drop(right);
+        drop(gate);
+
+        let (mut surround_left, mut surround_right) = build_surround_pair(
+            &mid,
+            &side,
+            config.surround_level,
+            config.surround_side_gain,
+            config.surround_crossfeed,
+            config.ambience,
+            proc_workers,
+            trace,
+        )?;
+        drop(side);
+
+        // Stage 2b: in-place surround decorrelation (parallel across L/R).
+        if config.mode == Mode::Dpl {
+            decorrelate_in_place(
+                &mut surround_left,
+                &mut surround_right,
+                rate,
+                config.surround_delay_ms,
+                config.surround_width,
+                config.modulation_depth_ms,
+                config.modulation_hz,
+                config.surround_side_offset_ms,
+                proc_workers,
+                trace,
+            );
         }
 
-        if has_h_front || has_h_mid || has_h_rear {
-            let hf_slot = &mut height_front;
-            let hm_slot = &mut height_middle;
-            let hr_slot = &mut height_rear;
-            tasks.push(Box::new(move || {
-                let (hf, hm, hr) =
-                    build_heights(mid_ref, rate, has_h_front, has_h_mid, has_h_rear)?;
-                *hf_slot = hf;
-                *hm_slot = hm;
-                *hr_slot = hr;
-                Ok(())
-            }));
+        // Stage 3: independent DSP buses (optional backs, optional heights, LFE/sub,
+        // and front/centre bass management) executed concurrently up to `proc_workers`.
+        let has_back_lr = config
+            .layout
+            .speakers
+            .iter()
+            .any(|s| matches!(s, Speaker::BackLeft | Speaker::BackRight));
+        let has_back_c = config
+            .layout
+            .speakers
+            .iter()
+            .any(|s| matches!(s, Speaker::BackCenter));
+        let has_h_front = config
+            .layout
+            .speakers
+            .iter()
+            .any(|s| matches!(s, Speaker::HeightFrontLeft | Speaker::HeightFrontRight));
+        let has_h_mid = config
+            .layout
+            .speakers
+            .iter()
+            .any(|s| matches!(s, Speaker::HeightMiddleLeft | Speaker::HeightMiddleRight));
+        let has_h_rear = config
+            .layout
+            .speakers
+            .iter()
+            .any(|s| matches!(s, Speaker::HeightRearLeft | Speaker::HeightRearRight));
+        let has_lfe = config
+            .layout
+            .speakers
+            .iter()
+            .any(|s| matches!(s, Speaker::LowFrequency));
+        let do_bass_mgmt = config.bass_management && config.lfe_source != LfeSource::Off;
+
+        let mut back_left: Option<Vec<f64>> = None;
+        let mut back_right: Option<Vec<f64>> = None;
+        let mut back_center: Option<Vec<f64>> = None;
+        let mut height_front: Option<Vec<f64>> = None;
+        let mut height_middle: Option<Vec<f64>> = None;
+        let mut height_rear: Option<Vec<f64>> = None;
+        let mut lfe_vec: Option<Vec<f64>> = None;
+
+        {
+            let mid_ref = &mid;
+            let sl_ref = &surround_left;
+            let sr_ref = &surround_right;
+            let mut tasks: Vec<Box<dyn FnOnce() -> R<()> + Send + '_>> = Vec::new();
+
+            if has_back_lr || has_back_c {
+                let bl_slot = &mut back_left;
+                let br_slot = &mut back_right;
+                let bc_slot = &mut back_center;
+                let back_delay_ms = config.back_delay_ms;
+                let back_share = config.back_share;
+                tasks.push(Box::new(move || {
+                    let (bl, br, bc) = build_backs(
+                        sl_ref,
+                        sr_ref,
+                        rate,
+                        back_delay_ms,
+                        back_share,
+                        has_back_lr,
+                        has_back_c,
+                    )?;
+                    *bl_slot = bl;
+                    *br_slot = br;
+                    *bc_slot = bc;
+                    Ok(())
+                }));
+            }
+
+            if has_h_front || has_h_mid || has_h_rear {
+                let hf_slot = &mut height_front;
+                let hm_slot = &mut height_middle;
+                let hr_slot = &mut height_rear;
+                let height_delay_ms = config.height_delay_ms;
+                let height_corner_hz = config.height_corner_hz;
+                let height_front_share = config.height_front_share;
+                let height_middle_share = config.height_middle_share;
+                let height_rear_share = config.height_rear_share;
+                tasks.push(Box::new(move || {
+                    let (hf, hm, hr) = build_heights(
+                        mid_ref,
+                        rate,
+                        height_delay_ms,
+                        height_corner_hz,
+                        height_front_share,
+                        height_middle_share,
+                        height_rear_share,
+                        has_h_front,
+                        has_h_mid,
+                        has_h_rear,
+                    )?;
+                    *hf_slot = hf;
+                    *hm_slot = hm;
+                    *hr_slot = hr;
+                    Ok(())
+                }));
+            }
+
+            if config.lfe_source != LfeSource::Off || has_lfe {
+                let lfe_slot = &mut lfe_vec;
+                let lfe_db_slot = &mut lfe_level_dbfs;
+                let sub_f_slot = &mut sub_fundamental;
+                let sub_db_slot = &mut sub_level_dbfs;
+                let lfe_source = config.lfe_source;
+                let crossover_hz = config.crossover_hz;
+                let sub_amount = config.sub_amount;
+                let sub_min_hz = config.sub_fundamental_min_hz;
+                let sub_max_hz = config.sub_fundamental_max_hz;
+                let sub_envelope_ms = config.sub_envelope_ms;
+                tasks.push(Box::new(move || {
+                    let (lfe, lfe_db, sub_f, sub_db) = build_lfe(
+                        mid_ref,
+                        rate,
+                        lfe_source,
+                        crossover_hz,
+                        sub_amount,
+                        sub_min_hz,
+                        sub_max_hz,
+                        sub_envelope_ms,
+                        has_lfe,
+                    )?;
+                    *lfe_slot = lfe;
+                    *lfe_db_slot = lfe_db;
+                    *sub_f_slot = sub_f;
+                    *sub_db_slot = sub_db;
+                    Ok(())
+                }));
+            }
+
+            if do_bass_mgmt {
+                let rolloff = config.bass_rolloff_hz;
+                let fl_ref = &mut front_left;
+                let fr_ref = &mut front_right;
+                let c_ref = &mut center;
+                tasks.push(Box::new(move || {
+                    apply_highpass_in_place(fl_ref, rate, rolloff);
+                    Ok(())
+                }));
+                tasks.push(Box::new(move || {
+                    apply_highpass_in_place(fr_ref, rate, rolloff);
+                    Ok(())
+                }));
+                tasks.push(Box::new(move || {
+                    apply_highpass_in_place(c_ref, rate, rolloff);
+                    Ok(())
+                }));
+            }
+
+            run_scoped_tasks(tasks, proc_workers, trace)?;
         }
 
-        if config.lfe_source != LfeSource::Off || has_lfe {
-            let lfe_slot = &mut lfe_vec;
-            let lfe_db_slot = &mut lfe_level_dbfs;
-            let sub_f_slot = &mut sub_fundamental;
-            let sub_db_slot = &mut sub_level_dbfs;
-            let lfe_source = config.lfe_source;
-            let crossover_hz = config.crossover_hz;
-            let sub_amount = config.sub_amount;
-            tasks.push(Box::new(move || {
-                let (lfe, lfe_db, sub_f, sub_db) =
-                    build_lfe(mid_ref, rate, lfe_source, crossover_hz, sub_amount, has_lfe)?;
-                *lfe_slot = lfe;
-                *lfe_db_slot = lfe_db;
-                *sub_f_slot = sub_f;
-                *sub_db_slot = sub_db;
-                Ok(())
-            }));
-        }
+        drop(mid);
 
         if do_bass_mgmt {
             let rolloff = config.bass_rolloff_hz;
-            let fl_ref = &mut front_left;
-            let fr_ref = &mut front_right;
-            let c_ref = &mut center;
-            tasks.push(Box::new(move || {
-                apply_highpass_in_place(fl_ref, rate, rolloff);
-                Ok(())
-            }));
-            tasks.push(Box::new(move || {
-                apply_highpass_in_place(fr_ref, rate, rolloff);
-                Ok(())
-            }));
-            tasks.push(Box::new(move || {
-                apply_highpass_in_place(c_ref, rate, rolloff);
-                Ok(())
-            }));
+            let sl_ref = &mut surround_left;
+            let sr_ref = &mut surround_right;
+            let tasks: Vec<Box<dyn FnOnce() -> R<()> + Send + '_>> = vec![
+                Box::new(move || {
+                    apply_highpass_in_place(sl_ref, rate, rolloff);
+                    Ok(())
+                }),
+                Box::new(move || {
+                    apply_highpass_in_place(sr_ref, rate, rolloff);
+                    Ok(())
+                }),
+            ];
+            run_scoped_tasks(tasks, proc_workers, trace)?;
         }
 
-        run_scoped_tasks(tasks, proc_workers, trace)?;
-    }
+        // Measure pre-speaker-gain report diagnostics before moving buses.
+        center_level_dbfs = rms_dbfs(&center);
+        surround_correlation =
+            correlation_of_parallel(&surround_left, &surround_right, proc_workers, trace);
 
-    drop(mid);
+        // Stage 4: assemble speaker buses without unnecessary clones.
+        let mut opt_fl = Some(front_left);
+        let mut opt_fr = Some(front_right);
+        let mut opt_fc = Some(center);
+        let mut opt_sl = Some(surround_left);
+        let mut opt_sr = Some(surround_right);
 
-    if do_bass_mgmt {
-        let rolloff = config.bass_rolloff_hz;
-        let sl_ref = &mut surround_left;
-        let sr_ref = &mut surround_right;
-        let tasks: Vec<Box<dyn FnOnce() -> R<()> + Send + '_>> = vec![
-            Box::new(move || {
-                apply_highpass_in_place(sl_ref, rate, rolloff);
-                Ok(())
-            }),
-            Box::new(move || {
-                apply_highpass_in_place(sr_ref, rate, rolloff);
-                Ok(())
-            }),
-        ];
-        run_scoped_tasks(tasks, proc_workers, trace)?;
-    }
-
-    // Measure pre-speaker-gain report diagnostics before moving buses.
-    let center_level_dbfs = rms_dbfs(&center);
-    let surround_correlation =
-        correlation_of_parallel(&surround_left, &surround_right, proc_workers, trace);
-
-    // Stage 4: assemble speaker buses without unnecessary clones and apply
-    // speaker gains in parallel across `proc_workers`.
-    let mut opt_fl = Some(front_left);
-    let mut opt_fr = Some(front_right);
-    let mut opt_fc = Some(center);
-    let mut opt_sl = Some(surround_left);
-    let mut opt_sr = Some(surround_right);
-
-    let mut buses: Vec<(Speaker, Vec<f64>)> = Vec::with_capacity(config.layout.speakers.len());
-    for (idx, speaker) in config.layout.speakers.iter().copied().enumerate() {
-        let remaining = &config.layout.speakers[idx + 1..];
-        let signal = match speaker {
-            Speaker::FrontLeft => opt_fl.take().unwrap_or_default(),
-            Speaker::FrontRight => opt_fr.take().unwrap_or_default(),
-            Speaker::FrontCenter => opt_fc.take().unwrap_or_default(),
-            Speaker::LowFrequency => lfe_vec.take().unwrap_or_default(),
-            Speaker::SurroundLeft => opt_sl.take().unwrap_or_default(),
-            Speaker::SurroundRight => opt_sr.take().unwrap_or_default(),
-            Speaker::BackLeft => back_left.take().unwrap_or_default(),
-            Speaker::BackRight => back_right.take().unwrap_or_default(),
-            Speaker::BackCenter => back_center.take().unwrap_or_default(),
-            Speaker::HeightFrontLeft | Speaker::HeightFrontRight => {
-                if remaining
-                    .iter()
-                    .any(|s| matches!(s, Speaker::HeightFrontLeft | Speaker::HeightFrontRight))
-                {
-                    clone_fallible(height_front.as_deref().unwrap_or(&[]), "height front bus")?
-                } else {
-                    height_front.take().unwrap_or_default()
+        for (idx, speaker) in config.layout.speakers.iter().copied().enumerate() {
+            let remaining = &config.layout.speakers[idx + 1..];
+            let signal = match speaker {
+                Speaker::FrontLeft => opt_fl.take().unwrap_or_default(),
+                Speaker::FrontRight => opt_fr.take().unwrap_or_default(),
+                Speaker::FrontCenter => opt_fc.take().unwrap_or_default(),
+                Speaker::LowFrequency => lfe_vec.take().unwrap_or_default(),
+                Speaker::SurroundLeft => opt_sl.take().unwrap_or_default(),
+                Speaker::SurroundRight => opt_sr.take().unwrap_or_default(),
+                Speaker::BackLeft => back_left.take().unwrap_or_default(),
+                Speaker::BackRight => back_right.take().unwrap_or_default(),
+                Speaker::BackCenter => back_center.take().unwrap_or_default(),
+                Speaker::HeightFrontLeft | Speaker::HeightFrontRight => {
+                    if remaining
+                        .iter()
+                        .any(|s| matches!(s, Speaker::HeightFrontLeft | Speaker::HeightFrontRight))
+                    {
+                        clone_fallible(height_front.as_deref().unwrap_or(&[]), "height front bus")?
+                    } else {
+                        height_front.take().unwrap_or_default()
+                    }
                 }
-            }
-            Speaker::HeightMiddleLeft | Speaker::HeightMiddleRight => {
-                if remaining
-                    .iter()
-                    .any(|s| matches!(s, Speaker::HeightMiddleLeft | Speaker::HeightMiddleRight))
-                {
-                    clone_fallible(height_middle.as_deref().unwrap_or(&[]), "height middle bus")?
-                } else {
-                    height_middle.take().unwrap_or_default()
+                Speaker::HeightMiddleLeft | Speaker::HeightMiddleRight => {
+                    if remaining.iter().any(|s| {
+                        matches!(s, Speaker::HeightMiddleLeft | Speaker::HeightMiddleRight)
+                    }) {
+                        clone_fallible(
+                            height_middle.as_deref().unwrap_or(&[]),
+                            "height middle bus",
+                        )?
+                    } else {
+                        height_middle.take().unwrap_or_default()
+                    }
                 }
-            }
-            Speaker::HeightRearLeft | Speaker::HeightRearRight => {
-                if remaining
-                    .iter()
-                    .any(|s| matches!(s, Speaker::HeightRearLeft | Speaker::HeightRearRight))
-                {
-                    clone_fallible(height_rear.as_deref().unwrap_or(&[]), "height rear bus")?
-                } else {
-                    height_rear.take().unwrap_or_default()
+                Speaker::HeightRearLeft | Speaker::HeightRearRight => {
+                    if remaining
+                        .iter()
+                        .any(|s| matches!(s, Speaker::HeightRearLeft | Speaker::HeightRearRight))
+                    {
+                        clone_fallible(height_rear.as_deref().unwrap_or(&[]), "height rear bus")?
+                    } else {
+                        height_rear.take().unwrap_or_default()
+                    }
                 }
-            }
-        };
-        buses.push((speaker, signal));
+            };
+            buses.push((speaker, signal));
+        }
+        drop(opt_fl);
+        drop(opt_fr);
+        drop(opt_fc);
+        drop(opt_sl);
+        drop(opt_sr);
+        drop(lfe_vec);
+        drop(back_left);
+        drop(back_right);
+        drop(back_center);
+        drop(height_front);
+        drop(height_middle);
+        drop(height_rear);
     }
-    drop(opt_fl);
-    drop(opt_fr);
-    drop(opt_fc);
-    drop(opt_sl);
-    drop(opt_sr);
-    drop(lfe_vec);
-    drop(back_left);
-    drop(back_right);
-    drop(back_center);
-    drop(height_front);
-    drop(height_middle);
-    drop(height_rear);
 
     apply_speaker_gains(&mut buses, config, proc_workers, trace);
 
@@ -1912,7 +2186,14 @@ fn apply_leased(
     };
 
     let mut channels: Vec<Vec<f64>> = if config.binaural {
-        let ears = binaural_render(&buses, rate, config.binaural_distance, proc_workers, trace)?;
+        let ears = binaural_render(
+            &buses,
+            rate,
+            config.binaural_distance,
+            config.binaural_notch_depth,
+            proc_workers,
+            trace,
+        )?;
         drop(buses);
         ears
     } else {
@@ -1923,8 +2204,10 @@ fn apply_leased(
     let input_peak = peak_of_parallel(&channels, proc_workers, trace);
     let mut limiter_reduction = 0.0;
     if config.limiter {
-        let lookahead = ((LIMITER_LOOKAHEAD_MS / 1000.0) * f64::from(rate)).round() as usize;
-        let release = ((LIMITER_RELEASE_MS / 1000.0) * f64::from(rate)).round() as usize;
+        let lookahead =
+            ((config.limiter_lookahead_ms.max(0.0) / 1000.0) * f64::from(rate)).round() as usize;
+        let release =
+            ((config.limiter_release_ms.max(0.0) / 1000.0) * f64::from(rate)).round() as usize;
         let ceiling = db_to_gain(config.peak_ceiling_db);
         let envelope = peak_envelope_parallel(&channels, frames, proc_workers, trace)?;
         let gain = limiter_gain(&envelope, ceiling, lookahead, release)?;
@@ -1992,18 +2275,34 @@ fn apply_leased(
         mode: config.mode.name().to_owned(),
         center_extract: config.center_extract,
         center_gain_db: config.center_gain_db,
+        correlation_window_ms: config.correlation_window_ms,
+        correlation_smooth_ms: config.correlation_smooth_ms,
         measured_correlation: round_to(measured_correlation, 6),
         center_level_dbfs: round_to(center_level_dbfs, 4),
         surround_level: config.surround_level,
         surround_width: config.surround_width,
         surround_delay_ms: config.surround_delay_ms,
+        surround_side_gain: config.surround_side_gain,
         surround_crossfeed: config.surround_crossfeed,
         ambience: config.ambience,
+        modulation_depth_ms: config.modulation_depth_ms,
+        modulation_hz: config.modulation_hz,
+        surround_side_offset_ms: config.surround_side_offset_ms,
+        back_delay_ms: config.back_delay_ms,
+        back_share: config.back_share,
+        height_delay_ms: config.height_delay_ms,
+        height_corner_hz: config.height_corner_hz,
+        height_front_share: config.height_front_share,
+        height_middle_share: config.height_middle_share,
+        height_rear_share: config.height_rear_share,
         measured_surround_correlation: round_to(surround_correlation, 6),
         lfe_source: config.lfe_source.name().to_owned(),
         crossover_hz: config.crossover_hz,
         lfe_gain_db: config.lfe_gain_db,
         lfe_level_dbfs: round_to(lfe_level_dbfs, 4),
+        sub_fundamental_min_hz: config.sub_fundamental_min_hz,
+        sub_fundamental_max_hz: config.sub_fundamental_max_hz,
+        sub_envelope_ms: config.sub_envelope_ms,
         sub_fundamental_hz: sub_fundamental.map(|value| round_to(value, 3)),
         sub_level_dbfs: round_to(sub_level_dbfs, 4),
         bass_management: config.bass_management,
@@ -2012,9 +2311,12 @@ fn apply_leased(
         channel_groups,
         binaural: config.binaural,
         binaural_distance: config.binaural_distance,
+        binaural_notch_depth: config.binaural_notch_depth,
         binaural_channels: if config.binaural { 2 } else { 0 },
         peak_ceiling_db: config.peak_ceiling_db,
         limiter: config.limiter,
+        limiter_lookahead_ms: config.limiter_lookahead_ms,
+        limiter_release_ms: config.limiter_release_ms,
         input_peak_dbfs: round_to(peak_dbfs(input_peak), 4),
         output_peak_dbfs: round_to(peak_dbfs(output_peak), 4),
         limiter_reduction_db: round_to(limiter_reduction, 4),
@@ -2241,6 +2543,7 @@ fn extract_fronts_and_center(
     mid: &[f64],
     gate: &[f64],
     center_mix: f64,
+    center_gain: f64,
     workers: usize,
     trace: ThreadTrace<'_>,
 ) -> R<(Vec<f64>, Vec<f64>, Vec<f64>)> {
@@ -2268,7 +2571,7 @@ fn extract_fronts_and_center(
                         trace.record();
                         for i in 0..c_dst.len() {
                             let extracted = center_mix * g_src[i] * m_src[i];
-                            c_dst[i] = extracted;
+                            c_dst[i] = extracted * center_gain;
                             fl_dst[i] = l_src[i] - extracted * 0.5;
                             fr_dst[i] = r_src[i] - extracted * 0.5;
                         }
@@ -2283,7 +2586,7 @@ fn extract_fronts_and_center(
         trace.record();
         for i in 0..frames {
             let extracted = center_mix * gate[i] * mid[i];
-            center[i] = extracted;
+            center[i] = extracted * center_gain;
             front_left[i] = left[i] - extracted * 0.5;
             front_right[i] = right[i] - extracted * 0.5;
         }
@@ -2295,6 +2598,7 @@ fn build_surround_pair(
     mid: &[f64],
     side: &[f64],
     surround_level: f64,
+    side_gain: f64,
     surround_crossfeed: f64,
     ambience_share: f64,
     workers: usize,
@@ -2323,9 +2627,9 @@ fn build_surround_pair(
                             let negative = (-s_src[i]).max(0.0);
                             let amb = ambience_share * m_src[i];
                             sl_dst[i] = surround_level
-                                * (SIDE_GAIN * positive + surround_crossfeed * negative + amb);
+                                * (side_gain * positive + surround_crossfeed * negative + amb);
                             sr_dst[i] = surround_level
-                                * (SIDE_GAIN * negative + surround_crossfeed * positive + amb);
+                                * (side_gain * negative + surround_crossfeed * positive + amb);
                         }
                     })
                 })
@@ -2341,9 +2645,9 @@ fn build_surround_pair(
             let negative = (-side[i]).max(0.0);
             let amb = ambience_share * mid[i];
             surround_left[i] = surround_level
-                * (SIDE_GAIN * positive + surround_crossfeed * negative + amb);
+                * (side_gain * positive + surround_crossfeed * negative + amb);
             surround_right[i] = surround_level
-                * (SIDE_GAIN * negative + surround_crossfeed * positive + amb);
+                * (side_gain * negative + surround_crossfeed * positive + amb);
         }
     }
     Ok((surround_left, surround_right))
@@ -2357,13 +2661,17 @@ fn decorrelate_in_place(
     rate: u32,
     base_delay_ms: f64,
     width: f64,
+    modulation_depth_ms: f64,
+    modulation_hz: f64,
+    side_offset_ms: f64,
     workers: usize,
     trace: ThreadTrace<'_>,
 ) {
-    let depth = MODULATION_DEPTH_MS * width.clamp(0.0, 1.0);
+    let depth = modulation_depth_ms.max(0.0) * width.clamp(0.0, 1.0);
     let base = base_delay_ms.max(0.0);
-    let length = (((base + depth + 2.0) / 1000.0) * f64::from(rate)).ceil() as usize + 4;
-    let step = 2.0 * PI * MODULATION_HZ / f64::from(rate);
+    let offset = side_offset_ms.max(0.0);
+    let length = (((base + depth + offset + 1.0) / 1000.0) * f64::from(rate)).ceil() as usize + 4;
+    let step = 2.0 * PI * modulation_hz.max(0.0) / f64::from(rate);
     let rate_f = f64::from(rate);
 
     let run_left = |buf: &mut [f64]| {
@@ -2372,7 +2680,7 @@ fn decorrelate_in_place(
         for (index, slot) in buf.iter_mut().enumerate() {
             let phase = step * index as f64;
             let wander = depth * phase.sin();
-            let d = (base + wander) / 1000.0 * rate_f;
+            let d = (base + wander).max(0.0) / 1000.0 * rate_f;
             *slot = delay.process(*slot, d);
         }
     };
@@ -2381,7 +2689,7 @@ fn decorrelate_in_place(
         let mut delay = FractionalDelay::new(length);
         for (index, slot) in buf.iter_mut().enumerate() {
             let phase = step * index as f64;
-            let d = (base + depth * (phase + PI).sin() + SURROUND_SIDE_OFFSET_MS) / 1000.0 * rate_f;
+            let d = (base + depth * (phase + PI).sin() + offset).max(0.0) / 1000.0 * rate_f;
             *slot = delay.process(*slot, d);
         }
     };
@@ -2403,11 +2711,13 @@ fn build_backs(
     surround_left: &[f64],
     surround_right: &[f64],
     rate: u32,
+    back_delay_ms: f64,
+    back_share: f64,
     need_lr: bool,
     need_center: bool,
 ) -> R<(Option<Vec<f64>>, Option<Vec<f64>>, Option<Vec<f64>>)> {
     let frames = surround_left.len();
-    let back_delay = ((BACK_DELAY_MS / 1000.0) * f64::from(rate)).round() as usize;
+    let back_delay = ((back_delay_ms.max(0.0) / 1000.0) * f64::from(rate)).round() as usize;
     let mut delay_left = FractionalDelay::new(back_delay + 4);
     let mut delay_right = FractionalDelay::new(back_delay + 4);
     let mut bl = if need_lr {
@@ -2426,8 +2736,8 @@ fn build_backs(
         None
     };
     for index in 0..frames {
-        let l = delay_left.process(surround_left[index], back_delay as f64) * BACK_SHARE;
-        let r = delay_right.process(surround_right[index], back_delay as f64) * BACK_SHARE;
+        let l = delay_left.process(surround_left[index], back_delay as f64) * back_share;
+        let r = delay_right.process(surround_right[index], back_delay as f64) * back_share;
         if let Some(ref mut v) = bl {
             v.push(l);
         }
@@ -2441,16 +2751,22 @@ fn build_backs(
     Ok((bl, br, bc))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_heights(
     mid: &[f64],
     rate: u32,
+    height_delay_ms: f64,
+    height_corner_hz: f64,
+    front_share: f64,
+    middle_share: f64,
+    rear_share: f64,
     need_front: bool,
     need_middle: bool,
     need_rear: bool,
 ) -> R<(Option<Vec<f64>>, Option<Vec<f64>>, Option<Vec<f64>>)> {
     let frames = mid.len();
-    let height_delay = ((HEIGHT_DELAY_MS / 1000.0) * f64::from(rate)).round() as usize;
-    let mut air_filter = OnePole::lowpass(rate, HEIGHT_CORNER_HZ);
+    let height_delay = ((height_delay_ms.max(0.0) / 1000.0) * f64::from(rate)).round() as usize;
+    let mut air_filter = OnePole::lowpass(rate, height_corner_hz);
     let mut delay = FractionalDelay::new(height_delay + 4);
     let mut middle_delay = FractionalDelay::new(height_delay + 4);
     let mut rear_delay = FractionalDelay::new(height_delay + 4);
@@ -2472,24 +2788,28 @@ fn build_heights(
     for &m in mid {
         let air = high_pass(&mut air_filter, m);
         if let Some(ref mut v) = hf {
-            v.push(delay.process(air, height_delay as f64) * HEIGHT_FRONT_SHARE);
+            v.push(delay.process(air, height_delay as f64) * front_share);
         }
         if let Some(ref mut v) = hm {
-            v.push(middle_delay.process(air, height_delay as f64) * HEIGHT_MIDDLE_SHARE);
+            v.push(middle_delay.process(air, height_delay as f64) * middle_share);
         }
         if let Some(ref mut v) = hr {
-            v.push(rear_delay.process(air, height_delay as f64) * HEIGHT_REAR_SHARE);
+            v.push(rear_delay.process(air, height_delay as f64) * rear_share);
         }
     }
     Ok((hf, hm, hr))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_lfe(
     mid: &[f64],
     rate: u32,
     lfe_source: LfeSource,
     crossover_hz: f64,
     sub_amount: f64,
+    sub_fundamental_min_hz: f64,
+    sub_fundamental_max_hz: f64,
+    sub_envelope_ms: f64,
     need_lfe_vec: bool,
 ) -> R<(Option<Vec<f64>>, f64, Option<f64>, f64)> {
     let frames = mid.len();
@@ -2509,10 +2829,15 @@ fn build_lfe(
     let mut sub_fundamental = None;
     let mut sub_sq_sum = 0.0f64;
     if lfe_source == LfeSource::Synthesize {
-        let fundamental = detect_fundamental(&low_band, rate);
+        let fundamental = detect_fundamental(
+            &low_band,
+            rate,
+            sub_fundamental_min_hz,
+            sub_fundamental_max_hz,
+        );
         sub_fundamental = fundamental.map(|value| value * 0.5);
         if let Some(sub_hz) = sub_fundamental {
-            let envelope = band_envelope(&low_band, rate);
+            let envelope = band_envelope(&low_band, rate, sub_envelope_ms);
             let mut phase: f64 = 0.0;
             let step = 2.0 * PI * sub_hz / f64::from(rate);
             for index in 0..frames {
@@ -2589,6 +2914,7 @@ fn binaural_render(
     buses: &[(Speaker, Vec<f64>)],
     rate: u32,
     distance: f64,
+    notch_depth: f64,
     workers: usize,
     trace: ThreadTrace<'_>,
 ) -> R<Vec<Vec<f64>>> {
@@ -2657,7 +2983,8 @@ fn binaural_render(
                                 for offset in 0..len {
                                     let sample = st.signal[start + offset];
                                     let notched = sample
-                                        - 0.35 * st.notch_line.process(sample, st.notch as f64);
+                                        - notch_depth
+                                            * st.notch_line.process(sample, st.notch as f64);
                                     for ear in 0..2 {
                                         let filtered = st.filters[ear].process(notched);
                                         let delayed = st.delays[ear]
@@ -2678,7 +3005,8 @@ fn binaural_render(
             for st in states.iter_mut() {
                 for offset in 0..len {
                     let sample = st.signal[start + offset];
-                    let notched = sample - 0.35 * st.notch_line.process(sample, st.notch as f64);
+                    let notched =
+                        sample - notch_depth * st.notch_line.process(sample, st.notch as f64);
                     for ear in 0..2 {
                         let filtered = st.filters[ear].process(notched);
                         let delayed = st.delays[ear]
@@ -3143,6 +3471,14 @@ fn config_of(input: &Value) -> R<UpmixConfig> {
     if let Some(value) = number_of(input, "center_gain_db")? {
         config.center_gain_db = number_in_range(value, "center_gain_db", -60.0, 12.0)?;
     }
+    if let Some(value) = number_of(input, "correlation_window_ms")? {
+        config.correlation_window_ms =
+            number_in_range(value, "correlation_window_ms", 1.0, 1_000.0)?;
+    }
+    if let Some(value) = number_of(input, "correlation_smooth_ms")? {
+        config.correlation_smooth_ms =
+            number_in_range(value, "correlation_smooth_ms", 0.1, 1_000.0)?;
+    }
     if let Some(value) = number_of(input, "surround_level")? {
         config.surround_level = number_in_range(value, "surround_level", 0.0, 2.0)?;
     }
@@ -3152,11 +3488,46 @@ fn config_of(input: &Value) -> R<UpmixConfig> {
     if let Some(value) = number_of(input, "surround_delay_ms")? {
         config.surround_delay_ms = number_in_range(value, "surround_delay_ms", 0.0, 120.0)?;
     }
+    if let Some(value) = number_of(input, "surround_side_gain")? {
+        config.surround_side_gain = number_in_range(value, "surround_side_gain", 0.0, 4.0)?;
+    }
     if let Some(value) = number_of(input, "surround_crossfeed")? {
         config.surround_crossfeed = number_in_range(value, "surround_crossfeed", 0.0, 1.0)?;
     }
     if let Some(value) = number_of(input, "ambience")? {
         config.ambience = number_in_range(value, "ambience", 0.0, 1.0)?;
+    }
+    if let Some(value) = number_of(input, "modulation_depth_ms")? {
+        config.modulation_depth_ms =
+            number_in_range(value, "modulation_depth_ms", 0.0, 100.0)?;
+    }
+    if let Some(value) = number_of(input, "modulation_hz")? {
+        config.modulation_hz = number_in_range(value, "modulation_hz", 0.0, 20.0)?;
+    }
+    if let Some(value) = number_of(input, "surround_side_offset_ms")? {
+        config.surround_side_offset_ms =
+            number_in_range(value, "surround_side_offset_ms", 0.0, 100.0)?;
+    }
+    if let Some(value) = number_of(input, "back_delay_ms")? {
+        config.back_delay_ms = number_in_range(value, "back_delay_ms", 0.0, 250.0)?;
+    }
+    if let Some(value) = number_of(input, "back_share")? {
+        config.back_share = number_in_range(value, "back_share", 0.0, 2.0)?;
+    }
+    if let Some(value) = number_of(input, "height_delay_ms")? {
+        config.height_delay_ms = number_in_range(value, "height_delay_ms", 0.0, 250.0)?;
+    }
+    if let Some(value) = number_of(input, "height_corner_hz")? {
+        config.height_corner_hz = number_in_range(value, "height_corner_hz", 20.0, 20_000.0)?;
+    }
+    if let Some(value) = number_of(input, "height_front_share")? {
+        config.height_front_share = number_in_range(value, "height_front_share", 0.0, 2.0)?;
+    }
+    if let Some(value) = number_of(input, "height_middle_share")? {
+        config.height_middle_share = number_in_range(value, "height_middle_share", 0.0, 2.0)?;
+    }
+    if let Some(value) = number_of(input, "height_rear_share")? {
+        config.height_rear_share = number_in_range(value, "height_rear_share", 0.0, 2.0)?;
     }
     if let Some(value) = number_of(input, "crossover_hz")? {
         config.crossover_hz = number_in_range(value, "crossover_hz", 20.0, 1_000.0)?;
@@ -3166,6 +3537,23 @@ fn config_of(input: &Value) -> R<UpmixConfig> {
     }
     if let Some(value) = number_of(input, "sub_amount")? {
         config.sub_amount = number_in_range(value, "sub_amount", 0.0, 1.0)?;
+    }
+    if let Some(value) = number_of(input, "sub_fundamental_min_hz")? {
+        config.sub_fundamental_min_hz =
+            number_in_range(value, "sub_fundamental_min_hz", 15.0, 500.0)?;
+    }
+    if let Some(value) = number_of(input, "sub_fundamental_max_hz")? {
+        config.sub_fundamental_max_hz =
+            number_in_range(value, "sub_fundamental_max_hz", 20.0, 1_000.0)?;
+    }
+    if config.sub_fundamental_min_hz >= config.sub_fundamental_max_hz {
+        return Err(format!(
+            "sub_fundamental_min_hz ({}) must be strictly less than sub_fundamental_max_hz ({})",
+            config.sub_fundamental_min_hz, config.sub_fundamental_max_hz
+        ));
+    }
+    if let Some(value) = number_of(input, "sub_envelope_ms")? {
+        config.sub_envelope_ms = number_in_range(value, "sub_envelope_ms", 1.0, 1_000.0)?;
     }
     if let Some(value) = number_of(input, "bass_rolloff_hz")? {
         config.bass_rolloff_hz = number_in_range(value, "bass_rolloff_hz", 20.0, 1_000.0)?;
@@ -3197,8 +3585,18 @@ fn config_of(input: &Value) -> R<UpmixConfig> {
     if let Some(value) = number_of(input, "binaural_distance")? {
         config.binaural_distance = number_in_range(value, "binaural_distance", 0.25, 2.0)?;
     }
+    if let Some(value) = number_of(input, "binaural_notch_depth")? {
+        config.binaural_notch_depth = number_in_range(value, "binaural_notch_depth", 0.0, 1.0)?;
+    }
     if let Some(value) = number_of(input, "peak_ceiling_db")? {
         config.peak_ceiling_db = number_in_range(value, "peak_ceiling_db", -24.0, 0.0)?;
+    }
+    if let Some(value) = number_of(input, "limiter_lookahead_ms")? {
+        config.limiter_lookahead_ms =
+            number_in_range(value, "limiter_lookahead_ms", 0.0, 100.0)?;
+    }
+    if let Some(value) = number_of(input, "limiter_release_ms")? {
+        config.limiter_release_ms = number_in_range(value, "limiter_release_ms", 1.0, 5_000.0)?;
     }
     config.bass_management = flag_of(input, "bass_management", config.bass_management)?;
     config.binaural = flag_of(input, "binaural", config.binaural)?;
@@ -3803,6 +4201,14 @@ pub fn operation(input: &Value) -> R<Value> {
 
 /// Check the saved defaults of the operation against the engine.
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
+    for key in values.keys() {
+        if !SAVED_DEFAULT_FIELDS.contains(&key.as_str()) {
+            return Err(format!(
+                "Unknown surround_upmix saved default field {key:?}. It reads {}.",
+                SAVED_DEFAULT_FIELDS.join(", ")
+            ));
+        }
+    }
     let config = config_of(&Value::Object(values.clone()))?;
     if config.layout.channels() < 2 {
         return Err("the layout carries fewer than two channels".to_string());
@@ -4206,5 +4612,201 @@ mod tests {
             assert_eq!(serial.report.output_peak_dbfs, parallel.report.output_peak_dbfs);
             assert_eq!(serial.report.channel_mask, parallel.report.channel_mask);
         }
+    }
+
+    #[test]
+    fn passthrough_preserves_front_channels_and_silences_all_others() {
+        let rate = 48_000u32;
+        let frames = 9_600usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for index in 0..frames {
+            let t = index as f64 / f64::from(rate);
+            let l = (2.0 * PI * 220.0 * t).sin() * 0.35;
+            let r = l + (2.0 * PI * 1_300.0 * t).sin() * 0.20;
+            samples.push(l as f32);
+            samples.push(r as f32);
+        }
+        let track = Soundtrack::new(rate, 2, samples);
+
+        for layout_name in ["5.1", "7.1.4"] {
+            let mut pt_cfg = default_config();
+            pt_cfg.layout = Layout::parse(layout_name).unwrap();
+            pt_cfg.mode = Mode::Passthrough;
+            pt_cfg.lfe_source = LfeSource::Off;
+            pt_cfg.bass_management = false;
+            pt_cfg.limiter = false;
+
+            let pt = apply(&track, &pt_cfg).expect("passthrough succeeds");
+            let ch = pt.channels;
+            assert_eq!(pt.report.mode, "passthrough");
+            assert_eq!(pt.report.center_level_dbfs, -120.0);
+            assert_eq!(pt.report.lfe_level_dbfs, -120.0);
+
+            for f in 0..frames {
+                let base = f * ch;
+                assert!(
+                    (pt.samples[base] - track.samples[f * 2]).abs() < 1e-6,
+                    "{layout_name} FL must pass through untouched at frame {f}"
+                );
+                assert!(
+                    (pt.samples[base + 1] - track.samples[f * 2 + 1]).abs() < 1e-6,
+                    "{layout_name} FR must pass through untouched at frame {f}"
+                );
+                for c in 2..ch {
+                    assert_eq!(
+                        pt.samples[base + c],
+                        0.0,
+                        "{layout_name} non-front channel {c} must be silent in passthrough mode"
+                    );
+                }
+            }
+
+            // Even with default LFE/bass management enabled, passthrough must
+            // still leave front channels intact and all non-front channels silent.
+            let mut pt_default_cfg = default_config();
+            pt_default_cfg.layout = Layout::parse(layout_name).unwrap();
+            pt_default_cfg.mode = Mode::Passthrough;
+            pt_default_cfg.limiter = false;
+            let pt_default = apply(&track, &pt_default_cfg).expect("default passthrough succeeds");
+            assert_eq!(
+                pt_default.samples, pt.samples,
+                "{layout_name} passthrough must not extract LFE or highpass fronts"
+            );
+
+            // Matrix mode must produce genuinely different audio with active center/surrounds.
+            let mut mat_cfg = pt_cfg.clone();
+            mat_cfg.mode = Mode::Matrix;
+            let mat = apply(&track, &mat_cfg).expect("matrix succeeds");
+            assert_ne!(
+                pt.samples, mat.samples,
+                "{layout_name} passthrough must differ from matrix"
+            );
+            assert!(
+                mat.report.center_level_dbfs > -60.0,
+                "{layout_name} matrix extracts center dialogue"
+            );
+
+            // Passthrough is bit-exact across serial and parallel worker counts.
+            let policy = crate::memory_budget::system_policy_for(ResourceMode::Yolo);
+            let pt_w1 = apply_with_policy(&track, &pt_cfg, &policy, 1).unwrap();
+            let pt_w4 = apply_with_policy(&track, &pt_cfg, &policy, 4).unwrap();
+            assert_eq!(pt_w1.samples, pt_w4.samples);
+        }
+    }
+
+    #[test]
+    fn configurable_dsp_parameters_change_rendered_audio() {
+        let rate = 48_000u32;
+        let frames = 24_000usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for index in 0..frames {
+            let t = index as f64 / f64::from(rate);
+            // Burst envelope on correlated dialogue + high air + low bass + stereo side
+            let env = if (index / 2_400) % 2 == 0 { 1.0 } else { 0.25 };
+            let low = 0.40 * (2.0 * PI * 80.0 * t).sin();
+            let mid = 0.35 * env * (2.0 * PI * 440.0 * t).sin();
+            let high = 0.25 * (2.0 * PI * 5_000.0 * t).sin();
+            let side = 0.25 * (2.0 * PI * 1_100.0 * t).sin();
+            samples.push((low + mid + high) as f32);
+            samples.push((low + mid + high + side) as f32);
+        }
+        let track = Soundtrack::new(rate, 2, samples);
+
+        let mut base = default_config();
+        base.layout = Layout::parse("7.1.6").unwrap();
+        base.lfe_source = LfeSource::Synthesize;
+        base.peak_ceiling_db = -6.0;
+        base.limiter = true;
+        let baseline = apply(&track, &base).expect("baseline 7.1.6 renders");
+
+        let mut cases: Vec<(&str, Box<dyn FnOnce(&mut UpmixConfig)>)> = vec![
+            ("center_gain_db", Box::new(|c| c.center_gain_db = -12.0)),
+            (
+                "correlation_window_ms",
+                Box::new(|c| c.correlation_window_ms = 5.0),
+            ),
+            (
+                "correlation_smooth_ms",
+                Box::new(|c| c.correlation_smooth_ms = 2.0),
+            ),
+            (
+                "surround_side_gain",
+                Box::new(|c| c.surround_side_gain = 1.8),
+            ),
+            (
+                "modulation_depth_ms",
+                Box::new(|c| c.modulation_depth_ms = 12.0),
+            ),
+            ("modulation_hz", Box::new(|c| c.modulation_hz = 4.5)),
+            (
+                "surround_side_offset_ms",
+                Box::new(|c| c.surround_side_offset_ms = 9.0),
+            ),
+            ("back_delay_ms", Box::new(|c| c.back_delay_ms = 25.0)),
+            ("back_share", Box::new(|c| c.back_share = 1.4)),
+            ("height_delay_ms", Box::new(|c| c.height_delay_ms = 20.0)),
+            ("height_corner_hz", Box::new(|c| c.height_corner_hz = 6_000.0)),
+            ("height_front_share", Box::new(|c| c.height_front_share = 0.2)),
+            ("height_middle_share", Box::new(|c| c.height_middle_share = 1.5)),
+            ("height_rear_share", Box::new(|c| c.height_rear_share = 1.6)),
+            (
+                "limiter_lookahead_ms",
+                Box::new(|c| c.limiter_lookahead_ms = 25.0),
+            ),
+            (
+                "limiter_release_ms",
+                Box::new(|c| c.limiter_release_ms = 400.0),
+            ),
+            (
+                "sub_fundamental_min_hz",
+                Box::new(|c| c.sub_fundamental_min_hz = 100.0),
+            ),
+            ("sub_envelope_ms", Box::new(|c| c.sub_envelope_ms = 250.0)),
+        ];
+
+        for (label, mutate) in cases.drain(..) {
+            let mut cfg = base.clone();
+            mutate(&mut cfg);
+            let variant = apply(&track, &cfg).expect(label);
+            let max_diff = baseline
+                .samples
+                .iter()
+                .zip(variant.samples.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff > 1e-4,
+                "DSP parameter {label} must audibly affect rendered samples (max_diff={max_diff})"
+            );
+        }
+
+        // Verify binaural_notch_depth affects binaural output.
+        let mut bin_base = default_config();
+        bin_base.binaural = true;
+        let b0 = apply(&track, &bin_base).expect("binaural default");
+        let mut bin_mod = bin_base.clone();
+        bin_mod.binaural_notch_depth = 0.0;
+        let b1 = apply(&track, &bin_mod).expect("binaural zero notch");
+        let bin_diff = b0
+            .samples
+            .iter()
+            .zip(b1.samples.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            bin_diff > 1e-4,
+            "binaural_notch_depth must affect binaural output (diff={bin_diff})"
+        );
+
+        // Verify sub_fundamental_min_hz >= sub_fundamental_max_hz is rejected.
+        let invalid = json!({
+            "sub_fundamental_min_hz": 180.0,
+            "sub_fundamental_max_hz": 120.0,
+        });
+        let err = config_of(&invalid).expect_err("inverted sub search band must be refused");
+        assert!(
+            err.contains("sub_fundamental_min_hz") && err.contains("sub_fundamental_max_hz"),
+            "{err}"
+        );
     }
 }

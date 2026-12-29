@@ -17600,29 +17600,72 @@ impl App {
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
-                        ("surround_upmix", "center_gain_db") => "Centre level (dB)".into(),
+                        ("surround_upmix", "center_gain_db") => "Centre extract gain (dB)".into(),
+                        ("surround_upmix", "correlation_window_ms") => {
+                            "Correlation window (ms)".into()
+                        }
+                        ("surround_upmix", "correlation_smooth_ms") => {
+                            "Correlation smooth (ms)".into()
+                        }
                         ("surround_upmix", "surround_level") => "Surround level".into(),
                         ("surround_upmix", "surround_width") => "Surround width".into(),
                         ("surround_upmix", "surround_delay_ms") => "Surround delay (ms)".into(),
+                        ("surround_upmix", "surround_side_gain") => "Surround side gain".into(),
                         ("surround_upmix", "surround_crossfeed") => "Surround crossfeed".into(),
                         ("surround_upmix", "ambience") => "Ambience".into(),
+                        ("surround_upmix", "modulation_depth_ms") => {
+                            "Modulation depth (ms)".into()
+                        }
+                        ("surround_upmix", "modulation_hz") => "Modulation rate (Hz)".into(),
+                        ("surround_upmix", "surround_side_offset_ms") => {
+                            "Surround side offset (ms)".into()
+                        }
+                        ("surround_upmix", "back_delay_ms") => "Back delay (ms)".into(),
+                        ("surround_upmix", "back_share") => "Back share".into(),
+                        ("surround_upmix", "height_delay_ms") => "Height delay (ms)".into(),
+                        ("surround_upmix", "height_corner_hz") => "Height corner (Hz)".into(),
+                        ("surround_upmix", "height_front_share") => "Height front share".into(),
+                        ("surround_upmix", "height_middle_share") => "Height middle share".into(),
+                        ("surround_upmix", "height_rear_share") => "Height rear share".into(),
                         ("surround_upmix", "lfe_source") => "Low frequency source".into(),
                         ("surround_upmix", "crossover_hz") => "Crossover (Hz)".into(),
                         ("surround_upmix", "lfe_gain_db") => "Low frequency level (dB)".into(),
                         ("surround_upmix", "sub_amount") => "Sub octave amount".into(),
+                        ("surround_upmix", "sub_fundamental_min_hz") => {
+                            "Sub search min (Hz)".into()
+                        }
+                        ("surround_upmix", "sub_fundamental_max_hz") => {
+                            "Sub search max (Hz)".into()
+                        }
+                        ("surround_upmix", "sub_envelope_ms") => "Sub envelope (ms)".into(),
                         ("surround_upmix", "bass_management") => "Bass management".into(),
                         ("surround_upmix", "bass_rolloff_hz") => "Bass rolloff (Hz)".into(),
                         ("surround_upmix", "front_left_gain_db") => "Front left level (dB)".into(),
-                        ("surround_upmix", "front_right_gain_db") => "Front right level (dB)".into(),
-                        ("surround_upmix", "front_center_gain_db") => "Centre level (dB)".into(),
-                        ("surround_upmix", "surround_left_gain_db") => "Surround left level (dB)".into(),
-                        ("surround_upmix", "surround_right_gain_db") => "Surround right level (dB)".into(),
+                        ("surround_upmix", "front_right_gain_db") => {
+                            "Front right level (dB)".into()
+                        }
+                        ("surround_upmix", "front_center_gain_db") => {
+                            "Front centre level (dB)".into()
+                        }
+                        ("surround_upmix", "surround_left_gain_db") => {
+                            "Surround left level (dB)".into()
+                        }
+                        ("surround_upmix", "surround_right_gain_db") => {
+                            "Surround right level (dB)".into()
+                        }
                         ("surround_upmix", "back_gain_db") => "Back level (dB)".into(),
                         ("surround_upmix", "height_gain_db") => "Height level (dB)".into(),
                         ("surround_upmix", "binaural") => "Binaural headphone render".into(),
                         ("surround_upmix", "binaural_distance") => "Listener distance".into(),
+                        ("surround_upmix", "binaural_notch_depth") => {
+                            "Binaural notch depth".into()
+                        }
                         ("surround_upmix", "peak_ceiling_db") => "Peak ceiling (dBFS)".into(),
                         ("surround_upmix", "limiter") => "Peak limiter".into(),
+                        ("surround_upmix", "limiter_lookahead_ms") => {
+                            "Limiter lookahead (ms)".into()
+                        }
+                        ("surround_upmix", "limiter_release_ms") => "Limiter release (ms)".into(),
                         ("surround_upmix", "resource_mode") => "Resource mode".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
@@ -29351,9 +29394,28 @@ mod operation_tests {
             "op:field:source",
             "op:field:output",
             "op:field:center_extract",
+            "op:field:correlation_window_ms",
+            "op:field:correlation_smooth_ms",
             "op:field:surround_level",
+            "op:field:surround_side_gain",
+            "op:field:modulation_depth_ms",
+            "op:field:modulation_hz",
+            "op:field:surround_side_offset_ms",
+            "op:field:back_delay_ms",
+            "op:field:back_share",
+            "op:field:height_delay_ms",
+            "op:field:height_corner_hz",
+            "op:field:height_front_share",
+            "op:field:height_middle_share",
+            "op:field:height_rear_share",
             "op:field:crossover_hz",
+            "op:field:sub_fundamental_min_hz",
+            "op:field:sub_fundamental_max_hz",
+            "op:field:sub_envelope_ms",
+            "op:field:binaural_notch_depth",
             "op:field:peak_ceiling_db",
+            "op:field:limiter_lookahead_ms",
+            "op:field:limiter_release_ms",
             "op:toggle:bass_management",
             "op:toggle:binaural",
             "op:toggle:limiter",
@@ -29366,6 +29428,10 @@ mod operation_tests {
                 .any(|action| action.starts_with("op:choice:layout:")),
             "the panel offers the layout choices"
         );
+        assert!(
+            reached.contains("op:choice:mode:passthrough"),
+            "the panel offers passthrough mode"
+        );
 
         app.action("op:fields:0").unwrap();
         app.action("op:field:source").unwrap();
@@ -29373,6 +29439,12 @@ mod operation_tests {
         let out = data.path.join("surround.wav");
         app.action("op:field:output").unwrap();
         app.input(out.to_str().unwrap());
+        app.operation
+            .fields
+            .insert("modulation_depth_ms".into(), "7.5".into());
+        app.operation
+            .fields
+            .insert("limiter_lookahead_ms".into(), "12.0".into());
         execute(&mut app, &mut canvas);
         assert!(out.is_file(), "{}", app.operation.result);
         let upmix: OperationValue =
@@ -29381,6 +29453,14 @@ mod operation_tests {
         assert_eq!(
             upmix["files"][0]["report"]["channels"],
             serde_json::json!(6)
+        );
+        assert_eq!(
+            upmix["files"][0]["report"]["modulation_depth_ms"],
+            serde_json::json!(7.5)
+        );
+        assert_eq!(
+            upmix["files"][0]["report"]["limiter_lookahead_ms"],
+            serde_json::json!(12.0)
         );
         let (lines, _) = operation_result_lines(
             "surround_upmix",
@@ -29397,6 +29477,22 @@ mod operation_tests {
             lines.iter().all(|line| !line.trim_start().starts_with('{')),
             "{lines:?}"
         );
+
+        // Passthrough mode selected via the panel keeps audio in FL/FR and leaves
+        // FC/LFE/SL/SR silent.
+        let pt_out = data.path.join("passthrough.wav");
+        app.operation.output = pt_out.to_str().unwrap().to_owned();
+        app.action("op:choice:mode:passthrough").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(pt_out.is_file(), "{}", app.operation.result);
+        let pt_doc: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(pt_doc["mode"], serde_json::json!("passthrough"));
+        assert_eq!(
+            pt_doc["files"][0]["report"]["center_level_dbfs"],
+            serde_json::json!(-120.0)
+        );
+        app.action("op:choice:mode:dpl").unwrap();
 
         // An out-of-range centre extraction is refused, names the field,
         // and leaves no delivery behind.
