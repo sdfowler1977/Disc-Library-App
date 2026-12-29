@@ -1382,7 +1382,15 @@ impl BatchQueue {
             }
         }
         self.sync_ledger_mode();
-        self.checkpoint()
+        self.checkpoint()?;
+        let item = &self.items[id];
+        if item.phase.terminal() {
+            use disc_library::job_notifications::{finished, Event, Kind};
+            let kind = if is_disc { Kind::Disc } else { Kind::Conversion };
+            let event = if item.phase == Phase::Done { Event::Success } else { Event::Failure };
+            finished(kind, event, &item.title, Some(id), item.phase.name());
+        }
+        Ok(())
     }
 
     /// The disc items that completed while auto-eject was on and have not
@@ -1984,6 +1992,29 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(queue.counts().done, 4);
+    }
+
+    #[test]
+    fn job_notifications_follow_terminal_checkpoints_without_draining_ejects() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("batch-notifications");
+        let path = data.path.join("batch.json");
+        let policy = Policy { auto_eject: true, ..Policy::default() };
+        let mut queue = BatchQueue::open_with(&path, policy).unwrap();
+        let item = queue.enqueue_disc("Feature", "reader", "MOVIE").unwrap();
+        queue.start(&item.id, at(1_000)).unwrap();
+        queue.finish(&item.id, Outcome::retry("busy"), at(2_000)).unwrap();
+        let history = || disc_library::job_notifications::history(&data.path, 0, 0).unwrap();
+        assert_eq!(history()["total"], 0);
+        let deadline = queue.next_wakeup().unwrap();
+        queue.start(&item.id, deadline).unwrap();
+        queue.finish(&item.id, Outcome::done(), deadline).unwrap();
+        let current = history();
+        assert_eq!(current["total"], 1);
+        assert_eq!(current["entries"][0]["job_id"], item.id);
+        assert_eq!(current["entries"][0]["event"], "success");
+        assert_eq!(queue.take_eject_requests().unwrap(), vec![item.id]);
+        assert_eq!(history(), current);
     }
 
     #[test]
