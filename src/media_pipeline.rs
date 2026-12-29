@@ -3385,84 +3385,31 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     ))
 }
 
-/// Decode the pictures of a source and hand them out one at a time.
-///
-/// The pictures are scaled to fit a 640 by 360 frame, which is the shape the
-/// preview surface expects. The callback is given the picture, the size the
-/// picture carries and the time it appears at, and returns false to stop the
-/// preview. The size travels with the picture because a picture that keeps a
-/// ratio other than the frame's is smaller than the frame, and a surface that
-/// does not know the size would read past the end of the picture.
-pub fn preview_stream(
-    source: &Path,
-    mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
+fn stream_preview_video_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    on_frame: impl FnMut(usize, h264::DecodedYuvFrame) -> R<bool>,
 ) -> R<()> {
-    if matches!(source::detect(source)?, SourceKind::Mp4) {
-        let tracks = mp4::read_tracks(source)?;
-        let video = tracks
-            .iter()
-            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3" | "av01"))
-            .ok_or("Preview requires an AVC or AV1 picture track")?;
-        if video.sizes.is_empty() || video.timescale == 0 || video.sample_delta == 0 {
-            return Err("The movie has no timed pictures".into());
-        }
-        let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        let topology = active_topology(crate::overrides::accelerators_enabled());
-        video_track::stream_ordered_platform_video_frames(&mut file, video, |index, picture| {
-            let (w, h) = fit(picture.width, picture.height);
-            let (y, u, v) = if (w, h) == (picture.width, picture.height) {
-                (picture.y, picture.u, picture.v)
-            } else {
-                scale::upscale_yuv420p(
-                    &topology, &picture.y, &picture.u, &picture.v,
-                    picture.width, picture.height, w, h,
-                )
-            };
-            let ticks = index as i128 * i128::from(video.sample_delta);
-            let ms = i64::try_from(ticks * 1000 / i128::from(video.timescale))
-                .map_err(|_| "Picture time exceeds the preview clock")?;
-            Ok(frame(to_rgba(&y, &u, &v, w, h), (w as u32, h as u32), ms))
-        })?;
-        return Ok(());
+    #[cfg(windows)]
+    {
+        video_track::stream_ordered_video_frames_from(file, video, start, on_frame)
     }
-    let es = read_video(source)?;
-    let fps = frame_rate(source::probe(source)?.fps).max(1);
-    let topology = active_topology(crate::overrides::accelerators_enabled());
-    let mut reader = Mpeg2Reader::new();
-    reader.push(&es);
-    reader.finish();
-    let mut index = 0i64;
-    loop {
-        let pictures = reader.next_pictures()?;
-        if pictures.is_empty() {
-            break;
-        }
-        for picture in pictures {
-            let (dw, dh) = fit(picture.width, picture.height);
-            let (y, u, v) = if dw == picture.width && dh == picture.height {
-                (picture.y, picture.cb, picture.cr)
+    #[cfg(not(windows))]
+    {
+        if matches!(video.codec.as_str(), "avc1" | "avc3") {
+            if hw_decode::disabled_reason().is_none() {
+                analysis::stream_ordered_avc_frames_from(file, video, start, on_frame)
             } else {
-                scale::upscale_yuv420p(
-                    &topology,
-                    &picture.y,
-                    &picture.cb,
-                    &picture.cr,
-                    picture.width,
-                    picture.height,
-                    dw,
-                    dh,
-                )
-            };
-            let pixels = to_rgba(&y, &u, &v, dw, dh);
-            let at = index * 1000 / i64::from(fps);
-            if !frame(pixels, (dw as u32, dh as u32), at) {
-                return Ok(());
+                video_track::stream_ordered_video_frames_from(file, video, start, on_frame)
             }
-            index += 1;
+        } else {
+            video_track::stream_ordered_platform_video_frames(file, video, on_frame)
         }
     }
-    Ok(())
 }
+
+include!("media_pipeline/preview_stream.rs");
 
 /// Read the video of a source into one elementary stream.
 fn read_video(source: &Path) -> R<Vec<u8>> {
