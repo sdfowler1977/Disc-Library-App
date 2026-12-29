@@ -81,6 +81,7 @@ mod smart_crop;
 mod spherical_video;
 mod series;
 mod subtitles_chapters;
+mod subtitle_alignment;
 mod series_planner;
 mod timecode_slate;
 #[allow(dead_code)] mod sr_engine;

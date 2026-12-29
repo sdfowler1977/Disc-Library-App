@@ -646,6 +646,7 @@ fn write_isobmff(
     tracks: &[Soundtrack],
     default_flags: Option<&[bool]>,
     bitrate_kbps: u32,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<(), String> {
     let (w, h, fps_int) = match video {
         Some(v) => {
@@ -721,6 +722,30 @@ fn write_isobmff(
             for frame in enc.encode_pcm_f32(&pcm, 0) {
                 writer.write_audio_sample(idx, &frame.data)?;
             }
+        }
+    }
+
+    if let Some((name, cues)) = subtitle {
+        let language = tracks.first().map(|track| track.language).unwrap_or(*b"und");
+        let idx = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+            name: name.to_owned(),
+            language_iso639_2: language,
+            width: w,
+            height: h,
+            palette_yuv: [0u8; 64],
+            enabled: true,
+        });
+        for (start_ms, end_ms, text) in cues {
+            let length = u16::try_from(text.len()).map_err(|_| {
+                format!(
+                    "The subtitle line at {start_ms} ms is wider than the timed-text record carries"
+                )
+            })?;
+            let mut sample = Vec::with_capacity(2 + text.len());
+            sample.extend_from_slice(&length.to_be_bytes());
+            sample.extend_from_slice(text.as_bytes());
+            let duration = end_ms.saturating_sub(*start_ms).max(1);
+            writer.write_subtitle_sample(idx, *start_ms, duration, &sample)?;
         }
     }
 
@@ -1074,7 +1099,38 @@ pub fn write_media(
     format_opt: Option<&str>,
     bitrate_kbps: u32,
 ) -> Result<WriteReceipt, String> {
-    write_media_inner(path, program, true, None, format_opt, bitrate_kbps)
+    write_media_inner(path, program, true, None, format_opt, bitrate_kbps, None)
+}
+
+/// Write a `MediaProgram` with one embedded timed-text subtitle track.
+///
+/// The subtitle track muxes as the MP4/MOV `sbtl`/`tx3g` timed text every
+/// player reads; every other format refuses it. `subtitle` names the track
+/// and carries `(start_ms, end_ms, text)` triples in presentation order.
+pub fn write_media_with_subtitles(
+    path: &Path,
+    program: &MediaProgram,
+    subtitle_name: &str,
+    subtitle: &[(u64, u64, String)],
+    format_opt: Option<&str>,
+) -> Result<WriteReceipt, String> {
+    let format = AudioFormat::resolve_output(path, format_opt)?;
+    if !matches!(format, AudioFormat::Mp4 | AudioFormat::Mov) {
+        return Err(format!(
+            "A timed-text subtitle track muxes into MP4 or MOV, but {} resolves to {}",
+            path.display(),
+            format.extension()
+        ));
+    }
+    write_media_inner(
+        path,
+        program,
+        true,
+        None,
+        format_opt,
+        0,
+        Some((subtitle_name, subtitle)),
+    )
 }
 
 /// Write a `MediaProgram` while preserving the caller's exact track order and
@@ -1094,8 +1150,13 @@ pub fn write_media_preserving_order(
         Some(default_flags),
         format_opt,
         bitrate_kbps,
+        None,
     )
 }
+
+/// The optional timed-text subtitle track: its name and its
+/// `(start_ms, end_ms, text)` samples in presentation order.
+type SubtitleTrack<'a> = Option<(&'a str, &'a [(u64, u64, String)])>;
 
 fn write_media_inner(
     path: &Path,
@@ -1104,6 +1165,7 @@ fn write_media_inner(
     default_flags: Option<&[bool]>,
     format_opt: Option<&str>,
     bitrate_kbps: u32,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<WriteReceipt, String> {
     refuse_parent_dir_segments(path, "output")?;
     if path.exists() || path.symlink_metadata().is_ok() {
@@ -1186,6 +1248,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::M4a => write_isobmff(
             path,
@@ -1195,6 +1258,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::Mp3 => {
             let bytes = mpeg_audio::encode_mp3(&soundtrack_to_pcm(primary), bitrate_kbps)?;
@@ -1240,6 +1304,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::Mov => write_isobmff(
             path,
@@ -1249,8 +1314,17 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
-        AudioFormat::Mkv => write_matroska(path, encoded_video.as_ref(), &tracks, default_flags),
+        AudioFormat::Mkv => {
+            if subtitle.is_some() {
+                return Err(
+                    "A timed-text subtitle track muxes into MP4 or MOV, but MKV was requested"
+                        .to_string(),
+                );
+            }
+            write_matroska(path, encoded_video.as_ref(), &tracks, default_flags)
+        }
     };
 
     if let Err(err) = write_res {
