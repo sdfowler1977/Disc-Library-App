@@ -1349,20 +1349,99 @@ fn mpeg_ts_live_studio_recording_sustains_realtime_framerate() {
     assert_eq!(bytes[0], 0x47, "MPEG-TS missing 0x47 sync byte");
     assert_eq!(bytes[188], 0x47, "MPEG-TS missing second packet 0x47 sync byte");
 
-    let probe = ffprobe_json(&out_path);
-    let fmt_name = probe["format"]["format_name"].as_str().unwrap();
-    assert!(
-        fmt_name.contains("mpegts"),
-        "ts: expected format containing mpegts, got {fmt_name}"
+    let kind = disc_library::media_pipeline::source::detect(&out_path)
+        .expect("in-house source::detect failed on MPEG-TS recording");
+    assert_eq!(
+        kind,
+        disc_library::media_pipeline::source::SourceKind::TransportStream,
+        "ts: expected TransportStream container"
     );
-    let streams = probe["streams"].as_array().unwrap();
+    let info = disc_library::media_pipeline::source::probe(&out_path)
+        .expect("in-house source::probe failed on MPEG-TS recording");
+    assert_eq!(
+        info.video,
+        disc_library::media_pipeline::source::VIDEO_H264,
+        "ts: expected h264 video stream, got {info:?}"
+    );
+    assert_eq!(
+        info.audio,
+        disc_library::media_pipeline::source::AUDIO_AC3,
+        "ts: expected ac3 audio stream, got {info:?}"
+    );
+    assert_eq!(info.size, (96, 64), "ts: unexpected probed video dimensions");
+
+    let mut demuxer = disc_library::media_pipeline::transport::TsDemuxer::open(&out_path)
+        .expect("in-house TsDemuxer::open failed");
+    assert_eq!(demuxer.packet_size(), 188, "ts: expected 188-byte TS packets");
+
+    let mut h264_decoder =
+        disc_library::media_pipeline::h264::AnnexBH264StreamDecoder::new(16);
+    let mut ac3_decoder = disc_library::media_pipeline::ac3::Ac3StreamDecoder::new();
+    let mut video_bytes = 0usize;
+    let mut audio_bytes = 0usize;
+    let mut decoded_video_frames = 0usize;
+    let mut decoded_audio_samples = Vec::<f32>::new();
+
+    while let Some(chunk) = demuxer
+        .next_chunk()
+        .expect("in-house TsDemuxer::next_chunk failed")
+    {
+        match chunk.codec {
+            disc_library::media_pipeline::transport::Codec::H264 => {
+                video_bytes += chunk.data.len();
+                h264_decoder
+                    .push(&chunk.data)
+                    .expect("in-house H.264 stream decode failed");
+                while let Some(frame) = h264_decoder.next_frame() {
+                    assert_eq!(frame.width, 96, "ts: decoded frame width mismatch");
+                    assert_eq!(frame.height, 64, "ts: decoded frame height mismatch");
+                    assert_eq!(frame.y.len(), 96 * 64, "ts: decoded luma plane length mismatch");
+                    decoded_video_frames += 1;
+                }
+            }
+            disc_library::media_pipeline::transport::Codec::Ac3 => {
+                audio_bytes += chunk.data.len();
+                ac3_decoder
+                    .decode_chunk(&chunk.data, &mut decoded_audio_samples)
+                    .expect("in-house AC-3 stream decode failed");
+            }
+            _ => {}
+        }
+    }
+
+    h264_decoder
+        .finish()
+        .expect("in-house H.264 decoder finish failed");
+    while let Some(frame) = h264_decoder.next_frame() {
+        assert_eq!(frame.width, 96, "ts: decoded frame width mismatch");
+        assert_eq!(frame.height, 64, "ts: decoded frame height mismatch");
+        assert_eq!(frame.y.len(), 96 * 64, "ts: decoded luma plane length mismatch");
+        decoded_video_frames += 1;
+    }
+    ac3_decoder
+        .finish()
+        .expect("in-house AC-3 decoder finish failed");
+
+    assert!(video_bytes > 0, "ts: demuxed no H.264 elementary stream bytes");
+    assert!(audio_bytes > 0, "ts: demuxed no AC-3 elementary stream bytes");
     assert!(
-        streams.iter().any(|s| s["codec_name"] == "h264"),
-        "ts: expected h264 video stream, got {streams:?}"
+        decoded_video_frames >= 12,
+        "ts: expected at least 12 decoded H.264 frames, got {decoded_video_frames}"
     );
     assert!(
-        streams.iter().any(|s| s["codec_name"] == "ac3"),
-        "ts: expected ac3 audio stream, got {streams:?}"
+        ac3_decoder.sample_rate().is_some(),
+        "ts: AC-3 decoder did not report sample rate"
     );
-    assert_ffmpeg_decodes_cleanly(&out_path);
+    assert!(
+        ac3_decoder.channels().is_some_and(|ch| ch >= 1),
+        "ts: AC-3 decoder did not report valid channel count"
+    );
+    assert!(
+        !decoded_audio_samples.is_empty(),
+        "ts: AC-3 decoder produced no audio samples"
+    );
+    assert!(
+        decoded_audio_samples.iter().all(|s| s.is_finite()),
+        "ts: decoded AC-3 samples contain non-finite values"
+    );
 }
