@@ -2473,6 +2473,7 @@ pub fn apply_with_policy(
     output.language = track.language;
     output.name = track.name.clone();
     output.source_pcm_bits = track.source_pcm_bits;
+    output.source_pcm_float = track.source_pcm_float;
 
     let report = ReverbReport {
         engine: config.engine.name().to_string(),
@@ -2978,6 +2979,7 @@ fn fold_to_stereo(track: &Soundtrack) -> Soundtrack {
     folded.language = track.language;
     folded.name = track.name.clone();
     folded.source_pcm_bits = track.source_pcm_bits;
+    folded.source_pcm_float = track.source_pcm_float;
     folded
 }
 

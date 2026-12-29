@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:269ad9d2d96865590f641a0f29ae08c8e018d50ad61e1010db7071c0747af831",
+  "content_digest": "sha256:45ecce0d2f08cd8b4b1db941a71cfa5fc664f2a1de044dd8585874ff8b5accc7",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1829,6 +1829,33 @@
         "container:choice:auto|mp4|mov",
         "fade_in_ms:uint",
         "fade_out_ms:uint"
+      ]
+    },
+    "audio_visualization": {
+      "label": "Audio visualization",
+      "fields": [
+        "source:path",
+        "output:path",
+        "background:path",
+        "title:text",
+        "show_title:bool",
+        "width:uint",
+        "height:uint",
+        "fps:uint",
+        "denominator:uint",
+        "fft_size:uint",
+        "smoothing:float",
+        "frequency_scale:choice:linear|log",
+        "colors:choice:default|ember|ocean|mono",
+        "codec:choice:auto|h264|rdd36",
+        "container:choice:auto|mp4|mov",
+        "rdd36_profile:choice:proxy|lt|standard|hq|4444|4444_xq",
+        "h264_rate_control:choice:crf|cqp|vbr|cbr|lossless",
+        "h264_crf:uint",
+        "h264_bitrate_kbps:uint",
+        "audio_track_mode:choice:select|mix",
+        "audio_track:uint",
+        "workers:uint"
       ]
     },
     "render_queue": {
