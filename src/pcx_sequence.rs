@@ -22,7 +22,7 @@ use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionVideoReade
 use crate::media_pipeline::compute;
 use crate::media_pipeline::mp4::Mp4Writer;
 use crate::media_pipeline::types::MediaTags;
-use crate::memory_budget::reserve_host_memory;
+use crate::memory_budget::{reserve_host_chunk, reserve_host_memory, HostMemoryLease};
 use crate::time_remap::Picture;
 use disc_library::pcx::{self, Compression, Image, PixelFormat};
 
@@ -575,17 +575,22 @@ fn frame_to_image(frame: &PrecisionFrame, alpha: AlphaChoice) -> Result<(Image, 
             }
             None
         }
-        AlphaChoice::Keep => picture.alpha().map(|plane| {
-            let mut out = Vec::with_capacity(plane.len());
-            for &sample in plane {
-                let a8 = (sample >> 8) as u8;
-                if u16::from(a8) * 257 != sample {
-                    exact = false;
+        AlphaChoice::Keep => match picture.alpha() {
+            Some(plane) => {
+                let mut out = Vec::new();
+                out.try_reserve_exact(plane.len())
+                    .map_err(|e| format!("{OPERATION_NAME}: cannot allocate alpha plane: {e}"))?;
+                for &sample in plane {
+                    let a8 = (sample >> 8) as u8;
+                    if u16::from(a8) * 257 != sample {
+                        exact = false;
+                    }
+                    out.push(a8);
                 }
-                out.push(a8);
+                Some(out)
             }
-            out
-        }),
+            None => None,
+        },
     };
     let image = Image::new(picture.width(), picture.height(), rgb, plane)?;
     Ok((image, exact))
@@ -614,6 +619,66 @@ fn reader_peak(
                 + count * (frame + pixels * 3 + 24),
         )
     }
+}
+
+/// Per-worker host memory held outside `pcx::encode` during sequence export:
+/// one batch frame, one streaming reader cache entry when applicable,
+/// `frame_to_image` conversion buffers, and the collected result slot.
+fn export_non_encode_slot_bytes(
+    header: &crate::footage::PrecisionHeader,
+    alpha: AlphaChoice,
+) -> Result<u64, String> {
+    let pixels = (header.width as u128)
+        .checked_mul(header.height as u128)
+        .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+    let frame = pixels * 8 + std::mem::size_of::<PrecisionFrame>() as u128;
+    let cache_frame = if header.supports_streaming { frame } else { 0 };
+    let yuv_conversion = if header.is_native_yuv { frame } else { 0 };
+    let image_rgb = pixels * 3;
+    let image_alpha = if alpha == AlphaChoice::Keep && header.has_alpha {
+        pixels
+    } else {
+        0
+    };
+    let result_slot =
+        std::mem::size_of::<Result<(pcx::Encoded, bool, bool), String>>() as u128;
+    bytes(frame + cache_frame + yuv_conversion + image_rgb + image_alpha + result_slot)
+}
+
+/// Per-worker export memory split into `(non_encode_slot, encode_slot, total_slot)`.
+///
+/// `non_encode_slot` covers reader cache, batch frame, and RGB/alpha conversion
+/// buffers owned by `export`; `encode_slot` covers worst-case concurrent
+/// `pcx::encode` scanline/quantise/output leases and live collected `Encoded`
+/// results; `total_slot` is their sum used to scale worker concurrency against
+/// the active R16 host memory budget.
+fn export_slot_bytes(
+    header: &crate::footage::PrecisionHeader,
+    options: &Options,
+) -> Result<(u64, u64, u64), String> {
+    let width = u32::try_from(header.width)
+        .map_err(|_| format!("{OPERATION_NAME}: picture dimensions overflow"))?;
+    let height = u32::try_from(header.height)
+        .map_err(|_| format!("{OPERATION_NAME}: picture dimensions overflow"))?;
+    let non_encode = export_non_encode_slot_bytes(header, options.alpha)?;
+    let encode = pcx::encode_peak_bytes(width, height, options.pixel_format, options.compression)
+        .map_err(|e| format!("{OPERATION_NAME}: {e}"))?;
+    let total = non_encode
+        .checked_add(encode)
+        .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+    Ok((non_encode, encode, total))
+}
+
+/// Reserve host memory for the output file list and its JSON report paths.
+fn reserve_files(options: &Options, len: usize) -> Result<HostMemoryLease, String> {
+    let last = u64::from(options.start_number)
+        .checked_add(len as u64 - 1)
+        .ok_or_else(|| format!("{OPERATION_NAME}: the file number overflows"))?;
+    let last_name = file_name(options, last)?;
+    let path = options.output.as_os_str().len() + 1 + last_name.len();
+    let entry = std::mem::size_of::<PathBuf>() + std::mem::size_of::<Value>() + 3 * path;
+    let total = bytes(entry as u128 * len as u128)?;
+    reserve_host_memory(total, 0).map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))
 }
 
 /// The bytes a working size holds.
@@ -690,7 +755,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
     let source_len = fs::metadata(&options.source)
         .map_err(|e| e.to_string())?
         .len();
-    let reader_lease = reserve_host_memory(reader_peak(&probe, source_len)?, 0)
+    let mut reader_lease = reserve_host_memory(reader_peak(&probe, source_len)?, 0)
         .map_err(|e| format!("{OPERATION_NAME}: source: {e}"))?;
 
     let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
@@ -702,15 +767,45 @@ pub fn export(options: &Options) -> Result<Report, String> {
     let header = reader.header();
     if (header.width, header.height, header.supports_streaming)
         != (probe.width, probe.height, probe.supports_streaming)
+        || (probe.supports_streaming
+            && (header.frame_count, header.fps) != (probe.frame_count, probe.fps))
     {
         return Err(format!("{OPERATION_NAME}: source changed during preparation"));
     }
     drop(probe);
+    if header.supports_streaming {
+        // Admit the largest live packet/decode group before sizing workers
+        // against remaining headroom.
+        reader_lease
+            .expand(reader.decode_group_bytes()?, 0)
+            .map_err(|e| format!("{OPERATION_NAME}: source packets: {e}"))?;
+    } else {
+        let resident = bytes(
+            u128::from(reader.cache_resident_bytes())
+                + u128::from(header.estimated_audio_bytes)
+                + header.frame_count as u128 * std::mem::size_of::<PrecisionFrame>() as u128,
+        )?;
+        if resident > reader_lease.bytes() {
+            reader_lease.expand(resident - reader_lease.bytes(), 0)?;
+        } else {
+            reader_lease.shrink(resident);
+        }
+    }
+
     let (rate, fps) = selection(options, header)?;
-    let last = u64::from(options.start_number)
-        .checked_add(rate.len as u64 - 1)
-        .ok_or_else(|| format!("{OPERATION_NAME}: the file number overflows"))?;
-    validate_name(&options.prefix, options.digits, last)?;
+    let _files_lease = reserve_files(options, rate.len)?;
+    let (non_encode_slot, _encode_slot, total_slot) = export_slot_bytes(header, options)?;
+    let desired_workers = topology.resolve_workers(0, rate.len).max(1);
+    let preferred = bytes(u128::from(total_slot) * desired_workers as u128)?;
+    // Atomically admit as many concurrent workers (at least 1, up to
+    // `desired_workers`) as fit both non-encode batch buffers and worst-case
+    // per-worker `pcx::encode` temporaries + live `Encoded` outputs. Then keep
+    // `workers * non_encode_slot` leased here while `pcx::encode` leases its
+    // own scanline and output buffers without double-counting.
+    let (mut batch_lease, granted) = reserve_host_chunk(preferred, total_slot, total_slot, 0)
+        .map_err(|e| format!("{OPERATION_NAME}: encoding: {e}"))?;
+    let workers = (granted / total_slot) as usize;
+    batch_lease.shrink(bytes(u128::from(non_encode_slot) * workers as u128)?);
 
     let (width, height) = (header.width as u32, header.height as u32);
     let source_has_alpha = header.has_alpha;
@@ -723,14 +818,14 @@ pub fn export(options: &Options) -> Result<Report, String> {
     })?;
     let mut manifest = Manifest::load_lenient(Manifest::folder(&options.output));
 
-    let mut reader = reader.with_cache_capacity(topology.resolve_workers(0, rate.len));
+    let mut reader = reader.with_cache_capacity(workers);
     let mut files = Vec::new();
     files
         .try_reserve_exact(rate.len)
         .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
     let mut batch = Vec::new();
     batch
-        .try_reserve_exact(topology.resolve_workers(0, rate.len))
+        .try_reserve_exact(workers)
         .map_err(|e| format!("{OPERATION_NAME}: the picture batch: {e}"))?;
 
     let mut written_names = BTreeSet::new();
@@ -742,9 +837,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
     let loop_result: Result<(), String> = (|| {
         while files.len() < rate.len {
             let start = files.len();
-            let batch_len = topology
-                .resolve_workers(0, rate.len)
-                .min(rate.len - start);
+            let batch_len = workers.min(rate.len - start);
             batch.clear();
             for step in start..start + batch_len {
                 let index = options.frame_start as usize + rate.offset(step);
@@ -754,11 +847,13 @@ pub fn export(options: &Options) -> Result<Report, String> {
                         .map_err(|e| format!("{OPERATION_NAME}: cannot read picture {index}: {e}"))?,
                 );
             }
-            let (encoded, _receipt) = compute::parallel_map(
+            let (encoded, _receipt) = compute::parallel_map_workers(
                 &topology,
                 OPERATION_NAME,
+                workers,
+                false,
                 &batch,
-                |frame| -> Result<(Vec<u8>, bool, bool), String> {
+                |frame| -> Result<(pcx::Encoded, bool, bool), String> {
                     let (image, conversion_exact) = frame_to_image(frame, options.alpha)?;
                     let encoded = pcx::encode(&image, options.pixel_format, options.compression)?;
                     // The paletted and the true colour formats carry no alpha
@@ -767,19 +862,19 @@ pub fn export(options: &Options) -> Result<Report, String> {
                     let carries_alpha = image.alpha.is_some()
                         && matches!(options.pixel_format, PixelFormat::Rgba32);
                     let frame_exact = conversion_exact && encoded.exact;
-                    Ok((encoded.bytes, frame_exact, carries_alpha))
+                    Ok((encoded, frame_exact, carries_alpha))
                 },
             );
             for result in encoded {
-                let (bytes, frame_exact, frame_alpha) = result?;
+                let (encoded, frame_exact, frame_alpha) = result?;
                 let number = u64::from(options.start_number) + files.len() as u64;
                 let name = file_name(options, number)?;
                 let path = options.output.join(&name);
-                write_file(&path, &bytes, options.overwrite, &mut manifest)?;
+                write_file(&path, encoded.bytes(), options.overwrite, &mut manifest)?;
                 written_names.insert(name);
                 manifest_dirty = true;
                 bytes_written = bytes_written
-                    .checked_add(bytes.len() as u64)
+                    .checked_add(encoded.len() as u64)
                     .ok_or_else(|| format!("{OPERATION_NAME}: the byte count overflows"))?;
                 alpha_written |= frame_alpha;
                 exact &= frame_exact;
@@ -847,7 +942,11 @@ pub fn export(options: &Options) -> Result<Report, String> {
 
     manifest.rate = Some(fps);
     manifest.save()?;
+    drop(batch);
+    drop(reader);
+    drop(batch_lease);
     drop(reader_lease);
+    drop(_files_lease);
     Ok(Report {
         action: Action::Export,
         output: options.output.clone(),
@@ -1337,5 +1436,56 @@ mod tests {
         assert_eq!(doubled.len, 8);
         assert_eq!(doubled.offset(7), 3);
         assert!(rate(0, (25, 1), (25, 1)).is_err());
+    }
+
+    #[test]
+    fn export_slot_budget_scales_with_workers_and_includes_encode_peak() {
+        let streaming = crate::footage::PrecisionHeader {
+            width: 256,
+            height: 128,
+            fps: (24, 1),
+            frame_count: 8,
+            bit_depth: 16,
+            chroma: disc_library::time_remap::ChromaSubsampling::Yuv444,
+            has_alpha: true,
+            color: disc_library::time_remap::ColorMetadata::default(),
+            is_native_yuv: false,
+            audio_tracks: 0,
+            audio_track_estimated_bytes: Vec::new(),
+            audio_track_compressed_bytes: Vec::new(),
+            audio_track_decode_peak_bytes: Vec::new(),
+            estimated_audio_bytes: 0,
+            supports_streaming: true,
+            presentation_ns: None,
+        };
+        let mut opts = Options::default();
+        opts.pixel_format = PixelFormat::Rgba32;
+        opts.compression = Compression::Rle;
+        opts.alpha = AlphaChoice::Keep;
+
+        let (non_encode, encode, total) =
+            export_slot_bytes(&streaming, &opts).expect("slot bytes compute");
+        let expected_encode =
+            pcx::encode_peak_bytes(256, 128, PixelFormat::Rgba32, Compression::Rle)
+                .expect("encode peak computes");
+        assert_eq!(encode, expected_encode);
+        assert_eq!(total, non_encode + encode);
+        assert!(
+            non_encode >= 2 * (256u64 * 128 * 8) + (256u64 * 128 * 4),
+            "streaming slot covers cache frame, batch frame, and RGBA conversion buffers"
+        );
+
+        // Non-streaming clip already holds all decoded frames in reader_lease,
+        // so its per-worker non-encode slot excludes streaming cache duplication.
+        let mut loaded = streaming.clone();
+        loaded.supports_streaming = false;
+        let (loaded_non_encode, loaded_encode, loaded_total) =
+            export_slot_bytes(&loaded, &opts).expect("loaded slot bytes compute");
+        assert_eq!(loaded_encode, expected_encode);
+        assert!(loaded_non_encode < non_encode);
+        assert_eq!(loaded_total, loaded_non_encode + loaded_encode);
+
+        // Multi-worker reservation scales linearly with worker count.
+        assert_eq!(total * 4, (non_encode + encode) * 4);
     }
 }

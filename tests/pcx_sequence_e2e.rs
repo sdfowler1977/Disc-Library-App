@@ -188,7 +188,7 @@ fn flat_picture(width: u32, height: u32, colour: [u8; 3]) -> Image {
 /// Write a picture as a PCX file with the product's own codec.
 fn write_pcx(path: &Path, image: &Image, format: PixelFormat, compression: Compression) {
     let encoded = pcx::encode(image, format, compression).expect("the picture is encoded");
-    fs::write(path, &encoded.bytes).expect("the picture is written");
+    fs::write(path, encoded.bytes()).expect("the picture is written");
 }
 
 // ---------------------------------------------------------------------------
@@ -1681,10 +1681,9 @@ fn finding3_oversized_pcx_header_is_refused_in_cli_and_preview() {
 
     // Also verify preview_stills accounts for `resident` before allocating.
     let valid = pcx::encode(&flat_picture(8, 8, [10, 20, 30]), PixelFormat::Rgb24, Compression::Rle)
-        .unwrap()
-        .bytes;
+        .unwrap();
     assert!(
-        disc_library::preview_stills::decode_pcx_bytes(&valid, usize::MAX).is_err(),
+        disc_library::preview_stills::decode_pcx_bytes(valid.bytes(), usize::MAX).is_err(),
         "preview decoder must refuse when resident exceeds configured budget"
     );
 }
@@ -2302,4 +2301,199 @@ fn the_import_charges_a_large_pcx_file_against_the_memory_budget() {
     let checked_alpha = checked.alpha().expect("re-exported alpha plane");
     assert_eq!(checked_alpha[0], 0xC7);
     assert_eq!(checked_alpha[1], 0xC6);
+}
+
+/// Exporting a multi-frame real movie accounts for per-worker batch buffers,
+/// `pcx::encode` scanline and output leases, and live collected `Encoded`
+/// results against the active R16 memory budget:
+/// - refuses cleanly when headroom covers only the reader and cannot fit even
+///   one worker's batch + encode peak;
+/// - isolates that refusal so a smaller movie still exports cleanly under the
+///   same Standard ceiling;
+/// - scales down concurrent worker count when Standard headroom fits a single
+///   worker but not full multicore concurrency;
+/// - runs uncapped in YOLO mode while producing verified round-trip frames.
+#[test]
+fn the_export_accounts_for_encode_buffers_and_worker_count_in_memory_budget() {
+    const EXP_W: u32 = 256;
+    const EXP_H: u32 = 256;
+    const EXP_FRAMES: usize = 4;
+    let scratch = Scratch::new("export-memory-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a real 4-frame 256x256 uncompressed RGBA movie whose alternating
+    // high-bit samples force worst-case ~2x PCX RLE expansion on every frame.
+    let pixels = (EXP_W * EXP_H) as usize;
+    let mut pictures = Vec::with_capacity(EXP_FRAMES);
+    for frame in 0..EXP_FRAMES {
+        let mut colours = Vec::with_capacity(pixels);
+        let mut alpha = Vec::with_capacity(pixels);
+        let tag = (frame as u8) & 0x07;
+        for pixel in 0..pixels {
+            let lo = if pixel % 2 == 0 { 0xC0u8 } else { 0xC1u8 };
+            let r = lo ^ tag;
+            let g = lo ^ 0x08;
+            let b = lo ^ 0x10;
+            let a = lo ^ 0x18;
+            colours.push(Colour::new(
+                u16::from(r) * 257,
+                u16::from(g) * 257,
+                u16::from(b) * 257,
+            ));
+            alpha.push(u16::from(a) * 257);
+        }
+        pictures.push(
+            Picture::with_alpha(EXP_W, EXP_H, colours, Some(alpha))
+                .expect("export budget fixture picture builds"),
+        );
+    }
+    let large_movie = root.join("large.mov");
+    write_uncompressed_rgba(&large_movie, &pictures);
+
+    // Build a small 1-frame 16x16 movie to verify scoped-failure isolation.
+    let small_pic = Picture::with_alpha(
+        16,
+        16,
+        vec![Colour::new(0x40 * 257, 0x80 * 257, 0xC0 * 257); 256],
+        Some(vec![65_535; 256]),
+    )
+    .expect("small fixture builds");
+    let small_movie = root.join("small.mov");
+    write_uncompressed_rgba(&small_movie, &[small_pic]);
+
+    // Streaming reader base peak for 256x256 (512 KiB/frame):
+    //   reader_peak = 5 * frame (~2.5 MiB) + index (~640 B)
+    //   decode_group_bytes = 1 uncompressed b64a packet (512 KiB)
+    //   total reader_lease ~= 3.0 MiB
+    // One worker slot (streaming cache + batch + RGBA conversion + worst-case
+    // Rgba32 RLE scanline 256 KiB + output 512 KiB) ~= 2.0 MiB.
+    // So 3.5 MiB fits reader_lease (~3.0 MiB) cleanly, yet cannot admit even
+    // 1 worker's batch + encode peak (~2.0 MiB).
+    let reader_only_ceiling = 3_670_016u64; // 3.5 MiB
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": reader_only_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let refused_dir = root.join("refused-export");
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "export",
+                "source": large_movie.to_string_lossy(),
+                "output": refused_dir.to_string_lossy(),
+                "pixel_format": "rgba32",
+                "compression": "rle",
+                "alpha": "keep",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("memory budget") && refusal.contains("encoding"),
+        "export refusal must charge worker encode slot against the memory budget: {refusal}"
+    );
+    assert!(
+        !refused_dir.exists(),
+        "refused export must not create the output folder or partial files"
+    );
+
+    // Scoped failure isolation: the small movie exports cleanly under the exact
+    // same 3.5 MiB Standard ceiling.
+    let small_out = root.join("small-export");
+    let small_answer = export(
+        &data,
+        &small_movie,
+        &small_out,
+        json!({
+            "pixel_format": "rgba32",
+            "compression": "rle",
+            "alpha": "keep",
+        }),
+    );
+    assert_eq!(small_answer["frames"], json!(1), "{small_answer}");
+    let small_decoded = read_pcx(&small_out.join("frame0001.pcx"));
+    assert_eq!(small_decoded.colour(0), [0x40, 0x80, 0xC0]);
+
+    // Single-worker Standard ceiling (~5.5 MiB): fits reader (~3.0 MiB) plus
+    // 1 worker (~2.0 MiB) while staying well below 4 concurrent workers
+    // (~11.0 MiB). Export must scale workers down to fit and write all 4 frames.
+    let single_worker_ceiling = 5_767_168u64; // 5.5 MiB
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": single_worker_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let budgeted_out = root.join("budgeted-export");
+    let budgeted_answer = export(
+        &data,
+        &large_movie,
+        &budgeted_out,
+        json!({
+            "pixel_format": "rgba32",
+            "compression": "rle",
+            "alpha": "keep",
+        }),
+    );
+    assert_eq!(budgeted_answer["frames"], json!(EXP_FRAMES), "{budgeted_answer}");
+    assert_eq!(budgeted_answer["width"], json!(EXP_W as usize));
+    assert_eq!(budgeted_answer["height"], json!(EXP_H as usize));
+    assert_eq!(budgeted_answer["exact"], json!(true));
+    for frame in 0..EXP_FRAMES {
+        let decoded = read_pcx(&budgeted_out.join(format!("frame{:04}.pcx", frame + 1)));
+        let tag = (frame as u8) & 0x07;
+        assert_eq!(decoded.colour(0), [0xC0 ^ tag, 0xC0 ^ 0x08, 0xC0 ^ 0x10]);
+        assert_eq!(decoded.colour(1), [0xC1 ^ tag, 0xC1 ^ 0x08, 0xC1 ^ 0x10]);
+        let alpha = decoded.alpha().expect("exported alpha plane");
+        assert_eq!(alpha[0], 0xC0 ^ 0x18);
+        assert_eq!(alpha[1], 0xC1 ^ 0x18);
+    }
+
+    // YOLO mode with a 1-byte ceiling lifts software budget refusals and
+    // exports all 4 frames cleanly.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_out = root.join("yolo-export");
+    let yolo_answer = export(
+        &data,
+        &large_movie,
+        &yolo_out,
+        json!({
+            "pixel_format": "rgba32",
+            "compression": "rle",
+            "alpha": "keep",
+        }),
+    );
+    assert_eq!(yolo_answer["frames"], json!(EXP_FRAMES), "{yolo_answer}");
+    assert_eq!(yolo_answer["exact"], json!(true));
+    let yolo_last = read_pcx(&yolo_out.join("frame0004.pcx"));
+    assert_eq!(yolo_last.colour(0), [0xC0 ^ 3, 0xC0 ^ 0x08, 0xC0 ^ 0x10]);
+    assert_eq!(yolo_last.alpha().expect("yolo alpha")[0], 0xC0 ^ 0x18);
 }

@@ -17,7 +17,7 @@ use disc_library::memory_budget::{
     apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
     ResourceMode,
 };
-use disc_library::pcx::{self, Compression, Decoded, Image, ImageView, PixelFormat};
+use disc_library::pcx::{self, Compression, Decoded, Encoded, Image, ImageView, PixelFormat};
 
 /// The width of the fixture picture.
 const WIDTH: u32 = 64;
@@ -89,7 +89,8 @@ fn rgb_pcx_file() -> Vec<u8> {
     let image = Image::new(WIDTH, HEIGHT, rgb, None).expect("the RGB fixture picture is built");
     pcx::encode(&image, PixelFormat::Rgb24, Compression::Rle)
         .expect("the RGB fixture picture is encoded")
-        .bytes
+        .bytes()
+        .to_vec()
 }
 
 /// A real PCX file with an alpha plane, written by the product's own encoder.
@@ -102,7 +103,8 @@ fn pcx_file() -> Vec<u8> {
     let image = Image::new(WIDTH, HEIGHT, rgb, Some(alpha)).expect("the fixture picture is built");
     pcx::encode(&image, PixelFormat::Rgba32, Compression::Rle)
         .expect("the fixture picture is encoded")
-        .bytes
+        .bytes()
+        .to_vec()
 }
 
 /// A retained picture keeps its buffers reserved until the picture is dropped.
@@ -218,9 +220,10 @@ fn a_copy_over_the_budget_is_refused() {
 /// with that picture alone.
 #[test]
 fn a_picture_over_the_budget_is_refused_and_stays_scoped() {
-    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(TIGHT));
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
     let bytes = pcx_file();
     let base = shared_reserved_host_bytes();
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(TIGHT));
     let refused = pcx::decode(&bytes);
     assert!(refused.is_err(), "the picture is refused: {refused:?}");
     let message = refused.err().unwrap_or_default();
@@ -837,9 +840,9 @@ fn write_large_pcx_file(label: &str) -> (TempFile, u64, u64, u64) {
         "disc-library-pcx-accounting-{label}-{}-{stamp}.pcx",
         std::process::id()
     ));
-    std::fs::write(&path, &encoded.bytes).expect("large fixture writes to disk");
+    std::fs::write(&path, encoded.bytes()).expect("large fixture writes to disk");
 
-    let file_len = encoded.bytes.len() as u64;
+    let file_len = encoded.len() as u64;
     let scanline = (LARGE_W as u64).next_multiple_of(2) * 4;
     let retained = (pixels * 4) as u64;
     let working = scanline + retained;
@@ -1301,5 +1304,253 @@ fn vec_capacity_is_accounted_in_constructor_and_replacement_apis() {
     );
 
     drop(yolo);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}
+
+/// `pcx::Encoded` retains a live R16 host-memory lease covering its output
+/// buffer, refuses infallible `Clone`, accounts for `try_clone`, and releases
+/// its lease immediately on drop.
+#[test]
+fn encoded_keeps_its_reservation_and_has_no_infallible_clone_bypass() {
+    trait NotClone {
+        fn implements_clone(&self) -> bool {
+            false
+        }
+    }
+    struct CloneProbe<T>(PhantomData<T>);
+    impl<T> NotClone for CloneProbe<T> {}
+    impl<T: Clone> CloneProbe<T> {
+        fn implements_clone(&self) -> bool {
+            true
+        }
+    }
+
+    assert!(
+        !CloneProbe::<Encoded>(PhantomData).implements_clone(),
+        "retained Encoded must not implement infallible Clone"
+    );
+
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let base = shared_reserved_host_bytes();
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let rgb = (0..pixels)
+        .flat_map(|pixel| [(pixel % 251) as u8, (pixel / 251) as u8, 0x40])
+        .collect();
+    let alpha = (0..pixels).map(|pixel| (pixel % 256) as u8).collect();
+    let image = Image::new(WIDTH, HEIGHT, rgb, Some(alpha)).expect("fixture image builds");
+
+    let encoded =
+        pcx::encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("encode succeeds");
+    let retained = encoded.retained_bytes() as u64;
+    assert!(retained >= encoded.len() as u64 && encoded.len() > pcx::HEADER_BYTES);
+    assert_eq!(encoded.leased_bytes() as u64, retained);
+    assert_eq!(encoded.unreserved_resident_bytes(), 0);
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + retained,
+        "Encoded holds a live host-memory lease for its output buffer"
+    );
+
+    // try_clone reserves a second independent lease.
+    let copy = encoded
+        .try_clone()
+        .expect("try_clone succeeds with headroom");
+    let copy_retained = copy.retained_bytes() as u64;
+    assert_eq!(copy.bytes(), encoded.bytes());
+    assert_eq!(copy.exact, encoded.exact);
+    assert_eq!(copy.leased_bytes() as u64, copy_retained);
+    assert_eq!(copy.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + retained + copy_retained);
+    drop(copy);
+    assert_eq!(shared_reserved_host_bytes(), base + retained);
+
+    // Over-budget try_clone is refused cleanly without leaking a lease.
+    let saved = budget(ResourceMode::Standard, Ceiling::Bytes(retained));
+    let refused = encoded.try_clone();
+    assert!(
+        refused.is_err(),
+        "try_clone must refuse when Standard ceiling cannot hold a second copy"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base + retained);
+
+    // YOLO mode permits uncapped try_clone while accounting bytes truthfully.
+    let _ = budget(ResourceMode::Yolo, Ceiling::Bytes(TIGHT));
+    let yolo_copy = encoded
+        .try_clone()
+        .expect("YOLO mode allows uncapped Encoded::try_clone");
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + retained + yolo_copy.retained_bytes() as u64
+    );
+    drop(yolo_copy);
+    let _ = apply_shared_config(saved);
+    assert_eq!(shared_reserved_host_bytes(), base + retained);
+
+    // Encoded::new accounts for full Vec capacity including spare capacity.
+    let overcap = over_capacity_vec(16, 2 * 1024 * 1024, 0xAB);
+    let overcap_bytes = overcap.capacity() as u64;
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(retained + overcap_bytes - 1),
+    );
+    assert!(
+        Encoded::new(over_capacity_vec(16, 2 * 1024 * 1024, 0xAB), true).is_err(),
+        "Encoded::new must refuse excess Vec capacity above ceiling"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base + retained);
+
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(retained + overcap_bytes),
+    );
+    let leased_overcap =
+        Encoded::new(overcap, true).expect("Encoded::new admits exact Vec capacity");
+    assert_eq!(leased_overcap.retained_bytes() as u64, overcap_bytes);
+    assert_eq!(leased_overcap.leased_bytes() as u64, overcap_bytes);
+    assert_eq!(leased_overcap.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + retained + overcap_bytes);
+    drop(leased_overcap);
+
+    drop(encoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}
+
+/// `pcx::encode` and `pcx::encode_with_resident` lease both the raw scanline
+/// buffer and the exact-sized output buffer simultaneously, release the
+/// scanline lease before returning, enforce `resident`, and stay uncapped in
+/// YOLO mode.
+#[test]
+fn encode_leases_scanline_and_output_buffers_simultaneously() {
+    const W: u32 = 256;
+    const H: u32 = 128;
+    let pixels = (W * H) as usize;
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
+    // Alternating bytes >= 0xC0 force worst-case 2x PCX RLE expansion so the
+    // output buffer exceeds the raw planar scanline buffer.
+    for pixel in 0..pixels {
+        let lo = if pixel % 2 == 0 { 0xC0u8 } else { 0xC1u8 };
+        rgb.extend_from_slice(&[lo, lo ^ 0x03, lo ^ 0x05]);
+        alpha.push(lo ^ 0x07);
+    }
+    let image = Image::new(W, H, rgb, Some(alpha)).expect("fixture builds");
+
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let base = shared_reserved_host_bytes();
+
+    for (format, compression) in [
+        (PixelFormat::Rgba32, Compression::Rle),
+        (PixelFormat::Rgba32, Compression::None),
+        (PixelFormat::Rgb24, Compression::Rle),
+        (PixelFormat::Rgb24, Compression::None),
+    ] {
+        // Measure exact output length first under roomy budget.
+        let reference = pcx::encode(&image, format, compression).expect("roomy encode works");
+        let output_len = reference.len() as u64;
+        let raw_len = (H as u64) * (format.planes() as u64) * (W as u64).next_multiple_of(2);
+        let peak = raw_len + output_len;
+        let declared_peak = pcx::encode_peak_bytes(W, H, format, compression)
+            .expect("encode_peak_bytes computes");
+        assert!(
+            peak <= declared_peak,
+            "actual peak ({peak}) must fit within encode_peak_bytes ({declared_peak}) for {format:?}/{compression:?}"
+        );
+        drop(reference);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // 1. Ceiling below raw scanline buffer refuses before allocation.
+        let _ = budget(ResourceMode::Standard, Ceiling::Bytes(raw_len - 1));
+        let err = pcx::encode(&image, format, compression)
+            .expect_err("encode must refuse when ceiling < raw scanline buffer");
+        assert!(
+            err.contains("exceeding the available memory budget"),
+            "refusal must name memory budget: {err}"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // 2. Ceiling above raw_len and output_len individually, yet 1 byte
+        //    below simultaneous peak (raw_len + output_len), must refuse and
+        //    release the scanline lease cleanly.
+        let _ = budget(ResourceMode::Standard, Ceiling::Bytes(peak - 1));
+        let err = pcx::encode(&image, format, compression)
+            .expect_err("encode must refuse 1 byte below simultaneous scanline + output peak");
+        assert!(
+            err.contains("exceeding the available memory budget"),
+            "refusal must name memory budget: {err}"
+        );
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base,
+            "refused encode must release scanline lease cleanly"
+        );
+
+        // 3. Exact simultaneous peak succeeds, drops the scanline lease on
+        //    return, and retains only the output lease inside Encoded.
+        let _ = budget(ResourceMode::Standard, Ceiling::Bytes(peak));
+        let encoded = pcx::encode(&image, format, compression)
+            .expect("encode succeeds at exact simultaneous scanline + output peak");
+        let retained = encoded.retained_bytes() as u64;
+        assert_eq!(encoded.len() as u64, output_len);
+        assert_eq!(encoded.leased_bytes() as u64, retained);
+        assert_eq!(encoded.unreserved_resident_bytes(), 0);
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + retained,
+            "scanline lease must be released before encode returns"
+        );
+        drop(encoded);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // 4. encode_with_resident accounts for caller resident bytes alongside
+        //    both scanline and output buffers.
+        let _ = budget(ResourceMode::Standard, Ceiling::Bytes(peak));
+        assert!(
+            pcx::encode_with_resident(&image, format, compression, 1).is_err(),
+            "caller resident byte must tip exact peak over budget"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        let _ = budget(ResourceMode::Standard, Ceiling::Bytes(peak + 1));
+        let encoded = pcx::encode_with_resident(&image, format, compression, 1)
+            .expect("encode_with_resident succeeds with 1 extra byte of ceiling");
+        assert_eq!(shared_reserved_host_bytes(), base + encoded.retained_bytes() as u64);
+        drop(encoded);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // 5. YOLO mode lifts finite caps while keeping Encoded truthfully leased.
+        let _ = budget(ResourceMode::Yolo, Ceiling::Bytes(TIGHT));
+        let yolo = pcx::encode(&image, format, compression)
+            .expect("YOLO mode encodes uncapped");
+        assert_eq!(shared_reserved_host_bytes(), base + yolo.retained_bytes() as u64);
+        drop(yolo);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        let _ = budget(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    }
+
+    // Palette8 quantisation (both <=256 and >256 distinct colours) also leases
+    // working buffers, respects encode_peak_bytes, and refuses tight ceilings.
+    let rich_rgb: Vec<u8> = (0..pixels)
+        .flat_map(|p| [(p % 256) as u8, ((p / 256) % 256) as u8, ((p * 7) % 256) as u8])
+        .collect();
+    let rich = Image::new(W, H, rich_rgb, None).expect("rich palette image builds");
+    let pal_peak =
+        pcx::encode_peak_bytes(W, H, PixelFormat::Palette8, Compression::Rle).expect("peak");
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(TIGHT));
+    assert!(
+        pcx::encode(&rich, PixelFormat::Palette8, Compression::Rle).is_err(),
+        "Palette8 encode must refuse tight ceiling"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(pal_peak));
+    let pal_encoded = pcx::encode(&rich, PixelFormat::Palette8, Compression::Rle)
+        .expect("Palette8 encode succeeds within encode_peak_bytes");
+    assert!(!pal_encoded.exact, "more than 256 colours triggers median cut");
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + pal_encoded.retained_bytes() as u64
+    );
+    drop(pal_encoded);
     assert_eq!(shared_reserved_host_bytes(), base);
 }

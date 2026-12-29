@@ -243,13 +243,112 @@ impl<'a> ImageView<'a> {
 }
 
 /// A written picture.
-#[derive(Clone, Debug)]
+///
+/// The encoded file buffer holds an RAII reservation against the process-wide
+/// R16 memory ledger for as long as it is alive, so encoded outputs retained
+/// across parallel workers or callers stay accounted for until dropped. The
+/// byte buffer is private and `Clone` is intentionally omitted so callers
+/// cannot grow or duplicate encoded buffers outside the active memory ceiling;
+/// copying goes through [`Encoded::try_clone`].
+#[derive(Debug)]
 pub struct Encoded {
-    /// The bytes of the written file.
-    pub bytes: Vec<u8>,
     /// The picture changed no sample: every colour of the picture is in the
     /// palette, or the format stores the colour samples themselves.
     pub exact: bool,
+    /// The bytes of the written file. Declared before `memory_lease` so the
+    /// heap buffer drops before the ledger reservation is released.
+    bytes: Vec<u8>,
+    /// The reservation covering the retained encoded file buffer.
+    memory_lease: crate::memory_budget::HostMemoryLease,
+}
+
+impl Encoded {
+    /// Construct a retained encoded picture after reserving its allocated
+    /// `Vec` capacity against the active R16 memory ledger.
+    pub fn new(bytes: Vec<u8>, exact: bool) -> Result<Encoded, String> {
+        Self::new_with_resident(bytes, exact, 0)
+    }
+
+    /// Construct a retained encoded picture while reserving its allocated
+    /// `Vec` capacity and accounting for `resident` unreserved bytes already
+    /// held by the caller.
+    pub fn new_with_resident(
+        bytes: Vec<u8>,
+        exact: bool,
+        resident: usize,
+    ) -> Result<Encoded, String> {
+        let lease = crate::memory_budget::reserve_host_memory(
+            bytes.capacity() as u64,
+            resident as u64,
+        )?;
+        Ok(Encoded {
+            exact,
+            bytes,
+            memory_lease: lease,
+        })
+    }
+
+    /// Read-only view of the encoded PCX file bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Number of encoded bytes in the written picture.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether the encoded buffer holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Total allocated byte buffer capacity this encoded picture retains,
+    /// including any spare `Vec` capacity.
+    pub fn retained_bytes(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Host bytes currently reserved in the shared R16 ledger for this encoded
+    /// picture.
+    pub fn leased_bytes(&self) -> usize {
+        usize::try_from(self.memory_lease.bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// Bytes this encoded picture retains that are NOT covered by its live R16
+    /// ledger reservation (`0` whenever the reservation covers the buffer).
+    pub fn unreserved_resident_bytes(&self) -> usize {
+        self.retained_bytes().saturating_sub(self.leased_bytes())
+    }
+
+    /// Clone this encoded picture, reserving its buffer against the shared R16
+    /// memory ledger before allocating, so an over-budget copy is refused
+    /// instead of quietly exceeding the ceiling.
+    pub fn try_clone(&self) -> Result<Encoded, String> {
+        let mut lease = crate::memory_budget::reserve_host_memory(
+            self.bytes.len() as u64,
+            self.unreserved_resident_bytes() as u64,
+        )?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(self.bytes.len())
+            .map_err(|e| format!("cannot allocate PCX output buffer: {e}"))?;
+        copy.extend_from_slice(&self.bytes);
+        let retained = copy.capacity() as u64;
+        if retained > lease.bytes() {
+            lease.expand(retained - lease.bytes(), 0)?;
+        }
+        Ok(Encoded {
+            exact: self.exact,
+            bytes: copy,
+            memory_lease: lease,
+        })
+    }
+}
+
+impl AsRef<[u8]> for Encoded {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
 }
 
 /// A picture read back from a file.
@@ -618,11 +717,93 @@ pub fn probe_header(bytes: &[u8]) -> Result<HeaderInfo, String> {
     })
 }
 
+/// Worst-case host memory (in bytes) leased simultaneously by [`encode`] for
+/// one picture of the given dimensions, pixel format, and compression.
+///
+/// Accounts for the raw planar scanline buffer and worst-case encoded output
+/// buffer (up to 2x expansion for RLE plus header and optional palette
+/// trailer), as well as palette quantisation temporaries for `Palette8`.
+pub fn encode_peak_bytes(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    compression: Compression,
+) -> Result<u64, String> {
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 {
+        return Err("the picture holds no pixels".into());
+    }
+    if width > u16::MAX as usize || height > u16::MAX as usize {
+        return Err("the picture is larger than the format holds".into());
+    }
+    let bytes_per_line = width.next_multiple_of(2);
+    if bytes_per_line > u16::MAX as usize {
+        return Err("a picture row is longer than the format holds".into());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "the picture size overflows".to_owned())?;
+    let planes = format.planes();
+    let raw_len = height
+        .checked_mul(planes)
+        .and_then(|v| v.checked_mul(bytes_per_line))
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+    let max_payload = match compression {
+        Compression::None => raw_len,
+        Compression::Rle => raw_len
+            .checked_mul(2)
+            .ok_or_else(|| "the picture data size overflows".to_owned())?,
+    };
+    let palette_trailer = if format == PixelFormat::Palette8 {
+        PALETTE_BYTES + 1
+    } else {
+        0
+    };
+    let max_output = HEADER_BYTES
+        .checked_add(max_payload)
+        .and_then(|v| v.checked_add(palette_trailer))
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+    let scanline_and_output = raw_len
+        .checked_add(max_output)
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+    let peak = if format == PixelFormat::Palette8 {
+        // Worst-case quantisation holds pixel_colour (4 B/px), groups (4 B/px),
+        // group_of (4 B/px), and indices (1 B/px) simultaneously.
+        let quantise_peak = pixels
+            .checked_mul(13)
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        let copy_peak = pixels
+            .checked_add(raw_len)
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        scanline_and_output.max(quantise_peak).max(copy_peak)
+    } else {
+        scanline_and_output
+    };
+    u64::try_from(peak).map_err(|_| "the picture data size overflows".to_owned())
+}
+
 /// Write a picture as a PCX file.
 pub fn encode(
     image: &Image,
     format: PixelFormat,
     compression: Compression,
+) -> Result<Encoded, String> {
+    encode_with_resident(image, format, compression, 0)
+}
+
+/// Write a picture as a PCX file while accounting for `resident` unreserved
+/// bytes already held by the caller against the active R16 memory budget.
+///
+/// Both the raw planar scanline buffer and the encoded output buffer are
+/// reserved against the shared R16 host-memory ledger before allocation. The
+/// scanline reservation is released before returning, and the returned
+/// [`Encoded`] keeps its output buffer leased until dropped.
+pub fn encode_with_resident(
+    image: &Image,
+    format: PixelFormat,
+    compression: Compression,
+    resident: usize,
 ) -> Result<Encoded, String> {
     let width = image.width as usize;
     let height = image.height as usize;
@@ -632,8 +813,19 @@ pub fn encode(
     if width > u16::MAX as usize || height > u16::MAX as usize {
         return Err("the picture is larger than the format holds".into());
     }
-    if image.rgb.len() != width * height * 3 {
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "the picture size overflows".to_owned())?;
+    let expected_rgb = pixels
+        .checked_mul(3)
+        .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
+    if image.rgb.len() != expected_rgb {
         return Err("the picture holds a wrong number of colour samples".into());
+    }
+    if let Some(plane) = &image.alpha {
+        if plane.len() != pixels {
+            return Err("the picture holds a wrong number of alpha samples".into());
+        }
     }
     let bytes_per_line = width.next_multiple_of(2);
     if bytes_per_line > u16::MAX as usize {
@@ -671,14 +863,33 @@ pub fn encode(
         .checked_mul(planes)
         .and_then(|v| v.checked_mul(bytes_per_line))
         .ok_or_else(|| "the picture data size overflows".to_owned())?;
+
+    // For Palette8, quantise first so its working buffers drop before the
+    // output buffer is allocated; only the palette indices stay live while
+    // populating the planar scanline buffer.
+    let quantised = if format == PixelFormat::Palette8 {
+        Some(quantise_with_resident(&image.rgb, resident)?)
+    } else {
+        None
+    };
+
+    let mut scanline_lease =
+        crate::memory_budget::reserve_host_memory(raw_len as u64, resident as u64)?;
     let mut data = Vec::new();
     data.try_reserve_exact(raw_len)
         .map_err(|e| format!("cannot allocate PCX scanline buffer: {e}"))?;
     data.resize(raw_len, 0);
+    if data.capacity() as u64 > scanline_lease.bytes() {
+        scanline_lease.expand(
+            data.capacity() as u64 - scanline_lease.bytes(),
+            resident as u64,
+        )?;
+    }
+
     let mut palette = None;
     let exact = match format {
         PixelFormat::Palette8 => {
-            let quantised = quantise(&image.rgb);
+            let quantised = quantised.expect("palette8 quantised above");
             for (index, colour) in quantised.entries.iter().take(16).enumerate() {
                 let at = 16 + index * 3;
                 header[at..at + 3].copy_from_slice(colour);
@@ -690,6 +901,10 @@ pub fn encode(
             }
             let exact = quantised.exact && !alpha_dropped;
             palette = Some(quantised.entries);
+            // Release quantised indices and their lease before reserving the
+            // encoded output buffer.
+            drop(quantised.indices);
+            drop(quantised.memory_lease);
             exact
         }
         PixelFormat::Rgb24 | PixelFormat::Rgba32 => {
@@ -710,12 +925,35 @@ pub fn encode(
         }
     };
 
-    let reserve_len = HEADER_BYTES
-        .saturating_add(data.len())
-        .saturating_add(if palette.is_some() { PALETTE_BYTES + 1 } else { 0 });
+    let encoded_payload_len = match compression {
+        Compression::None => data.len(),
+        Compression::Rle => {
+            let mut total = 0usize;
+            for plane_line in data.chunks_exact(bytes_per_line) {
+                total = total
+                    .checked_add(run_length_encoded_len(plane_line))
+                    .ok_or_else(|| "the encoded PCX output size overflows".to_owned())?;
+            }
+            total
+        }
+    };
+    let palette_trailer = if palette.is_some() {
+        PALETTE_BYTES + 1
+    } else {
+        0
+    };
+    let output_len = HEADER_BYTES
+        .checked_add(encoded_payload_len)
+        .and_then(|v| v.checked_add(palette_trailer))
+        .ok_or_else(|| "the encoded PCX output size overflows".to_owned())?;
+
+    // Reserve the exact encoded output buffer while `scanline_lease` is still
+    // active so simultaneous peak memory (scanline + output) is enforced.
+    let mut output_lease =
+        crate::memory_budget::reserve_host_memory(output_len as u64, resident as u64)?;
     let mut bytes = Vec::new();
     bytes
-        .try_reserve(reserve_len)
+        .try_reserve_exact(output_len)
         .map_err(|e| format!("cannot allocate PCX output buffer: {e}"))?;
     bytes.extend_from_slice(&header);
     match compression {
@@ -735,7 +973,20 @@ pub fn encode(
             bytes.extend_from_slice(&colour);
         }
     }
-    Ok(Encoded { bytes, exact })
+    if bytes.capacity() as u64 > output_lease.bytes() {
+        output_lease.expand(
+            bytes.capacity() as u64 - output_lease.bytes(),
+            resident as u64,
+        )?;
+    }
+    // The scanline buffer dies here; drop it before releasing its reservation.
+    drop(data);
+    drop(scanline_lease);
+    Ok(Encoded {
+        exact,
+        bytes,
+        memory_lease: output_lease,
+    })
 }
 
 /// Read a picture from a PCX file.
@@ -989,6 +1240,22 @@ fn unpack_plane_sample(row_plane: &[u8], column: usize, bits: u8) -> u8 {
     (byte >> shift) & mask
 }
 
+/// Exact encoded byte length of one scanline or plane-line under PCX RLE.
+fn run_length_encoded_len(data: &[u8]) -> usize {
+    let mut total = 0usize;
+    let mut at = 0usize;
+    while at < data.len() {
+        let value = data[at];
+        let mut run = 1usize;
+        while at + run < data.len() && data[at + run] == value && run < 63 {
+            run += 1;
+        }
+        total += if run > 1 || value >= 0xC0 { 2 } else { 1 };
+        at += run;
+    }
+    total
+}
+
 /// Append one scanline or plane-line encoded as PCX RLE runs into `out`.
 fn run_length_encode_into(data: &[u8], out: &mut Vec<u8>) {
     let mut at = 0;
@@ -1067,23 +1334,35 @@ fn run_length_decode(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
 struct Quantised {
     /// The colours of the palette, in the order the indices name them.
     entries: Vec<[u8; 3]>,
-    /// The palette index of every pixel.
+    /// The palette index of every pixel. Declared before `memory_lease` so the
+    /// buffer drops before the reservation is released.
     indices: Vec<u8>,
     /// The palette holds every colour of the picture.
     exact: bool,
+    /// The reservation covering the retained palette-index buffer.
+    memory_lease: crate::memory_budget::HostMemoryLease,
 }
 
-/// Build the palette of a picture and the index of every one of its pixels.
+/// Build the palette of a picture and the index of every one of its pixels
+/// while reserving working buffers against the active R16 memory ledger.
 ///
 /// A picture with at most 256 colours keeps every one of them, so the
 /// paletted write changes no sample. A picture with more colours has its
 /// colours split into 256 groups whose colours are averaged, so the write
 /// brings the colours closer together.
-fn quantise(rgb: &[u8]) -> Quantised {
+fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, String> {
     let pixels = rgb.len() / 3;
+    let pixel_colour_bytes = pixels
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
+    let mut work_lease =
+        crate::memory_budget::reserve_host_memory(pixel_colour_bytes as u64, resident as u64)?;
+    let mut pixel_colour: Vec<u32> = Vec::new();
+    pixel_colour
+        .try_reserve_exact(pixels)
+        .map_err(|e| format!("cannot allocate PCX quantisation buffer: {e}"))?;
     let mut colours: Vec<u32> = Vec::new();
     let mut seen: HashMap<u32, u32> = HashMap::new();
-    let mut pixel_colour: Vec<u32> = Vec::with_capacity(pixels);
     for pixel in 0..pixels {
         let colour = (u32::from(rgb[pixel * 3]) << 16)
             | (u32::from(rgb[pixel * 3 + 1]) << 8)
@@ -1095,20 +1374,51 @@ fn quantise(rgb: &[u8]) -> Quantised {
         });
         pixel_colour.push(index);
     }
+    drop(seen);
 
     if colours.len() <= PALETTE_COLOURS {
         let entries = colours.iter().map(|colour| colour_bytes(*colour)).collect();
-        let indices = pixel_colour.iter().map(|index| *index as u8).collect();
-        return Quantised {
+        let mut indices_lease =
+            crate::memory_budget::reserve_host_memory(pixels as u64, resident as u64)?;
+        let mut indices = Vec::new();
+        indices
+            .try_reserve_exact(pixels)
+            .map_err(|e| format!("cannot allocate PCX palette index buffer: {e}"))?;
+        for &index in &pixel_colour {
+            indices.push(index as u8);
+        }
+        if indices.capacity() as u64 > indices_lease.bytes() {
+            indices_lease.expand(
+                indices.capacity() as u64 - indices_lease.bytes(),
+                resident as u64,
+            )?;
+        }
+        drop(pixel_colour);
+        drop(colours);
+        drop(work_lease);
+        return Ok(Quantised {
             entries,
             indices,
             exact: true,
-        };
+            memory_lease: indices_lease,
+        });
     }
+
+    // Reserve working memory for median-cut groups and reverse lookup table.
+    let median_cut_bytes = colours
+        .len()
+        .checked_mul(2 * std::mem::size_of::<u32>())
+        .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
+    work_lease.expand(median_cut_bytes as u64, resident as u64)?;
 
     // Split the colours into groups: the group with the widest colour range
     // is split again, at its median, until the palette holds every group.
-    let mut groups: Vec<Vec<u32>> = vec![(0..colours.len() as u32).collect()];
+    let mut initial_group = Vec::new();
+    initial_group
+        .try_reserve_exact(colours.len())
+        .map_err(|e| format!("cannot allocate PCX quantisation group: {e}"))?;
+    initial_group.extend(0..colours.len() as u32);
+    let mut groups: Vec<Vec<u32>> = vec![initial_group];
     while groups.len() < PALETTE_COLOURS {
         let mut chosen = None;
         let mut widest = 0u32;
@@ -1137,7 +1447,11 @@ fn quantise(rgb: &[u8]) -> Quantised {
         groups.push(rest);
     }
 
-    let mut group_of = vec![0u32; colours.len()];
+    let mut group_of = Vec::new();
+    group_of
+        .try_reserve_exact(colours.len())
+        .map_err(|e| format!("cannot allocate PCX quantisation map: {e}"))?;
+    group_of.resize(colours.len(), 0u32);
     for (index, group) in groups.iter().enumerate() {
         for colour in group {
             group_of[*colour as usize] = index as u32;
@@ -1161,15 +1475,33 @@ fn quantise(rgb: &[u8]) -> Quantised {
             ]
         })
         .collect();
-    let indices = pixel_colour
-        .iter()
-        .map(|colour| group_of[*colour as usize] as u8)
-        .collect();
-    Quantised {
+    drop(groups);
+    drop(colours);
+
+    let mut indices_lease =
+        crate::memory_budget::reserve_host_memory(pixels as u64, resident as u64)?;
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(pixels)
+        .map_err(|e| format!("cannot allocate PCX palette index buffer: {e}"))?;
+    for &colour in &pixel_colour {
+        indices.push(group_of[colour as usize] as u8);
+    }
+    if indices.capacity() as u64 > indices_lease.bytes() {
+        indices_lease.expand(
+            indices.capacity() as u64 - indices_lease.bytes(),
+            resident as u64,
+        )?;
+    }
+    drop(pixel_colour);
+    drop(group_of);
+    drop(work_lease);
+    Ok(Quantised {
         entries,
         indices,
         exact: false,
-    }
+        memory_lease: indices_lease,
+    })
 }
 
 /// The three colour samples of a packed colour.
@@ -1580,7 +1912,7 @@ mod tests {
     fn a_copied_picture_accounts_for_its_own_buffers() {
         let encoded = encode(&picture(7, 5), PixelFormat::Rgb24, Compression::Rle)
             .expect("the picture is written");
-        let decoded = decode(&encoded.bytes).expect("the picture reads back");
+        let decoded = decode(encoded.bytes()).expect("the picture reads back");
         let copy = decoded.try_clone().expect("the copy reserves its buffers");
         assert_eq!(copy.retained_bytes(), decoded.retained_bytes());
         assert_eq!(copy.leased_bytes(), decoded.leased_bytes());
@@ -1590,5 +1922,22 @@ mod tests {
             "the copy's buffers are reserved in their own right"
         );
         assert_eq!(copy.rgb(), decoded.rgb());
+    }
+
+    #[test]
+    fn an_encoded_picture_accounts_for_its_own_buffer() {
+        let encoded = encode(&picture(7, 5), PixelFormat::Rgb24, Compression::Rle)
+            .expect("the picture is written");
+        assert!(encoded.retained_bytes() >= encoded.len());
+        assert_eq!(encoded.leased_bytes(), encoded.retained_bytes());
+        assert_eq!(
+            encoded.unreserved_resident_bytes(),
+            0,
+            "the encoded output buffer is already reserved in the shared ledger"
+        );
+        let copy = encoded.try_clone().expect("the copy reserves its buffer");
+        assert_eq!(copy.bytes(), encoded.bytes());
+        assert_eq!(copy.leased_bytes(), copy.retained_bytes());
+        assert_eq!(copy.unreserved_resident_bytes(), 0);
     }
 }
