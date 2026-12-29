@@ -526,6 +526,8 @@ pub fn transfer_name(code: u16) -> Option<String> {
             7 => "smpte240m",
             8 => "linear",
             13 => "iec61966-2-4",
+            14 => "bt2020-10",
+            15 => "bt2020-12",
             16 => "smpte2084",
             18 => "arib-std-b67",
             _ => return None,

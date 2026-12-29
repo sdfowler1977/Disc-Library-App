@@ -3294,10 +3294,9 @@ fn encode_transport_stream(
 /// The samples are carried across unchanged, so nothing is re-encoded and no
 /// generation loss is added.
 ///
-/// The high dynamic range signalling of the source is carried into the
-/// output when the mode keeps it. A standard dynamic range picture is left
-/// exactly as it was: the colour description of a high dynamic range
-/// picture is the only signalling that is written.
+/// The colour and high dynamic range signalling boxes of the source are
+/// carried into the output when the mode keeps signalling; an untagged
+/// standard dynamic range picture receives no extra signalling boxes.
 pub fn remux_mp4(
     request: &mut EncodeRequest,
     mode: disc_library::hdr_metadata::Mode,
@@ -3352,12 +3351,12 @@ pub fn remux_mp4(
         "avc3" => writer.set_video_codec(*b"avc3", *b"avcC", video.avcc_record.clone()),
         _ => writer.set_video_config(video.avcc_record.clone()),
     }
-    // The signalling of a high dynamic range picture travels in the sample
-    // entry of the file, so it is carried across with the picture it
-    // describes. A standard dynamic range picture keeps no signalling.
+    // Carry any colour description and HDR signalling boxes present on the
+    // source visual sample entry when signalling preservation is enabled.
+    // An untagged SDR picture has empty signalling and receives no extra boxes.
     if mode.keeps_signalling() {
         let signalling = disc_library::hdr_metadata::Signalling::from_boxes(&video.hdr_boxes);
-        if signalling.is_high_dynamic_range() {
+        if !signalling.is_empty() {
             writer.set_hdr_boxes(signalling.boxes(&video.codec));
         }
     }
@@ -3703,6 +3702,7 @@ mod active_topology_tests {
     #[test]
     fn active_topology_follows_standard_performance_and_yolo() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let saved = crate::memory_budget::shared_config();
         struct Restore(BudgetConfig);
         impl Drop for Restore {

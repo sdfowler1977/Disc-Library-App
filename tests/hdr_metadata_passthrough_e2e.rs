@@ -46,6 +46,13 @@ const COLOUR_BODY: [u8; 11] = [
     b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x10, 0x00, 0x09, 0x00,
 ];
 
+/// The colour description of a BT.2020 wide-colour-gamut SDR picture
+/// (ITU-T H.Sup19 §7.2.4, Table 6): `nclx`, primaries 9 (BT.2020),
+/// transfer 14 (BT.2020 10-bit SDR), matrix 9 (BT.2020 NCL), limited range.
+const BT2020_SDR_COLOUR_BODY: [u8; 11] = [
+    b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x0e, 0x00, 0x09, 0x00,
+];
+
 /// The colour volume of the display the picture was mastered on: the three
 /// primaries, the white point, the highest light and the lowest light.
 const MASTERING_BODY: [u8; 24] = [
@@ -332,6 +339,90 @@ fn write_real_encoded_hdr_movie(
     }
 
     writer.finish().expect("real movie closed");
+}
+
+/// Write a real H.264 encoded MP4 carrying BT.2020 wide-colour-gamut SDR
+/// `colr` signalling (CICP 9/14/9, limited range) and no HDR boxes or dynamic
+/// metadata, alongside an optional AAC-LC audio track.
+fn write_real_encoded_bt2020_sdr_movie(
+    path: &Path,
+    frame_count: usize,
+    audio_freqs_hz: &[(&str, [u8; 3], f32)],
+) {
+    let width = 64usize;
+    let height = 48usize;
+    let fps = 24u32;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(width, height, fps, 600);
+    config.rate_control = RateControlMode::Cqp { qp: 18 };
+    config.keyframe_interval = 1;
+    config.b_frames = 0;
+    let mut encoder = RealH264Encoder::with_config(config);
+    let frame_us = 1_000_000 / u64::from(fps);
+
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("BT.2020 SDR movie writer starts");
+    writer.set_video_config(encoder.avcc_record());
+    writer.set_hdr_boxes(vec![(*b"colr", BT2020_SDR_COLOUR_BODY.to_vec())]);
+
+    let mut audio_tracks = Vec::new();
+    for &(name, lang, freq) in audio_freqs_hz {
+        let aac = AacEncoder::new(48_000, 2, 128);
+        let id = writer.add_audio(AudioTrackSpec::aac(
+            name,
+            lang,
+            aac.sample_rate,
+            aac.channels,
+            aac.audio_specific_config(),
+        ));
+        audio_tracks.push((id, aac, freq));
+    }
+
+    let chroma = vec![128u8; (width / 2) * (height / 2)];
+    for index in 0..frame_count {
+        let level = (32 + (index as u32 * 11) % 190) as u8;
+        let luma = vec![level; width * height];
+        let mut batch = encoder.encode_picture(
+            &topology,
+            &luma,
+            &chroma,
+            &chroma,
+            (index as u64) * frame_us,
+            true,
+        );
+        batch.append(&mut encoder.flush_pictures(&topology));
+        assert!(!batch.is_empty(), "BT.2020 SDR frame {index} encoded");
+        for (coded, _) in &batch {
+            writer
+                .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                .expect("BT.2020 SDR video sample written");
+        }
+    }
+
+    let total_audio_frames = ((frame_count * 48_000) / fps as usize).div_ceil(1024) * 1024;
+    for (track_id, aac, freq) in audio_tracks {
+        let mut pcm = Vec::with_capacity(total_audio_frames * 2);
+        for n in 0..total_audio_frames {
+            let sample = ((2.0 * std::f32::consts::PI * freq * (n as f32) / 48_000.0).sin()
+                * 8192.0) as i16;
+            pcm.push(sample);
+            pcm.push(sample);
+        }
+        for encoded in aac.encode_pcm(&pcm, 0) {
+            writer
+                .write_audio_sample(track_id, &encoded.data)
+                .expect("BT.2020 SDR audio sample written");
+        }
+    }
+
+    writer.finish().expect("BT.2020 SDR movie closed");
 }
 
 /// Write a fixture whose HDR configuration records no AV1 codec can carry.
@@ -679,6 +770,174 @@ fn a_standard_dynamic_range_movie_is_copied_without_any_signalling() {
         .find(|track| track.is_video())
         .expect("the copy has a picture track");
     assert!(video.hdr_boxes.is_empty(), "the copy carries no signalling");
+}
+
+#[test]
+fn bt2020_sdr_wide_gamut_9_14_9_is_classified_as_sdr_across_cli_and_served_rpc() {
+    let scratch = Scratch::new("bt2020-sdr-9-14-9");
+    let source = scratch.path().join("bt2020-sdr-9-14-9.mp4");
+    let preserved_out = scratch.path().join("bt2020-sdr-preserved.mp4");
+    let strict_out = scratch.path().join("bt2020-sdr-strict.mp4");
+    let off_out = scratch.path().join("bt2020-sdr-off.mp4");
+    let rpc_out = scratch.path().join("bt2020-sdr-rpc.mp4");
+
+    write_real_encoded_bt2020_sdr_movie(&source, 12, &[("English", *b"eng", 440.0)]);
+
+    // 1. CLI inspect classifies BT.2020 9/14/9 as SDR (not HDR).
+    let inspected = cli_json(
+        scratch.path(),
+        &[
+            "--hdr-metadata",
+            &json!({"action": "inspect", "source": source}).to_string(),
+        ],
+    );
+    assert_eq!(inspected["operation"], "hdr_metadata");
+    assert_eq!(inspected["action"], "inspect");
+    assert_eq!(
+        inspected["high_dynamic_range"], false,
+        "BT.2020 SDR 9/14/9 must not report high_dynamic_range=true: {inspected}"
+    );
+    assert_eq!(inspected["signalling"]["high_dynamic_range"], false);
+    assert_eq!(inspected["signalling"]["colour"]["primaries"], 9);
+    assert_eq!(inspected["signalling"]["colour"]["primaries_name"], "bt2020");
+    assert_eq!(inspected["signalling"]["colour"]["transfer"], 14);
+    assert_eq!(
+        inspected["signalling"]["colour"]["transfer_name"],
+        "bt2020-10"
+    );
+    assert_eq!(inspected["signalling"]["colour"]["matrix"], 9);
+    assert_eq!(inspected["signalling"]["colour"]["matrix_name"], "bt2020nc");
+    assert_eq!(inspected["signalling"]["colour"]["full_range"], false);
+    assert_eq!(inspected["signalling"]["colour"]["range_named"], true);
+    assert_eq!(inspected["boxes"], json!(["colr"]));
+    assert!(inspected["dynamic_metadata"].is_null());
+
+    // 2. CLI preserve keeps the 9/14/9 colr box intact while classifying as SDR.
+    let preserved = cli_json(
+        scratch.path(),
+        &[
+            "--hdr-metadata",
+            &json!({
+                "action": "preserve",
+                "source": source,
+                "output": preserved_out,
+                "mode": "preserve"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(preserved["high_dynamic_range"], false);
+    assert_eq!(preserved["signalling"]["high_dynamic_range"], false);
+    assert_eq!(preserved["boxes"], json!(["colr"]));
+    assert_eq!(preserved["carried"], json!(["colr"]));
+    assert_eq!(preserved["audio_tracks"], 1);
+    assert!(
+        file_holds(&preserved_out, &BT2020_SDR_COLOUR_BODY),
+        "preserved output must keep the BT.2020 SDR 9/14/9 colr box"
+    );
+    let preserved_sig = read_signalling(&preserved_out);
+    assert!(!preserved_sig.is_high_dynamic_range());
+    let preserved_colour = preserved_sig.colour.expect("preserved colr reads");
+    assert_eq!(
+        (
+            preserved_colour.primaries,
+            preserved_colour.transfer,
+            preserved_colour.matrix
+        ),
+        (9, 14, 9)
+    );
+
+    // 3. CLI strict mode also succeeds and keeps SDR classification.
+    let strict = cli_json(
+        scratch.path(),
+        &[
+            "--hdr-metadata",
+            &json!({
+                "action": "preserve",
+                "source": source,
+                "output": strict_out,
+                "mode": "strict"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(strict["mode"], "strict");
+    assert_eq!(strict["high_dynamic_range"], false);
+    assert_eq!(strict["carried"], json!(["colr"]));
+
+    // 4. CLI off mode omits the colr box and remains SDR.
+    let off = cli_json(
+        scratch.path(),
+        &[
+            "--hdr-metadata",
+            &json!({
+                "action": "preserve",
+                "source": source,
+                "output": off_out,
+                "mode": "off"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(off["mode"], "off");
+    assert_eq!(off["high_dynamic_range"], false);
+    assert_eq!(off["carried"], json!([]));
+    assert!(read_signalling(&off_out).is_empty());
+
+    // 5. Served RPC surface reproduces SDR classification on inspect and preserve,
+    //    and the preserved BT.2020 SDR movie decodes cleanly via contact_sheet.
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).expect("data folder created");
+    enable_mcp_settings(&data);
+    let (_guard, port, key) = start_serve(&data);
+
+    let rpc_inspect = tool_call(
+        port,
+        &key,
+        "hdr_metadata",
+        json!({"action": "inspect", "source": source}),
+    );
+    assert_eq!(rpc_inspect["high_dynamic_range"], false);
+    assert_eq!(rpc_inspect["signalling"]["high_dynamic_range"], false);
+    assert_eq!(rpc_inspect["signalling"]["colour"]["primaries"], 9);
+    assert_eq!(rpc_inspect["signalling"]["colour"]["transfer"], 14);
+    assert_eq!(rpc_inspect["signalling"]["colour"]["matrix"], 9);
+
+    let rpc_preserve = tool_call(
+        port,
+        &key,
+        "hdr_metadata",
+        json!({
+            "action": "preserve",
+            "source": source,
+            "output": rpc_out,
+            "mode": "strict"
+        }),
+    );
+    assert_eq!(rpc_preserve["high_dynamic_range"], false);
+    assert_eq!(rpc_preserve["signalling"]["high_dynamic_range"], false);
+    assert_eq!(rpc_preserve["carried"], json!(["colr"]));
+    assert!(!read_signalling(&rpc_out).is_high_dynamic_range());
+
+    let sheet_dir = scratch.path().join("sheets");
+    fs::create_dir_all(&sheet_dir).unwrap();
+    let sheet = tool_call(
+        port,
+        &key,
+        "contact_sheet",
+        json!({
+            "action": "export",
+            "source": rpc_out,
+            "output_dir": sheet_dir,
+            "sampling": "count",
+            "frame_count": 2,
+            "rows": 1,
+            "columns": 2,
+            "format": "png"
+        }),
+    );
+    assert_eq!(sheet["operation"], "contact_sheet");
+    assert_eq!(sheet["sampled_frames"], 2);
 }
 
 /// Write a fixture of a standard dynamic range picture.

@@ -75,12 +75,14 @@ impl ColourInformation {
 
     /// Whether the description names a high dynamic range picture.
     ///
-    /// A picture is high dynamic range when its transfer function is the
-    /// perceptual quantiser of the cinema light or the hybrid logarithm of
-    /// the broadcast light, or when it is graded in the wide primaries of the
-    /// cinema light.
+    /// A picture is high dynamic range when its transfer function is an HDR
+    /// transfer characteristic: the perceptual quantiser (PQ, ITU-T H.273
+    /// code 16) or hybrid log-gamma (HLG, ITU-T H.273 code 18). Wide-gamut
+    /// primaries or matrix coefficients (such as BT.2020 code 9 with SDR
+    /// transfer 14 or 15 per ITU-T H.Sup19 §7.2.4) do not by themselves make
+    /// a picture high dynamic range.
     pub fn is_high_dynamic_range(&self) -> bool {
-        matches!(self.transfer, 16 | 18) || self.primaries == 9 || self.matrix == 9
+        matches!(self.transfer, 16 | 18)
     }
 }
 
@@ -1094,6 +1096,59 @@ mod tests {
         body[8..10].copy_from_slice(&1u16.to_be_bytes());
         let colour = parse_colour(&body).expect("the colour reads");
         assert!(!colour.is_high_dynamic_range());
+    }
+
+    #[test]
+    fn bt2020_sdr_wide_gamut_colour_is_not_classified_as_high_dynamic_range() {
+        let make_nclx = |primaries: u16, transfer: u16, matrix: u16| -> Vec<u8> {
+            let mut body = Vec::with_capacity(11);
+            body.extend_from_slice(b"nclx");
+            body.extend_from_slice(&primaries.to_be_bytes());
+            body.extend_from_slice(&transfer.to_be_bytes());
+            body.extend_from_slice(&matrix.to_be_bytes());
+            body.push(0x00);
+            body
+        };
+
+        // ITU-T H.Sup19 §7.2.4 Table 6: SDR WCG BT.2020 10-bit (9/14/9) and 12-bit (9/15/9).
+        let bt2020_sdr_10 = parse_colour(&make_nclx(9, 14, 9)).expect("9/14/9 reads");
+        assert!(!bt2020_sdr_10.is_high_dynamic_range());
+        assert_eq!(bt2020_sdr_10.primaries_name().as_deref(), Some("bt2020"));
+        assert_eq!(bt2020_sdr_10.transfer_name().as_deref(), Some("bt2020-10"));
+        assert_eq!(bt2020_sdr_10.matrix_name().as_deref(), Some("bt2020nc"));
+
+        let signalling = Signalling::from_boxes(&[(*b"colr", make_nclx(9, 14, 9))]);
+        assert!(!signalling.is_high_dynamic_range());
+        assert_eq!(signalling.to_json()["high_dynamic_range"], false);
+        assert_eq!(signalling.to_json()["colour"]["transfer_name"], "bt2020-10");
+
+        // nclc form of 9/14/9 must also classify as SDR.
+        let mut nclc_9_14_9 = make_nclx(9, 14, 9);
+        nclc_9_14_9.truncate(10);
+        nclc_9_14_9[0..4].copy_from_slice(b"nclc");
+        let nclc_colour = parse_colour(&nclc_9_14_9).expect("nclc 9/14/9 reads");
+        assert!(!nclc_colour.is_high_dynamic_range());
+
+        // BT.2020 12-bit SDR (9/15/9) and BT.2020 primaries/matrix with BT.709 transfer.
+        let bt2020_sdr_12 = parse_colour(&make_nclx(9, 15, 9)).expect("9/15/9 reads");
+        assert!(!bt2020_sdr_12.is_high_dynamic_range());
+        assert_eq!(bt2020_sdr_12.transfer_name().as_deref(), Some("bt2020-12"));
+        for (p, t, m) in [(9, 1, 9), (9, 1, 1), (1, 1, 9), (9, 6, 9)] {
+            let sdr = parse_colour(&make_nclx(p, t, m)).expect("sdr tuple reads");
+            assert!(
+                !sdr.is_high_dynamic_range(),
+                "SDR tuple {p}/{t}/{m} must not classify as HDR"
+            );
+        }
+
+        // HDR transfer characteristics (PQ=16, HLG=18) classify as HDR regardless of primaries/matrix.
+        for (p, t, m) in [(9, 16, 9), (9, 18, 9), (1, 16, 1), (1, 18, 1), (12, 16, 9)] {
+            let hdr = parse_colour(&make_nclx(p, t, m)).expect("hdr tuple reads");
+            assert!(
+                hdr.is_high_dynamic_range(),
+                "HDR tuple {p}/{t}/{m} must classify as HDR"
+            );
+        }
     }
 
     #[test]

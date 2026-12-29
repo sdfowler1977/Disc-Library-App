@@ -2276,6 +2276,7 @@ mod tests {
         }
 
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let _data = crate::overrides::TestDataDir::new("tga-sequence-standard-budget");
         let _restore = BudgetRestore(shared_config());
 
@@ -2388,6 +2389,7 @@ mod tests {
         }
 
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let _data = crate::overrides::TestDataDir::new("tga-sequence-yolo-budget");
         let _restore = BudgetRestore(shared_config());
 
@@ -2524,6 +2526,7 @@ mod tests {
         }
 
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let _data = crate::overrides::TestDataDir::new("tga-sequence-concurrent-yolo");
         let _restore = BudgetRestore(shared_config());
 
@@ -2654,6 +2657,7 @@ mod tests {
         }
 
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let _data = crate::overrides::TestDataDir::new("tga-sequence-concurrent-budget-update");
         let _restore = BudgetRestore(shared_config());
 
