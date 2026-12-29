@@ -13440,7 +13440,9 @@ impl OperationPanel {
                             options.split('|').collect::<Vec<_>>().join(", ")
                         ));
                     }
-                    if self.kind == "per_app_audio" && key == "bit_depth" {
+                    if matches!(self.kind, "per_app_audio" | "jpeg_xl_sequence_export")
+                        && key == "bit_depth"
+                    {
                         OperationValue::from(raw.parse::<u32>().map_err(|_| "Invalid bit depth")?)
                     } else {
                         OperationValue::String(raw.to_owned())
@@ -15216,6 +15218,28 @@ impl App {
                     let enabled = self.operation.remap_defaults[name].as_bool().unwrap_or(name == "write_metadata");
                     self.operation.bool_defaults.insert(name.into(), enabled);
                 }
+            }
+            if value == "jpeg_xl_sequence_export" {
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                self.operation.workers.clear();
+                self.operation.bool_defaults.insert(
+                    "progressive".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.progressive")
+                        .unwrap_or(false),
+                );
+                self.operation.bool_defaults.insert(
+                    "overwrite".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.overwrite")
+                        .unwrap_or(false),
+                );
+                self.operation.bool_defaults.insert(
+                    "yolo".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.yolo")
+                        .unwrap_or(false),
+                );
             }
             if value == "midi_control" {
                 // The feedback switch belongs to the mapping. The panel
@@ -36150,6 +36174,321 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn jpeg_xl_sequence_export_gui_wires_workers_yolo_and_rejects_path_traversal() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpegxl-sequence-export-gui");
+        let source = data.path.join("jxl-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                16,
+                12,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..4u16 {
+                let mut sample = Vec::with_capacity(16 * 12 * 8);
+                for idx in 0..(16 * 12) {
+                    let v = (idx as u16).wrapping_mul(257).wrapping_add(frame * 1000);
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&v.to_be_bytes());
+                    sample.extend_from_slice(&(v ^ 0x5555).to_be_bytes());
+                    sample.extend_from_slice(&(v.wrapping_add(77)).to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the JPEG XL sequence export panel exposes source"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:bit_depth:")),
+            "the JPEG XL sequence export panel exposes bit_depth choice"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:encoding_mode:")),
+            "the JPEG XL sequence export panel exposes encoding_mode choice on page 1"
+        );
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:progressive"),
+            "the JPEG XL sequence export panel exposes progressive toggle on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:max_icc_profile_bytes"),
+            "the JPEG XL sequence export panel exposes max_icc_profile_bytes on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:memory_budget_bytes"),
+            "the JPEG XL sequence export panel exposes memory_budget_bytes on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:accelerator:")),
+            "the JPEG XL sequence export panel exposes accelerator choice on page 2"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        let escaped_parent = data.path.join("escape-check");
+        std::fs::create_dir_all(&escaped_parent).unwrap();
+        let output = escaped_parent.join("out");
+
+        // Reject path traversal through the GUI without writing outside output.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:name").unwrap();
+        app.input("../escaped_%04d");
+        let bad_payload = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &bad_payload)
+            .expect_err("GUI must reject path traversal in name");
+        assert!(
+            err.contains("jpeg_xl_sequence_export"),
+            "refusal must be scoped to jpeg_xl_sequence_export: {err}"
+        );
+        assert!(
+            !escaped_parent.join("escaped_0000.jxl").exists(),
+            "refused path traversal must not write outside the output directory"
+        );
+        assert!(
+            !output.exists(),
+            "refused path traversal must not create the output directory"
+        );
+
+        // Configure valid Unicode name, color_profile, workers, and YOLO toggle through GUI actions and execute.
+        app.operation.field_mut("name").unwrap().clear();
+        app.action("op:field:name").unwrap();
+        app.input("café_%04d");
+        app.action("op:choice:color_profile:bt2020_pq").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:toggle:yolo").unwrap();
+        assert!(app.operation.effective_bool("yolo"));
+        assert_eq!(app.operation.field("workers"), "3");
+        let good_payload = app.operation.payload().unwrap();
+        let good_json: serde_json::Value = serde_json::from_str(&good_payload).unwrap();
+        assert_eq!(good_json["name"], serde_json::json!("café_%04d"));
+        assert_eq!(good_json["color_profile"], serde_json::json!("bt2020_pq"));
+        assert_eq!(good_json["workers"], serde_json::json!(3));
+        assert_eq!(good_json["yolo"], serde_json::json!(true));
+        let receipt = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &good_payload)
+            .expect("GUI JPEG XL export succeeds with valid fields");
+        assert_eq!(receipt["frame_count"], 4);
+        assert_eq!(receipt["requested_workers"], 3);
+        assert_eq!(receipt["workers"], 3);
+        assert_eq!(receipt["yolo"], true);
+        assert_eq!(receipt["color_profile"], "bt2020_pq");
+        assert_eq!(receipt["hdr"], true);
+        assert_eq!(receipt["intensity_target"], 10000.0);
+        for idx in 0..4 {
+            assert!(
+                output.join(format!("café_{idx:04}.jxl")).is_file(),
+                "GUI export must write café_{idx:04}.jxl inside output without mojibake"
+            );
+        }
+
+        // Verify VarDCT, progressive, runtime-configurable max_icc_profile_bytes,
+        // read_cache_frames, and accelerator controls wire end to end through the GUI.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:read_cache_frames"),
+            "the JPEG XL sequence export panel exposes read_cache_frames on page 3"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        let vardct_output = escaped_parent.join("out-vardct");
+        app.operation.field_mut("output").unwrap().clear();
+        app.action("op:field:output").unwrap();
+        app.input(vardct_output.to_str().unwrap());
+        app.operation.field_mut("name").unwrap().clear();
+        app.action("op:field:name").unwrap();
+        app.input("prog_%04d");
+        app.action("op:choice:encoding_mode:vardct").unwrap();
+        app.action("op:toggle:progressive").unwrap();
+        app.action("op:field:quality").unwrap();
+        app.input("90");
+        app.action("op:field:max_icc_profile_bytes").unwrap();
+        app.input("0");
+        app.action("op:field:read_cache_frames").unwrap();
+        app.input("6");
+        app.action("op:choice:accelerator:simd").unwrap();
+        let vardct_payload = app.operation.payload().unwrap();
+        let vardct_json: serde_json::Value = serde_json::from_str(&vardct_payload).unwrap();
+        assert_eq!(vardct_json["encoding_mode"], serde_json::json!("vardct"));
+        assert_eq!(vardct_json["progressive"], serde_json::json!(true));
+        assert_eq!(vardct_json["max_icc_profile_bytes"], serde_json::json!(0));
+        assert_eq!(vardct_json["read_cache_frames"], serde_json::json!(6));
+        assert_eq!(vardct_json["accelerator"], serde_json::json!("simd"));
+        let vardct_receipt =
+            crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &vardct_payload)
+                .expect("GUI progressive VarDCT export succeeds");
+        assert_eq!(vardct_receipt["encoding_mode"], "vardct");
+        assert_eq!(vardct_receipt["progressive"], true);
+        assert_eq!(vardct_receipt["passes"], 3);
+        assert_eq!(vardct_receipt["read_cache_frames"], 6);
+        assert_eq!(vardct_receipt["requested_read_cache_frames"], 6);
+        let rc_bytes = vardct_receipt["reader_cache_memory_bytes"]
+            .as_u64()
+            .expect("reader_cache_memory_bytes reported");
+        let ret_bytes = vardct_receipt["returned_frame_memory_bytes"]
+            .as_u64()
+            .expect("returned_frame_memory_bytes reported");
+        let pw_bytes = vardct_receipt["per_worker_memory_bytes"]
+            .as_u64()
+            .expect("per_worker_memory_bytes reported");
+        assert!(rc_bytes > 0 && ret_bytes > 0 && pw_bytes > rc_bytes + ret_bytes);
+        assert_eq!(vardct_receipt["icc_limit_uncapped"], true);
+        assert_eq!(vardct_receipt["memory_admitted"], true);
+        assert_eq!(vardct_receipt["frame_count"], 4);
+        assert!(vardct_output.join("prog_0000.jxl").is_file());
+    }
+
+    #[test]
+    fn jpeg_xl_sequence_export_gui_refuses_overwrite_by_default_and_honors_toggle() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpegxl-sequence-export-gui-overwrite");
+        let source = data.path.join("jxl-overwrite-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                16,
+                12,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..4u16 {
+                let mut sample = Vec::with_capacity(16 * 12 * 8);
+                for idx in 0..(16 * 12) {
+                    let v = (idx as u16).wrapping_mul(173).wrapping_add(frame * 900);
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&v.to_be_bytes());
+                    sample.extend_from_slice(&(v ^ 0x3333).to_be_bytes());
+                    sample.extend_from_slice(&(v.wrapping_add(41)).to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        app.draw(&mut canvas);
+
+        // Page 3 (index 2) exposes the overwrite toggle defaulting to false.
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
+            "JPEG XL sequence export panel must expose op:toggle:overwrite on page 3"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        // Later-frame collision in a pre-populated directory is refused in preflight
+        // before writing earlier frames.
+        let output = data.path.join("out-overwrite");
+        std::fs::create_dir_all(&output).unwrap();
+        let sentinel = b"gui-sentinel-frame-2\n";
+        std::fs::write(output.join("shot_0002.jxl"), sentinel).unwrap();
+
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:name").unwrap();
+        app.input("shot_%04d");
+
+        let default_payload = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &default_payload)
+            .expect_err("default overwrite=false must refuse existing frame");
+        assert!(
+            err.contains("jpeg_xl_sequence_export") && err.contains("overwrite"),
+            "refusal must be scoped and explain overwrite policy: {err}"
+        );
+        assert_eq!(
+            std::fs::read(output.join("shot_0002.jxl")).unwrap(),
+            sentinel,
+            "refused GUI export must keep existing sentinel intact"
+        );
+        assert!(
+            !output.join("shot_0000.jxl").exists() && !output.join("shot_0001.jxl").exists(),
+            "preflight refusal must not write earlier frames"
+        );
+
+        // Toggling overwrite on replaces the sentinel and writes all 4 valid frames.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        let overwrite_payload = app.operation.payload().unwrap();
+        let overwrite_json: serde_json::Value = serde_json::from_str(&overwrite_payload).unwrap();
+        assert_eq!(overwrite_json["overwrite"], serde_json::json!(true));
+        let receipt = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &overwrite_payload)
+            .expect("explicit overwrite=true succeeds through GUI");
+        assert_eq!(receipt["overwrite"], true);
+        assert_eq!(receipt["frame_count"], 4);
+        let replaced = std::fs::read(output.join("shot_0002.jxl")).unwrap();
+        assert_ne!(replaced.as_slice(), sentinel);
+        assert_eq!(&replaced[..2], &[0xFF, 0x0A]);
+
+        // Toggling overwrite back off refuses replacing the newly written files.
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(!app.operation.effective_bool("overwrite"));
+        let off_payload = app.operation.payload().unwrap();
+        let err_off = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &off_payload)
+            .expect_err("toggling overwrite off must refuse overwriting again");
+        assert!(err_off.contains("overwrite"), "{err_off}");
+
+        // Persisted setting `jpeg_xl_sequence_export.overwrite = true` flows into the panel default.
+        std::fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"jpeg_xl_sequence_export.overwrite":true}}"#,
+        )
+        .unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        assert!(
+            app.operation.effective_bool("overwrite"),
+            "saved jpeg_xl_sequence_export.overwrite=true must populate the panel default"
         );
     }
 

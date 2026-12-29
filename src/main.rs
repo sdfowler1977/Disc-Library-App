@@ -74,6 +74,7 @@ mod per_app_audio;
 mod game_capture;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
+mod moved_media;
 mod scene_chapters;
 mod ad_breaks;
 #[cfg(test)]
@@ -160,6 +161,7 @@ mod sgi_rgb_sequence;
 mod pcx_sequence;
 mod png_sequence;
 mod tga_sequence;
+mod jpegxl;
 mod captions_operation;
 mod midi_control_operation;
 mod edit;
