@@ -1415,6 +1415,7 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
 #[test]
 fn resource_policy_accounts_memory_and_keeps_yolo_uncapped() {
     let _guard = BUDGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _budget_lock = memory_budget::shared_budget_test_lock();
     let saved = memory_budget::shared_config();
     struct Restore(BudgetConfig);
     impl Drop for Restore {
@@ -1862,6 +1863,7 @@ fn write_opus_mkv_capture(
 #[test]
 fn streaming_mkv_opus_audio_detection_and_budget_enforcement() {
     let _guard = BUDGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _budget_lock = memory_budget::shared_budget_test_lock();
     let saved = memory_budget::shared_config();
     struct Restore(BudgetConfig);
     impl Drop for Restore {
@@ -2560,6 +2562,7 @@ fn write_continuous_audio_two_video_capture(path: &Path) {
 #[test]
 fn music_video_rip_lyrics_boundary_clear_overflow_and_sidecar_budget_on_real_media() {
     let _guard = BUDGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _budget_lock = memory_budget::shared_budget_test_lock();
     let saved = memory_budget::shared_config();
     struct Restore(BudgetConfig);
     impl Drop for Restore {

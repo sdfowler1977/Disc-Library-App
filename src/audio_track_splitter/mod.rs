@@ -2667,10 +2667,7 @@ mod tests {
     }
 
     fn budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::memory_budget::shared_budget_test_lock()
     }
 
     fn unit_scratch(label: &str) -> PathBuf {

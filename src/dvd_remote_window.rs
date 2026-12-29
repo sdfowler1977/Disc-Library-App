@@ -401,6 +401,8 @@ pub struct RemoteSession {
     pub last_frame: Option<crate::dvd_remote::DecodedFrame>,
     pub actions_dispatched: u64,
     last_refresh: Instant,
+    last_checkpoint: Instant,
+    checkpoint_interval: Duration,
 }
 
 impl RemoteSession {
@@ -422,6 +424,8 @@ impl RemoteSession {
             last_frame: frame,
             actions_dispatched: 0,
             last_refresh: Instant::now(),
+            last_checkpoint: Instant::now(),
+            checkpoint_interval: Duration::from_millis(crate::watch_state::preferences(data_dir)?.checkpoint_ms),
         };
         session.pump_audio();
         Ok(session)
@@ -483,6 +487,11 @@ impl RemoteSession {
                 if frame.digest != prev_digest || live_pos != prev_pos {
                     self.last_report["position_ms"] = json!(live_pos);
                     self.last_report["playback"] = snap;
+                    if self.last_checkpoint.elapsed() >= self.checkpoint_interval
+                        || self.last_report["playback"]["end_of_stream"] == true
+                    {
+                        self.checkpoint()?;
+                    }
                     self.last_frame = Some(frame);
                     self.remote
                         .render_report(&self.last_report, self.last_frame.as_ref());
@@ -498,6 +507,7 @@ impl RemoteSession {
         let Some(button) = action_to_remote_button(action) else {
             return Ok(());
         };
+        self.checkpoint()?;
         let (report, frame) = crate::dvd_remote::operation_with_frame(
             &json!({"source": self.source, "action": "press", "button": button}),
             &self.data_dir,
@@ -512,9 +522,32 @@ impl RemoteSession {
         Ok(())
     }
 
+    fn checkpoint(&mut self) -> R<()> {
+        self.last_checkpoint = Instant::now();
+        if self.last_report["in_title"] == true && self.last_report["paused"] == false
+            && self.last_report["playback"]["media_backed"] == true
+        {
+            let report = crate::dvd_remote::operation_in(
+                &json!({"source": self.source, "action": "status"}), &self.data_dir,
+            )?;
+            if let Some(error) = report["watch_error"].as_str() {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn test_key(&mut self, k: usize) {
         self.remote.test_key(k);
+    }
+}
+
+impl Drop for RemoteSession {
+    fn drop(&mut self) {
+        if let Err(e) = self.checkpoint() {
+            eprintln!("Disc playback checkpoint failed: {e}");
+        }
     }
 }
 
