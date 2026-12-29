@@ -1227,7 +1227,11 @@ mod tests {
         assert_eq!(engine.offset(), (0.0, 0.0));
         assert_eq!(engine.elapsed_ms(), 0);
         assert!(engine.has_spec(), "the reset keeps the scroll it carries");
+        // The first sight after the reset re-anchors the clock at the start;
+        // the next sight travels from there.
         engine.advance(5000);
+        assert_eq!(engine.offset().0, 0.0, "the reset picture starts over");
+        engine.advance(10_000);
         assert!((engine.offset().0 - 150.0).abs() < 1e-9, "it travels again from the start");
     }
 

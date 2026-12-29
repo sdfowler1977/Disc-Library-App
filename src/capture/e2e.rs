@@ -2037,6 +2037,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let _restore = Restore(memory_budget::shared_config());
 
         let dir = scratch_dir("render-delay-budget-e2e");
