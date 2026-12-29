@@ -1052,6 +1052,7 @@ impl Job {
                 pad: None,
                 neural: None,
                 reframe: None,
+                picture_hook: None,
                 progress: &mut render_report,
             };
             match parallel_pool.as_ref() {

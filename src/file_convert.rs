@@ -799,6 +799,7 @@ fn convert_inner(
             audio_out: None,
             neural: None,
             reframe: None,
+            picture_hook: None,
             progress: &mut |fraction| progress(fraction).inspect_err(|e| cancelled = Some(e.clone())),
         };
         if let Ok(desc) = media_pipeline::remux(&mut remux_req) {

@@ -7094,6 +7094,7 @@ mod tests {
             target: None,
             neural: None,
             reframe: None,
+            picture_hook: None,
             deinterlace: None,
             resampler: crate::media_pipeline::scale::Resampler::Bicubic,
             frame_rate: None,
@@ -8112,6 +8113,9 @@ fn operation_defaults_inner(
     }
     if name == "auto_reframe" {
         crate::auto_reframe::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "emboss_effect" {
+        crate::emboss_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "legacy_intake" {
         crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
@@ -10194,6 +10198,7 @@ fn run_operation_inner(
         | "chroma_key" | "halftone_print" => {
             picture::operation(name, &x)
         }
+        "emboss_effect" => emboss_effect::operation(&x),
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
@@ -10540,6 +10545,15 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Screen the first frame of a source for the live preview of the emboss
+/// operation panel. The preview carries the picture before the relief and
+/// the picture the relief is cast over.
+pub(crate) fn emboss_preview(input: &Value) -> R<crate::emboss_effect::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::emboss_effect::preview(input)
 }
 
 pub(crate) fn queued_grade(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {

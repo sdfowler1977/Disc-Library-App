@@ -77,6 +77,9 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     _preview_lease: Option<L>,
 }
 type HalftoneFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+/// The pictures of the emboss preview: the source before the relief, and the
+/// picture the relief is cast over.
+type EmbossFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -113,6 +116,34 @@ fn halftone_frame_for_canvas(
         rgba: preview.rgba,
         _preview_lease: Some(preview._lease),
     })
+}
+/// Carry the preview of the emboss panel onto the canvas as the picture
+/// before the relief and the picture the relief is cast over.
+fn emboss_frames_for_canvas(
+    preview: crate::emboss_effect::Preview,
+) -> Result<(EmbossFrame, EmbossFrame), String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.before.len() != bytes || preview.after.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok((
+        MenuFrame {
+            width: preview.width,
+            height: preview.height,
+            rgba: preview.before,
+            _preview_lease: None,
+        },
+        MenuFrame {
+            width: preview.width,
+            height: preview.height,
+            rgba: preview.after,
+            _preview_lease: Some(preview._lease),
+        },
+    ))
 }
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
     if frame.width == 0 || frame.height == 0 || w <= 0 || h <= 0 { return; }
@@ -11067,6 +11098,7 @@ fn operation_result_lines(
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "emboss_effect"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -11624,6 +11656,12 @@ struct OperationPanel {
     halftone_preview_key: String,
     halftone_preview_pending: String,
     halftone_preview_error: String,
+    emboss_frames: Option<(EmbossFrame, EmbossFrame)>,
+    emboss_view: bool,
+    emboss_preview_rx: Option<Receiver<Result<(EmbossFrame, EmbossFrame), String>>>,
+    emboss_preview_key: String,
+    emboss_preview_pending: String,
+    emboss_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -11728,6 +11766,12 @@ impl Default for OperationPanel {
             halftone_preview_key: String::new(),
             halftone_preview_pending: String::new(),
             halftone_preview_error: String::new(),
+            emboss_frames: None,
+            emboss_view: false,
+            emboss_preview_rx: None,
+            emboss_preview_key: String::new(),
+            emboss_preview_pending: String::new(),
+            emboss_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -14385,6 +14429,11 @@ impl App {
         if key == "op:halftone-close" || key == "op:halftone-view" {
             self.operation.halftone_view =
                 key == "op:halftone-view" && self.operation.halftone_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:emboss-close" || key == "op:emboss-view" {
+            self.operation.emboss_view =
+                key == "op:emboss-view" && self.operation.emboss_frames.is_some();
             return Ok(());
         }
         if key == "op:spectral-close" || key == "op:spectral-view" {
@@ -17161,6 +17210,72 @@ impl App {
             self.operation.halftone_frame = None;
             self.operation.halftone_view = false;
         }
+        if let Some(rx) = &self.operation.emboss_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.emboss_preview_rx = None;
+                if self.operation.emboss_preview_key == self.operation.emboss_preview_pending {
+                    match result {
+                        Ok(frames) => {
+                            self.operation.emboss_frames = Some(frames);
+                            self.operation.emboss_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.emboss_frames = None;
+                            self.operation.emboss_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.emboss_preview_key.clear();
+                }
+            }
+        }
+        // The relief is previewed as the panel changes, so the picture before
+        // the relief and the picture the relief is cast over are on show
+        // before the operation runs.
+        let request = (self.operation.kind == "emboss_effect")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.emboss_preview_pending {
+                self.operation.emboss_frames = None;
+                self.operation.emboss_view = false;
+                self.operation.emboss_preview_error.clear();
+                self.operation.emboss_preview_pending = key.clone();
+            }
+            if self.operation.emboss_preview_rx.is_none()
+                && key != self.operation.emboss_preview_key
+            {
+                self.operation.emboss_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::emboss_preview(&value)
+                        .and_then(emboss_frames_for_canvas);
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.emboss_preview_rx = Some(rx),
+                    Err(e) => self.operation.emboss_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.emboss_preview_pending.clear();
+            self.operation.emboss_preview_key.clear();
+            self.operation.emboss_preview_error.clear();
+            self.operation.emboss_frames = None;
+            self.operation.emboss_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -17569,6 +17684,18 @@ impl App {
                 c.txt(x + 24, 107, width - 200, "Halftone screen", 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:halftone-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.emboss_view && self.operation.kind == "emboss_effect" {
+            if let Some((before, after)) = &self.operation.emboss_frames {
+                c.txt(x + 24, 107, width - 200, "Emboss relief · before and after", 22, true, WHITE);
+                let half = (width - 72) / 2;
+                c.txt(x + 24, 150, half, "Source", 14, true, SOFT);
+                c.txt(x + 48 + half, 150, half, "Embossed", 14, true, SOFT);
+                draw_color_frame(c, before, x + 24, 174, half, h - 236);
+                draw_color_frame(c, after, x + 48 + half, 174, half, h - 236);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:emboss-close", "Back", 0);
                 return;
             }
         }
@@ -19213,6 +19340,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.halftone_frame.is_some() { "op:halftone-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "emboss_effect" {
+            let label = if self.operation.emboss_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.emboss_frames.is_some() { "View before and after" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.emboss_frames.is_some() { "op:emboss-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -19490,6 +19623,9 @@ impl App {
             }
             if self.operation.kind == "halftone_print" && !self.operation.halftone_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.halftone_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "emboss_effect" && !self.operation.emboss_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.emboss_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()

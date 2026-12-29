@@ -9351,6 +9351,43 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }),
                 );
                 entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
+            } else if name == "emboss_effect" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert("source".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("output".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("angle".into(), json!({"type": "number", "minimum": 0.0, "maximum": 360.0}));
+                for key in ["strength", "depth", "contrast", "blend"] {
+                    props.insert(key.into(), json!({"type": "number", "minimum": 0.0, "maximum": 100.0}));
+                }
+                props.insert("grayscale".into(), json!({"type": "boolean"}));
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+                props.insert("time_range_start".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert("time_range_end".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert(
+                    "keyframes".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["time"],
+                            "properties": {
+                                "time": {"type": "number", "minimum": 0.0},
+                                "angle": {"type": "number", "minimum": 0.0, "maximum": 360.0},
+                                "strength": {"type": "number", "minimum": 0.0, "maximum": 100.0},
+                                "depth": {"type": "number", "minimum": 0.0, "maximum": 100.0},
+                                "contrast": {"type": "number", "minimum": 0.0, "maximum": 100.0},
+                                "blend": {"type": "number", "minimum": 0.0, "maximum": 100.0},
+                                "grayscale": {"type": "boolean"}
+                            }
+                        }
+                    }),
+                );
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
             } else if name == "recording_pause" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

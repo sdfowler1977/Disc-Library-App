@@ -158,6 +158,28 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "emboss_effect" => {
+            props["angle"] = json!({"type":"number","minimum":0,"maximum":360});
+            for key in ["strength", "depth", "contrast", "blend"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":100});
+            }
+            props["grayscale"] = json!({"type":"boolean"});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["time_range_start"] = json!({"type":"number","minimum":0});
+            props["time_range_end"] = json!({"type":"number","minimum":0});
+            props["keyframes"] = json!({"type":"array","items":{"type":"object",
+                "additionalProperties":false,
+                "required":["time"],
+                "properties":{
+                    "time":{"type":"number","minimum":0},
+                    "angle":{"type":"number","minimum":0,"maximum":360},
+                    "strength":{"type":"number","minimum":0,"maximum":100},
+                    "depth":{"type":"number","minimum":0,"maximum":100},
+                    "contrast":{"type":"number","minimum":0,"maximum":100},
+                    "blend":{"type":"number","minimum":0,"maximum":100},
+                    "grayscale":{"type":"boolean"}}}});
+        }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
             props["color_mode"] = json!({
@@ -717,6 +739,32 @@ mod tests {
             )
             .is_err(),
             "contract must still refuse cell_size == 0"
+        );
+    }
+
+    #[test]
+    fn emboss_effect_contract_has_no_artificial_cap_on_workers_or_bitrate() {
+        let entry = direct("emboss_effect", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "emboss_effect.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        check(
+            "emboss_effect",
+            &json!({"source": "in.ppm", "output": "out.ppm", "workers": 4096, "bitrate_kbps": 250000}),
+            false,
+        )
+        .expect("contract accepts a worker count and a bitrate above any house number");
+        assert!(
+            check(
+                "emboss_effect",
+                &json!({"source": "in.ppm", "output": "out.ppm", "angle": 361.0}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse an angle outside its turn"
         );
     }
 }
