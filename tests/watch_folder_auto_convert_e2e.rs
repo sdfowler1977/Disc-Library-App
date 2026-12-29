@@ -250,6 +250,33 @@ fn write_tone_wav(path: &Path) {
     fs::write(path, wav).unwrap();
 }
 
+fn write_surround_wav(path: &Path) {
+    let rate = 44_100u32;
+    let channels = 6u16;
+    let mut samples = Vec::with_capacity(rate as usize * channels as usize * 2);
+    for frame in 0..rate {
+        for channel in 0..channels {
+            let value = ((frame as i32 * (channel as i32 + 1) % 3000) - 1500) as i16;
+            samples.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let mut wav = Vec::with_capacity(samples.len() + 44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&((samples.len() + 36) as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+    wav.extend_from_slice(&(channels * 2).to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&samples);
+    fs::write(path, wav).unwrap();
+}
+
 /// One packed sector of an ISO 9660 image, as the disc reader expects it.
 fn sector(id: u8, payload: &[u8]) -> [u8; 2048] {
     let mut out = [0xff; 2048];
@@ -594,6 +621,38 @@ fn video_and_audio_watch_folders_convert_end_to_end() {
         .is_file());
 }
 
+#[test]
+fn surround_and_aac_inputs_follow_the_selected_audio_profile() {
+    use disc_library::media_pipeline::mp4;
+    let scratch = Scratch::new("surround-profile");
+    write_surround_wav(&scratch.inbox().join("surround.wav"));
+    let mut theater = scratch.body();
+    theater["delivery_profile"] = json!("home-theater-4k-hdr");
+    let first = scratch.action("run", &theater);
+    assert_eq!(first["counts"]["completed"], json!(1), "{first}");
+    assert!(first["jobs"][0]["delivery"].as_str().unwrap().contains("target 512 kbps"), "{first}");
+    let surround = scratch.out().join("surround.m4a");
+    let tracks = mp4::read_tracks(&surround).unwrap();
+    let audio = tracks.iter().find(|track| track.is_audio()).unwrap();
+    assert_eq!((audio.channels, audio.sample_rate), (6, 48_000));
+
+    let aac_inbox = scratch.data_dir().join("aac-inbox");
+    fs::create_dir(&aac_inbox).unwrap();
+    fs::copy(&surround, aac_inbox.join("surround.m4a")).unwrap();
+    let mut portable = scratch.body();
+    portable["folders"] = json!([aac_inbox]);
+    portable["delivery_profile"] = json!("portable");
+    let second = scratch.action("run", &portable);
+    assert_eq!(second["counts"]["completed"], json!(2), "{second}");
+    assert!(second["jobs"].as_array().unwrap().iter().any(|job|
+        job["delivery"].as_str().unwrap_or("").contains("target 128 kbps")), "{second}");
+    let portable_file = scratch.out().join("surround_1.m4a");
+    let tracks = mp4::read_tracks(&portable_file).unwrap();
+    let audio = tracks.iter().find(|track| track.is_audio()).unwrap();
+    assert_eq!((audio.channels, audio.sample_rate), (2, 48_000));
+    assert_ne!(fs::read(surround).unwrap(), fs::read(portable_file).unwrap());
+}
+
 /// The watch action scans and converts in a loop, and stops once its
 /// duration has passed.
 #[test]
@@ -642,6 +701,73 @@ fn duplicate_content_converts_once() {
         .collect();
     assert_eq!(delivered.len(), 1, "the duplicate converted twice: {delivered:?}");
     assert_mp4_delivers(&scratch, &delivered[0], "duplicate");
+}
+
+/// The middle of a large file participates in the fingerprint, even when
+/// its size and the first and last mebibytes match another file.
+#[test]
+fn large_files_with_different_middles_are_distinct() {
+    let scratch = Scratch::new("whole-file-fingerprint");
+    let mut first = vec![0x31; 3 * 1024 * 1024];
+    let mut second = first.clone();
+    first[1024 * 1024 + 17] = 0x42;
+    second[1024 * 1024 + 17] = 0x43;
+    fs::write(scratch.inbox().join("first.m2v"), first).unwrap();
+    fs::write(scratch.inbox().join("second.m2v"), second).unwrap();
+    let scan = scratch.action("scan", &scratch.body());
+    assert_eq!(scan["scan"]["enqueued"].as_array().unwrap().len(), 2, "{scan}");
+    assert_eq!(scan["scan"]["duplicates"].as_array().unwrap().len(), 0, "{scan}");
+}
+
+#[test]
+fn output_inside_watch_root_is_not_reingested() {
+    let scratch = Scratch::new("nested-output");
+    let output = scratch.inbox().join("deliveries");
+    fs::create_dir_all(&output).unwrap();
+    write_video_clip(&scratch.inbox().join("clip.m2v"));
+    let mut body = scratch.body();
+    body["output_dir"] = json!(output);
+    body["include_subfolders"] = json!(true);
+    let run = scratch.action("run", &body);
+    assert_eq!(run["counts"]["completed"], json!(1), "{run}");
+    assert!(output.join("clip.mp4").is_file());
+    let next = scratch.action("scan", &body);
+    assert_eq!(next["scan"]["enqueued"].as_array().unwrap().len(), 0, "{next}");
+    assert_eq!(next["counts"]["completed"], json!(1), "{next}");
+    assert!(!output.join("clip_1.mp4").exists());
+}
+
+#[test]
+fn existing_scratch_directory_survives_disc_conversion() {
+    let scratch = Scratch::new("scratch-preservation");
+    let dvd = scratch.inbox().join("dvd");
+    write_video_ts(&dvd);
+    let marker = scratch.out().join(".watch-scratch-1").join("user-data");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"do not remove").unwrap();
+    let run = scratch.action("run", &scratch.body());
+    assert_eq!(run["counts"]["completed"], json!(1), "{run}");
+    assert_eq!(fs::read(&marker).unwrap(), b"do not remove");
+    assert!(scratch.out().join("dvd.mp4").is_file());
+}
+
+#[test]
+fn zero_depth_is_unlimited_and_explicit_depth_is_honored() {
+    let scratch = Scratch::new("scan-depth");
+    let mut deep = scratch.inbox().to_path_buf();
+    for _ in 0..70 {
+        deep.push("d");
+        fs::create_dir(&deep).unwrap();
+    }
+    write_video_clip(&deep.join("deep.m2v"));
+    let mut body = scratch.body();
+    body["include_subfolders"] = json!(true);
+    body["max_depth"] = json!(1);
+    let bounded = scratch.action("scan", &body);
+    assert_eq!(bounded["scan"]["enqueued"].as_array().unwrap().len(), 0, "{bounded}");
+    body["max_depth"] = json!(0);
+    let unlimited = scratch.action("scan", &body);
+    assert_eq!(unlimited["scan"]["enqueued"].as_array().unwrap().len(), 1, "{unlimited}");
 }
 
 /// A file under a partial suffix waits for its writer; once released it is
@@ -780,11 +906,12 @@ fn move_originals_relocates_files_after_conversion() {
 /// mode carries it.
 #[test]
 fn resource_mode_changes_workers_but_not_output_quality() {
+    let parallelism = std::thread::available_parallelism().unwrap().get();
     let mut statuses = Vec::new();
     for (mode, label, workers) in [
-        ("standard", "Standard", 1usize),
-        ("performance", "Performance", 2),
-        ("yolo", "YOLO", 4),
+        ("standard", "Standard", parallelism),
+        ("performance", "Performance", parallelism),
+        ("yolo", "YOLO", 0),
     ] {
         let scratch = Scratch::new(&format!("resource-{mode}"));
         write_video_clip(&scratch.inbox().join("clip.m2v"));
@@ -954,6 +1081,36 @@ fn persisted_settings_seed_a_minimal_request() {
     let run = scratch.action_then_body("run", &json!({}));
     assert_eq!(run["counts"]["completed"], json!(1), "the run: {run}");
     assert_mp4_delivers(&scratch, &scratch.out().join("clip.mp4"), "persisted");
+}
+
+#[test]
+fn queue_limits_follow_settings_and_request_overrides() {
+    let scratch = Scratch::new("queue-controls");
+    for (key, value) in [
+        ("workers", "7"),
+        ("max_depth", "3"),
+        ("max_attempts", "9"),
+    ] {
+        let output = scratch
+            .command()
+            .args(["--settings-set", &format!("watch_folder_auto_convert.{key}={value}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "setting {key}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let from_settings = scratch.action("status", &scratch.body());
+    assert_eq!(from_settings["workers"], json!(7), "{from_settings}");
+    assert_eq!(from_settings["max_depth"], json!(3), "{from_settings}");
+    assert_eq!(from_settings["max_attempts"], json!(9), "{from_settings}");
+
+    let mut override_body = scratch.body();
+    override_body["workers"] = json!(2);
+    override_body["max_depth"] = json!(0);
+    override_body["max_attempts"] = json!(0);
+    let overridden = scratch.action("status", &override_body);
+    assert_eq!(overridden["workers"], json!(2), "{overridden}");
+    assert_eq!(overridden["max_depth"], json!(0), "{overridden}");
+    assert_eq!(overridden["max_attempts"], json!(0), "{overridden}");
 }
 
 /// The operation names every refusal: an unknown action, a request without
@@ -1130,6 +1287,65 @@ fn cli_and_served_mcp_return_matching_results() {
     );
 }
 
+/// Each RPC opens a separate TCP connection. Scans racing through the served
+/// surface must still observe one durable queue and claim each input once.
+#[test]
+fn concurrent_mcp_scans_and_runs_claim_each_job_once() {
+    let scratch = Scratch::new("concurrent-mcp");
+    write_video_clip(&scratch.inbox().join("clip.m2v"));
+    let server = LiveServer::start(scratch.data_dir().to_path_buf());
+    let mut scan = scratch.body();
+    scan["action"] = json!("scan");
+    let start = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..5)
+            .map(|_| {
+                let request = scan.clone();
+                let start = &start;
+                let server = &server;
+                scope.spawn(move || {
+                    start.wait();
+                    server.ok("watch_folder_auto_convert", request)
+                })
+            })
+            .collect();
+        start.wait();
+        for handle in handles {
+            let receipt = handle.join().unwrap();
+            assert!(receipt["scan"]["seen"].as_u64().unwrap_or_default() <= 1);
+        }
+    });
+    let listed = scratch.action("list", &scratch.body());
+    let jobs = listed["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "concurrent scans duplicated a job: {listed}");
+    assert_eq!(jobs[0]["id"], json!(1));
+
+    let mut run = scratch.body();
+    run["action"] = json!("run");
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let request = run.clone();
+                let start = &start;
+                let server = &server;
+                scope.spawn(move || {
+                    start.wait();
+                    server.ok("watch_folder_auto_convert", request)
+                })
+            })
+            .collect();
+        start.wait();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    let status = scratch.action("list", &scratch.body());
+    assert_eq!(status["counts"]["completed"], json!(1), "{status}");
+    assert_eq!(status["jobs"].as_array().unwrap().len(), 1, "{status}");
+    assert!(scratch.out().join("clip.mp4").is_file());
+}
+
 /// The shipped operations widget carries the watch-folder control and its
 /// recomputed content digest.
 #[test]
@@ -1172,6 +1388,13 @@ fn operations_widget_carries_the_watch_folder_control_digest() {
     assert!(fields.contains(&"settle_ms:uint"));
     assert!(fields.contains(&"duration_ms:uint"));
     assert!(fields.contains(&"id:uint"));
+    for field in ["workers:uint", "max_depth:uint", "max_attempts:uint"] {
+        assert!(fields.contains(&field), "missing {field} in watch control");
+    }
+    let scopes = document["controls"]["color_scopes"]["fields"]
+        .as_array()
+        .expect("the merged color scopes fields");
+    assert!(scopes.iter().any(|field| field == "workers:uint"));
     let profile = fields
         .iter()
         .find(|field| field.starts_with("delivery_profile:choice:"))

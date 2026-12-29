@@ -1160,6 +1160,16 @@ fn validate_strict_operation_fields(
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "watch_folder_auto_convert" => {
+            for (key, value) in fields {
+                if !matches!(key.as_str(), "action" | "folders" | "output_dir" | "delivery_profile" | "move_originals" | "settle_ms" | "include_subfolders" | "workers" | "max_attempts" | "max_depth" | "duration_ms" | "id" | "queue") {
+                    return Err(format!("Unknown watch_folder_auto_convert field {key:?}"));
+                }
+                if matches!(key.as_str(), "workers" | "max_attempts" | "max_depth") && value.as_u64().is_none() {
+                    return Err(format!("{key} must be a non-negative integer"));
+                }
+            }
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -5489,6 +5499,16 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "watch_folder_auto_convert" {
+        for (key, value) in &values {
+            if !matches!(key.as_str(), "folders" | "output_dir" | "delivery_profile" | "move_originals" | "settle_ms" | "include_subfolders" | "workers" | "max_attempts" | "max_depth") {
+                return Err(format!("Unknown watch_folder_auto_convert default {key:?}"));
+            }
+            if matches!(key.as_str(), "workers" | "max_attempts" | "max_depth") && value.as_u64().is_none() {
+                return Err(format!("{key} must be a non-negative integer"));
+            }
+        }
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -5690,6 +5710,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "watch_folder_auto_convert"
             | "captions"
             | "streaming_outputs"
             | "live_chapter_markers"
@@ -5739,10 +5760,15 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     // the request map before the settings merge: for an operation whose
     // saved settings are defaults rather than redirects, a field the panel
     // names itself must survive the merge.
-    let named_request_keys: Vec<String> = if gui && name == "restore_presets" {
+    let named_request_keys: Vec<String> = if gui && matches!(name, "restore_presets" | "watch_folder_auto_convert") {
         explicit.keys().cloned().collect()
     } else {
         Vec::new()
+    };
+    let gui_watch_explicit = if gui && name == "watch_folder_auto_convert" {
+        Some(explicit.clone())
+    } else {
+        None
     };
     let restore_presets_geometry_or_omitted = name == "restore_presets"
         && (explicit.get("action").is_none()
@@ -6016,6 +6042,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         merge_widget_state_layer(&mut fields, explicit);
     } else {
         fields.append(&mut explicit);
+    }
+    if let Some(gui_fields) = gui_watch_explicit {
+        fields.extend(gui_fields);
     }
     if name == "transport_srt" && !fields.contains_key("passphrase") {
         if let Some(secret) = stream_passphrase()? {

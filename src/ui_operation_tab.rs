@@ -4885,7 +4885,7 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 match self.action {
                     "cancel" | "retry" => key == "id",
-                    "scan" => matches!(key, "folders" | "include_subfolders"),
+                    "scan" => matches!(key, "folders" | "output_dir" | "delivery_profile" | "move_originals" | "settle_ms" | "include_subfolders" | "workers" | "max_attempts" | "max_depth"),
                     "watch" => matches!(
                         key,
                         "folders"
@@ -4895,6 +4895,9 @@ impl OperationPanel {
                             | "settle_ms"
                             | "include_subfolders"
                             | "duration_ms"
+                            | "workers"
+                            | "max_attempts"
+                            | "max_depth"
                     ),
                     _ => matches!(
                         key,
@@ -4904,6 +4907,9 @@ impl OperationPanel {
                             | "move_originals"
                             | "settle_ms"
                             | "include_subfolders"
+                            | "workers"
+                            | "max_attempts"
+                            | "max_depth"
                     ),
                 }
             });
@@ -5898,6 +5904,18 @@ impl App {
                             self.operation
                                 .fields
                                 .insert("delivery_profile".into(), profile.to_owned());
+                        }
+                    }
+                }
+                for key in ["workers", "max_attempts", "max_depth"] {
+                    let dotted_key = format!("watch_folder_auto_convert.{key}");
+                    if let Ok((saved, origin)) = settings.get_with_origin(&dotted_key) {
+                        if origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(count) = saved.as_int() {
+                                if let Some(field) = self.operation.field_mut(key) {
+                                    *field = count.to_string();
+                                }
+                            }
                         }
                     }
                 }
@@ -8268,6 +8286,7 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
         let folders = value["folders"].as_array().map_or(0, Vec::len);
         let profile = value["delivery_profile"].as_str().unwrap_or("-");
         let workers = value["workers"].as_u64().unwrap_or(0);
+        let workers = if workers == 0 { "Uncapped".to_owned() } else { workers.to_string() };
         let mode = value["resource_mode"].as_str().unwrap_or("-");
         push_wrapped(
             &mut lines,
@@ -8275,6 +8294,11 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
                 "Watch folders: {folders}  ·  Profile: {profile}  ·  Workers: {workers} ({mode})"
             ),
         );
+        if let Some(attempts) = value["max_attempts"].as_u64() {
+            let depth = value["max_depth"].as_u64().map_or_else(|| "-".to_owned(), |n| if n == 0 { "Unlimited".to_owned() } else { n.to_string() });
+            let attempts = if attempts == 0 { "Unlimited".to_owned() } else { attempts.to_string() };
+            push_wrapped(&mut lines, format!("Attempts: {attempts}  ·  Folder depth: {depth}"));
+        }
         if let Some(output) = value["output_dir"].as_str() {
             push_wrapped(&mut lines, format!("Output: {output}"));
         }
@@ -12368,6 +12392,7 @@ mod operation_tests {
                 "queue": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json",
                 "counts": counts,
                 "max_attempts": 3,
+                "max_depth": 0,
                 "resource_mode": "Performance",
                 "workers": 2,
                 "delivery_profile": "living-room-1080p",
@@ -12452,6 +12477,7 @@ mod operation_tests {
                 .any(|l| l.starts_with("Queue: 2 queued")),
             "{status_lines:?}"
         );
+        assert!(status_lines.iter().any(|l| l.contains("Attempts: 3") && l.contains("Folder depth: Unlimited")), "{status_lines:?}");
         let empty_list = format_watch_folder_convert_lines(&samples[1]);
         assert!(
             empty_list.iter().any(|l| l.contains("no jobs")),
@@ -12524,6 +12550,22 @@ mod operation_tests {
         .expect("error details");
         assert_eq!(err_lines.1, "Details");
         assert_eq!(err_lines.0[0], "Error: needs folders");
+    }
+
+    #[test]
+    fn watch_folder_limits_are_visible_and_serialized() {
+        let mut panel = OperationPanel::default();
+        panel.kind = "watch_folder_auto_convert";
+        panel.action = "run";
+        let visible = panel.visible_fields();
+        for key in ["workers", "max_attempts", "max_depth"] {
+            assert!(visible.iter().any(|field| field.starts_with(&format!("{key}:uint"))));
+            *panel.field_mut(key).unwrap() = "0".into();
+        }
+        let request: OperationValue = serde_json::from_str(&panel.payload().expect("zero limits are valid")).unwrap();
+        for key in ["workers", "max_attempts", "max_depth"] {
+            assert_eq!(request[key], 0);
+        }
     }
 
     #[test]

@@ -234,6 +234,7 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "wav"
             | "flac"
             | "m4a"
+            | "aac"
             | "ac3"
     )
 }
@@ -500,6 +501,14 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
         });
     }
 
+    if adts_header(&head).is_some() {
+        let bytes = fs::read(path).map_err(|e| format!("Read AAC {}: {e}", path.display()))?;
+        let (sample_rate, channels, asc, samples) = parse_adts_stream(&bytes)?;
+        return Ok(ExtractedAudio::Aac {
+            samples, sample_rate, channels, asc,
+        });
+    }
+
     let wanted = track_index.unwrap_or(0);
     match source::detect(path)? {
         source::SourceKind::Ac3Elementary => {
@@ -577,7 +586,7 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
                 }
                 Ok(ExtractedAudio::Aac {
                     samples,
-                    sample_rate: audio.sample_rate.max(48_000),
+                    sample_rate: if audio.sample_rate == 0 { 48_000 } else { audio.sample_rate },
                     channels: audio.channels.max(1),
                     asc: audio.audio_specific_config,
                 })
@@ -599,7 +608,7 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
             })?;
             let tnum = audio.track_number;
             let codec_id = audio.codec_id.clone();
-            let sr = audio.sample_rate.max(48_000);
+            let sr = if audio.sample_rate == 0 { 48_000 } else { audio.sample_rate };
             let ch = audio.channels.max(1);
             let codec_priv = audio.codec_private.clone();
             if codec_id == "A_AC3" {
@@ -673,17 +682,57 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
             match audio.codec {
                 media_pipeline::transport::Codec::Ac3 => Ok(ExtractedAudio::Ac3(audio.bytes)),
                 media_pipeline::transport::Codec::MpegAudio => Ok(ExtractedAudio::Mp2(audio.bytes)),
-                media_pipeline::transport::Codec::Aac => Ok(ExtractedAudio::Aac {
-                    samples: split_adts_frames(&audio.bytes),
-                    sample_rate: 48_000,
-                    channels: 2,
-                    asc: [0x11, 0x90],
-                }),
+                media_pipeline::transport::Codec::Aac => {
+                    let offset = (0..audio.bytes.len()).find(|&i| adts_header(&audio.bytes[i..]).is_some())
+                        .ok_or("Transport AAC has no valid ADTS channel configuration")?;
+                    let (sample_rate, channels, asc, samples) = parse_adts_stream(&audio.bytes[offset..])?;
+                    Ok(ExtractedAudio::Aac { samples, sample_rate, channels, asc })
+                }
                 _ => unreachable!(),
             }
         }
         _ => Err("Source container does not support pure-Rust audio extraction".into()),
     }
+}
+
+fn adts_header(head: &[u8]) -> Option<(u32, u16, [u8; 2], usize, usize)> {
+    const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000,
+        22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+    if head.len() < 7 || head[0] != 0xff || head[1] & 0xf6 != 0xf0 { return None; }
+    let header_len = if head[1] & 1 == 0 { 9 } else { 7 };
+    if head.len() < header_len { return None; }
+        let index = ((head[2] >> 2) & 0x0f) as usize;
+        let rate = *RATES.get(index)?;
+        let channels = (u16::from(head[2] & 1) << 2) | u16::from(head[3] >> 6);
+        if channels == 0 || channels > 7 { return None; }
+        let channels = if channels == 7 { 8 } else { channels };
+        let frame_len = (usize::from(head[3] & 3) << 11)
+            | (usize::from(head[4]) << 3) | usize::from(head[5] >> 5);
+        if frame_len <= header_len { return None; }
+        let object = ((head[2] >> 6) & 3) + 1;
+        if object != 2 { return None; }
+        let asc = [(object << 3) | ((index as u8) >> 1),
+            (((index as u8) & 1) << 7) | (((if channels == 8 { 7 } else { channels }) as u8) << 3)];
+        Some((rate, channels, asc, header_len, frame_len))
+}
+
+fn parse_adts_stream(bytes: &[u8]) -> R<(u32, u16, [u8; 2], Vec<Vec<u8>>)> {
+    let mut pos = 0;
+    let mut layout = None;
+    let mut samples = Vec::new();
+    while pos < bytes.len() {
+        let (rate, channels, asc, header_len, frame_len) = adts_header(&bytes[pos..])
+            .ok_or("Invalid or non-contiguous AAC ADTS frame")?;
+        if pos + frame_len > bytes.len() { return Err("Truncated AAC ADTS frame".into()); }
+        if let Some(previous) = layout {
+            if previous != (rate, channels, asc) { return Err("AAC ADTS layout changes mid-stream".into()); }
+        }
+        layout = Some((rate, channels, asc));
+        samples.push(bytes[pos + header_len..pos + frame_len].to_vec());
+        pos += frame_len;
+    }
+    let (rate, channels, asc) = layout.ok_or("Empty AAC ADTS stream")?;
+    Ok((rate, channels, asc, samples))
 }
 
 fn split_adts_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
@@ -2451,6 +2500,99 @@ fn write_m4a_from_pcm(
     Ok(encoded.len())
 }
 
+/// Delivers the selected soundtrack as profile AAC, including AAC inputs that
+/// otherwise take the ordinary lossless-remux path.
+pub fn convert_profile_audio(
+    source: &Path,
+    output: &Path,
+    playback_profile: crate::delivery_profiles::PlaybackProfile,
+) -> R<String> {
+    if !source.is_file() {
+        return Err(format!("Source file does not exist: {}", source.display()));
+    }
+    if TargetFormat::from_path(output)? != TargetFormat::M4a {
+        return Err("Profile audio delivery requires an .m4a output".into());
+    }
+    let extracted = extract_audio_track(source, None)?;
+    let decoded = decode_audio(&extracted)?;
+    let source_channels = usize::from(decoded.channels);
+    if source_channels == 0 || decoded.sample_rate == 0 {
+        return Err("Source audio has no valid channel layout or sample rate".into());
+    }
+    let layout = crate::delivery_profiles::select_audio(playback_profile, source_channels as u32);
+    let target_channels = layout.channels as usize;
+    let frames = decoded.float_samples.len() / source_channels;
+    if frames == 0 || frames * source_channels != decoded.float_samples.len() {
+        return Err("Source audio contains no complete PCM frames".into());
+    }
+    let mut pcm = Vec::with_capacity(frames * target_channels);
+    for frame in decoded.float_samples.chunks_exact(source_channels) {
+        if target_channels == 6 {
+            // Native 5.1 order is retained; 7.1 rear channels are folded into
+            // the surround pair without inventing extra channels.
+            for c in 0..6 {
+                let mut sample = frame[c];
+                if source_channels == 7 && c == 2 {
+                    sample = (sample + frame[6]) * 0.5;
+                } else if source_channels >= 8 && (c == 4 || c == 5) {
+                    sample = (sample + frame[c + 2]) * 0.5;
+                }
+                pcm.push((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+        } else {
+            // L/R, C, LFE, Ls/Rs, (optional) rear L/R. Center and surround
+            // contribute to both portable stereo channels at bounded gain.
+            let center = frame.get(2).copied().unwrap_or(0.0) * 0.7071;
+            let lfe = frame.get(3).copied().unwrap_or(0.0) * 0.25;
+            let left = frame[0] + center + lfe
+                + frame.get(4).copied().unwrap_or(0.0) * 0.7071
+                + frame.get(6).copied().unwrap_or(0.0) * 0.5;
+            let right = frame.get(1).copied().unwrap_or(frame[0]) + center + lfe
+                + frame.get(5).copied().unwrap_or(0.0) * 0.7071
+                + frame.get(7).copied().unwrap_or(0.0) * 0.5;
+            let gain = if source_channels >= 6 { 0.5 } else { 1.0 };
+            pcm.push(((left * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            pcm.push(((right * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+    }
+    let sample_rate = layout.sample_rate_hz;
+    if decoded.sample_rate != sample_rate {
+        pcm = aac::resample_pcm_i16(&pcm, target_channels, decoded.sample_rate, sample_rate);
+    }
+    let frame_len = 1024 * target_channels;
+    if pcm.len() % frame_len != 0 {
+        pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+    }
+    // The MDCT overlaps the previous block; flush its final half window.
+    pcm.resize(pcm.len() + frame_len, 0);
+    let encoder = aac::AacEncoder::new(sample_rate, target_channels as u16, layout.bitrate_kbps);
+    let asc = encoder.audio_specific_config();
+    let encoded = encoder.encode_pcm(&pcm, 0);
+    if encoded.is_empty() {
+        return Err("AAC encoder produced no frames".into());
+    }
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Create audio output directory: {e}"))?;
+    }
+    let title = source.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+    let tags = media_pipeline::MediaTags { title, ..Default::default() };
+    let mut writer = mp4::Mp4Writer::create(
+        output, 16, 16, 1, &media_pipeline::metadata::playback_tags(&tags), &[],
+    )?;
+    let aidx = writer.add_audio(mp4::AudioTrackSpec::aac(
+        "Audio", *b"eng", sample_rate, target_channels as u16, asc,
+    ));
+    for frame in &encoded {
+        writer.set_audio_frame_samples(aidx, 1024);
+        writer.write_audio_sample(aidx, &frame.data)?;
+    }
+    writer.finish()?;
+    Ok(format!(
+        "M4A AAC-LC · {} Hz · {} ch ({}) · target {} kbps · {} frames",
+        sample_rate, target_channels, layout.name, layout.bitrate_kbps, encoded.len()
+    ))
+}
+
 fn effective_tags(req: &ConvertRequest) -> AudioTags {
     let mut t = req.tags.clone();
     if t.title.trim().is_empty() {
@@ -2672,6 +2814,61 @@ fn convert_audio_only(
 mod tests {
     use super::*;
     use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+
+    #[test]
+    fn profile_audio_tracks_source_layout_and_reencodes_aac() {
+        use crate::delivery_profiles::PlaybackProfile;
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("profile-audio-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _fixture = Fixture(dir.clone());
+        let wav = dir.join("source.wav");
+        let pcm: Vec<i32> = (0..2048).flat_map(|i| (0..6).map(move |ch| {
+            (((i * (ch + 1)) % 3000) as i32) - 1500
+        })).collect();
+        write_wav(&wav, 44_100, 6, 16, &pcm).unwrap();
+        let surround = dir.join("surround.m4a");
+        let receipt = convert_profile_audio(&wav, &surround, PlaybackProfile::HomeTheater4kHdr).unwrap();
+        let tracks = mp4::read_tracks(&surround).unwrap();
+        let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!((audio.channels, audio.sample_rate), (6, 48_000));
+        assert!(receipt.contains("target 512 kbps"));
+        let portable = dir.join("portable.m4a");
+        let receipt = convert_profile_audio(&surround, &portable, PlaybackProfile::Portable).unwrap();
+        let tracks = mp4::read_tracks(&portable).unwrap();
+        let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!((audio.channels, audio.sample_rate), (2, 48_000));
+        assert!(receipt.contains("target 128 kbps"));
+        let stereo_low = dir.join("stereo-low.m4a");
+        convert_profile_audio(&portable, &stereo_low, PlaybackProfile::Portable).unwrap();
+        let stereo_high = dir.join("stereo-high.m4a");
+        convert_profile_audio(&portable, &stereo_high, PlaybackProfile::ArchivalMaster).unwrap();
+        let low_tracks = mp4::read_tracks(&stereo_low).unwrap();
+        let high_tracks = mp4::read_tracks(&stereo_high).unwrap();
+        let low_audio = low_tracks.iter().find(|t| t.is_audio()).unwrap();
+        let high_audio = high_tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(low_audio.sizes.len(), high_audio.sizes.len());
+        let low_bytes: usize = low_tracks.iter()
+            .filter(|t| t.is_audio()).flat_map(|t| t.sizes.iter()).map(|&s| s as usize).sum();
+        let high_bytes: usize = high_tracks.iter()
+            .filter(|t| t.is_audio()).flat_map(|t| t.sizes.iter()).map(|&s| s as usize).sum();
+        assert_ne!(low_bytes, high_bytes, "AAC input must be encoded at selected profile rate");
+    }
+
+    #[test]
+    fn adts_layout_validates_contiguous_frames_and_eight_channels() {
+        let mut frame = vec![0xff, 0xf1, 0x4d, 0xc0, 0x01, 0x5f, 0xfc];
+        frame.extend_from_slice(&[0; 3]);
+        let stream = [frame.clone(), frame].concat();
+        let (rate, channels, _, samples) = parse_adts_stream(&stream).unwrap();
+        assert_eq!((rate, channels, samples.len()), (48_000, 8, 2));
+        assert!(parse_adts_stream(&stream[1..]).is_err());
+        assert!(adts_header(&[0xff, 0xf3, 0x4d, 0xc0, 0x01, 0x5f, 0xfc]).is_none());
+    }
 
     fn make_sample_mp4(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);

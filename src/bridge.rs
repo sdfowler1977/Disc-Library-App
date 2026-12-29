@@ -5999,6 +5999,24 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "watch_folder_auto_convert" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["status", "list", "scan", "run", "watch", "cancel", "retry"]},
+                    "folders": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                    "output_dir": {"type": "string"},
+                    "delivery_profile": {"type": "string", "enum": ["archival-master", "home-theater-4k-hdr", "living-room-1080p", "portable", "8k-ready"]},
+                    "move_originals": {"type": "boolean"},
+                    "settle_ms": {"type": "integer", "minimum": 0},
+                    "include_subfolders": {"type": "boolean"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "max_attempts": {"type": "integer", "minimum": 0},
+                    "max_depth": {"type": "integer", "minimum": 0},
+                    "duration_ms": {"type": "integer", "minimum": 0},
+                    "id": {"type": "integer", "minimum": 0},
+                    "queue": {"type": "string"}
+                });
             } else if name == "color_scopes" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let curve_points_schema = json!({
@@ -6694,6 +6712,7 @@ impl App for Desktop {
                             | "scene_collections"
                             | "whep_studio"
                             | "color_scopes"
+                            | "watch_folder_auto_convert"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

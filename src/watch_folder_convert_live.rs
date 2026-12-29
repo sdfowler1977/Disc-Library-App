@@ -9,17 +9,17 @@
 //! quality, so a faster mode never changes what a job delivers.
 
 use std::{
+    collections::{HashMap, HashSet},
     fs,
-    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock, Weak},
     thread,
     time::{Duration, Instant},
 };
 
 use serde_json::{json, Value};
 
-use crate::delivery_profiles::{select_audio, PlaybackProfile};
+use crate::delivery_profiles::PlaybackProfile;
 use crate::disc::R;
 use crate::disc_optical::ifo;
 use crate::dvd_nav::Navigator;
@@ -28,23 +28,23 @@ use crate::memory_budget::ResourceMode;
 use crate::unified_pipeline::{Progress, Request};
 use crate::watch_folder_convert::{
     now_ms, ConvertJob, ConvertKind, ConvertQueue, ConvertState, WatchScanReport, WatchScanner,
-    WatchSettings, DEFAULT_MAX_ATTEMPTS,
+    WatchSettings,
 };
+mod staging;
+use staging::{stage_iso, Scratch};
 
 /// The durable checkpoint file under the data home.
 pub const CHECKPOINT_FILE: &str = "watch-folder-convert-queue.json";
 
 /// One sector of an ISO 9660 image, in bytes.
-const ISO_SECTOR_BYTES: u64 = 2048;
-
 /// How many jobs run at once under each resource mode. The mode changes
 /// throughput only — every job delivers at the quality its delivery profile
 /// fixes, whichever mode carries it.
 fn workers_for_mode(mode: ResourceMode) -> usize {
     match mode {
-        ResourceMode::Standard => 1,
-        ResourceMode::Performance => 2,
-        ResourceMode::Yolo => 4,
+        ResourceMode::Standard => thread::available_parallelism().map_or(1, usize::from),
+        ResourceMode::Performance => thread::available_parallelism().map_or(1, usize::from),
+        ResourceMode::Yolo => 0,
     }
 }
 
@@ -53,8 +53,18 @@ fn resource_mode() -> ResourceMode {
     crate::memory_budget::shared_config().mode
 }
 
-fn lock_queue(queue: &Mutex<ConvertQueue>) -> std::sync::MutexGuard<'_, ConvertQueue> {
-    queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+struct SharedQueue {
+    queue: ConvertQueue,
+    active: HashSet<u64>,
+    reserved: usize,
+}
+
+static QUEUES: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<SharedQueue>>>>> = OnceLock::new();
+
+fn lock_queue(queue: &Mutex<SharedQueue>) -> std::sync::MutexGuard<'_, SharedQueue> {
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The queue checkpoint path: the `queue` field when one is given, else the
@@ -69,12 +79,47 @@ fn queue_path(input: &Value) -> PathBuf {
         .unwrap_or_else(|| crate::queue::home().join(CHECKPOINT_FILE))
 }
 
-fn max_attempts(input: &Value) -> u32 {
-    input
-        .get("max_attempts")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(DEFAULT_MAX_ATTEMPTS)
+fn canonical_queue_path(path: &Path) -> R<PathBuf> {
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!("queue path traverses a parent: {}", path.display()));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(path)
+    };
+    let mut cursor = PathBuf::new();
+    for part in absolute.components() {
+        cursor.push(part);
+        if fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!(
+                "queue path contains a symlink: {}",
+                cursor.display()
+            ));
+        }
+    }
+    let mut ancestor = absolute.as_path();
+    let mut tail = Vec::new();
+    while !ancestor.exists() {
+        let name = ancestor
+            .file_name()
+            .ok_or_else(|| format!("invalid queue path {}", path.display()))?;
+        tail.push(name.to_os_string());
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| format!("invalid queue path {}", path.display()))?;
+    }
+    let mut canonical =
+        fs::canonicalize(ancestor).map_err(|e| format!("{}: {e}", ancestor.display()))?;
+    for name in tail.iter().rev() {
+        canonical.push(name);
+    }
+    Ok(canonical)
 }
 
 /// The request with the saved `disc.watch_folder` folded in when the request
@@ -106,7 +151,7 @@ fn merged_input(input: &Value) -> R<Value> {
 /// durable queue and the resource mode in force.
 struct Live {
     scanner: WatchScanner,
-    queue: Mutex<ConvertQueue>,
+    queue: Arc<Mutex<SharedQueue>>,
     mode: ResourceMode,
 }
 
@@ -128,12 +173,31 @@ fn live(input: &Value) -> R<Live> {
     // first conversion.
     PlaybackProfile::from_id(settings.delivery_profile.trim())
         .ok_or_else(|| format!("Unknown delivery profile \"{}\"", settings.delivery_profile))?;
-    let queue = ConvertQueue::open(queue_path(input), max_attempts(input))?;
+    let queue = shared_queue(&queue_path(input), settings.max_attempts)?;
     Ok(Live {
         scanner: WatchScanner::new(settings),
-        queue: Mutex::new(queue),
+        queue,
         mode: resource_mode(),
     })
+}
+
+fn shared_queue(requested: &Path, max_attempts: u32) -> R<Arc<Mutex<SharedQueue>>> {
+    let path = canonical_queue_path(requested)?;
+    let registry = QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    registry.retain(|_, queue| queue.strong_count() > 0);
+    let queue = if let Some(queue) = registry.get(&path).and_then(Weak::upgrade) {
+        queue
+    } else {
+        let queue = Arc::new(Mutex::new(SharedQueue {
+            queue: ConvertQueue::open(path.clone(), max_attempts)?,
+            active: HashSet::new(),
+            reserved: 0,
+        }));
+        registry.insert(path, Arc::downgrade(&queue));
+        queue
+    };
+    Ok(queue)
 }
 
 /// The operation entry: the CLI, the `--serve` RPC surface and the
@@ -186,8 +250,8 @@ fn scan_report_json(report: &WatchScanReport) -> Value {
 
 fn scan_into(live: &Live) -> R<WatchScanReport> {
     let mut guard = lock_queue(&live.queue);
-    let report = live.scanner.scan(&mut guard)?;
-    guard.checkpoint()?;
+    let report = live.scanner.scan(&mut guard.queue)?;
+    guard.queue.checkpoint()?;
     Ok(report)
 }
 
@@ -198,7 +262,7 @@ fn scan(input: &Value) -> R<Value> {
     let guard = lock_queue(&live.queue);
     Ok(json!({
         "scan": scan_report_json(&report),
-        "counts": guard.counts(),
+        "counts": guard.queue.counts(),
     }))
 }
 
@@ -207,11 +271,12 @@ fn status(input: &Value) -> R<Value> {
     let live = live(input)?;
     let guard = lock_queue(&live.queue);
     Ok(json!({
-        "queue": guard.path().display().to_string(),
-        "counts": guard.counts(),
-        "max_attempts": guard.max_attempts(),
+        "queue": guard.queue.path().display().to_string(),
+        "counts": guard.queue.counts(),
+        "max_attempts": live.scanner.settings().max_attempts,
+        "max_depth": live.scanner.settings().max_depth,
         "resource_mode": live.mode.label(),
-        "workers": workers_for_mode(live.mode),
+        "workers": if live.scanner.settings().workers == 0 { workers_for_mode(live.mode) } else { live.scanner.settings().workers },
         "delivery_profile": live.scanner.settings().delivery_profile,
         "folders": live.scanner.settings().folders.iter()
             .map(|folder| json!(folder.display().to_string()))
@@ -225,6 +290,7 @@ fn list(input: &Value) -> R<Value> {
     let live = live(input)?;
     let guard = lock_queue(&live.queue);
     let jobs: Vec<Value> = guard
+        .queue
         .jobs()
         .map(|job| {
             let mut value = serde_json::to_value(job).unwrap_or(Value::Null);
@@ -236,7 +302,7 @@ fn list(input: &Value) -> R<Value> {
         .collect();
     Ok(json!({
         "jobs": jobs,
-        "counts": guard.counts(),
+        "counts": guard.queue.counts(),
     }))
 }
 
@@ -249,7 +315,7 @@ fn run(input: &Value) -> R<Value> {
     Ok(json!({
         "scan": scan_report_json(&report),
         "jobs": jobs,
-        "counts": guard.counts(),
+        "counts": guard.queue.counts(),
     }))
 }
 
@@ -281,7 +347,7 @@ fn watch(input: &Value) -> R<Value> {
     Ok(json!({
         "scans": scans,
         "jobs": jobs,
-        "counts": guard.counts(),
+        "counts": guard.queue.counts(),
     }))
 }
 
@@ -296,6 +362,7 @@ fn cancel(input: &Value) -> R<Value> {
         let targets: Vec<u64> = match id {
             Some(id) => vec![id],
             None => guard
+                .queue
                 .jobs()
                 .filter(|job| {
                     job.state == ConvertState::Queued || job.state == ConvertState::Running
@@ -304,12 +371,12 @@ fn cancel(input: &Value) -> R<Value> {
                 .collect(),
         };
         for target in targets {
-            if guard.cancel(target) {
+            if guard.queue.cancel(target) {
                 cancelled.push(target);
             }
         }
-        guard.checkpoint()?;
-        let counts = guard.counts();
+        guard.queue.checkpoint()?;
+        let counts = guard.queue.counts();
         drop(guard);
         Ok(json!({ "cancelled": cancelled, "counts": counts }))
     }
@@ -326,6 +393,7 @@ fn retry(input: &Value) -> R<Value> {
         let targets: Vec<u64> = match id {
             Some(id) => vec![id],
             None => guard
+                .queue
                 .jobs()
                 .filter(|job| {
                     job.state == ConvertState::Failed || job.state == ConvertState::Cancelled
@@ -334,12 +402,12 @@ fn retry(input: &Value) -> R<Value> {
                 .collect(),
         };
         for target in targets {
-            if guard.retry(target) {
+            if !guard.active.contains(&target) && guard.queue.retry(target) {
                 retried.push(target);
             }
         }
-        guard.checkpoint()?;
-        let counts = guard.counts();
+        guard.queue.checkpoint()?;
+        let counts = guard.queue.counts();
         drop(guard);
         Ok(json!({ "retried": retried, "counts": counts }))
     }
@@ -348,46 +416,117 @@ fn retry(input: &Value) -> R<Value> {
 /// Convert every job the queue can run, with one worker per slot the
 /// resource mode allows. Returns one row per job handled.
 fn drain(live: &Live) -> R<Vec<Value>> {
-    let workers = workers_for_mode(live.mode).max(1);
+    let limit = if live.scanner.settings().workers == 0 {
+        workers_for_mode(live.mode)
+    } else {
+        live.scanner.settings().workers
+    };
+    let workers = {
+        let mut guard = lock_queue(&live.queue);
+        let due = guard
+            .queue
+            .jobs()
+            .filter(|job| {
+                job.state == ConvertState::Queued
+                    && job.retry_after_ms.is_none_or(|ready| ready <= now_ms())
+            })
+            .count();
+        let workers = if limit == 0 {
+            due.saturating_sub(guard.reserved)
+        } else {
+            due.saturating_sub(guard.active.len() + guard.reserved)
+                .min(limit.saturating_sub(guard.active.len() + guard.reserved))
+        };
+        guard.reserved += workers;
+        workers
+    };
     let results = Mutex::new(Vec::new());
     thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 0..workers {
             handles.push(scope.spawn(|| -> R<()> {
+                {
+                    let mut guard = lock_queue(&live.queue);
+                    guard.reserved -= 1;
+                }
                 loop {
                     let job = {
                         let mut guard = lock_queue(&live.queue);
-                        let Some(job) = guard.dispatch(1, now_ms()).into_iter().next() else {
+                        if limit != 0 && guard.active.len() + guard.reserved >= limit {
+                            return Ok(());
+                        }
+                        let Some(job) = guard.queue.dispatch(1, now_ms()).into_iter().next() else {
                             return Ok(());
                         };
-                        guard.checkpoint()?;
+                        guard.active.insert(job.id);
+                        if let Err(error) = guard.queue.checkpoint() {
+                            guard.active.remove(&job.id);
+                            guard.queue.cancel(job.id);
+                            guard.queue.retry(job.id);
+                            return Err(error);
+                        }
                         job
                     };
                     let outcome = convert_one(live, &job);
                     let mut guard = lock_queue(&live.queue);
                     // A cancel that landed while the engine worked wins over
                     // the completion or failure the engine reported.
-                    let still_running = guard
-                        .get(job.id)
-                        .map(|job| job.state == ConvertState::Running)
-                        == Some(true);
+                    let still_running = guard.queue.get(job.id).map(|current| {
+                        current.state == ConvertState::Running && current.attempts == job.attempts
+                    }) == Some(true);
                     let mut row = serde_json::Map::new();
                     row.insert("id".into(), json!(job.id));
                     row.insert("source".into(), json!(job.source.display().to_string()));
                     row.insert("kind".into(), json!(job.kind.label()));
                     match outcome {
-                        Ok(detail) => {
+                        Ok((mut detail, scratch)) => {
                             if still_running {
-                                let moved = detail
-                                    .get("moved_original")
-                                    .and_then(Value::as_str)
-                                    .map(PathBuf::from);
-                                guard.complete(job.id, job.output.clone(), moved, now_ms());
-                                guard.checkpoint()?;
-                                row.insert("state".into(), json!("completed"));
-                                if let Value::Object(fields) = detail {
-                                    for (key, value) in fields {
-                                        row.insert(key, value);
+                                let publish =
+                                    publish_output(live, &job, scratch.path(), &mut guard.queue);
+                                match publish {
+                                    Ok((published, moved, move_error)) => {
+                                        guard.queue.complete(
+                                            job.id,
+                                            published.clone(),
+                                            moved.clone(),
+                                            now_ms(),
+                                        );
+                                        guard.queue.checkpoint()?;
+                                        row.insert("state".into(), json!("completed"));
+                                        if let Value::Object(ref mut fields) = detail {
+                                            fields.insert(
+                                                "output".into(),
+                                                json!(published.display().to_string()),
+                                            );
+                                            fields.insert(
+                                                "moved_original".into(),
+                                                moved
+                                                    .map(|p| json!(p.display().to_string()))
+                                                    .unwrap_or(Value::Null),
+                                            );
+                                            if let Some(error) = move_error {
+                                                fields.insert("move_error".into(), json!(error));
+                                            }
+                                        }
+                                        if let Value::Object(fields) = detail {
+                                            for (key, value) in fields {
+                                                row.insert(key, value);
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let will_retry = guard.queue.fail_with_limit(
+                                            job.id,
+                                            error.clone(),
+                                            now_ms(),
+                                            live.scanner.settings().max_attempts,
+                                        );
+                                        guard.queue.checkpoint()?;
+                                        row.insert(
+                                            "state".into(),
+                                            json!(if will_retry { "queued" } else { "failed" }),
+                                        );
+                                        row.insert("error".into(), json!(error));
                                     }
                                 }
                             } else {
@@ -396,8 +535,13 @@ fn drain(live: &Live) -> R<Vec<Value>> {
                         }
                         Err(error) => {
                             if still_running {
-                                let will_retry = guard.fail(job.id, error.clone(), now_ms());
-                                guard.checkpoint()?;
+                                let will_retry = guard.queue.fail_with_limit(
+                                    job.id,
+                                    error.clone(),
+                                    now_ms(),
+                                    live.scanner.settings().max_attempts,
+                                );
+                                guard.queue.checkpoint()?;
                                 row.insert(
                                     "state".into(),
                                     json!(if will_retry { "queued" } else { "failed" }),
@@ -408,6 +552,7 @@ fn drain(live: &Live) -> R<Vec<Value>> {
                             row.insert("error".into(), json!(error));
                         }
                     }
+                    guard.active.remove(&job.id);
                     let mut results = results
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -443,38 +588,90 @@ fn drain(live: &Live) -> R<Vec<Value>> {
 
 /// Convert one job through the engine its kind names, then move the
 /// original aside when the settings ask for it.
-fn convert_one(live: &Live, job: &ConvertJob) -> R<Value> {
+fn convert_one(live: &Live, job: &ConvertJob) -> R<(Value, Scratch)> {
     let output = job.output.clone();
+    if fs::symlink_metadata(&job.source).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("source is a symlink: {}", job.source.display()));
+    }
+    if output
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "output path traverses a parent: {}",
+            output.display()
+        ));
+    }
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+        for ancestor in parent.ancestors() {
+            if fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(format!(
+                    "output parent is a symlink: {}",
+                    ancestor.display()
+                ));
+            }
+        }
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    let mut detail = match job.kind {
-        ConvertKind::Video => convert_video(job, &output, live.mode)?,
-        ConvertKind::Audio => convert_audio(job, &output)?,
-        ConvertKind::DiscImage => convert_disc_image(live, job, &output, live.mode)?,
+    let scratch = Scratch::new(output.parent().ok_or("output has no parent")?)?;
+    let staged = scratch
+        .path()
+        .join(output.file_name().ok_or("output has no filename")?);
+    let detail = match job.kind {
+        ConvertKind::Video => convert_video(job, &staged, live.mode)?,
+        ConvertKind::Audio => convert_audio(job, &staged)?,
+        ConvertKind::DiscImage => convert_disc_image(job, &staged, live.mode)?,
     };
-    let (moved_original, move_error) = if live.scanner.settings().move_originals {
-        match live.scanner.move_original(job) {
-            Ok(path) => (Some(path), None),
-            Err(error) => (None, Some(error)),
-        }
-    } else {
-        (None, None)
-    };
-    let fields = detail
-        .as_object_mut()
-        .ok_or("the conversion engine returned no receipt")?;
-    fields.insert(
-        "moved_original".into(),
-        moved_original
-            .as_ref()
-            .map(|path| json!(path.display().to_string()))
-            .unwrap_or(Value::Null),
-    );
-    if let Some(error) = move_error {
-        fields.insert("move_error".into(), json!(error));
+    Ok((detail, scratch))
+}
+
+fn publish_output(
+    live: &Live,
+    job: &ConvertJob,
+    scratch: &Path,
+    queue: &mut ConvertQueue,
+) -> R<(PathBuf, Option<PathBuf>, Option<String>)> {
+    let staged = scratch.join(job.output.file_name().ok_or("output has no filename")?);
+    let mut output = job.output.clone();
+    // Reject traversal and existing symlinks in the output route. Hard linking
+    // publishes atomically and refuses to replace an existing destination.
+    if output
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "output path traverses a parent: {}",
+            output.display()
+        ));
     }
-    Ok(detail)
+    let parent = output.parent().ok_or("output has no parent")?;
+    let mut cursor = PathBuf::new();
+    for part in parent.components() {
+        cursor.push(part);
+        if fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!("output parent is a symlink: {}", cursor.display()));
+        }
+    }
+    for _ in 0..10000 {
+        match fs::hard_link(&staged, &output) {
+            Ok(()) => {
+                let (moved, move_error) = if live.scanner.settings().move_originals {
+                    match live.scanner.move_original(job) {
+                        Ok(path) => (Some(path), None),
+                        Err(error) => (None, Some(error)),
+                    }
+                } else {
+                    (None, None)
+                };
+                return Ok((output, moved, move_error));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                output = queue.claim_output_path(parent, &job.source, job.kind);
+            }
+            Err(error) => return Err(format!("publish {}: {error}", output.display())),
+        }
+    }
+    Err("too many output name collisions".into())
 }
 
 fn delivery_profile(job: &ConvertJob) -> R<PlaybackProfile> {
@@ -503,14 +700,7 @@ fn convert_video(job: &ConvertJob, output: &Path, mode: ResourceMode) -> R<Value
 /// file converter.
 fn convert_audio(job: &ConvertJob, output: &Path) -> R<Value> {
     let profile = delivery_profile(job)?;
-    let layout = select_audio(profile, 2);
-    let mut request =
-        crate::file_convert::ConvertRequest::new(job.source.clone(), output.to_path_buf());
-    request.audio_bitrate_kbps = layout.bitrate_kbps;
-    let delivered = crate::file_convert::convert_file(
-        &request,
-        |_fraction: f32| -> R<()> { Ok(()) },
-    )?;
+    let delivered = crate::file_convert::convert_profile_audio(&job.source, output, profile)?;
     // The converter's own return is a one-line receipt, not the path; the
     // job's output path is the delivery the row must carry.
     Ok(json!({
@@ -523,24 +713,12 @@ fn convert_audio(job: &ConvertJob, output: &Path) -> R<Value> {
 /// extracted to a program stream and delivered through the unified pipeline.
 /// An ISO image is staged into a VIDEO_TS tree first; a VIDEO_TS folder is
 /// played in place.
-fn convert_disc_image(
-    live: &Live,
-    job: &ConvertJob,
-    output: &Path,
-    mode: ResourceMode,
-) -> R<Value> {
+fn convert_disc_image(job: &ConvertJob, output: &Path, mode: ResourceMode) -> R<Value> {
     let profile = delivery_profile(job)?;
-    let scratch = live
-        .scanner
-        .settings()
-        .output_dir
-        .join(format!(".watch-scratch-{}", job.id));
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch)
-        .map_err(|e| format!("create {}: {e}", scratch.display()))?;
+    let scratch = Scratch::new(output.parent().ok_or("output has no parent")?)?;
     let result = (|| -> R<Value> {
         let root = if job.source.is_file() {
-            stage_iso(&job.source, &scratch.join("disc"))?
+            stage_iso(&job.source, &scratch.path().join("disc"))?
         } else {
             job.source.clone()
         };
@@ -551,10 +729,9 @@ fn convert_disc_image(
             root.clone()
         };
         let ifo_path = video_ts.join(format!("VTS_{title_set:02}_0.IFO"));
-        let ifo =
-            fs::read(&ifo_path).map_err(|e| format!("read {}: {e}", ifo_path.display()))?;
+        let ifo = fs::read(&ifo_path).map_err(|e| format!("read {}: {e}", ifo_path.display()))?;
         let pgc = dvd_reader::parse_vts_pgc(&ifo, title_set, pgc_number)?;
-        let feature = scratch.join("feature.mpg");
+        let feature = scratch.path().join("feature.mpg");
         let stats = dvd_reader::extract_vts_title(
             &root,
             title_set,
@@ -578,7 +755,6 @@ fn convert_disc_image(
             "encoder": report.encoder,
         }))
     })();
-    let _ = fs::remove_dir_all(&scratch);
     result
 }
 
@@ -616,57 +792,87 @@ fn select_main_title(root: &Path) -> R<(u8, u8, usize)> {
         .ok_or_else(|| format!("{} carries no selectable title", root.display()))
 }
 
-/// Stage the VIDEO_TS tree of an ISO image into `stage`, reading every file
-/// under VIDEO_TS/ at its ISO extent. Returns the staged root.
-fn stage_iso(iso: &Path, stage: &Path) -> R<PathBuf> {
-    let report = crate::disc_mastering::iso_udf::verify_iso_image(iso)?;
-    let files = if report.joliet_files.is_empty() {
-        &report.iso_files
-    } else {
-        &report.joliet_files
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Barrier,
     };
-    let mut image =
-        fs::File::open(iso).map_err(|e| format!("open {}: {e}", iso.display()))?;
-    let mut staged = 0usize;
-    for (name, (lba, len, _digest)) in files {
-        let upper = name.to_ascii_uppercase();
-        let Some(relative) = upper.strip_prefix("VIDEO_TS/") else {
-            continue;
-        };
-        let target = stage.join("VIDEO_TS").join(relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        let mut out =
-            fs::File::create(&target).map_err(|e| format!("create {}: {e}", target.display()))?;
-        let mut remaining = *len;
-        let mut offset = u64::from(*lba) * ISO_SECTOR_BYTES;
-        let mut buffer = vec![0u8; 1 << 20];
-        while remaining > 0 {
-            let want = remaining.min(buffer.len() as u64) as usize;
-            image
-                .seek(SeekFrom::Start(offset))
-                .map_err(|e| format!("seek {}: {e}", iso.display()))?;
-            let read = image
-                .read(&mut buffer[..want])
-                .map_err(|e| format!("read {}: {e}", iso.display()))?;
-            if read == 0 {
-                return Err(format!(
-                    "{} ends inside {name}: {} of {len} bytes were expected",
-                    iso.display(),
-                    offset / ISO_SECTOR_BYTES
-                ));
-            }
-            out.write_all(&buffer[..read])
-                .map_err(|e| format!("write {}: {e}", target.display()))?;
-            offset += read as u64;
-            remaining -= read as u64;
-        }
-        staged += 1;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn queue_file() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "watch-queue-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+            .join("queue.json")
     }
-    if staged == 0 {
-        return Err(format!("{} carries no VIDEO_TS folder", iso.display()));
+
+    #[test]
+    fn overlapping_requests_share_queue_and_cancelled_attempt_cannot_retry_early() {
+        let path = queue_file();
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        let gate = Arc::new(Barrier::new(3));
+        thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let gate = Arc::clone(&gate);
+                    let path = path.clone();
+                    scope.spawn(move || {
+                        let shared = shared_queue(&path, 0).unwrap();
+                        gate.wait();
+                        let mut state = lock_queue(&shared);
+                        let id = state.queue.add_job(
+                            PathBuf::from("source"),
+                            PathBuf::from("output"),
+                            ConvertKind::Video,
+                            "standard".into(),
+                            "key".into(),
+                            1,
+                        );
+                        state.queue.checkpoint().unwrap();
+                        id
+                    })
+                })
+                .collect();
+            gate.wait();
+            let ids: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_ne!(ids[0], ids[1]);
+            let shared = shared_queue(&path, 0).unwrap();
+            let mut state = lock_queue(&shared);
+            let job = state.queue.dispatch(1, 2).remove(0);
+            state.active.insert(job.id);
+            assert!(state.queue.cancel(job.id));
+            assert!(state.active.contains(&job.id));
+            assert_eq!(
+                state.queue.get(job.id).unwrap().state,
+                ConvertState::Cancelled
+            );
+            assert_ne!(
+                state.queue.get(job.id).unwrap().state,
+                ConvertState::Running
+            );
+            state.active.remove(&job.id);
+            assert!(state.queue.retry(job.id));
+        });
     }
-    Ok(stage.to_path_buf())
+
+    #[test]
+    fn queue_path_rejects_parent_and_symlink() {
+        assert!(canonical_queue_path(Path::new("../queue.json")).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = queue_file();
+            fs::create_dir_all(&dir).unwrap();
+            let link = dir.join("link");
+            symlink(&dir, &link).unwrap();
+            assert!(canonical_queue_path(&link.join("queue.json")).is_err());
+        }
+    }
 }

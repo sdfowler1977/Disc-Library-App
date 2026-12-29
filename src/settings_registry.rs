@@ -4283,8 +4283,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "watch_folder_auto_convert",
-        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders)",
-        r#"{}"#,
+        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, max_depth; zero selects automatic workers, unlimited attempts or unlimited depth)",
+        r#"{"workers":0,"max_attempts":0,"max_depth":0}"#,
     ),
     (
         "color_scopes",
@@ -5902,6 +5902,22 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    for (key, label) in [
+        ("watch_folder_auto_convert.workers", "Conversion workers (zero selects host parallelism for the resource mode)"),
+        ("watch_folder_auto_convert.max_attempts", "Maximum conversion attempts (zero is unlimited)"),
+        ("watch_folder_auto_convert.max_depth", "Maximum folder depth (zero is unlimited)"),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
 }
 
 /// Group any registered setting key into its Settings tab category.

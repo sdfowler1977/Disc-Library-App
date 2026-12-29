@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b5466daa1fc3c4d4df6f7faf1a860f1a821d03fd693895e631b462e44a1d2e26",
+  "content_digest": "sha256:ce96cfa569086f60d871770630cb3fe7db1966dcb436d85511af55b378c3b4fb",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -149,7 +149,7 @@
     "watch_folder_auto_convert": {
       "label": "Watch folder convert",
       "actions": ["status", "list", "scan", "run", "watch", "cancel", "retry"],
-      "fields": ["folders:path", "output_dir:path", "delivery_profile:choice:archival-master|home-theater-4k-hdr|living-room-1080p|portable|8k-ready", "move_originals:bool", "settle_ms:uint", "include_subfolders:bool", "duration_ms:uint", "id:uint"]
+      "fields": ["folders:path", "output_dir:path", "delivery_profile:choice:archival-master|home-theater-4k-hdr|living-room-1080p|portable|8k-ready", "move_originals:bool", "settle_ms:uint", "include_subfolders:bool", "workers:uint", "max_attempts:uint", "max_depth:uint", "duration_ms:uint", "id:uint"]
     }
   }
 }

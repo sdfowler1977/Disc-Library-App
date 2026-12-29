@@ -25,8 +25,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -39,15 +39,11 @@ pub type R<T> = Result<T, String>;
 /// Current checkpoint document version.
 const CHECKPOINT_VERSION: u32 = 1;
 /// Default attempts a job gets before it is recorded as failed.
-pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 0;
 /// Backoff floor and ceiling for a retried job, in milliseconds.
 const BACKOFF_FLOOR_MS: u64 = 250;
 const BACKOFF_CEILING_MS: u64 = 30_000;
 /// Size of the head and tail window folded into a content fingerprint.
-const FINGERPRINT_WINDOW: u64 = 1 << 20;
-/// How deep a scan descends before it stops, so a symlink loop or a
-/// pathological tree cannot spin forever.
-const MAX_SCAN_DEPTH: u32 = 64;
 
 // ---------------------------------------------------------------------------
 // Classification
@@ -105,8 +101,21 @@ const DISC_IMAGE_EXTS: &[&str] = &["iso", "img", "mdf", "nrg", "udf", "iso9660"]
 /// Suffixes a writer uses while a file is still incomplete. A file under one
 /// of these is skipped until the writer releases it.
 const PARTIAL_EXTS: &[&str] = &[
-    "part", "partial", "tmp", "temp", "crdownload", "download", "opdownload", "!ut", "!qB",
-    "swp", "swx", "aof", "sam", "tmd", "afd",
+    "part",
+    "partial",
+    "tmp",
+    "temp",
+    "crdownload",
+    "download",
+    "opdownload",
+    "!ut",
+    "!qB",
+    "swp",
+    "swx",
+    "aof",
+    "sam",
+    "tmd",
+    "afd",
 ];
 
 /// The kind of conversion a file needs, decided by its extension.
@@ -157,7 +166,7 @@ pub fn is_partial(path: &Path) -> bool {
 /// True when `path` is a VIDEO_TS folder, or a folder that carries one as a
 /// direct child — either way it is a disc image to play out.
 pub fn is_video_ts_dir(path: &Path) -> bool {
-    if !path.is_dir() {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir()) {
         return false;
     }
     let named_video_ts = path
@@ -167,7 +176,9 @@ pub fn is_video_ts_dir(path: &Path) -> bool {
     if named_video_ts {
         return true;
     }
-    path.join("VIDEO_TS").is_dir() || path.join("video_ts").is_dir()
+    ["VIDEO_TS", "video_ts"]
+        .iter()
+        .any(|name| fs::symlink_metadata(path.join(name)).is_ok_and(|m| m.file_type().is_dir()))
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +200,12 @@ pub struct WatchSettings {
     pub settle_ms: u64,
     /// Whether sub-folders are walked as well as the folder roots.
     pub include_subfolders: bool,
+    /// Concurrent conversions; zero chooses the available CPU count.
+    pub workers: usize,
+    /// Maximum folder depth; zero has no depth limit.
+    pub max_depth: usize,
+    /// Maximum conversion attempts; zero has no attempt limit.
+    pub max_attempts: u32,
 }
 
 impl WatchSettings {
@@ -210,8 +227,12 @@ impl WatchSettings {
             );
         }
         for folder in &folders {
+            reject_links(folder)?;
             if !folder.is_dir() {
-                return Err(format!("watch folder {} is not a directory", folder.display()));
+                return Err(format!(
+                    "watch folder {} is not a directory",
+                    folder.display()
+                ));
             }
         }
         let output_dir = input
@@ -221,6 +242,7 @@ impl WatchSettings {
             .filter(|s| !s.is_empty())
             .ok_or("watch_folder_auto_convert needs an output_dir")?;
         let output_dir = PathBuf::from(output_dir);
+        reject_links(&output_dir)?;
         if output_dir == Path::new("") {
             return Err("watch_folder_auto_convert needs an output_dir".into());
         }
@@ -249,6 +271,15 @@ impl WatchSettings {
             .get("include_subfolders")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let workers = read_nonnegative(input, "workers")?.unwrap_or(0);
+        let max_depth = read_nonnegative(input, "max_depth")?.unwrap_or(0);
+        let max_attempts = read_nonnegative(input, "max_attempts")?
+            .map(|n| {
+                u32::try_from(n)
+                    .map_err(|_| "watch_folder_auto_convert max_attempts is too large".to_owned())
+            })
+            .transpose()?
+            .unwrap_or(0);
         Ok(WatchSettings {
             folders,
             output_dir,
@@ -256,6 +287,9 @@ impl WatchSettings {
             move_originals,
             settle_ms,
             include_subfolders,
+            workers,
+            max_depth,
+            max_attempts,
         })
     }
 
@@ -263,6 +297,59 @@ impl WatchSettings {
     pub fn originals_dir(&self) -> PathBuf {
         self.output_dir.join("_originals")
     }
+}
+
+fn read_nonnegative(input: &Value, key: &str) -> R<Option<usize>> {
+    let Some(value) = input.get(key) else {
+        return Ok(None);
+    };
+    let n = match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| format!("watch_folder_auto_convert {key} must be a nonnegative whole number"))?;
+    Ok(Some(usize::try_from(n).map_err(|_| {
+        format!("watch_folder_auto_convert {key} is too large")
+    })?))
+}
+
+fn absolute_normalized(path: &Path) -> R<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("current directory: {e}"))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+pub fn reject_links(path: &Path) -> R<()> {
+    if path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(format!("{} contains a parent traversal", path.display()));
+    }
+    let mut prefix = PathBuf::new();
+    for part in path.components() {
+        prefix.push(part.as_os_str());
+        if fs::symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} contains a symbolic link", path.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Read the `folders` field as a list of paths, accepting a JSON array or a
@@ -313,36 +400,32 @@ fn read_folders(input: &Value) -> R<Vec<PathBuf>> {
 // ---------------------------------------------------------------------------
 
 /// A stable content identity for a finished file: its length folded with a
-/// SHA-256 of its head and tail windows (the whole file when it is small).
+/// SHA-256 of every byte, streamed in bounded chunks.
 ///
 /// Two copies of the same bytes — however they were named or where they were
 /// placed — carry the same fingerprint, which is what lets the queue convert
 /// a duplicate once and re-point a job when a file is renamed.
 pub fn content_fingerprint(path: &Path) -> R<String> {
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    reject_links(path)?;
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let len = file
         .metadata()
         .map_err(|e| format!("stat {}: {e}", path.display()))?
         .len();
     let mut hash = Sha256::new();
     hash.update(len.to_be_bytes());
-    if len <= 2 * FINGERPRINT_WINDOW {
-        let mut buf = vec![0u8; len as usize];
-        file.read_to_end(&mut buf)
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buf)
             .map_err(|e| format!("read {}: {e}", path.display()))?;
-        hash.update(&buf);
-    } else {
-        let mut head = vec![0u8; FINGERPRINT_WINDOW as usize];
-        file.read_exact(&mut head)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        hash.update(&head);
-        file.seek(SeekFrom::End(-(FINGERPRINT_WINDOW as i64)))
-            .map_err(|e| format!("seek {}: {e}", path.display()))?;
-        let mut tail = vec![0u8; FINGERPRINT_WINDOW as usize];
-        file.read_exact(&mut tail)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        hash.update(&tail);
+        if count == 0 {
+            break;
+        }
+        hash.update(&buf[..count]);
     }
     let digest = hash.finalize();
     let mut text = String::with_capacity(len.to_string().len() + 64);
@@ -364,6 +447,10 @@ pub fn content_fingerprint(path: &Path) -> R<String> {
 /// are named or placed, while two rips of the same film with differing
 /// bytes are told apart, because every file's content is folded in.
 pub fn directory_fingerprint(dir: &Path) -> R<String> {
+    reject_links(dir)?;
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(format!("{} is not a regular directory", dir.display()));
+    }
     let mut entries: Vec<(String, String)> = Vec::new();
     collect_tree_entries(dir, dir, &mut entries, 0)?;
     entries.sort();
@@ -388,7 +475,7 @@ pub fn directory_fingerprint(dir: &Path) -> R<String> {
 /// The content identity of one watch candidate: a file is fingerprinted by
 /// its bytes, a directory (a VIDEO_TS disc image) by the fold of its tree.
 pub fn fingerprint_path(path: &Path) -> R<String> {
-    if path.is_dir() {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir()) {
         directory_fingerprint(path)
     } else {
         content_fingerprint(path)
@@ -396,29 +483,36 @@ pub fn fingerprint_path(path: &Path) -> R<String> {
 }
 
 /// Walk `dir`, pushing each regular file's path relative to `root` together
-/// with its content fingerprint. Stops descending at `MAX_SCAN_DEPTH`.
+/// with its content fingerprint. Directory links are never traversed.
 fn collect_tree_entries(
     root: &Path,
     dir: &Path,
     out: &mut Vec<(String, String)>,
-    depth: u32,
+    _depth: u32,
 ) -> R<()> {
-    if depth > MAX_SCAN_DEPTH {
-        return Ok(());
-    }
-    let entries = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
-        let path = entry.path();
-        let metadata = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-        if metadata.is_dir() {
-            collect_tree_entries(root, &path, out, depth + 1)?;
-        } else if metadata.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
-            out.push((rel, content_fingerprint(&path)?));
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let entries =
+            fs::read_dir(&folder).map_err(|e| format!("read {}: {e}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read {}: {e}", folder.display()))?;
+            let path = entry.path();
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if metadata.file_type().is_dir() {
+                pending.push(path);
+            } else if metadata.file_type().is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                out.push((rel, content_fingerprint(&path)?));
+            } else if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "disc folder {} contains a symbolic link",
+                    path.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -549,15 +643,10 @@ impl ConvertQueue {
     /// than guessed at. Jobs left `Running` by a process that did not exit
     /// cleanly are returned to `Queued` so the work is redone.
     pub fn open(path: PathBuf, max_attempts: u32) -> Result<ConvertQueue, String> {
-        let max_attempts = if max_attempts == 0 {
-            DEFAULT_MAX_ATTEMPTS
-        } else {
-            max_attempts
-        };
         match fs::read_to_string(&path) {
             Ok(text) => {
-                let document: Value = serde_json::from_str(&text)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let document: Value =
+                    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
                 let mut queue = ConvertQueue::from_value(&document, path, max_attempts)?;
                 queue.recover_interrupted();
                 Ok(queue)
@@ -592,26 +681,21 @@ impl ConvertQueue {
             .and_then(Value::as_u64)
             .filter(|n| *n >= 1)
             .ok_or_else(|| format!("{}: next_id must be at least 1", path.display()))?;
-        let stored_attempts = document
-            .get("max_attempts")
-            .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .unwrap_or(max_attempts);
         let mut jobs = BTreeMap::new();
         let rows = document
             .get("jobs")
             .and_then(Value::as_array)
             .ok_or_else(|| format!("{}: jobs must be a list", path.display()))?;
         for row in rows {
-            let job: ConvertJob =
-                serde_json::from_value(row.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
+            let job: ConvertJob = serde_json::from_value(row.clone())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             jobs.insert(job.id, job);
         }
         Ok(ConvertQueue {
             path,
             jobs,
             next_id,
-            max_attempts: stored_attempts.max(1),
+            max_attempts,
         })
     }
 
@@ -671,14 +755,14 @@ impl ConvertQueue {
 
     /// The job carrying this content fingerprint, if any.
     pub fn find_by_content(&self, content_key: &str) -> Option<&ConvertJob> {
-        self.jobs.values().find(|job| job.content_key == content_key)
+        self.jobs
+            .values()
+            .find(|job| job.content_key == content_key)
     }
 
     /// The job whose source is this path, if any.
     pub fn find_by_source(&self, source: &Path) -> Option<&ConvertJob> {
-        self.jobs
-            .values()
-            .find(|job| job.source == source)
+        self.jobs.values().find(|job| job.source == source)
     }
 
     /// How many jobs stand in each state.
@@ -750,14 +834,11 @@ impl ConvertQueue {
             if job.state != ConvertState::Queued {
                 continue;
             }
-            if job
-                .retry_after_ms
-                .is_some_and(|ready| ready > now)
-            {
+            if job.retry_after_ms.is_some_and(|ready| ready > now) {
                 continue;
             }
             job.state = ConvertState::Running;
-            job.attempts += 1;
+            job.attempts = job.attempts.saturating_add(1);
             job.started_ms = Some(now);
             job.retry_after_ms = None;
             dispatched.push(job.clone());
@@ -787,12 +868,18 @@ impl ConvertQueue {
     /// until its attempt ceiling, then recorded as failed. Returns whether
     /// the job will be retried.
     pub fn fail(&mut self, id: u64, error: String, now: u64) -> bool {
+        self.fail_with_limit(id, error, now, self.max_attempts)
+    }
+
+    /// Fail one attempt under the limit selected by this request, independent
+    /// of any historical limit stored in the checkpoint.
+    pub fn fail_with_limit(&mut self, id: u64, error: String, now: u64, max_attempts: u32) -> bool {
         let Some(job) = self.jobs.get_mut(&id) else {
             return false;
         };
         job.last_error = Some(error);
         job.finished_ms = None;
-        if job.attempts >= self.max_attempts {
+        if max_attempts != 0 && job.attempts >= max_attempts {
             job.state = ConvertState::Failed;
             job.retry_after_ms = None;
             return false;
@@ -852,7 +939,7 @@ impl ConvertQueue {
             .unwrap_or_else(|| "output".to_owned());
         let ext = kind.output_extension();
         let taken = |path: &Path| {
-            path.exists()
+            fs::symlink_metadata(path).is_ok()
                 || self
                     .jobs
                     .values()
@@ -1019,21 +1106,7 @@ impl WatchScanner {
                         // Either way the bytes are already scheduled once.
                         report.duplicates.push(path);
                     }
-                    ConvertState::Failed | ConvertState::Cancelled => {
-                        // A previous attempt did not produce output; a fresh
-                        // duplicate of it is queued again.
-                        let output =
-                            queue.claim_output_path(&self.settings.output_dir, &path, kind);
-                        let id = queue.add_job(
-                            path.clone(),
-                            output,
-                            kind,
-                            self.settings.delivery_profile.clone(),
-                            content_key,
-                            now,
-                        );
-                        report.enqueued.push(id);
-                    }
+                    ConvertState::Failed | ConvertState::Cancelled => report.duplicates.push(path),
                 }
                 continue;
             }
@@ -1061,30 +1134,50 @@ impl WatchScanner {
     }
 
     /// Walk one folder from a given depth, pushing every regular file it
-    /// holds into `out`. Stops descending at `MAX_SCAN_DEPTH`.
-    fn collect_at_depth(&self, folder: &Path, out: &mut Vec<PathBuf>, depth: u32) -> R<()> {
-        if is_video_ts_dir(folder) {
-            out.push(folder.to_path_buf());
-            return Ok(());
-        }
-        let entries =
-            fs::read_dir(folder).map_err(|e| format!("read {}: {e}", folder.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("read {}: {e}", folder.display()))?;
-            let path = entry.path();
-            let Ok(metadata) = entry.metadata() else {
+    /// holds into `out`. Uses an explicit stack so unlimited depth does not
+    /// consume the call stack.
+    fn collect_at_depth(&self, folder: &Path, out: &mut Vec<PathBuf>, depth: usize) -> R<()> {
+        let output = absolute_normalized(&self.settings.output_dir)?;
+        let mut pending = vec![(folder.to_path_buf(), depth)];
+        while let Some((current, depth)) = pending.pop() {
+            let current_path = absolute_normalized(&current)?;
+            if current_path.starts_with(&output) {
                 continue;
-            };
-            if metadata.is_dir() {
-                if is_video_ts_dir(&path) {
-                    // A disc image is a single candidate wherever it stands;
-                    // the sub-folder switch governs loose media, not discs.
-                    out.push(path);
-                } else if self.settings.include_subfolders && depth < MAX_SCAN_DEPTH {
-                    self.collect_at_depth(&path, out, depth + 1)?;
+            }
+            if !fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            if is_video_ts_dir(&current) {
+                if !output.starts_with(&current_path) {
+                    out.push(current);
                 }
-            } else if metadata.is_file() {
-                out.push(path);
+                continue;
+            }
+            let entries =
+                fs::read_dir(&current).map_err(|e| format!("read {}: {e}", current.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("read {}: {e}", current.display()))?;
+                let path = entry.path();
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let candidate_path = absolute_normalized(&path)?;
+                if candidate_path.starts_with(&output) {
+                    continue;
+                }
+                if metadata.file_type().is_dir() {
+                    if is_video_ts_dir(&path) {
+                        if !output.starts_with(&candidate_path) {
+                            out.push(path);
+                        }
+                    } else if self.settings.include_subfolders
+                        && (self.settings.max_depth == 0 || depth < self.settings.max_depth)
+                    {
+                        pending.push((path, depth.saturating_add(1)));
+                    }
+                } else if metadata.file_type().is_file() {
+                    out.push(path);
+                }
             }
         }
         Ok(())
@@ -1094,6 +1187,7 @@ impl WatchScanner {
     /// settings ask for it. Returns where the original now stands.
     pub fn move_original(&self, job: &ConvertJob) -> R<PathBuf> {
         let dir = self.settings.originals_dir();
+        reject_links(&dir)?;
         fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let name = job
             .source
@@ -1101,7 +1195,7 @@ impl WatchScanner {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("job-{}", job.id));
         let mut target = dir.join(&name);
-        if target.exists() {
+        if fs::symlink_metadata(&target).is_ok() {
             let stem = job
                 .source
                 .file_stem()
@@ -1114,14 +1208,39 @@ impl WatchScanner {
                 .unwrap_or_default();
             for suffix in 2u32.. {
                 let candidate = dir.join(format!("{stem}_{suffix}{ext}"));
-                if !candidate.exists() {
+                if fs::symlink_metadata(&candidate).is_err() {
                     target = candidate;
                     break;
                 }
             }
         }
-        fs::rename(&job.source, &target)
-            .map_err(|e| format!("move {} aside: {e}", job.source.display()))?;
+        if fs::symlink_metadata(&job.source).is_ok_and(|m| m.file_type().is_file()) {
+            // Hard linking creates the destination atomically and refuses an
+            // existing file or dangling link. Keep the source if unlink fails.
+            fs::hard_link(&job.source, &target)
+                .map_err(|e| format!("reserve {}: {e}", target.display()))?;
+            fs::remove_file(&job.source)
+                .map_err(|e| format!("remove moved source {}: {e}", job.source.display()))?;
+        } else if fs::symlink_metadata(&job.source).is_ok_and(|m| m.file_type().is_dir()) {
+            #[cfg(windows)]
+            {
+                fs::rename(&job.source, &target)
+                    .map_err(|e| format!("move {} aside: {e}", job.source.display()))?;
+            }
+            #[cfg(not(windows))]
+            {
+                // An empty directory reservation prevents replacing a populated
+                // directory or link while the directory is moved.
+                fs::create_dir(&target)
+                    .map_err(|e| format!("reserve {}: {e}", target.display()))?;
+                if let Err(error) = fs::rename(&job.source, &target) {
+                    let _ = fs::remove_dir(&target);
+                    return Err(format!("move {} aside: {error}", job.source.display()));
+                }
+            }
+        } else {
+            return Err(format!("{} is not a regular source", job.source.display()));
+        }
         Ok(target)
     }
 }
@@ -1130,11 +1249,123 @@ impl WatchScanner {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_scanned_or_fingerprinted() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("watch-links-{}", now_ms()));
+        let outside = std::env::temp_dir().join(format!("watch-outside-{}", now_ms()));
+        fs::create_dir_all(root.join("disc/VIDEO_TS")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("safe.mkv"), b"safe").unwrap();
+        fs::write(outside.join("outside.mkv"), b"outside").unwrap();
+        symlink(outside.join("outside.mkv"), root.join("linked.mkv")).unwrap();
+        symlink(root.join("missing.mkv"), root.join("broken.mkv")).unwrap();
+        symlink(&outside, root.join("linked-dir")).unwrap();
+        symlink(&outside, root.join("disc/VIDEO_TS/linked-dir")).unwrap();
+        assert!(directory_fingerprint(&root.join("disc/VIDEO_TS")).is_err());
+        assert!(directory_fingerprint(&root.join("linked-dir")).is_err());
+        assert!(reject_links(&root.join("linked-dir/child")).is_err());
+        let scanner = WatchScanner::new(test_settings(root.clone(), root.join("output")));
+        let mut queue = ConvertQueue::open(root.join("queue.json"), 0).unwrap();
+        let report = scanner.scan(&mut queue).unwrap();
+        assert_eq!(report.enqueued.len(), 1);
+        assert_eq!(
+            queue.get(report.enqueued[0]).unwrap().source,
+            root.join("safe.mkv")
+        );
+        assert!(report
+            .unreadable
+            .iter()
+            .any(|(path, _)| path == &root.join("disc")));
+        symlink(&outside, root.join("output")).unwrap();
+        assert!(reject_links(&root.join("output/_originals")).is_err());
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn scan_depth_is_configurable_beyond_sixty_four() {
+        let root = std::env::temp_dir().join(format!("watch-depth-{}", now_ms()));
+        let mut leaf = root.clone();
+        for _ in 0..66 {
+            leaf.push("d");
+        }
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("deep.mkv"), b"deep").unwrap();
+        let mut settings = test_settings(root.clone(), root.join("output"));
+        settings.max_depth = 65;
+        let mut queue = ConvertQueue::open(root.join("queue.json"), 0).unwrap();
+        assert!(WatchScanner::new(settings.clone())
+            .scan(&mut queue)
+            .unwrap()
+            .enqueued
+            .is_empty());
+        settings.max_depth = 0;
+        assert_eq!(
+            WatchScanner::new(settings)
+                .scan(&mut queue)
+                .unwrap()
+                .enqueued
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fingerprint_reads_middle_bytes_and_scan_excludes_output_tree() {
+        let root = std::env::temp_dir().join(format!("watch-full-hash-{}", now_ms()));
+        let output = root.join("nested/output");
+        fs::create_dir_all(&output).unwrap();
+        let mut bytes = vec![0u8; 3 * 1024 * 1024];
+        fs::write(root.join("first.mkv"), &bytes).unwrap();
+        bytes[1_500_000] = 1;
+        fs::write(root.join("second.mkv"), &bytes).unwrap();
+        fs::write(output.join("result.mp4"), b"output").unwrap();
+        assert_ne!(
+            content_fingerprint(&root.join("first.mkv")).unwrap(),
+            content_fingerprint(&root.join("second.mkv")).unwrap()
+        );
+        let scanner = WatchScanner::new(test_settings(root.clone(), output.clone()));
+        let mut queue = ConvertQueue::open(root.join("queue.json"), 0).unwrap();
+        let report = scanner.scan(&mut queue).unwrap();
+        assert_eq!(report.enqueued.len(), 2);
+        assert!(!queue.jobs().any(|job| job.source.starts_with(&output)));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_and_cancelled_jobs_require_explicit_retry() {
+        let root = std::env::temp_dir().join(format!("watch-retry-{}", now_ms()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("movie.mkv"), b"movie").unwrap();
+        let scanner = WatchScanner::new(test_settings(root.clone(), root.join("output")));
+        let mut queue = ConvertQueue::open(root.join("queue.json"), 0).unwrap();
+        let id = scanner.scan(&mut queue).unwrap().enqueued[0];
+        queue.dispatch(1, 100);
+        assert!(!queue.fail_with_limit(id, "bad".into(), 100, 1));
+        assert!(scanner.scan(&mut queue).unwrap().enqueued.is_empty());
+        assert!(queue.retry(id));
+        assert!(queue.cancel(id));
+        assert!(scanner.scan(&mut queue).unwrap().enqueued.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn classification_follows_the_extension() {
-        assert_eq!(classify_file(Path::new("a/movie.mkv")), Some(ConvertKind::Video));
-        assert_eq!(classify_file(Path::new("a/song.wav")), Some(ConvertKind::Audio));
-        assert_eq!(classify_file(Path::new("a/movie.iso")), Some(ConvertKind::DiscImage));
+        assert_eq!(
+            classify_file(Path::new("a/movie.mkv")),
+            Some(ConvertKind::Video)
+        );
+        assert_eq!(
+            classify_file(Path::new("a/song.wav")),
+            Some(ConvertKind::Audio)
+        );
+        assert_eq!(
+            classify_file(Path::new("a/movie.iso")),
+            Some(ConvertKind::DiscImage)
+        );
         assert_eq!(classify_file(Path::new("a/notes.txt")), None);
     }
 
@@ -1166,9 +1397,15 @@ mod tests {
         let second = dir.join("second.bin");
         fs::write(&first, &bytes).unwrap();
         fs::write(&second, &bytes).unwrap();
-        assert_eq!(content_fingerprint(&first).unwrap(), content_fingerprint(&second).unwrap());
+        assert_eq!(
+            content_fingerprint(&first).unwrap(),
+            content_fingerprint(&second).unwrap()
+        );
         fs::write(&second, b"different").unwrap();
-        assert_ne!(content_fingerprint(&first).unwrap(), content_fingerprint(&second).unwrap());
+        assert_ne!(
+            content_fingerprint(&first).unwrap(),
+            content_fingerprint(&second).unwrap()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1210,6 +1447,9 @@ mod tests {
             move_originals: false,
             settle_ms: 0,
             include_subfolders: true,
+            workers: 0,
+            max_depth: 0,
+            max_attempts: 0,
         }
     }
 
@@ -1291,8 +1531,7 @@ mod tests {
         fs::write(&movie, b"movie bytes").unwrap();
         let output_dir = dir.join("converted");
         fs::create_dir_all(&output_dir).unwrap();
-        let mut queue =
-            ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
+        let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
         let scanner = WatchScanner::new(test_settings(watched.clone(), output_dir));
         let first = scanner.scan(&mut queue).unwrap();
         assert_eq!(first.enqueued.len(), 1);

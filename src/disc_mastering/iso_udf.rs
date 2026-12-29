@@ -29,6 +29,49 @@ const MAX_DIR_TREE_DEPTH: usize = 64;
 /// not a real directory.
 const MAX_DIR_EXTENT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Validate an on-disc identifier before it can become a host path component.
+/// The same rules apply on every host so an image checked on Linux remains
+/// safe when staged on Windows.
+pub fn safe_image_component(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".."
+        || name.ends_with('.') || name.ends_with(' ')
+        || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(format!("unsafe disc identifier {name:?}"));
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    {
+        return Err(format!("reserved disc identifier {name:?}"));
+    }
+    Ok(())
+}
+
+pub fn safe_image_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+        return Err(format!("unsafe disc path {path:?}"));
+    }
+    for part in path.split('/') {
+        safe_image_component(part)?;
+    }
+    Ok(())
+}
+
+fn safe_record_identifier(raw: &str, iso_trailing_dot: bool) -> Result<String, String> {
+    let (base, version) = match raw.split_once(';') {
+        Some((base, version)) if !version.is_empty()
+            && version.bytes().all(|b| b.is_ascii_digit()) => (base, Some(version)),
+        Some(_) => return Err(format!("unsafe disc identifier {raw:?}")),
+        None => (raw, None),
+    };
+    let _ = version;
+    let clean = if iso_trailing_dot { base.trim_end_matches('.') } else { base };
+    safe_image_component(clean)?;
+    Ok(clean.to_owned())
+}
+
 /// Supported optical disc filesystem layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscFilesystem {
@@ -2627,13 +2670,9 @@ fn parse_iso_dir_tree(
         if id_bytes == [0x00] || id_bytes == [0x01] {
             continue;
         }
-        let raw_name = String::from_utf8_lossy(id_bytes);
-        let clean = raw_name
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_owned();
+        let raw_name = std::str::from_utf8(id_bytes)
+            .map_err(|_| format!("Invalid ISO identifier encoding at {pos}"))?;
+        let clean = safe_record_identifier(raw_name, true)?;
         let path = if prefix.is_empty() {
             clean
         } else {
@@ -2689,10 +2728,14 @@ fn parse_iso_dir_tree(
             let first_lba = exts[0].0;
             let total_len: u64 = exts.iter().map(|&(_, l)| u64::from(l)).sum();
             let sha = sha256_extents(file, &exts)?;
-            out.insert(path, (first_lba, total_len, sha));
+            if out.insert(path.clone(), (first_lba, total_len, sha)).is_some() {
+                return Err(format!("Duplicate ISO file path {path:?}"));
+            }
         } else {
             let sha = sha256_extent(file, lba_le, u64::from(len_le))?;
-            out.insert(path, (lba_le, u64::from(len_le), sha));
+            if out.insert(path.clone(), (lba_le, u64::from(len_le), sha)).is_some() {
+                return Err(format!("Duplicate ISO file path {path:?}"));
+            }
         }
     }
     if let Some((unfinished, _)) = pending_multi {
@@ -2750,12 +2793,16 @@ fn parse_joliet_dir_tree(
         if id_bytes == [0x00] || id_bytes == [0x01] {
             continue;
         }
+        if id_len % 2 != 0 {
+            return Err(format!("Odd-length Joliet identifier at {pos}"));
+        }
         let units: Vec<u16> = id_bytes
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        let raw_name = String::from_utf16_lossy(&units);
-        let clean = raw_name.split(';').next().unwrap_or("").to_owned();
+        let raw_name = String::from_utf16(&units)
+            .map_err(|_| format!("Invalid Joliet identifier encoding at {pos}"))?;
+        let clean = safe_record_identifier(&raw_name, false)?;
         let path = if prefix.is_empty() {
             clean
         } else {
@@ -2811,10 +2858,14 @@ fn parse_joliet_dir_tree(
             let first_lba = exts[0].0;
             let total_len: u64 = exts.iter().map(|&(_, l)| u64::from(l)).sum();
             let sha = sha256_extents(file, &exts)?;
-            out.insert(path, (first_lba, total_len, sha));
+            if out.insert(path.clone(), (first_lba, total_len, sha)).is_some() {
+                return Err(format!("Duplicate Joliet file path {path:?}"));
+            }
         } else {
             let sha = sha256_extent(file, lba_le, u64::from(len_le))?;
-            out.insert(path, (lba_le, u64::from(len_le), sha));
+            if out.insert(path.clone(), (lba_le, u64::from(len_le), sha)).is_some() {
+                return Err(format!("Duplicate Joliet file path {path:?}"));
+            }
         }
     }
     if let Some((unfinished, _)) = pending_multi {
@@ -3233,6 +3284,43 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostile_disc_identifiers_are_rejected_in_real_directory_records() {
+        let parent = loop {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let candidate = std::env::temp_dir().join(format!("iso-identifiers-{}-{stamp:x}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create test directory: {e}"),
+            }
+        };
+        let image = parent.join("records.iso");
+        for name in ["..", "A\\B", "C:/ROOT", "CON.TXT", "NAME.;1/ESCAPE"] {
+            assert!(safe_record_identifier(name, true).is_err(), "{name}");
+            let mut sector = vec![0u8; SECTOR_SIZE * 2];
+            let record = build_iso_dir_record(1, 0, false, name.as_bytes());
+            sector[..record.len()].copy_from_slice(&record);
+            fs::write(&image, &sector).unwrap();
+            let mut file = File::open(&image).unwrap();
+            let mut out = BTreeMap::new();
+            assert!(parse_iso_dir_tree(&mut file, 0, SECTOR_SIZE as u32, "", 0, &mut vec![], &mut out).is_err(), "{name}");
+        }
+        for name in ["..", "A/B", "C:\\ROOT", "CON.TXT", "NAME;1/ESCAPE"] {
+            let mut sector = vec![0u8; SECTOR_SIZE * 2];
+            let mut id = Vec::new();
+            for unit in name.encode_utf16() { id.extend_from_slice(&unit.to_be_bytes()); }
+            let record = build_iso_dir_record(1, 0, false, &id);
+            sector[..record.len()].copy_from_slice(&record);
+            fs::write(&image, &sector).unwrap();
+            let mut file = File::open(&image).unwrap();
+            let mut out = BTreeMap::new();
+            assert!(parse_joliet_dir_tree(&mut file, 0, SECTOR_SIZE as u32, "", 0, &mut vec![], &mut out).is_err(), "{name}");
+        }
+        fs::remove_file(image).unwrap();
+        fs::remove_dir(parent).unwrap();
+    }
 
     #[test]
     fn iso_level3_multi_extent_splits_over_4gib_and_coalesces_in_iso_and_joliet_parsers() {
