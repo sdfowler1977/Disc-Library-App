@@ -399,10 +399,15 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
         }
     }
     // Preserve the original coding on automatic archival deliveries. Read
-    // and validate the source normally first. A spoken-language decision,
-    // requested mastering or an unrepresentable edit keeps the PCM path.
+    // and validate the source normally first. A language disagreement,
+    // reordering by speech, explicit mastering or an unrepresentable edit
+    // keeps the PCM path. An analysis that retained the original ordering
+    // can still be reported when we copy the source samples.
+    let unchanged_order = spoken.as_ref().is_none_or(|choice| {
+        choice.mismatched.is_empty() && choice.order.iter().copied().eq(0..choice.order.len())
+    });
     if allow_encoded && request.profile == PlaybackProfile::ArchivalMaster
-        && spoken.is_none() && !soundtracks.is_empty()
+        && unchanged_order && !soundtracks.is_empty()
     {
         let count = soundtracks.len();
         match kind {
