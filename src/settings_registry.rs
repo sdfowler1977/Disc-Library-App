@@ -4942,6 +4942,32 @@ impl SettingsRegistry {
                     }
                 })?;
             }
+            if descriptor.key == "audio_visualization.fft_size" {
+                let n = u64::try_from(value.as_int().unwrap_or(0)).unwrap_or(0);
+                let policy = memory_budget_policy(self);
+                if policy.mode != crate::memory_budget::ResourceMode::Yolo {
+                    let mode_label = match policy.mode {
+                        crate::memory_budget::ResourceMode::Standard => "Standard",
+                        crate::memory_budget::ResourceMode::Performance => "Performance",
+                        crate::memory_budget::ResourceMode::Yolo => "YOLO",
+                    };
+                    let ceiling = policy.system_ceiling();
+                    let required = n.checked_mul(28).ok_or_else(|| RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!(
+                            "FFT size {n} working memory overflows active {mode_label} memory budget ceiling ({ceiling} bytes)"
+                        ),
+                    })?;
+                    if required > ceiling {
+                        return Err(RegistryError::Refused {
+                            key: descriptor.key.to_owned(),
+                            reason: format!(
+                                "FFT size {n} requires {required} bytes, exceeding active {mode_label} memory budget ceiling of {ceiling} bytes"
+                            ),
+                        });
+                    }
+                }
+            }
         }
         if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
             crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
@@ -5815,6 +5841,12 @@ pub fn validate_descriptor_value(
         let raw = value.as_text().ok_or("Expected an SDI audio channel selection")?;
         disc_library::sdi_config::SdiAudioChannelSelection::parse(raw)?;
     }
+    if descriptor.key == "audio_visualization.fft_size" {
+        let n = value.as_int().ok_or("Expected an FFT size")?;
+        if n < 64 || !(n as u64).is_power_of_two() {
+            return Err("Choose an FFT size that is a power of two of at least 64".into());
+        }
+    }
     if matches!(descriptor.key, "slideshow.width" | "slideshow.height") {
         let edge = value.as_int().ok_or("Expected a movie dimension")?;
         if edge != 0 && (edge < 16 || edge % 2 != 0) {
@@ -6123,6 +6155,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "photo_slideshow",
         "Photo slideshow movie from folder or ordered images (path and optional duration_ms), output and optional soundtrack",
         "{}",
+    ),
+    (
+        "audio_visualization",
+        "Audio visualization movie from a single- or multi-track sound source: waveform, spectrum bars, circular spectrum and scrolling spectrogram (source, output, optional background, title, show_title, colors, width, height, fps, denominator, fft_size, smoothing, frequency_scale, codec, container, rdd36_profile, h264_rate_control, h264_crf, h264_bitrate_kbps, audio_track_mode, audio_track, workers)",
+        r#"{"width":0,"height":0,"fps":30,"denominator":1,"fft_size":2048,"smoothing":0.6,"frequency_scale":"log","colors":"default","show_title":true,"title":"","codec":"auto","container":"auto","rdd36_profile":"hq","h264_rate_control":"crf","h264_crf":18,"h264_bitrate_kbps":0,"audio_track_mode":"select","audio_track":1,"workers":0}"#,
     ),
     (
         "animated_gif",
@@ -12618,6 +12655,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.extend(slideshow_settings());
+    entries.extend(audio_visualization_settings());
     entries.extend(dlna_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
@@ -13030,6 +13068,130 @@ pub fn slideshow_settings() -> Vec<SettingDescriptor> {
         choice("slideshow.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
         number("slideshow.fade_in_ms", "Soundtrack fade in", Unit::Milliseconds, 250, 0, u32::MAX as i64),
         number("slideshow.fade_out_ms", "Soundtrack fade out", Unit::Milliseconds, 1000, 0, u32::MAX as i64),
+    ]
+}
+
+/// Shared defaults, units and ranges for audio visualization movies.
+pub fn audio_visualization_settings() -> Vec<SettingDescriptor> {
+    let number = |key, label, unit, default, min, max| descriptor(
+        key, label, ValueType::Int, unit, SettingValue::Int(default),
+        Rule::BoundedInt { min, max }, BOTH_MODES, 1,
+    );
+    let choice = |key, label, default: &str, choices| descriptor(
+        key, label, ValueType::Text, Unit::Choice, SettingValue::Text(default.into()),
+        Rule::Choice(choices), BOTH_MODES, 1,
+    );
+    let boolean = |key, label, default| descriptor(
+        key, label, ValueType::Bool, Unit::None, SettingValue::Bool(default),
+        Rule::Boolean, BOTH_MODES, 1,
+    );
+    vec![
+        number("audio_visualization.width", "Movie width (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("audio_visualization.height", "Movie height (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        descriptor(
+            "audio_visualization.fps",
+            "Frame rate numerator",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(30),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.denominator",
+            "Frame rate denominator",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(1),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.fft_size",
+            "FFT size (power of two, >= 64)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(2048),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.smoothing",
+            "Spectrum smoothing",
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(0.6),
+            Rule::Fraction,
+            BOTH_MODES,
+            1,
+        ),
+        choice("audio_visualization.frequency_scale", "Frequency scale", "log", &["linear", "log"]),
+        choice("audio_visualization.colors", "Color scheme", "default", &["default", "ember", "ocean", "mono"]),
+        boolean("audio_visualization.show_title", "Show title", true),
+        descriptor(
+            "audio_visualization.title",
+            "Title text",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        choice("audio_visualization.codec", "Movie encoding", "auto", &["auto", "h264", "rdd36"]),
+        choice("audio_visualization.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
+        choice(
+            "audio_visualization.rdd36_profile",
+            "RDD 36 profile",
+            "hq",
+            &["proxy", "lt", "standard", "hq", "4444", "4444_xq"],
+        ),
+        choice(
+            "audio_visualization.h264_rate_control",
+            "H.264 rate control",
+            "crf",
+            &["crf", "cqp", "vbr", "cbr", "lossless"],
+        ),
+        number("audio_visualization.h264_crf", "H.264 CRF / QP", Unit::None, 18, 0, 51),
+        descriptor(
+            "audio_visualization.h264_bitrate_kbps",
+            "H.264 target bitrate in kbps (0 for Auto)",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        choice(
+            "audio_visualization.audio_track_mode",
+            "Multi-track audio handling",
+            "select",
+            &["select", "mix"],
+        ),
+        descriptor(
+            "audio_visualization.audio_track",
+            "Selected audio track (1-based)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(1),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.workers",
+            "Worker threads (0 for Auto)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
     ]
 }
 
