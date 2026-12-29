@@ -1409,6 +1409,23 @@ fn the_served_surface_generates_previews_and_stays_available() {
     assert!(is_error, "the served generation fails: {text}");
     assert!(text.contains("playback_preview_thumbnails"), "{text}");
 
+    // Requesting lookup or export for another movie against source's output_dir
+    // is a scoped failure and never returns source's thumbnails.
+    let other = root.join("other.mov");
+    write_source(&other, &fixture_chapters(), 6_000);
+    let mut wrong_lookup = base_request(&other, &out);
+    wrong_lookup["action"] = json!("lookup");
+    wrong_lookup["position_ms"] = json!(0);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", wrong_lookup);
+    assert!(is_error, "wrong-source served lookup must fail: {text}");
+    assert!(text.contains("belongs to"), "{text}");
+
+    let mut wrong_export = base_request(&other, &out);
+    wrong_export["action"] = json!("export");
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", wrong_export);
+    assert!(is_error, "wrong-source served export must fail: {text}");
+    assert!(text.contains("belongs to"), "{text}");
+
     // The failure stays local: the server still generates, and the operation
     // is still published.
     let (text, is_error) = server.call_text(
@@ -1428,4 +1445,142 @@ fn the_served_surface_generates_previews_and_stays_available() {
             .any(|tool| tool["name"] == json!("playback_preview_thumbnails")),
         "the operation is still published after the failure"
     );
+}
+
+#[test]
+fn lookup_and_export_reject_wrong_source_and_stale_previews() {
+    let scratch = Scratch::new("source-validation");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source_a = root.join("source_a.mov");
+    let source_b = root.join("source_b.mov");
+    let source_a_copy = root.join("source_a_copy.mov");
+    write_source(&source_a, &fixture_chapters(), 0);
+    write_source(&source_b, &fixture_chapters(), 4_000);
+    fs::copy(&source_a, &source_a_copy).expect("source_a copies");
+    let shared = root.join("shared_previews");
+
+    // Generate previews for source A in the shared folder.
+    let generated = preview(&data, &base_request(&source_a, &shared));
+    assert_eq!(generated["previews"], json!(4));
+
+    // Lookup and export for source B against source A's folder must fail with
+    // scoped errors and write no sheet for source B.
+    let mut lookup_b = base_request(&source_b, &shared);
+    lookup_b["action"] = json!("lookup");
+    lookup_b["position_ms"] = json!(0);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &lookup_b.to_string()],
+    );
+    assert!(err.contains("playback_preview_thumbnails"), "{err}");
+    assert!(err.contains("belongs to"), "{err}");
+
+    let mut export_b = base_request(&source_b, &shared);
+    export_b["action"] = json!("export");
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &export_b.to_string()],
+    );
+    assert!(err.contains("playback_preview_thumbnails"), "{err}");
+    assert!(err.contains("belongs to"), "{err}");
+    assert!(
+        !shared.join("source_b_preview_sheet_01.png").exists(),
+        "refused wrong-source export must not write a sheet"
+    );
+
+    // A byte-identical copy at another path is also rejected on lookup, export,
+    // and reported as out of date by status.
+    let mut status_copy = base_request(&source_a_copy, &shared);
+    status_copy["action"] = json!("status");
+    let st = preview(&data, &status_copy);
+    assert_eq!(st["exists"], json!(true));
+    assert_eq!(st["up_to_date"], json!(false));
+
+    let mut lookup_copy = base_request(&source_a_copy, &shared);
+    lookup_copy["action"] = json!("lookup");
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &lookup_copy.to_string()],
+    );
+    assert!(err.contains("belongs to"), "{err}");
+
+    // Regenerating for source B replaces the set with source B's frames so
+    // lookup and export for source B now succeed with source B's pixels.
+    let mut regen_b = base_request(&source_b, &shared);
+    regen_b["action"] = json!("regenerate");
+    let rebuilt = preview(&data, &regen_b);
+    assert_eq!(rebuilt["regenerated"], json!(true));
+    assert_eq!(rebuilt["up_to_date"], json!(false));
+
+    let looked_up = preview(&data, &lookup_b);
+    assert_eq!(looked_up["source"], json!(source_b.to_string_lossy()));
+    let thumb_path = PathBuf::from(looked_up["preview"]["path"].as_str().unwrap());
+    let img = readback(&thumb_path, "png");
+    assert_colour(
+        &img.2,
+        img.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(0, 4_000),
+        0,
+        "regenerated source B preview",
+    );
+
+    let exported = preview(&data, &export_b);
+    assert_eq!(exported["sheets"], json!(1));
+    assert!(shared.join("source_b_preview_sheet_01.png").is_file());
+
+    // Modifying source B in place invalidates the fingerprint for lookup and export.
+    write_source(&source_b, &fixture_chapters(), 8_000);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &lookup_b.to_string()],
+    );
+    assert!(err.contains("fingerprint mismatch"), "{err}");
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &export_b.to_string()],
+    );
+    assert!(err.contains("fingerprint mismatch"), "{err}");
+}
+
+#[test]
+fn more_than_sixteen_chapters_generate_and_lookup_cleanly() {
+    let scratch = Scratch::new("many-chapters");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("many.mov");
+    let chapter_count = 25usize;
+    let frames_per_chapter = 3usize; // 3 frames at 24 fps = exact 125 ms per chapter.
+    let chapters: Vec<MarkerSpan> = (0..chapter_count)
+        .map(|i| {
+            let start_ms = (i as u64) * 125;
+            let end_ms = ((i + 1) as u64) * 125;
+            MarkerSpan {
+                start_ms,
+                end_ms,
+                kind: MarkerKind::Chapter,
+                label: format!("Chapter {}", i + 1),
+            }
+        })
+        .collect();
+    write_frames(&source, &chapters, 0, chapter_count * frames_per_chapter);
+    let out = root.join("previews");
+
+    let mut req = base_request(&source, &out);
+    req["interval_seconds"] = json!(10.0);
+    let answer = preview(&data, &req);
+    assert_eq!(answer["chapters"], json!(chapter_count));
+    assert_eq!(answer["chapter_previews"], json!(chapter_count));
+
+    // Chapter 25 (beyond the old 16-chapter limit) is written and discoverable via lookup.
+    let last_start = chapters[chapter_count - 1].start_ms;
+    let mut lookup_last = base_request(&source, &out);
+    lookup_last["action"] = json!("lookup");
+    lookup_last["position_ms"] = json!(last_start);
+    let found = preview(&data, &lookup_last);
+    assert_eq!(found["preview"]["kind"], json!("chapter"));
+    assert_eq!(found["preview"]["chapter"], json!(chapter_count - 1));
+    assert_eq!(found["preview"]["title"], json!("Chapter 25"));
 }

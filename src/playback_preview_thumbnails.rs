@@ -417,10 +417,73 @@ pub struct PreviewSet {
     pub entries: Vec<PreviewEntry>,
 }
 
-/// Finds the preview set a source has, when it has one.
+/// Whether a requested source path refers to the same file as the path
+/// recorded in a preview index.
+fn same_source_path(requested: &Path, recorded: &Path) -> bool {
+    if recorded.as_os_str().is_empty() {
+        return false;
+    }
+    if requested == recorded {
+        return true;
+    }
+    match (fs::canonicalize(requested), fs::canonicalize(recorded)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether an index matches the requested source file's path, size, and
+/// structural fingerprint.
+fn index_matches_source(
+    index: &Index,
+    source: &Path,
+    source_size: u64,
+    current_fingerprint: &str,
+) -> bool {
+    same_source_path(source, &index.source)
+        && !index.source_fingerprint.is_empty()
+        && index.source_fingerprint == current_fingerprint
+        && index.source_size == source_size
+}
+
+/// Validates that a preview index belongs to the requested source file and
+/// still matches its current content fingerprint.
+fn validate_index_for_source(index: &Index, source: &Path, directory: &Path) -> R<()> {
+    if !same_source_path(source, &index.source) {
+        let recorded = if index.source.as_os_str().is_empty() {
+            "<unknown>".to_string()
+        } else {
+            index.source.display().to_string()
+        };
+        return Err(format!(
+            "{OPERATION}: the preview set in {} belongs to {recorded}, not {}; run generate or regenerate for this source",
+            directory.display(),
+            source.display(),
+        ));
+    }
+    let source_size = fs::metadata(source)
+        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", source.display()))?
+        .len();
+    let current = source_fingerprint(source, source_size)?;
+    if index.source_fingerprint.is_empty()
+        || index.source_fingerprint != current
+        || index.source_size != source_size
+    {
+        return Err(format!(
+            "{OPERATION}: the preview set in {} is out of date for {} (source fingerprint mismatch); run regenerate",
+            directory.display(),
+            source.display(),
+        ));
+    }
+    Ok(())
+}
+
+/// Finds the preview set a source has, when it has one matching both the
+/// source path and current fingerprint.
 pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option<PreviewSet> {
     let directory = preview_directory(source, output_dir);
     let index = read_index(&directory, index_name)?;
+    validate_index_for_source(&index, source, &directory).ok()?;
     let format = Format::parse(&index.format).unwrap_or(Format::Png);
     Some(PreviewSet {
         directory,
@@ -1075,13 +1138,13 @@ fn generate(
 /// Builds the preview set again, but only when the source has changed.
 fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) -> R<Value> {
     let source_size = fs::metadata(&options.source)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
+        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
+        .len();
     let current = source_fingerprint(&options.source, source_size)?;
     let existing = read_index(directory, &options.index_name);
     let up_to_date = existing
         .as_ref()
-        .is_some_and(|index| index.source_fingerprint == current);
+        .is_some_and(|index| index_matches_source(index, &options.source, source_size, &current));
     if up_to_date && !options.force {
         let index = existing.expect("the index was read");
         return Ok(json!({
@@ -1098,13 +1161,20 @@ fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) 
             "generated_at_ms": index.generated_at_ms,
         }));
     }
+    let different_source = existing
+        .as_ref()
+        .is_some_and(|index| !same_source_path(&options.source, &index.source));
     let (header, chapters) = read_source(options)?;
     clear_previous_images(directory, options.format.extension());
     let mut answer = generate(options, &header, &chapters, directory, cancel)?;
     answer["action"] = json!("regenerate");
     answer["regenerated"] = json!(true);
     answer["up_to_date"] = json!(false);
-    answer["reason"] = json!("the source changed");
+    answer["reason"] = json!(if different_source {
+        "the preview set belonged to another source"
+    } else {
+        "the source changed"
+    });
     answer["source_fingerprint"] = json!(current);
     Ok(answer)
 }
@@ -1142,6 +1212,7 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
             options.source.display()
         )
     })?;
+    validate_index_for_source(&index, &options.source, directory)?;
     if index.entries.is_empty() {
         return Err(format!(
             "{OPERATION}: the preview set for {} holds no images",
@@ -1318,6 +1389,7 @@ fn lookup(options: &Options, directory: &Path) -> R<Value> {
             options.source.display()
         )
     })?;
+    validate_index_for_source(&index, &options.source, directory)?;
     if index.entries.is_empty() {
         return Err(format!(
             "{OPERATION}: the preview set for {} holds no images",
@@ -1367,12 +1439,15 @@ fn lookup(options: &Options, directory: &Path) -> R<Value> {
 /// Reports the state of the preview set without changing it.
 fn status(options: &Options, directory: &Path) -> R<Value> {
     let source_size = fs::metadata(&options.source)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
+        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
+        .len();
     let current = source_fingerprint(&options.source, source_size)?;
     let index = read_index(directory, &options.index_name);
     let running = read_state(directory)
         .is_some_and(|state| state["state"].as_str() == Some("running"));
+    let up_to_date = index
+        .as_ref()
+        .is_some_and(|index| index_matches_source(index, &options.source, source_size, &current));
     Ok(json!({
         "operation": OPERATION,
         "action": "status",
@@ -1380,9 +1455,7 @@ fn status(options: &Options, directory: &Path) -> R<Value> {
         "output_dir": directory.display().to_string(),
         "exists": index.is_some(),
         "running": running,
-        "up_to_date": index
-            .as_ref()
-            .is_some_and(|index| index.source_fingerprint == current),
+        "up_to_date": up_to_date,
         "source_fingerprint": current,
         "previews": index.as_ref().map(|index| index.entries.len()).unwrap_or(0),
         "chapters": index
@@ -1548,5 +1621,104 @@ mod tests {
         };
         let read = PreviewEntry::from_json(&entry.to_json()).unwrap();
         assert_eq!(read, entry);
+    }
+
+    #[test]
+    fn index_validation_rejects_wrong_source_path_and_stale_fingerprint() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp"))
+            .join(format!("ppt-unit-validate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let source_a = base.join("source_a.mov");
+        let source_b = base.join("source_b.mov");
+        let source_copy = base.join("source_copy.mov");
+        fs::write(&source_a, b"source-a-payload-bytes").unwrap();
+        fs::write(&source_b, b"source-b-different-payload").unwrap();
+        fs::write(&source_copy, b"source-a-payload-bytes").unwrap();
+
+        let out_dir = base.join("previews");
+        fs::create_dir_all(&out_dir).unwrap();
+        let size_a = fs::metadata(&source_a).unwrap().len();
+        let fp_a = source_fingerprint(&source_a, size_a).unwrap();
+        let index = Index {
+            source: source_a.clone(),
+            source_size: size_a,
+            source_fingerprint: fp_a,
+            generated_at_ms: 1_000,
+            duration_ms: 500,
+            interval_ms: 150,
+            format: "png".to_string(),
+            width: 48,
+            height: 32,
+            entries: vec![PreviewEntry {
+                timestamp_ms: 0,
+                kind: PreviewKind::Chapter,
+                chapter: Some(0),
+                title: Some("Opening".to_string()),
+                file: "chapter_000.png".to_string(),
+            }],
+        };
+        fs::write(
+            index_path(&out_dir, DEFAULT_INDEX_NAME),
+            serde_json::to_vec_pretty(&index.to_json()).unwrap(),
+        )
+        .unwrap();
+
+        // Matching source passes validation and preview_set loads it.
+        assert!(validate_index_for_source(&index, &source_a, &out_dir).is_ok());
+        assert!(preview_set(&source_a, &out_dir, DEFAULT_INDEX_NAME).is_some());
+
+        // Different source with different content is rejected across lookup, export, and preview_set.
+        assert!(preview_set(&source_b, &out_dir, DEFAULT_INDEX_NAME).is_none());
+        let lookup_err = operation(&json!({
+            "action": "lookup",
+            "source": source_b.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "position_ms": 0,
+        }))
+        .unwrap_err();
+        assert!(lookup_err.contains("belongs to"), "{lookup_err}");
+        let export_err = operation(&json!({
+            "action": "export",
+            "source": source_b.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+        }))
+        .unwrap_err();
+        assert!(export_err.contains("belongs to"), "{export_err}");
+
+        // Byte-identical copy at another path is also rejected by path validation.
+        assert!(preview_set(&source_copy, &out_dir, DEFAULT_INDEX_NAME).is_none());
+        let copy_err = operation(&json!({
+            "action": "lookup",
+            "source": source_copy.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "position_ms": 0,
+        }))
+        .unwrap_err();
+        assert!(copy_err.contains("belongs to"), "{copy_err}");
+
+        // Mutating source_a in place invalidates its fingerprint across lookup, export, and preview_set.
+        fs::write(&source_a, b"source-a-mutated-bytes-longer").unwrap();
+        assert!(preview_set(&source_a, &out_dir, DEFAULT_INDEX_NAME).is_none());
+        let stale_lookup = operation(&json!({
+            "action": "lookup",
+            "source": source_a.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "position_ms": 0,
+        }))
+        .unwrap_err();
+        assert!(stale_lookup.contains("fingerprint mismatch"), "{stale_lookup}");
+        let stale_export = operation(&json!({
+            "action": "export",
+            "source": source_a.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+        }))
+        .unwrap_err();
+        assert!(stale_export.contains("fingerprint mismatch"), "{stale_export}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

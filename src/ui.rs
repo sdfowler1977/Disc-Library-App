@@ -62,6 +62,9 @@ struct PreviewThumbnailStrip {
     images: BTreeMap<usize, (u32, u32, Vec<u32>)>,
     /// The entry the pointer is on.
     hovered: Option<usize>,
+    /// The visible page of chapter preview tiles when the set has more
+    /// chapters than fit across one strip row.
+    chapter_page: usize,
 }
 
 struct App {
@@ -1942,7 +1945,52 @@ impl App {
             set,
             images: BTreeMap::new(),
             hovered: None,
+            chapter_page: 0,
         });
+    }
+
+    /// Computes how the player chapter thumbnail strip lays out `total_chapters`
+    /// across the 640 DIP preview width without dropping any chapter.
+    ///
+    /// Returns `(paged, per_page, tiles_x_offset, tiles_width)`.
+    pub(crate) fn preview_chapter_page_layout(total_chapters: usize) -> (bool, usize, i32, i32) {
+        const STRIP_W: i32 = 640;
+        const GAP: i32 = 4;
+        const MIN_TILE_W: i32 = 24;
+        const NAV_W: i32 = 28;
+        let single_row_capacity = ((STRIP_W + GAP) / (MIN_TILE_W + GAP)).max(1) as usize;
+        if total_chapters <= single_row_capacity {
+            (false, total_chapters.max(1), 0, STRIP_W)
+        } else {
+            let tiles_x_offset = NAV_W + GAP;
+            let tiles_width = STRIP_W - 2 * (NAV_W + GAP);
+            let per_page = ((tiles_width + GAP) / (MIN_TILE_W + GAP)).max(1) as usize;
+            (true, per_page, tiles_x_offset, tiles_width)
+        }
+    }
+
+    /// Advances or rewinds the visible page of chapter preview tiles.
+    pub(crate) fn step_preview_chapter_page(&mut self, delta: isize) -> R<()> {
+        let Some(strip) = self.preview_thumbnails.as_mut() else {
+            return Err("No preview set is loaded".into());
+        };
+        let chapter_count = strip
+            .set
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == crate::playback_preview_thumbnails::PreviewKind::Chapter
+            })
+            .count();
+        let (_, per_page, _, _) = Self::preview_chapter_page_layout(chapter_count);
+        let total_pages = chapter_count.div_ceil(per_page).max(1);
+        let current = strip.chapter_page.min(total_pages - 1);
+        strip.chapter_page = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            (current + delta as usize).min(total_pages - 1)
+        };
+        Ok(())
     }
 
     /// The preview entry a time falls on, and the chapter it belongs to.
@@ -2020,13 +2068,33 @@ impl App {
 
     /// Moves the player to the chapter a preview image stands for.
     pub(crate) fn seek_preview_chapter(&mut self, index: usize) -> R<()> {
-        let Some(strip) = self.preview_thumbnails.as_ref() else {
-            return Err("No preview set is loaded".into());
+        let (ms, target_page) = {
+            let Some(strip) = self.preview_thumbnails.as_ref() else {
+                return Err("No preview set is loaded".into());
+            };
+            let Some(entry) = strip.set.entries.get(index) else {
+                return Err("That chapter preview is not part of the loaded set".into());
+            };
+            let chapters: Vec<usize> = strip
+                .set
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.kind == crate::playback_preview_thumbnails::PreviewKind::Chapter
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            let (_, per_page, _, _) = Self::preview_chapter_page_layout(chapters.len());
+            let page = chapters
+                .iter()
+                .position(|&idx| idx == index)
+                .map(|slot| slot / per_page);
+            (entry.timestamp_ms, page)
         };
-        let Some(entry) = strip.set.entries.get(index) else {
-            return Err("That chapter preview is not part of the loaded set".into());
-        };
-        let ms = entry.timestamp_ms;
+        if let (Some(strip), Some(page)) = (self.preview_thumbnails.as_mut(), target_page) {
+            strip.chapter_page = page;
+        }
         self.paused = true;
         self.preview_view.transport.pause();
         self.preview_view.transport.seek_ms(ms);
@@ -9751,6 +9819,200 @@ audio_mute track=3 mute=true
                 app.status
             );
         }
+    }
+
+    #[test]
+    fn playback_preview_player_validates_source_and_shows_all_chapters_beyond_sixteen() {
+        use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+        use disc_library::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("preview-chapters-gui");
+        let write_mov = |path: &Path, chapter_count: usize, tint: u16| -> Vec<MarkerSpan> {
+            let fps = 24u32;
+            let frames_per_chapter = 3usize; // 3 frames at 24 fps = exact 125 ms per chapter.
+            let chapters: Vec<MarkerSpan> = (0..chapter_count)
+                .map(|i| MarkerSpan {
+                    start_ms: (i as u64) * 125,
+                    end_ms: ((i + 1) as u64) * 125,
+                    kind: MarkerKind::Chapter,
+                    label: format!("Chapter {}", i + 1),
+                })
+                .collect();
+            let mut writer =
+                Mp4Writer::create(path, 32, 24, fps, &MediaTags::default(), &chapters).unwrap();
+            writer.set_brand(Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            let total_frames = chapter_count * frames_per_chapter;
+            for frame in 0..total_frames {
+                let r = 8_000u16.saturating_add(((frame % 32) as u16) * 1_500);
+                let g = 12_000u16.saturating_add(tint);
+                let b = 36_000u16.saturating_add(((frame % 32) as u16) * 800);
+                let mut sample = Vec::with_capacity(32 * 24 * 8);
+                for _ in 0..(32 * 24) {
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&r.to_be_bytes());
+                    sample.extend_from_slice(&g.to_be_bytes());
+                    sample.extend_from_slice(&b.to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+            chapters
+        };
+
+        let source_26 = data.path.join("movie_26.mov");
+        let chapters_26 = write_mov(&source_26, 26, 0);
+        let source_other = data.path.join("other_movie.mov");
+        let _ = write_mov(&source_other, 4, 9_000);
+        let shared_dir = data.path.join("shared_previews");
+
+        let generated = crate::playback_preview_thumbnails::operation(&serde_json::json!({
+            "source": source_26.to_string_lossy(),
+            "output_dir": shared_dir.to_string_lossy(),
+            "interval_seconds": 10.0,
+            "thumbnail_width": 32,
+            "thumbnail_height": 24,
+            "fit": "stretch",
+            "scale_filter": "nearest",
+            "format": "png",
+        }))
+        .unwrap();
+        assert_eq!(generated["chapter_previews"], serde_json::json!(26));
+
+        // Point the saved playback_preview_thumbnails.output_dir setting at shared_dir.
+        let mut reg = crate::engine_cli::runtime_settings().unwrap();
+        reg.set(
+            "playback_preview_thumbnails.output_dir",
+            disc_library::settings_registry::SettingValue::Text(
+                shared_dir.to_string_lossy().to_string(),
+            ),
+            disc_library::settings_registry::Origin::UserOverride,
+        )
+        .unwrap();
+        crate::engine_cli::save_studio_settings(&reg).unwrap();
+
+        let mut app = App::new(start(true));
+
+        // 1. Opening a different source while output_dir holds movie_26's set
+        //    must NOT load movie_26's thumbnails.
+        app.load_preview_thumbnails(&source_other);
+        assert!(
+            app.preview_thumbnails.is_none(),
+            "player must reject another source's preview set from shared output_dir"
+        );
+
+        // 2. Opening movie_26 loads all 26 chapters and reaches every chapter
+        //    tile via the chapter strip (with clean geometry and pagination).
+        app.load_preview_thumbnails(&source_26);
+        assert!(app.preview_thumbnails.is_some());
+        app.page = Page::Preview;
+        app.preview_source = Some(source_26.clone());
+        app.preview_view.set_picture(crate::preview_viewport::Picture {
+            size: crate::preview_viewport::Size::new(32, 24),
+            pixel_aspect: (1, 1),
+            duration_ms: 3_500,
+            cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
+        });
+
+        let mut canvas = Canvas::new(1280, 720);
+        app.draw(&mut canvas);
+        let lw = (canvas.w as f32 / canvas.scale) as i32;
+        let lh = (canvas.h as f32 / canvas.scale) as i32;
+        assert_clean_hit_geometry(&app, lw, lh, "preview-chapters-26-page-0");
+
+        let collect_chapter_hits = |app: &App| -> Vec<usize> {
+            app.hits
+                .iter()
+                .filter_map(|h| h.action.strip_prefix("pv:preview_chapter:"))
+                .filter_map(|s| s.parse::<usize>().ok())
+                .collect()
+        };
+
+        let page0 = collect_chapter_hits(&app);
+        assert!(
+            page0.len() > 16,
+            "page 0 should already exceed the old 16-chapter limit, got {}",
+            page0.len()
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "pv:preview_chapter_next"),
+            "more than one page of chapters must expose the next-page control"
+        );
+
+        app.action("pv:preview_chapter_next").unwrap();
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, lw, lh, "preview-chapters-26-page-1");
+        let page1 = collect_chapter_hits(&app);
+        assert!(
+            !page1.is_empty(),
+            "page 1 must expose the remaining chapters beyond page 0"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "pv:preview_chapter_prev"),
+            "page 1 must expose the previous-page control"
+        );
+
+        let mut reachable = std::collections::BTreeSet::new();
+        reachable.extend(page0);
+        reachable.extend(page1);
+        assert_eq!(
+            reachable.len(),
+            26,
+            "all 26 chapters must be reachable across the player strip"
+        );
+
+        // Clicking chapter 26 seeks the player to chapter 26's start time.
+        let last_entry = *reachable.iter().next_back().unwrap();
+        app.action(&format!("pv:preview_chapter:{last_entry}")).unwrap();
+        assert_eq!(
+            app.preview_view.transport.position.ms,
+            chapters_26[25].start_ms
+        );
+
+        // 3. A 20-chapter movie fits inline on a single strip row with all 20
+        //    chapters immediately clickable (no 16-chapter truncation).
+        let source_20 = data.path.join("movie_20.mov");
+        let _ = write_mov(&source_20, 20, 3_000);
+        let dir_20 = data.path.join("previews_20");
+        crate::playback_preview_thumbnails::operation(&serde_json::json!({
+            "source": source_20.to_string_lossy(),
+            "output_dir": dir_20.to_string_lossy(),
+            "interval_seconds": 10.0,
+            "thumbnail_width": 32,
+            "thumbnail_height": 24,
+            "fit": "stretch",
+            "scale_filter": "nearest",
+            "format": "png",
+        }))
+        .unwrap();
+        reg.set(
+            "playback_preview_thumbnails.output_dir",
+            disc_library::settings_registry::SettingValue::Text(
+                dir_20.to_string_lossy().to_string(),
+            ),
+            disc_library::settings_registry::Origin::UserOverride,
+        )
+        .unwrap();
+        crate::engine_cli::save_studio_settings(&reg).unwrap();
+        app.load_preview_thumbnails(&source_20);
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, lw, lh, "preview-chapters-20-inline");
+        let inline_hits = collect_chapter_hits(&app);
+        assert_eq!(
+            inline_hits.len(),
+            20,
+            "all 20 chapters must render inline without the old 16-chapter limit"
+        );
+
+        // 4. Modifying source_20 in place invalidates its fingerprint so the
+        //    player refuses stale thumbnails.
+        let _ = write_mov(&source_20, 20, 12_000);
+        app.load_preview_thumbnails(&source_20);
+        assert!(
+            app.preview_thumbnails.is_none(),
+            "player must reject stale thumbnails after the source changes"
+        );
     }
 }
 

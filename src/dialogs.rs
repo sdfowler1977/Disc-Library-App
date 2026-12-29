@@ -294,7 +294,15 @@ impl App {
                         .collect()
                 })
                 .unwrap_or_default();
-            let picture_height = if chapters.is_empty() { 360 } else { 316 };
+            let (chapters_paged, per_page, tiles_x_offset, tiles_w) =
+                Self::preview_chapter_page_layout(chapters.len());
+            let picture_height = if chapters.is_empty() {
+                360
+            } else if chapters_paged {
+                300
+            } else {
+                316
+            };
             self.preview_view.viewport.area =
                 crate::preview_viewport::Rect::new(x, t + 84, 640, picture_height);
             self.preview_view.message = if self.prev_error.is_empty() {
@@ -332,19 +340,64 @@ impl App {
                 };
                 self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
             }
-            // The chapter previews under the timeline. Each tile is a chapter
-            // the user can seek to.
+            // The chapter previews under the timeline. Every chapter is
+            // reachable without a fixed tile limit: all chapters render inline
+            // when they fit across the strip, and paginate cleanly when larger.
             if !chapters.is_empty() {
                 let row = crate::preview_viewport::TransportRow::below(
                     self.preview_view.viewport.place(c).rect,
                 );
                 let gap = 4;
-                let count = chapters.len().min(16);
-                let tile_w = ((640 - gap * (count as i32 - 1)) / count as i32).clamp(24, 64);
+                let strip_w = 640;
+                let nav_w = 28;
                 let tile_h = 36;
                 let strip_y = row.back.y + row.back.h + 6;
-                for (slot, index) in chapters.iter().take(count).enumerate() {
-                    let tile_x = x + slot as i32 * (tile_w + gap);
+                let total_pages = chapters.len().div_ceil(per_page).max(1);
+                let current_page = self
+                    .preview_thumbnails
+                    .as_ref()
+                    .map(|strip| strip.chapter_page.min(total_pages - 1))
+                    .unwrap_or(0);
+                if let Some(strip) = self.preview_thumbnails.as_mut() {
+                    strip.chapter_page = current_page;
+                }
+                let start = current_page * per_page;
+                let end = (start + per_page).min(chapters.len());
+                let visible = &chapters[start..end];
+                if chapters_paged {
+                    self.btn(
+                        c,
+                        x,
+                        strip_y,
+                        nav_w,
+                        tile_h,
+                        if current_page > 0 {
+                            "pv:preview_chapter_prev"
+                        } else {
+                            ""
+                        },
+                        "‹",
+                        0,
+                    );
+                    self.btn(
+                        c,
+                        x + strip_w - nav_w,
+                        strip_y,
+                        nav_w,
+                        tile_h,
+                        if current_page + 1 < total_pages {
+                            "pv:preview_chapter_next"
+                        } else {
+                            ""
+                        },
+                        "›",
+                        0,
+                    );
+                }
+                let count = visible.len().max(1);
+                let tile_w = ((tiles_w - gap * (count as i32 - 1)) / count as i32).clamp(24, 64);
+                for (slot, index) in visible.iter().enumerate() {
+                    let tile_x = x + tiles_x_offset + slot as i32 * (tile_w + gap);
                     let Some((iw, ih, pixels)) = self.preview_thumbnail_image(*index) else {
                         continue;
                     };
@@ -376,6 +429,24 @@ impl App {
                         tile_w,
                         tile_h,
                         &format!("pv:preview_chapter:{index}"),
+                    );
+                }
+                if chapters_paged {
+                    c.txt(
+                        x,
+                        strip_y + tile_h + 4,
+                        strip_w,
+                        &format!(
+                            "Chapters {}–{} of {}  ·  Page {}/{}",
+                            start + 1,
+                            end,
+                            chapters.len(),
+                            current_page + 1,
+                            total_pages
+                        ),
+                        11,
+                        false,
+                        MUTED,
                     );
                 }
             }
@@ -3767,6 +3838,12 @@ impl App {
                 self.preview_view_command(key);
             }
             "pv:scrub" | "pv:split" => {}
+            "pv:preview_chapter_prev" => {
+                self.step_preview_chapter_page(-1)?;
+            }
+            "pv:preview_chapter_next" => {
+                self.step_preview_chapter_page(1)?;
+            }
             _ if key.starts_with("pv:preview_chapter:") => {
                 let index = key["pv:preview_chapter:".len()..]
                     .parse::<usize>()
