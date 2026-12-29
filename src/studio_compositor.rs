@@ -3689,9 +3689,11 @@ impl SceneCollection {
                 "audio.sample_rate" => mixer.sample_rate = parse_setting_u32(value, key)?,
                 "audio.output_gain_db" => mixer.output_gain_db = parse_setting_f32(value, key)?,
                 "audio.monitor_gain_db" => mixer.monitor_gain_db = parse_setting_f32(value, key)?,
-                other => return Err(format!(
+                other => {
+                    return Err(format!(
                     "the profile {name} carries the setting {other}, which the show does not know"
-                )),
+                ))
+                }
             }
         }
         Ok(())

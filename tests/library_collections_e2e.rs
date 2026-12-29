@@ -263,7 +263,10 @@ fn collections_are_created_assigned_ordered_renamed_and_removed_through_the_cli(
         Some("Journeys & Beyond")
     );
     assert!(
-        !scratch.media("Movies/Solo.2024.mkv").with_extension("nfo").exists(),
+        !scratch
+            .media("Movies/Solo.2024.mkv")
+            .with_extension("nfo")
+            .exists(),
         "a movie outside the collection gets no sidecar"
     );
 
@@ -272,7 +275,10 @@ fn collections_are_created_assigned_ordered_renamed_and_removed_through_the_cli(
         serde_json::from_slice(&scratch.state_bytes()).expect("the collection state parses");
     assert_eq!(state["format"], "media-collections");
     assert_eq!(state["collections"][0]["name"], "Journeys & Beyond");
-    assert_eq!(state["collections"][0]["items"][0]["path"], "Movies/Journey 2.mp4");
+    assert_eq!(
+        state["collections"][0]["items"][0]["path"],
+        "Movies/Journey 2.mp4"
+    );
 
     // The collection is renamed and the sidecars follow the new name.
     let renamed = scratch.operation(json!({
@@ -414,7 +420,9 @@ fn sequels_are_grouped_into_a_portable_collection_without_moving_media() {
     library_tree(&scratch.library);
     let before: Vec<String> = ["Movies/Journey 2.mp4", "Movies/Journey 3.mp4"]
         .iter()
-        .map(|relative| digest_of(&fs::read(scratch.media(relative)).expect("the movie is readable")))
+        .map(|relative| {
+            digest_of(&fs::read(scratch.media(relative)).expect("the movie is readable"))
+        })
         .collect();
 
     let grouped = scratch.operation(json!({
@@ -438,12 +446,17 @@ fn sequels_are_grouped_into_a_portable_collection_without_moving_media() {
         );
     }
     assert!(
-        !scratch.media("Movies/Solo.2024.mkv").with_extension("nfo").exists(),
+        !scratch
+            .media("Movies/Solo.2024.mkv")
+            .with_extension("nfo")
+            .exists(),
         "a film with no sequel gets no collection"
     );
     let after: Vec<String> = ["Movies/Journey 2.mp4", "Movies/Journey 3.mp4"]
         .iter()
-        .map(|relative| digest_of(&fs::read(scratch.media(relative)).expect("the movie is readable")))
+        .map(|relative| {
+            digest_of(&fs::read(scratch.media(relative)).expect("the movie is readable"))
+        })
         .collect();
     assert_eq!(after, before, "the movies kept their bytes");
 
@@ -511,7 +524,11 @@ fn a_refused_collection_action_changes_no_state_no_metadata_and_no_media() {
 
     // Nothing moved: the state kept its bytes, the movies kept their
     // bytes, and no sidecar was written for the movie that was refused.
-    assert_eq!(scratch.state_bytes(), state_before, "the saved state is unchanged");
+    assert_eq!(
+        scratch.state_bytes(),
+        state_before,
+        "the saved state is unchanged"
+    );
     assert_eq!(
         fs::read(scratch.media("Movies/Solo.2024.mkv")).expect("the movie is readable"),
         movie,
@@ -595,8 +612,7 @@ fn the_served_request_surface_offers_the_same_collection_actions() {
     }));
     assert_eq!(after["collections"][0]["count"], 1);
     assert_eq!(
-        after["collections"][0]["items"][0]["relative_path"],
-        "Movies/Solo.2024.mkv",
+        after["collections"][0]["items"][0]["relative_path"], "Movies/Solo.2024.mkv",
         "the refused call left the members alone"
     );
 

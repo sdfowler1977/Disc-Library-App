@@ -22,6 +22,7 @@ pub mod denoise_grain;
 pub mod desktop_audio_loopback;
 pub mod disc_filesystem;
 pub mod disc_mastering;
+pub mod halftone_print;
 pub mod hdr_color;
 pub mod hdr_replay_widgets;
 pub mod hevc_av1;
@@ -104,8 +105,12 @@ pub mod media_pipeline {
     pub mod av1_cdf;
     #[path = "av1_comparison_codec.rs"]
     pub mod av1_comparison_codec;
+    #[path = "av1_cpu.rs"]
+    pub mod av1_cpu;
     #[path = "av1_dsp.rs"]
     pub mod av1_dsp;
+    #[path = "av1_tables.rs"]
+    pub(crate) mod av1_tables;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -116,6 +121,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "dnxhr_tables.rs"]
+    pub(crate) mod dnxhr_tables;
     #[path = "dv.rs"]
     pub mod dv;
     #[path = "ffv1.rs"]
@@ -130,6 +137,8 @@ pub mod media_pipeline {
     pub mod h264_deblock;
     #[path = "hardware_decode.rs"]
     pub mod hardware_decode;
+    #[path = "hw_decode.rs"]
+    pub mod hw_decode;
     pub use crate::hevc_root::hevc;
     #[path = "legacy.rs"]
     pub mod legacy;
@@ -173,6 +182,8 @@ pub mod media_pipeline {
     pub mod types;
     #[path = "vc3.rs"]
     pub mod vc3;
+    #[path = "video_track.rs"]
+    pub mod video_track;
     #[path = "vorbis.rs"]
     pub mod vorbis;
     #[path = "vp8.rs"]

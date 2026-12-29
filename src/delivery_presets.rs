@@ -390,11 +390,13 @@ impl DeliveryPreset {
         match field {
             "label" => self.label = parse_text(value, "name")?,
             "container" => self.container = parse_text(value, "container")?,
-            "target" => self.target = DeliveryTarget::from_id(value).ok_or_else(|| {
-                format!(
+            "target" => {
+                self.target = DeliveryTarget::from_id(value).ok_or_else(|| {
+                    format!(
                     "The override names the target {value:?} which the product does not publish."
                 )
-            })?,
+                })?
+            }
             "video.width" => self.video.width = parse_count(value, "picture width")?,
             "video.height" => self.video.height = parse_count(value, "picture height")?,
             "video.bitrate_bps" => self.video.bitrate_bps = parse_count(value, "video rate")?,

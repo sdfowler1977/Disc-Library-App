@@ -290,6 +290,40 @@ struct App {
     pro_collections_cache: Vec<String>,
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
+    /// Studio Source Manager layered popup state.
+    src_mgr_open: bool,
+    src_mgr_kind: usize,
+    src_mgr_name: String,
+    src_mgr_target: String,
+    src_mgr_editing: String,
+    src_mgr_scroll: usize,
+    src_mgr_note: String,
+    /// Radio & Podcast Studio layered popup state.
+    radio_open: bool,
+    radio_tab: usize,
+    radio_scroll: usize,
+    radio_editing: String,
+    radio_query: String,
+    radio_genre_filter: String,
+    radio_fav_only: bool,
+    radio_custom_url: String,
+    radio_selected_urls: Vec<(String, String)>,
+    radio_wish_artist: String,
+    radio_wish_title: String,
+    radio_sched_url: String,
+    radio_sched_dur: String,
+    radio_sched_rec: usize,
+    radio_pod_url: String,
+    radio_note: String,
+    radio_catalog: disc_library::radio_podcast::StationCatalog,
+    radio_wishlist: disc_library::radio_podcast::RadioWishlist,
+    radio_schedule: disc_library::radio_podcast::RecordingSchedule,
+    radio_podcasts: disc_library::radio_podcast::PodcastSubscriptionStore,
+    radio_session: Option<disc_library::radio_podcast::MultiStationSession>,
+    radio_schedule_checked: Option<Instant>,
+    radio_schedule_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    radio_schedule_rx:
+        Option<mpsc::Receiver<Vec<(String, R<disc_library::radio_podcast::RadioRecordSummary>)>>>,
     text_caret: Option<TextCaret>,
     text_cursor: Option<(String, usize)>,
     /// Native DVD/Blu-ray remote window bound to live disc playback.
@@ -600,6 +634,37 @@ impl App {
             pro_collections_cache: Vec::new(),
             pro_collections_dir: None,
             pro_collections_synced: None,
+            src_mgr_open: false,
+            src_mgr_kind: 0,
+            src_mgr_name: String::new(),
+            src_mgr_target: String::new(),
+            src_mgr_editing: String::new(),
+            src_mgr_scroll: 0,
+            src_mgr_note: String::new(),
+            radio_open: false,
+            radio_tab: 0,
+            radio_scroll: 0,
+            radio_editing: String::new(),
+            radio_query: String::new(),
+            radio_genre_filter: String::new(),
+            radio_fav_only: false,
+            radio_custom_url: String::new(),
+            radio_selected_urls: Vec::new(),
+            radio_wish_artist: String::new(),
+            radio_wish_title: String::new(),
+            radio_sched_url: String::new(),
+            radio_sched_dur: "1800".into(),
+            radio_sched_rec: 0,
+            radio_pod_url: String::new(),
+            radio_note: String::new(),
+            radio_catalog: disc_library::radio_podcast::StationCatalog::built_in_defaults(),
+            radio_wishlist: disc_library::radio_podcast::RadioWishlist::default(),
+            radio_schedule: disc_library::radio_podcast::RecordingSchedule::default(),
+            radio_podcasts: disc_library::radio_podcast::PodcastSubscriptionStore::default(),
+            radio_session: None,
+            radio_schedule_checked: None,
+            radio_schedule_stop: None,
+            radio_schedule_rx: None,
             text_caret: None,
             text_cursor: None,
             remote_window: None,
@@ -618,8 +683,13 @@ impl App {
             test_before_guided_reconcile_stop: None,
         };
         if !a.cfg.dest.is_empty() {
-            a.status = "Settings loaded. Ready for a movie.".into()
+            a.status = "Settings loaded. Ready for a movie.".into();
+            a.radio_schedule = disc_library::radio_podcast::RecordingSchedule::load_from_library(
+                std::path::Path::new(&a.cfg.dest),
+            );
         }
+        a.sync_unified_picture_settings();
+        a.refresh_settings_validation();
         a.load_cap_selection();
         a.mcp.update(&a.jobs);
         a.connect();
@@ -652,6 +722,8 @@ impl App {
     }
     fn is_text_input_focused(&self) -> bool {
         self.focused_text_field().is_some()
+            || (self.src_mgr_open && !self.src_mgr_editing.is_empty())
+            || (self.radio_open && !self.radio_editing.is_empty())
     }
     #[cfg(test)]
     fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
@@ -1126,6 +1198,7 @@ impl App {
         .iter()
         .any(|key| self.studio_settings.get_text(key).ok() != refreshed.get_text(key).ok());
         self.studio_settings = refreshed;
+        self.sync_unified_picture_settings();
         self.sync_transition_selection();
         if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
@@ -1403,6 +1476,63 @@ impl App {
         self.apply_loaded_studio_settings(refreshed, stamp);
         true
     }
+    fn poll_radio_schedules(&mut self) -> bool {
+        if let Some(rx) = &self.radio_schedule_rx {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.radio_schedule_rx = None;
+                    self.radio_schedule_stop = None;
+                    let root = self.radio_library_root();
+                    self.radio_schedule =
+                        disc_library::radio_podcast::RecordingSchedule::load_from_library(&root);
+                    let ok_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+                    self.radio_note = format!(
+                        "Completed {ok_count}/{} scheduled radio recording(s).",
+                        results.len()
+                    );
+                    self.status = self.radio_note.clone();
+                    return true;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.radio_schedule_rx = None;
+                    self.radio_schedule_stop = None;
+                    return true;
+                }
+            }
+        }
+        if self
+            .radio_schedule_checked
+            .is_some_and(|checked| checked.elapsed() < Duration::from_secs(5))
+        {
+            return false;
+        }
+        self.radio_schedule_checked = Some(Instant::now());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let due = self.radio_schedule.due_schedules(now);
+        if due.is_empty() {
+            return false;
+        }
+        let due_count = due.len();
+        let mut sched = self.radio_schedule.clone();
+        let root = self.radio_library_root();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let results = sched.run_due_schedules(now, &root, stop_worker);
+            let _ = tx.send(results);
+        });
+        self.radio_schedule_stop = Some(stop);
+        self.radio_schedule_rx = Some(rx);
+        self.radio_note = format!("Running {due_count} scheduled radio recording(s)…");
+        self.status = self.radio_note.clone();
+        true
+    }
+
     fn capture_snapshot(&self) -> Option<crate::bridge::CaptureSnapshot> {
         self.mcp.studio_capture_snapshot()
     }
@@ -1482,6 +1612,7 @@ impl App {
             }
         }
         change |= self.poll_guided();
+        change |= self.poll_radio_schedules();
         change |= self.poll_midi_listener();
         if self
             .studio_settings_checked
@@ -3801,6 +3932,10 @@ impl App {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
+        } else if self.src_mgr_open {
+            self.draw_source_manager_panel(c, w, h)
+        } else if self.radio_open {
+            self.draw_radio_podcast_panel(c, w, h)
         } else if self.midi_open {
             self.draw_midi_panel(c, w, h)
         }
@@ -3817,6 +3952,7 @@ include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
 include!("ui_guided.rs");
 include!("ui_pro_workspace.rs");
+include!("ui_sources_radio.rs");
 include!("events.rs");
 
 #[cfg(test)]
@@ -4744,6 +4880,147 @@ mod ui_tests {
             ("cpu".into(), 192, 12, 8.25)
         );
         assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+    }
+
+    #[test]
+    fn generic_settings_accelerator_and_hw_decode_controls_drive_decode_policy_on_real_media() {
+        use disc_library::media_pipeline::{
+            compute::ComputeTopology,
+            h264::RealH264Encoder,
+            hardware_decode::{
+                hardware_decode_config, set_hardware_decode_config, HardwareDecodeConfig,
+            },
+            hw_decode::{self, DecoderChoice},
+            mp4::Mp4Writer,
+            types::{MediaTags, MemoryPolicy},
+        };
+        use disc_os_ffi::video_decode::{BitDepth, VideoCodec};
+
+        if std::env::var_os("DISC_GENERIC_ACCEL_UI_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("ui::ui_tests::generic_settings_accelerator_and_hw_decode_controls_drive_decode_policy_on_real_media")
+                .arg("--nocapture")
+                .env("DISC_GENERIC_ACCEL_UI_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("generic-settings-accel");
+        crate::overrides::clear_cli_overrides();
+        let prev_cfg = hardware_decode_config();
+        set_hardware_decode_config(HardwareDecodeConfig::default());
+        hw_decode::set_session_accelerator(None);
+
+        // Encode a real H.264 MP4 clip inside the isolated test data directory.
+        let mp4_path = crate::queue::home().join("gui_accel_real_clip.mp4");
+        let (w, h) = (64usize, 48usize);
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut enc = RealH264Encoder::new(w, h, 24, 600);
+        let mut writer = Mp4Writer::create(
+            &mp4_path,
+            w as u32,
+            h as u32,
+            24,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        for f in 0..3usize {
+            let mut y = vec![0u8; w * h];
+            for row in 0..h {
+                for col in 0..w {
+                    y[row * w + col] = (30 + ((row * 5 + col * 3 + f * 13) % 180)) as u8;
+                }
+            }
+            let u = vec![112u8; (w / 2) * (h / 2)];
+            let v = vec![144u8; (w / 2) * (h / 2)];
+            let (pkt, _) = enc.encode_yuv420p(&topology, &y, &u, &v, f as u64 * 41_667, f == 0);
+            writer
+                .write_video_sample_at(&pkt.avcc_sample, pkt.keyframe, 0)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let mut app = App::new(start(true));
+        app.page = Page::Settings;
+        app.settings_tab = 4;
+
+        // 1. Edit generic `accelerator` setting to `cpu` without clicking Overview Apply.
+        app.action("cfg:set:accelerator:cpu")
+            .expect("generic Settings accelerator=cpu must succeed");
+        assert_eq!(app.studio_settings.get_text("accelerator").unwrap(), "cpu");
+        assert_eq!(app.edit.extra.accelerator, "cpu");
+        assert_eq!(crate::overrides::load_extra_settings().accelerator, "cpu");
+        assert_eq!(crate::accelerator::options().accelerator, "cpu");
+        assert_eq!(hw_decode::active_accelerator_policy(), "cpu");
+        let cpu_plan = hw_decode::plan(VideoCodec::H264, BitDepth::Eight);
+        assert_eq!(cpu_plan.choice, DecoderChoice::Software);
+        assert_eq!(cpu_plan.reason, "CPU requested");
+
+        // Real MP4 decode honors the generic GUI accelerator policy immediately.
+        let decoded_cpu =
+            crate::frame_bench::decode_media(&mp4_path, None, 0, Some(2), false, None)
+                .expect("decode under GUI generic accelerator=cpu");
+        assert_eq!(decoded_cpu["requested_policy"], "cpu");
+        assert_eq!(decoded_cpu["planned_decoder"], "software");
+        assert_eq!(decoded_cpu["actual_decoder"], "software");
+        assert_eq!(decoded_cpu["frames_decoded"], 2);
+
+        // Reload and relaunch preserve the persisted unified `accelerator` setting.
+        app.action("cfg:reload").expect("cfg:reload");
+        assert_eq!(app.studio_settings.get_text("accelerator").unwrap(), "cpu");
+        let relaunched = App::new(start(true));
+        assert_eq!(
+            relaunched.studio_settings.get_text("accelerator").unwrap(),
+            "cpu"
+        );
+        assert_eq!(relaunched.edit.extra.accelerator, "cpu");
+
+        // 2. Clearing `accelerator` restores `auto` across disk, session, and decoder policy.
+        app.action("cfg:clear:accelerator")
+            .expect("cfg:clear:accelerator must restore auto");
+        assert_eq!(app.studio_settings.get_text("accelerator").unwrap(), "auto");
+        assert_eq!(crate::overrides::load_extra_settings().accelerator, "auto");
+        assert_eq!(crate::accelerator::options().accelerator, "auto");
+        assert_eq!(hw_decode::active_accelerator_policy(), "auto");
+
+        // 3. With accelerator policy `auto`, disabling `hardware_decode.enabled` via generic
+        // Settings disables D3D11VA through `hw_decode::plan` and decodes real media on CPU.
+        app.action("cfg:set:hardware_decode.enabled:false")
+            .expect("disable hardware_decode.enabled");
+        assert!(!hardware_decode_config().enabled);
+        assert_eq!(
+            hw_decode::plan(VideoCodec::H264, BitDepth::Eight).choice,
+            DecoderChoice::Software
+        );
+        let decoded_no_hw =
+            crate::frame_bench::decode_media(&mp4_path, None, 0, Some(2), false, None)
+                .expect("decode with hardware_decode.enabled=false");
+        assert_eq!(decoded_no_hw["requested_policy"], "auto");
+        assert_eq!(decoded_no_hw["planned_decoder"], "software");
+        assert_eq!(decoded_no_hw["actual_decoder"], "software");
+        assert_eq!(decoded_no_hw["bytes_read_back"], 0);
+        assert_eq!(decoded_no_hw["frames_decoded"], 2);
+
+        app.action("cfg:set:hardware_decode.enabled:true")
+            .expect("re-enable hardware_decode.enabled");
+        assert!(hardware_decode_config().enabled);
+        assert!(hw_decode::disabled_reason().is_none());
+
+        crate::overrides::clear_cli_overrides();
+        set_hardware_decode_config(prev_cfg);
+        hw_decode::set_session_accelerator(None);
     }
 
     #[test]
@@ -8954,6 +9231,87 @@ audio_mute track=3 mute=true
         assert_eq!(
             app.mcp.endpoint_mask(),
             crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
+    }
+
+    #[test]
+    fn ui_poll_automatically_executes_due_radio_schedules() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("ui-radio-sched-autorun");
+        let lib_dir = _dir.path.join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock icy");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let header = "ICY 200 OK\r\nicy-name:AutoSched FM\r\nicy-genre:Jazz\r\nicy-metaint:16\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let meta = b"StreamTitle='Miles Davis - So What';";
+                let blocks = (meta.len() + 15) / 16;
+                let mut meta_buf = vec![0u8; 1 + blocks * 16];
+                meta_buf[0] = blocks as u8;
+                meta_buf[1..1 + meta.len()].copy_from_slice(meta);
+                let _ = stream.write_all(&[0xAA; 16]);
+                let _ = stream.write_all(&meta_buf);
+                let _ = stream.write_all(&[0xBB; 16]);
+            }
+        });
+
+        let mut app = App::try_new(start(true)).unwrap();
+        app.cfg.dest = lib_dir.display().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = app.radio_schedule.add(
+            "AutoSched FM",
+            &format!("http://127.0.0.1:{port}/stream"),
+            now.saturating_sub(5),
+            5,
+            disc_library::radio_podcast::ScheduleRecurrence::Once,
+            true,
+        );
+        app.radio_schedule.save_to_library(&lib_dir).unwrap();
+        app.radio_schedule_checked = None;
+
+        // First poll must launch the due scheduled recording automatically in the background.
+        assert!(app.poll());
+        assert!(
+            app.radio_schedule_rx.is_some(),
+            "poll() must start due radio schedules automatically"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.radio_schedule_rx.is_some() && Instant::now() < deadline {
+            app.poll();
+            thread::sleep(Duration::from_millis(20));
+        }
+        server.join().unwrap();
+
+        assert!(
+            app.radio_schedule_rx.is_none(),
+            "scheduled radio batch must complete and report back via poll()"
+        );
+        assert!(
+            app.radio_note.contains("Completed 1/1"),
+            "expected completed scheduled recording note, got: {}",
+            app.radio_note
+        );
+        let updated = app
+            .radio_schedule
+            .entries
+            .iter()
+            .find(|e| e.id == entry.id)
+            .expect("schedule entry preserved");
+        assert!(
+            !updated.enabled,
+            "one-shot scheduled recording must be marked executed and disabled after automatic run"
         );
     }
 

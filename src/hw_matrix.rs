@@ -295,6 +295,165 @@ fn probe_platform_encoders(quick: bool) -> Value {
     }
 }
 
+/// Probe the hardware video decoders the operating system offers and, when
+/// enabled and supported, run a live multi-frame hardware decode check and
+/// verify pixel parity against the software H.264 decoder.
+fn probe_video_decoders() -> Value {
+    use crate::media_pipeline::hw_decode::{self, DecoderChoice};
+    use disc_os_ffi::video_decode::{self, BitDepth, VideoCodec};
+
+    let policy = hw_decode::active_accelerator_policy();
+    if let Some(disabled_reason) = hw_decode::disabled_reason_for(&policy) {
+        return json!({
+            "available": false,
+            "disabled": true,
+            "reason": disabled_reason,
+            "adapter": "",
+            "adapter_luid": "",
+            "feature_level": 0,
+            "unified_memory": false,
+            "adapters": [],
+            "profiles": [],
+            "h264_decoder": "software",
+            "h264_decoder_reason": disabled_reason,
+            "hevc_decoder": "software",
+            "av1_decoder": "software",
+            "live_hw_decode": {"ok": false, "skipped": true, "reason": disabled_reason},
+        });
+    }
+
+    let pinned_luid = hw_decode::pinned_gpu_luid_for(&policy);
+    let caps = hw_decode::capabilities_for(pinned_luid.as_deref());
+    let live_mem = {
+        let luid = (!caps.adapter_luid.is_empty()).then_some(caps.adapter_luid.as_str());
+        video_decode::query_adapter_memory(luid).unwrap_or(caps.video_memory)
+    };
+    let profiles: Vec<Value> = caps
+        .profiles
+        .iter()
+        .map(|profile| {
+            json!({
+                "codec": profile.profile.codec.label(),
+                "bit_depth": profile.profile.bit_depth.bits(),
+                "supports_8bit": profile.profile.supports_8bit,
+                "supports_10bit": profile.profile.supports_10bit,
+                "profile": profile.profile.label,
+                "nv12": profile.nv12,
+                "p010": profile.p010,
+            })
+        })
+        .collect();
+    let plan = hw_decode::plan_for_policy(VideoCodec::H264, BitDepth::Eight, &policy);
+    let hevc_plan = hw_decode::plan_for_policy(VideoCodec::Hevc, BitDepth::Eight, &policy);
+    let av1_plan = hw_decode::plan_for_policy(VideoCodec::Av1, BitDepth::Eight, &policy);
+    let live = if plan.choice != DecoderChoice::Hardware {
+        json!({"ok": false, "skipped": true, "reason": plan.reason})
+    } else {
+        smoke_verify_hardware_video_decode()
+    };
+    json!({
+        "available": caps.available || hw_decode::all_capabilities().iter().any(|a| a.available),
+        "disabled": false,
+        "reason": caps.reason,
+        "adapter": caps.adapter,
+        "adapter_luid": caps.adapter_luid,
+        "feature_level": caps.feature_level,
+        "dedicated_video_memory": caps.dedicated_video_memory,
+        "shared_system_memory": caps.shared_system_memory,
+        "os_video_memory_budget_bytes": live_mem.os_budget_bytes,
+        "process_video_memory_usage_bytes": live_mem.current_usage_bytes,
+        "video_memory_available_bytes": live_mem.available_bytes,
+        "live_os_budget": live_mem.live_os_budget,
+        "unified_memory": caps.unified_memory,
+        "adapter_count": hw_decode::all_capabilities().len(),
+        "profiles": profiles,
+        "h264_decoder": if plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "h264_decoder_reason": plan.reason,
+        "hevc_decoder": if hevc_plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "hevc_decoder_reason": hevc_plan.reason,
+        "av1_decoder": if av1_plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "av1_decoder_reason": av1_plan.reason,
+        "live_hw_decode": live,
+    })
+}
+
+/// Decode a multi-frame I+P sequence with the operating system's hardware
+/// decoder and verify luma and chroma pixel parity against the software decoder.
+fn smoke_verify_hardware_video_decode() -> Value {
+    use crate::media_pipeline::h264::{compute_psnr_db, BaselineH264Decoder, RealH264Encoder};
+    use crate::media_pipeline::hw_decode::HardwareH264;
+
+    let (w, h) = (128usize, 72usize); // Non-mod-16 height exercises NV12 coded_height cropping (80 -> 72)
+    let mut enc = RealH264Encoder::new(w, h, 30, 800);
+    let avcc = enc.avcc_record();
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+        crate::media_pipeline::types::MemoryPolicy::Standard,
+        false,
+    );
+    let mut samples = Vec::new();
+    for idx in 0..3usize {
+        let mut y = vec![0u8; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                y[row * w + col] = ((row * 3 + col * 2 + idx * 17) & 0xFF) as u8;
+            }
+        }
+        let u = vec![(110 + idx * 8) as u8; (w / 2) * (h / 2)];
+        let v = vec![(150 - idx * 6) as u8; (w / 2) * (h / 2)];
+        let (frame, _) = enc.encode_yuv420p(&topology, &y, &u, &v, idx as u64, idx == 0);
+        samples.push(frame.avcc_sample);
+    }
+
+    let started = Instant::now();
+    let mut hw = match HardwareH264::from_avcc(&avcc) {
+        Ok(dec) => dec,
+        Err(e) => return json!({"ok": false, "reason": e}),
+    };
+    let mut sw = match BaselineH264Decoder::from_avcc(&avcc) {
+        Ok(dec) => dec,
+        Err(e) => return json!({"ok": false, "reason": e}),
+    };
+
+    let mut min_y_psnr = f64::INFINITY;
+    let mut min_u_psnr = f64::INFINITY;
+    let mut min_v_psnr = f64::INFINITY;
+    for sample in &samples {
+        let hw_pic = match hw.decode_avcc_sample(sample) {
+            Ok(Some(pic)) => pic,
+            Ok(None) => {
+                return json!({"ok": false, "reason": "the hardware decoder returned no picture"})
+            }
+            Err(e) => return json!({"ok": false, "reason": e}),
+        };
+        let sw_pic = match sw.decode_avcc_sample(sample) {
+            Ok(pic) => pic,
+            Err(e) => return json!({"ok": false, "reason": e}),
+        };
+        if hw_pic.width != w || hw_pic.height != h {
+            return json!({
+                "ok": false,
+                "reason": format!("size mismatch: got {}x{}, expected {w}x{h}", hw_pic.width, hw_pic.height),
+            });
+        }
+        min_y_psnr = min_y_psnr.min(compute_psnr_db(&hw_pic.y, &sw_pic.y));
+        min_u_psnr = min_u_psnr.min(compute_psnr_db(&hw_pic.u, &sw_pic.u));
+        min_v_psnr = min_v_psnr.min(compute_psnr_db(&hw_pic.v, &sw_pic.v));
+    }
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let parity_ok = min_y_psnr >= 45.0 && min_u_psnr >= 45.0 && min_v_psnr >= 45.0;
+    json!({
+        "ok": parity_ok,
+        "adapter": hw.adapter(),
+        "decoded_size": format!("{w}x{h}"),
+        "frames_decoded": hw.frames_decoded(),
+        "bytes_read_back": hw.bytes_read_back(),
+        "min_y_psnr_db": if min_y_psnr.is_finite() { (min_y_psnr * 100.0).round() / 100.0 } else { 99.99 },
+        "min_u_psnr_db": if min_u_psnr.is_finite() { (min_u_psnr * 100.0).round() / 100.0 } else { 99.99 },
+        "min_v_psnr_db": if min_v_psnr.is_finite() { (min_v_psnr * 100.0).round() / 100.0 } else { 99.99 },
+        "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+    })
+}
+
 /// Probe live display capture, OS audio, virtual camera, optical drives, and Blu-ray AACS.
 fn probe_io_and_peripherals() -> Value {
     let displays = crate::capture_select::list_displays();
@@ -408,6 +567,10 @@ pub fn run_hw_verify(quick: bool) -> R<Value> {
     let h264_smoke = smoke_verify_h264_roundtrip();
     let aac_smoke = smoke_verify_aac();
     let hw_encoders = probe_platform_encoders(quick);
+    let mut decoders_report = probe_video_decoders();
+    if let Some(map) = decoders_report.as_object_mut() {
+        map.insert("hardware".to_owned(), probe_platform_decoders(quick));
+    }
     let peripherals = probe_io_and_peripherals();
 
     let cpu_budget_ok = cores >= 1 && budget.measured_system_total > 0;
@@ -483,9 +646,7 @@ pub fn run_hw_verify(quick: bool) -> R<Value> {
             "pure_rust_h264_smoke": h264_smoke,
             "pure_rust_aac_smoke": aac_smoke,
         },
-        "decoders": {
-            "hardware": probe_platform_decoders(quick),
-        },
+        "decoders": decoders_report,
         "peripherals": peripherals,
     }))
 }

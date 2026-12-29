@@ -1969,10 +1969,12 @@ pub fn build_output_plan_with_format(
     }
     let height = match height_override {
         Some(wanted) if wanted >= content_height => wanted,
-        Some(wanted) => return Err(format!(
+        Some(wanted) => {
+            return Err(format!(
             "The output height {wanted} is below the {}-pixel picture; the plan never downscales",
             content_height
-        )),
+        ))
+        }
         None if auto_upscale => STANDARD_RASTERS
             .iter()
             .find(|raster| **raster >= content_height)

@@ -24,7 +24,7 @@ use std::fs::File;
 use std::path::Path;
 
 use crate::media_pipeline::{
-    aac, ac3, analysis, cleanup,
+    aac, ac3, cleanup,
     compute::{parallel_for, SyncPtr},
     h264::{DecodedYuvFrame, H264EncoderConfig, H264FieldOrder, RealH264Encoder},
     mp4::{self, AudioTrackSpec, Mp4Writer},
@@ -103,15 +103,20 @@ pub(crate) fn decode_boundary_frames(
     if !from_tail {
         let mut first: Option<DecodedYuvFrame> = None;
         let mut second: Option<DecodedYuvFrame> = None;
-        analysis::stream_ordered_avc_frames_from(&mut file, video, 0, |_idx, frame| {
-            if first.is_none() {
-                first = Some(frame);
-                Ok(true)
-            } else {
-                second = Some(frame);
-                Ok(false)
-            }
-        })?;
+        crate::media_pipeline::video_track::stream_ordered_avc_frames_from(
+            &mut file,
+            video,
+            0,
+            |_idx, frame| {
+                if first.is_none() {
+                    first = Some(frame);
+                    Ok(true)
+                } else {
+                    second = Some(frame);
+                    Ok(false)
+                }
+            },
+        )?;
         let first = first.ok_or("Could not decode opening boundary frame")?;
         return Ok((first, second));
     }
@@ -124,11 +129,16 @@ pub(crate) fn decode_boundary_frames(
         .unwrap_or(0);
     let mut prev: Option<DecodedYuvFrame> = None;
     let mut last: Option<DecodedYuvFrame> = None;
-    analysis::stream_ordered_avc_frames_from(&mut file, video, start, |_idx, frame| {
-        prev = last.take();
-        last = Some(frame);
-        Ok(true)
-    })?;
+    crate::media_pipeline::video_track::stream_ordered_avc_frames_from(
+        &mut file,
+        video,
+        start,
+        |_idx, frame| {
+            prev = last.take();
+            last = Some(frame);
+            Ok(true)
+        },
+    )?;
     let last = last.ok_or("Could not decode closing boundary frame")?;
     Ok((last, prev))
 }
@@ -869,7 +879,8 @@ mod tests {
         )
         .expect("concat succeeds");
 
-        let decoded = analysis::count_decoded_frames(&joined).expect("every frame decodes");
+        let decoded = crate::media_pipeline::video_track::count_decoded_frames(&joined)
+            .expect("every frame decodes");
         assert_eq!(decoded, 12 + 65 + 12);
 
         // Verify 5.1 AC-3 audio stays aligned with exact 23.976 fps video timeline.

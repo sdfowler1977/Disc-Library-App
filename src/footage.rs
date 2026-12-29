@@ -1096,6 +1096,50 @@ pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
     }
 }
 
+/// Decode one PNG video sample into a 16-bit `Picture`, preserving full
+/// 16-bit colour and straight alpha when carried by the PNG frame.
+fn decode_png_sample_rgb16(
+    path: &Path,
+    sample: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<disc_library::time_remap::Picture, String> {
+    let (decoded, _) = crate::color_scopes::decode_still_picture(path, sample, true)?;
+    if decoded.width != width || decoded.height != height {
+        return Err("PNG picture dimensions differ from the track".into());
+    }
+    let count = width
+        .checked_mul(height)
+        .ok_or("PNG frame dimensions overflow")?;
+    let mut rgb = Vec::with_capacity(count);
+    for i in 0..count {
+        rgb.push(disc_library::time_remap::Colour::new(
+            decoded.red[i],
+            decoded.green[i],
+            decoded.blue[i],
+        ));
+    }
+    disc_library::time_remap::Picture::with_alpha(width as u32, height as u32, rgb, decoded.alpha)
+        .map_err(|e| e.to_string())
+}
+
+/// Probe the bit depth and alpha flag of a PNG-in-MOV track from its first
+/// sample's IHDR chunk without decoding the pixel body.
+fn probe_mp4_png_depth_alpha(path: &Path, video: &mp4::Mp4Track) -> (u8, bool) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (8, true);
+    };
+    let Ok(sample) = mp4::read_sample(&mut file, video, 0) else {
+        return (8, true);
+    };
+    if sample.len() >= 29 && &sample[..8] == b"\x89PNG\r\n\x1a\n" && &sample[12..16] == b"IHDR" {
+        let depth = if sample[24] > 8 { 16u8 } else { 8u8 };
+        let has_alpha = matches!(sample[25], 4 | 6);
+        return (depth, has_alpha);
+    }
+    (8, true)
+}
+
 fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
@@ -1105,7 +1149,22 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
     {
         if !matches!(
             video.codec.as_str(),
-            "avc1" | "avc3" | "hvc1" | "hev1" | "v210" | "b64a" | "P016" | "Y216" | "Y416"
+            "avc1"
+                | "avc3"
+                | "hvc1"
+                | "hev1"
+                | "png "
+                | "v210"
+                | "b64a"
+                | "apco"
+                | "apcs"
+                | "apcn"
+                | "apch"
+                | "ap4h"
+                | "ap4x"
+                | "P016"
+                | "Y216"
+                | "Y416"
         ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
@@ -1157,6 +1216,48 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 )?));
             }
             (16u8, chroma, false, fallback_color, out)
+        } else if video.codec == "png " {
+            let (bd, alpha) = probe_mp4_png_depth_alpha(path, video);
+            let mut out = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                out.push(PrecisionFrame::Rgb16(decode_png_sample_rgb16(
+                    path,
+                    &sample,
+                    video.width as usize,
+                    video.height as usize,
+                )?));
+            }
+            (
+                bd,
+                disc_library::time_remap::ChromaSubsampling::Yuv444,
+                alpha,
+                fallback_color,
+                out,
+            )
+        } else if let Some(profile) = codec_fourcc(&video.codec)
+            .and_then(|code| disc_library::mezzanine_codecs::ProResProfile::from_fourcc(&code))
+        {
+            let mut out = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                out.push(PrecisionFrame::Rgb16(decode_prores_rgba16(
+                    &sample,
+                    video.width as usize,
+                    video.height as usize,
+                )?));
+            }
+            (
+                profile.bit_depth(),
+                if profile.is_444() {
+                    disc_library::time_remap::ChromaSubsampling::Yuv444
+                } else {
+                    disc_library::time_remap::ChromaSubsampling::Yuv422
+                },
+                profile.is_444(),
+                fallback_color,
+                out,
+            )
         } else if video.codec == "b64a" {
             let mut out = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
@@ -1756,8 +1857,13 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             | "avc3"
             | "hvc1"
             | "hev1"
+            | "png "
             | "v210"
             | "b64a"
+            | "apco"
+            | "apcs"
+            | "apcn"
+            | "apch"
             | "ap4h"
             | "ap4x"
             | "P016"
@@ -1791,6 +1897,15 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         )
     } else if let Some(ch) = yuv16_chroma_for_fourcc(video.codec.as_bytes()) {
         (16u8, ch, false, fallback_color, true)
+    } else if video.codec == "png " {
+        let (bd, alpha) = probe_mp4_png_depth_alpha(path, video);
+        (
+            bd,
+            disc_library::time_remap::ChromaSubsampling::Yuv444,
+            alpha,
+            fallback_color,
+            false,
+        )
     } else if video.codec == "b64a" {
         (
             16u8,
@@ -2478,13 +2593,13 @@ impl PrecisionVideoReader {
         match &mut self.backend {
             PrecisionReaderBackend::Loaded { frames, .. } => Ok(frames[display_index].clone()),
             PrecisionReaderBackend::Mp4 {
+                path,
                 file,
                 video,
                 display_to_decode,
                 decode_to_display,
                 color,
                 avc_state,
-                ..
             } => {
                 let dec_idx = display_to_decode[display_index];
                 let w = video.width as usize;
@@ -2497,6 +2612,12 @@ impl PrecisionVideoReader {
                 if let Some(ch) = yuv16_chroma_for_fourcc(video.codec.as_bytes()) {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Yuv(unpack_yuv16(&sample, w, h, ch, col)?));
+                }
+                if video.codec == "png " {
+                    let sample = mp4::read_sample(file, video, dec_idx)?;
+                    return Ok(PrecisionFrame::Rgb16(decode_png_sample_rgb16(
+                        path, &sample, w, h,
+                    )?));
                 }
                 if video.codec == "b64a" {
                     let sample = mp4::read_sample(file, video, dec_idx)?;

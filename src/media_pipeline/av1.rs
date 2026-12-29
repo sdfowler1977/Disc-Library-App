@@ -1657,6 +1657,7 @@ impl InternalAv1Frame {
             u16_plane,
             v16_plane,
             field_order: H264FieldOrder::Progressive,
+            high_bit_depth: None,
         })
     }
 }
@@ -6149,7 +6150,7 @@ impl SoftwareAv1Decoder {
     /// Open from an already-parsed [`Av1DecodeSequence`] using the active
     /// runtime `MemoryPolicy` (Standard / Performance / uncapped YOLO).
     pub fn from_sequence(seq: Av1DecodeSequence) -> Result<Self, String> {
-        let shared = disc_library::memory_budget::shared_config()
+        let shared = disc_library::memory_budget::effective_config()
             .to_policy(disc_library::memory_budget::measure_cached());
         let policy = match shared.mode {
             disc_library::memory_budget::ResourceMode::Standard => {
@@ -7934,6 +7935,7 @@ impl RealAv1Encoder {
             u16_plane: if bd > 8 { recon_u16 } else { Vec::new() },
             v16_plane: if bd > 8 { recon_v16 } else { Vec::new() },
             field_order: H264FieldOrder::Progressive,
+            high_bit_depth: None,
         };
         if eff_refresh != 0 {
             for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {

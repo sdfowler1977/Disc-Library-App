@@ -27,6 +27,7 @@ pub mod tls_http;
 pub(crate) mod tls_rust;
 pub mod tray_win;
 pub mod umask;
+pub mod video_decode;
 #[cfg(target_os = "linux")]
 pub mod wayland_client;
 #[cfg(target_os = "linux")]

@@ -31,6 +31,12 @@ pub fn accelerator_bench(args: &[String]) -> R<String> {
     sync_memory_budget_settings()?;
     crate::frame_bench::cli(args)
 }
+
+/// Decode an encoded video media file through the hardware-first / CPU-fallback video decoder.
+pub fn accelerator_decode(args: &[String]) -> R<String> {
+    sync_memory_budget_settings()?;
+    crate::frame_bench::cli(args)
+}
 /// The number of bytes one logical sector of a drive health scan covers.
 const SECTOR_BYTES: usize = 2048;
 
@@ -1166,8 +1172,35 @@ pub fn configure_and_strip_hardware_decode_cli(args: &[String]) -> R<Vec<String>
             i += 1;
         }
     }
-    if changed {
-        let _ = sync_hardware_decode_settings();
+    if sync_hardware_decode_settings().is_err() && changed {
+        let mut cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        if let Some((_, raw)) = crate::overrides::get_cli_override("hardware_decode_enabled") {
+            if let Ok(b) = parse_bool("--hw-decode", &raw) {
+                cfg.enabled = b;
+            }
+        }
+        if let Some((_, raw)) = crate::overrides::get_cli_override("hardware_decode_av1_enabled") {
+            if let Ok(b) = parse_bool("--hw-decode-av1", &raw) {
+                cfg.av1_enabled = b;
+            }
+        }
+        if let Some((_, raw)) =
+            crate::overrides::get_cli_override("hardware_decode_av1_verify_window_frames")
+        {
+            if let Ok(n) = raw.trim().parse::<u64>() {
+                cfg.av1_verify_window_frames = n;
+            }
+        }
+        if let Some((_, raw)) =
+            crate::overrides::get_cli_override("hardware_decode_av1_verify_max_plane_mae")
+        {
+            if let Ok(v) = raw.trim().parse::<f64>() {
+                if v.is_finite() && v >= 0.0 {
+                    cfg.av1_verify_max_plane_mae = v;
+                }
+            }
+        }
+        crate::media_pipeline::hardware_decode::set_hardware_decode_config(cfg);
     }
     Ok(clean)
 }
@@ -1838,6 +1871,9 @@ fn validate_strict_operation_fields(name: &str, fields: &serde_json::Map<String,
         "chroma_key" => {
             crate::chroma_key::validate_request_object(fields)?;
         }
+        "halftone_print" => {
+            crate::halftone_print::validate_request_object(fields)?;
+        }
         "audials_autotag" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -1999,6 +2035,9 @@ fn validate_strict_operation_fields(name: &str, fields: &serde_json::Map<String,
         }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
+        }
+        "beat_analysis" => {
+            crate::beat_analysis::validate_request_fields(fields)?;
         }
         "midi_control" => {
             // The list below is the mapping module's own per-action field
@@ -5047,7 +5086,7 @@ const HDR_PEAK_NIT: f64 = 1000.0;
 fn picture_engine_frames(path: &Path, limit: usize) -> R<Vec<crate::scene_qc::Picture>> {
     match crate::scene_qc::pictures_of(path, limit) {
         Ok(pictures) if !pictures.is_empty() => Ok(pictures),
-        _ => crate::media_pipeline::analysis::decode_video(path)?
+        _ => crate::media_pipeline::video_track::decode_video(path)?
             .frames
             .into_iter()
             .take(limit)
@@ -5882,8 +5921,9 @@ mod tests {
     /// Every field the operations widget declaration publishes is accepted by
     /// the request table, so a GUI or MCP client can never declare a field the
     /// engine then rejects. Declared `*_file` fields travel under their wire
-    /// name, and an operation that declares actions or roles must accept the
-    /// `action` or `role` key.
+    /// name, conversion profile parameters travel under the `overrides` object
+    /// the panel builds, and an operation that declares actions or roles must
+    /// accept the `action` or `role` key.
     #[test]
     fn the_operations_widget_declaration_and_the_request_table_agree() {
         let document: Value = serde_json::from_str(include_str!(
@@ -5917,8 +5957,14 @@ mod tests {
                     "bindings_file" => "bindings",
                     other => other,
                 };
+                let nested = operation == "conversion_profiles"
+                    && fields
+                        .get("overrides")
+                        .and_then(|value| value.get("properties"))
+                        .and_then(Value::as_object)
+                        .is_some_and(|properties| properties.contains_key(wire));
                 assert!(
-                    fields.contains_key(wire),
+                    fields.contains_key(wire) || nested,
                     "{operation} declares {key} but the request table rejects it"
                 );
             }
@@ -7054,6 +7100,7 @@ pub fn help() -> String {
          --upscale INPUT OUTPUT WxH OWxOH [--weights FILE] [--grain-mode off|remove|preserve|synthesize]\n\
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
+         --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
@@ -7197,6 +7244,13 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             ),
         };
     }
+    if name == "adaptive_stream_export" {
+        return match args {
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [source, output] => Ok(json!({"source":source, "output":output}).to_string()),
+            _ => Err("Use --adaptive-stream-export SOURCE OUTPUT or a JSON object".into()),
+        };
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(
@@ -7264,6 +7318,8 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "target_quality_encoding"
+            | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
             | "sdi_input"
@@ -7660,7 +7716,7 @@ fn save_studio_settings_unlocked(
 
 // Consult the unified picture store only for requested values. An invalid
 // row must not prevent unrelated Studio work or reads of other settings.
-fn picture_settings(
+pub(crate) fn picture_settings(
     settings: &mut crate::settings_registry::SettingsRegistry,
     requested: Option<&str>,
 ) -> R<()> {
@@ -7987,11 +8043,20 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "target_quality_encoding" {
+        crate::scene_cut::target_quality::validate_defaults(&values)?;
+    }
+    if name == "beat_analysis" {
+        crate::beat_analysis::validate_defaults(&values)?;
+    }
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
     }
     if name == "chroma_key" {
         crate::chroma_key::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "halftone_print" {
+        crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
@@ -8047,6 +8112,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("scene_cut.") {
         crate::scene_cut::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("beat_analysis.") {
+        crate::beat_analysis::validate_default_field(field, value.to_json())?;
     }
     if key == "ab_compare.output_fps" {
         crate::comparison::parse_output_fps(&value.to_json())?;
@@ -8274,6 +8342,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "target_quality_encoding" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::scene_cut::target_quality::operation(&x, Some(cancel))
+        }
         "watch_folder_auto_convert" => {
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
@@ -8282,6 +8355,11 @@ pub fn operation_cancellable(
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
             crate::tiff_sequence::operation_with_cancel(&x, Some(cancel))
+        }
+        "tga_sequence_export" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::tga_sequence::operation_with_cancel(&x, Some(cancel))
         }
         _ => execute_operation(name, input, false, None),
     }
@@ -8425,6 +8503,19 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
     merged_operation_fields("live_voice_chain", &serde_json::json!({}), true, true)
 }
 
+pub(crate) fn quality_panel_defaults() -> R<Value> {
+    merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn gui_target_quality(
+    input: &str,
+    progress: &crate::scene_cut::target_quality::Progress,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("target_quality_encoding", input, true)?;
+    crate::scene_cut::target_quality::encode(&fields, Some(&progress.cancel), Some(progress))
+}
+
 fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
@@ -8536,6 +8627,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "beat_analysis"
             | "whep_studio"
             | "sdi_input"
             | "radio_podcast"
@@ -8557,6 +8649,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "midi_control"
             | "premiere_ingest"
             | "bmp_sequence"
+            | "halftone_print"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8615,6 +8708,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("analyze");
         let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The beat and tempo analyzer reads a different field set per action,
+    // and a saved default is a standing settings document that never names
+    // the source, the destination or the replace switch.
+    let beat_analysis_allowed = if name == "beat_analysis" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("analyze");
+        let allowed = crate::beat_analysis::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -8787,6 +8894,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
+                | "target_quality_encoding"
+                | "beat_analysis"
                 | "radio_recorder"
                 | "podcast_manager"
                 | "bmp_sequence"
@@ -8923,6 +9032,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(allowed) = scene_cut_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(allowed) = beat_analysis_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if let Some(allowed) = caption_burn_in_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
@@ -9021,6 +9133,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "target_quality_encoding" => Some("target_quality_encoding."),
+        "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
         // surface starts on.
@@ -9149,6 +9263,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 }
             }
             if let Some(allowed) = scene_cut_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(allowed) = beat_analysis_allowed {
                 if !allowed.contains(&field) {
                     continue;
                 }
@@ -9861,7 +9980,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" => picture::operation(name, &x),
+        | "chroma_key" | "halftone_print" => picture::operation(name, &x),
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
@@ -9869,6 +9988,7 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
@@ -9890,6 +10010,8 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
+        "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
@@ -10191,6 +10313,14 @@ pub(crate) fn color_preview(
     register_scope_codecs();
     let request = operation_input("color_scopes", &input.to_string(), true)?;
     crate::color_scopes::preview(&request)
+}
+
+/// Screen the first frame of a source for the live preview of the halftone
+/// operation panel.
+pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::halftone_print::preview(input)
 }
 
 pub(crate) fn queued_grade(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {
@@ -12699,6 +12829,16 @@ pub fn settings_command(args: &[String]) -> R<String> {
             }
             if let Some((key, text)) = replacement {
                 crate::overrides::save_accelerator_setting(&format!("adv.{key}"), text)?;
+                if key == "accelerator" {
+                    crate::overrides::remove_cli_override("accelerator");
+                }
+                let persisted = crate::overrides::load_extra_settings();
+                crate::accelerator::configure_from_settings(
+                    &persisted.accelerator,
+                    persisted.accelerator_tile,
+                    persisted.accelerator_halo,
+                    persisted.accelerator_budget_ms,
+                )?;
                 return Ok(view_to_json(&row).to_string());
             }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {

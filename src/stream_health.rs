@@ -2692,9 +2692,11 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
                     return Err("the bitrate ladder needs at least one rung".into());
                 }
             }
-            other => return Err(format!(
+            other => {
+                return Err(format!(
                 "the rungs must be a list of whole numbers or a comma-separated text, got {other}"
-            )),
+            ))
+            }
         }
     }
     if let Some(step) = fields.get("rungs_per_step") {

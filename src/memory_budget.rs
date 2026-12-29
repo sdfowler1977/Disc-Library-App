@@ -894,8 +894,42 @@ fn shared_ledger_cell() -> &'static OnceLock<Mutex<ResidencyLedger>> {
 }
 
 fn merged_host_capacity(current: MemoryCapacity, fresh: MemoryCapacity) -> MemoryCapacity {
-    let _ = current;
-    fresh
+    if fresh.accelerator_total > 0 {
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: fresh.accelerator_total,
+            accelerator_available: if fresh.accelerator_available > 0 {
+                fresh.accelerator_available
+            } else {
+                current.accelerator_available.min(fresh.accelerator_total)
+            },
+            unified: fresh.unified,
+        }
+    } else if fresh.unified {
+        // Pure coherent/UMA host: keep `unified = true` so physical memory is
+        // counted once against the system ceiling while preserving any live OS
+        // video-memory budget/headroom registered via DXGI QueryVideoMemoryInfo.
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: current.accelerator_total,
+            accelerator_available: current.accelerator_available,
+            unified: true,
+        }
+    } else {
+        // `fresh` reported neither discrete VRAM nor full-host unification
+        // (for example, a heterogeneous SoC with an NPU whose backing DXCore
+        // reports as Unknown): preserve any live adapter capacity registered
+        // via DXGI QueryVideoMemoryInfo instead of zeroing the ceiling.
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: current.accelerator_total,
+            accelerator_available: current.accelerator_available,
+            unified: current.unified,
+        }
+    }
 }
 
 fn merged_cached_host_capacity(
@@ -1016,6 +1050,50 @@ pub fn set_shared_ceiling(ceiling: Ceiling) -> ModeReport {
 pub fn touch_shared(name: &str) -> bool {
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
     ledger.touch(name)
+}
+
+/// Register measured accelerator memory capacity and whether accelerator
+/// memory shares one coherent/unified physical pool with system RAM.
+///
+/// Unified/coherent memory is counted once against the shared pool ceiling
+/// rather than independently as CPU and GPU memory (R16 / R20).
+pub fn register_shared_accelerator_capacity(
+    accelerator_total: u64,
+    accelerator_available: u64,
+    unified: bool,
+) {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let mut capacity = merged_host_capacity(ledger.capacity(), fresh);
+    capacity.accelerator_total = accelerator_total;
+    capacity.accelerator_available = accelerator_available;
+    capacity.unified = unified;
+    let mut policy = *ledger.policy();
+    policy.capacity = capacity;
+    ledger.policy = policy;
+}
+
+/// Register measured accelerator memory capacity together with the live
+/// OS-reported total process accelerator residency (e.g. DXGI
+/// `QueryVideoMemoryInfo::CurrentUsage`) so untracked GPU allocations held by
+/// this process count toward the R16 Standard 50% ceiling without
+/// double-counting modules already tracked in the ledger.
+pub fn register_shared_accelerator_usage(
+    accelerator_total: u64,
+    accelerator_available: u64,
+    process_usage_bytes: u64,
+    unified: bool,
+) {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let mut capacity = merged_host_capacity(ledger.capacity(), fresh);
+    capacity.accelerator_total = accelerator_total;
+    capacity.accelerator_available = accelerator_available;
+    capacity.unified = unified;
+    let mut policy = *ledger.policy();
+    policy.capacity = capacity;
+    ledger.policy = policy;
+    ledger.set_observed_accelerator_usage(process_usage_bytes);
 }
 
 /// RAII system-memory reservation pinned in the shared R16 residency ledger
@@ -1422,6 +1500,20 @@ pub fn load_shared(
     ledger.load(name, system_bytes, accelerator_bytes)
 }
 
+/// Resize an already-loaded module's tracked reservation against the running
+/// program's budget (or load it if absent), enforcing active ceilings on any
+/// growth.
+pub fn resize_shared(
+    name: &str,
+    system_bytes: u64,
+    accelerator_bytes: u64,
+) -> Result<LoadReport, LoadFailure> {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.refresh_host_capacity(fresh);
+    ledger.resize(name, system_bytes, accelerator_bytes)
+}
+
 /// Release a module from the running program's budget. The answer says
 /// whether the module was resident.
 pub fn unload_shared(name: &str) -> bool {
@@ -1581,6 +1673,11 @@ impl BudgetStatus {
 pub struct ResidencyLedger {
     policy: BudgetPolicy,
     entries: Vec<Entry>,
+    /// Live OS-reported process accelerator residency outside ledger-tracked
+    /// modules (e.g. swapchains, runtime heaps, or driver allocations reported
+    /// by DXGI `QueryVideoMemoryInfo::CurrentUsage`), so total resident
+    /// accelerator memory never silently crosses the R16 Standard 50% ceiling.
+    external_accelerator_bytes: u64,
     tick: u64,
     order: u64,
     last_load: Option<LoadReport>,
@@ -2069,6 +2166,7 @@ impl ResidencyLedger {
         Self {
             policy,
             entries: Vec::new(),
+            external_accelerator_bytes: 0,
             tick: 0,
             order: 0,
             last_load: None,
@@ -2076,6 +2174,20 @@ impl ResidencyLedger {
             dispatches: Vec::new(),
             next_dispatch: 0,
         }
+    }
+
+    /// Record the live OS-reported total accelerator residency for this
+    /// process. Only the portion exceeding already-tracked ledger modules is
+    /// added as baseline external residency so tracked pools are never
+    /// double-counted.
+    pub fn set_observed_accelerator_usage(&mut self, total_process_usage: u64) {
+        let tracked = self.resident_accelerator_modules();
+        self.external_accelerator_bytes = total_process_usage.saturating_sub(tracked);
+    }
+
+    /// Baseline untracked process accelerator residency seeded from the OS.
+    pub fn external_accelerator_bytes(&self) -> u64 {
+        self.external_accelerator_bytes
     }
 
     /// The policy in force.
@@ -2190,6 +2302,58 @@ impl ResidencyLedger {
         }
     }
 
+    /// Resize an already-resident module's tracked system/accelerator memory
+    /// footprint (or load it if not yet present), enforcing active ceilings
+    /// and evicting other LRU modules if needed. Restores the prior snapshot
+    /// atomically if the resized module cannot fit.
+    pub fn resize(
+        &mut self,
+        name: &str,
+        system_bytes: u64,
+        accelerator_bytes: u64,
+    ) -> Result<LoadReport, LoadFailure> {
+        let Some(pos) = self.entries.iter().position(|e| e.name == name) else {
+            return self.load(name, system_bytes, accelerator_bytes);
+        };
+        self.tick += 1;
+        let snapshot = self.entries.clone();
+        let existing_order = self.entries[pos].order;
+        let existing_pinned = self.entries[pos].pinned;
+        self.entries.remove(pos);
+        let mut evicted = Vec::new();
+        while !self.fits(system_bytes, accelerator_bytes) {
+            match self.evict_lru() {
+                Some(victim) => evicted.push(victim),
+                None => break,
+            }
+        }
+        if self.fits(system_bytes, accelerator_bytes) {
+            self.entries.push(Entry {
+                pinned: existing_pinned,
+                name: name.to_owned(),
+                system_bytes,
+                accelerator_bytes,
+                last_used: self.tick,
+                order: existing_order,
+            });
+            let report = self.report(name, evicted);
+            self.last_load = Some(report.clone());
+            Ok(report)
+        } else {
+            self.entries = snapshot;
+            let (binding, ceiling, resident) = self.binding_state(system_bytes);
+            Err(LoadFailure {
+                name: name.to_owned(),
+                system_bytes,
+                accelerator_bytes,
+                binding,
+                ceiling,
+                resident,
+                evicted,
+            })
+        }
+    }
+
     /// Keep the allocation charged for its owner's lifetime, including when
     /// another request loads a module or lowers the ceiling.
     pub fn pin(&mut self, name: &str) {
@@ -2223,9 +2387,16 @@ impl ResidencyLedger {
         self.entries.iter().map(|e| e.system_bytes).sum()
     }
 
-    /// Resident accelerator memory.
-    pub fn resident_accelerator(&self) -> u64 {
+    /// Resident accelerator memory held by ledger-tracked modules alone.
+    fn resident_accelerator_modules(&self) -> u64 {
         self.entries.iter().map(|e| e.accelerator_bytes).sum()
+    }
+
+    /// Total resident accelerator memory (ledger-tracked modules plus
+    /// OS-observed baseline process accelerator usage).
+    pub fn resident_accelerator(&self) -> u64 {
+        self.resident_accelerator_modules()
+            .saturating_add(self.external_accelerator_bytes)
     }
 
     /// Total resident memory across both resources.
@@ -3496,6 +3667,62 @@ mod tests {
             vec!["decode-huge".to_owned(), "upscale-huge".to_owned()]
         );
         assert_eq!(ledger.resident_total(), 0);
+    }
+
+    #[test]
+    fn observed_accelerator_usage_seeds_standard_50_percent_ceiling_and_resize_enforces_cap() {
+        // Exact audit scenario: 100-unit accelerator budget, 40 units already
+        // resident in the process (reported by DXGI), 60 available.
+        let cap = MemoryCapacity::new(1000, 900, 100, 60, false);
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, cap));
+        ledger.set_observed_accelerator_usage(40);
+        assert_eq!(ledger.external_accelerator_bytes(), 40);
+        assert_eq!(ledger.resident_accelerator(), 40);
+        assert_eq!(ledger.headroom_accelerator(), 10);
+
+        // Requesting 20 units would bring residency to 60 > 50 -> must fail!
+        let err = ledger.load("hw_video_decode:h264:1", 0, 20).expect_err(
+            "20-unit pool must not breach Standard 50-unit ceiling with 40 already resident",
+        );
+        assert_eq!(err.binding, BudgetBinding::Accelerator);
+        assert_eq!(err.ceiling, 50);
+        assert_eq!(err.resident, 40);
+
+        // Requesting 10 units brings residency to exactly 50 <= 50 -> succeeds.
+        let rep = ledger.load("hw_video_decode:h264:1", 0, 10).unwrap();
+        assert_eq!(rep.resident_accelerator, 50);
+        assert_eq!(rep.headroom_accelerator, 0);
+
+        // Resizing the active pool to 15 units must NOT silently pass; must fail cleanly.
+        let grow_err = ledger
+            .resize("hw_video_decode:h264:1", 0, 15)
+            .expect_err("growing pool past 50-unit Standard ceiling must fail");
+        assert_eq!(grow_err.binding, BudgetBinding::Accelerator);
+        assert_eq!(ledger.resident_accelerator(), 50);
+
+        // Re-observing DXGI total of 50 while 10 is tracked keeps external at 40 (no double-count).
+        ledger.set_observed_accelerator_usage(50);
+        assert_eq!(ledger.external_accelerator_bytes(), 40);
+        assert_eq!(ledger.resident_accelerator(), 50);
+    }
+
+    #[test]
+    fn merged_host_capacity_preserves_registered_live_adapter_capacity_when_dxcore_reports_zero() {
+        let registered = MemoryCapacity::new(32 * GIB, 20 * GIB, 16 * GIB, 14 * GIB, true);
+        // Heterogeneous SoC where DXCore sees an NPU with Unknown backing: fresh has (0, 0, false).
+        let fresh_unknown = MemoryCapacity::new(32 * GIB, 18 * GIB, 0, 0, false);
+        let merged = merged_host_capacity(registered, fresh_unknown);
+        assert_eq!(merged.system_available, 18 * GIB);
+        assert_eq!(merged.accelerator_total, 16 * GIB);
+        assert_eq!(merged.accelerator_available, 14 * GIB);
+        assert!(merged.unified);
+
+        // Pure UMA host: fresh has (0, 0, true); keeps unified=true and registered DXGI budget.
+        let fresh_uma = MemoryCapacity::new(32 * GIB, 19 * GIB, 0, 0, true);
+        let merged_uma = merged_host_capacity(registered, fresh_uma);
+        assert_eq!(merged_uma.accelerator_total, 16 * GIB);
+        assert_eq!(merged_uma.accelerator_available, 14 * GIB);
+        assert!(merged_uma.unified);
     }
 
     #[test]

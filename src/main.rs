@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod accelerator;
+mod adaptive_stream_export;
 mod ai_providers;
 mod animated_gif;
 mod audio_io;
@@ -10,6 +11,7 @@ mod auto_reframe;
 mod autopilot;
 #[allow(dead_code)]
 mod batch_queue;
+mod beat_analysis;
 mod bridge;
 mod caption_burn_in;
 mod capture;
@@ -36,6 +38,7 @@ mod clip_color_match;
 mod color_scopes;
 mod command;
 mod drive_widgets;
+mod halftone_print;
 #[cfg(test)]
 #[path = "../tests/support/live_replay.rs"]
 mod live_replay;
@@ -246,7 +249,7 @@ fn main() {
         }
     };
     if a.iter()
-        .any(|s| s == "--accel-probe" || s == "--accel-bench")
+        .any(|s| s == "--accel-probe" || s == "--accel-bench" || s == "--accel-decode")
     {
         match command::cli(&a) {
             Ok(result) => println!("{result}"),
@@ -305,6 +308,86 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--stream-ingest") {
         match disc_library::stream_ingest::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-record") {
+        match disc_library::radio_podcast::cli_radio(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-multi") {
+        match disc_library::radio_podcast::cli_radio_multi(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-catalog") {
+        match disc_library::radio_podcast::cli_radio_catalog(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-wishlist") {
+        match disc_library::radio_podcast::cli_radio_wishlist(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-schedule") {
+        match disc_library::radio_podcast::cli_radio_schedule(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-record") {
+        match disc_library::radio_podcast::cli_podcast(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-subscribe") {
+        match disc_library::radio_podcast::cli_podcast_subscribe(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-sync") {
+        match disc_library::radio_podcast::cli_podcast_sync(&a) {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");

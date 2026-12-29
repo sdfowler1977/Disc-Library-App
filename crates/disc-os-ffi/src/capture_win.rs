@@ -147,6 +147,7 @@ const IID_ID3D11_CAPTURE_FRAME_POOL_STATICS2: G = g(0x589b103f6bbc5df5a99102e28b
 const IID_IDIRECT3D_DEVICE: G = g(0xa37624ab8d5f46509d3e9eae3d9bc670);
 const IID_IDIRECT3D_DXGI_INTERFACE_ACCESS: G = g(0xa9b3d0123df24ee3b8d18695f457d3c1);
 const IID_GRAPHICS_CAPTURE_SESSION2: G = g(0x2c39ae407d2e5044804e8b6799d4cf9e);
+const IID_GRAPHICS_CAPTURE_SESSION3: G = g(0xf2cdd96622ae5ea19596392894480c25);
 const IID_GRAPHICS_CAPTURE_SESSION_STATICS: G = g(0x2224a540597449aab2320882536f4cb5);
 const IID_ICLOSABLE: G = g(0x30d5a8297fa4402683bbd75bae4ea99e);
 const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
@@ -1161,6 +1162,113 @@ impl DxgiDuplicator {
         })
     }
 
+    /// Acquire the next desktop frame at its native output resolution into `bgra_out`,
+    /// resizing `bgra_out` only when dimensions grow. Returns `Ok(Some((w, h)))` when a new
+    /// frame arrived, or `Ok(None)` on timeout (output unchanged).
+    pub fn acquire_bgra_auto(
+        &mut self,
+        timeout_ms: u32,
+        bgra_out: &mut Vec<u8>,
+    ) -> R<Option<(u32, u32)>> {
+        let mut info = DxgiOutduplFrameInfo::default();
+        let mut res = Com::default();
+        let hr = vcall!(
+            self.dup,
+            8,
+            u32 => timeout_ms,
+            *mut DxgiOutduplFrameInfo => &mut info,
+            *mut P => &mut res.0
+        );
+        if hr == DXGI_ERROR_WAIT_TIMEOUT {
+            return Ok(None);
+        }
+        if hr == DXGI_ERROR_ACCESS_LOST {
+            return Err("DXGI_ACCESS_LOST".into());
+        }
+        ck(hr, "IDXGIOutputDuplication::AcquireNextFrame")?;
+
+        let mut tex = Com::default();
+        let qi_hr = vcall!(res, 0, *const G => &IID_ID3D11_TEXTURE2D, *mut P => &mut tex.0);
+        if qi_hr < 0 || tex.0.is_null() {
+            let _ = vcall!(self.dup, 14);
+            return ck(qi_hr, "QI ID3D11Texture2D").map(|_| None);
+        }
+
+        let mut desc = D3D11Texture2DDesc::default();
+        vcall_void!(tex, 10, *mut D3D11Texture2DDesc => &mut desc);
+        let tw = (desc.width as usize).max(2) & !1;
+        let th = (desc.height as usize).max(2) & !1;
+
+        if self.staging.0.is_null()
+            || self.width != desc.width as usize
+            || self.height != desc.height as usize
+        {
+            let mut sdesc = desc;
+            sdesc.mip_levels = 1;
+            sdesc.array_size = 1;
+            sdesc.sample_count = 1;
+            sdesc.sample_quality = 0;
+            sdesc.usage = 3; // D3D11_USAGE_STAGING
+            sdesc.bind_flags = 0;
+            sdesc.cpu_access_flags = 0x20000; // D3D11_CPU_ACCESS_READ
+            sdesc.misc_flags = 0;
+            let mut st = Com::default();
+            let chr = vcall!(
+                self.dev,
+                5,
+                *const D3D11Texture2DDesc => &sdesc,
+                P => nil(),
+                *mut P => &mut st.0
+            );
+            if chr < 0 {
+                let _ = vcall!(self.dup, 14);
+                return ck(chr, "ID3D11Device::CreateTexture2D(staging)").map(|_| None);
+            }
+            self.staging = st;
+            self.width = desc.width as usize;
+            self.height = desc.height as usize;
+        }
+
+        vcall_void!(self.ctx, 47, P => self.staging.0, P => tex.0);
+
+        let mut mapped = D3D11MappedSubresource {
+            p_data: std::ptr::null(),
+            row_pitch: 0,
+            depth_pitch: 0,
+        };
+        let mhr = vcall!(
+            self.ctx,
+            14,
+            P => self.staging.0,
+            u32 => 0,
+            u32 => 1,
+            u32 => 0,
+            *mut D3D11MappedSubresource => &mut mapped
+        );
+        if mhr < 0 || mapped.p_data.is_null() {
+            let _ = vcall!(self.dup, 14);
+            return ck(mhr, "ID3D11DeviceContext::Map").map(|_| None);
+        }
+
+        let need = tw * th * 4;
+        if bgra_out.len() != need {
+            bgra_out.resize(need, 0);
+        }
+        let pitch = mapped.row_pitch as usize;
+        // SAFETY: Map returned a readable staging surface of at least th rows with
+        // row_pitch bytes of stride, and bgra_out has exactly tw * th * 4 bytes.
+        unsafe {
+            for y in 0..th {
+                let src_row = mapped.p_data.add(y * pitch);
+                let dst_row = bgra_out.as_mut_ptr().add(y * tw * 4);
+                std::ptr::copy_nonoverlapping(src_row, dst_row, tw * 4);
+            }
+        }
+        vcall_void!(self.ctx, 15, P => self.staging.0, u32 => 0);
+        let _ = vcall!(self.dup, 14);
+        Ok(Some((tw as u32, th as u32)))
+    }
+
     /// Acquire the next desktop frame via IDXGIOutputDuplication::AcquireNextFrame.
     /// Returns Ok(true) if a new frame was copied into bgra_out, Ok(false) on timeout (screen unchanged).
     pub fn acquire_bgra(
@@ -1420,6 +1528,13 @@ impl WgcSession {
 
     /// Open a capture session with explicit runtime cursor capture on/off.
     pub fn open_with_cursor(hwnd: H, capture_cursor: bool) -> R<Self> {
+        Self::open_with_options(hwnd, capture_cursor, false)
+    }
+
+    /// Open a Windows Graphics Capture session with explicit cursor and yellow-border options.
+    /// Window capture (`hwnd > 0`) captures the target window's GPU swapchain/DWM surface
+    /// directly without overlapping windows and preserves window alpha transparency.
+    pub fn open_with_options(hwnd: H, capture_cursor: bool, border_required: bool) -> R<Self> {
         let _ = crate::capture_devices::set_dpi_awareness();
         if !Self::is_supported() {
             return Err("Windows Graphics Capture unavailable".into());
@@ -1534,6 +1649,15 @@ impl WgcSession {
             close_iclosable(&session);
             close_iclosable(&pool);
             return Err(err);
+        }
+        // IGraphicsCaptureSession3 inherits IInspectable (6 slots):
+        // get_IsBorderRequired=6, put_IsBorderRequired=7 (Windows 11 / 21H2+; best effort).
+        let mut session3 = Com::default();
+        if vcall!(session, 0, *const G => &IID_GRAPHICS_CAPTURE_SESSION3, *mut P => &mut session3.0)
+            >= 0
+            && !session3.0.is_null()
+        {
+            let _ = vcall!(session3, 7, u8 => u8::from(border_required));
         }
         // GraphicsCaptureSession inherits IInspectable (6 slots), so StartCapture is slot 6.
         ck(vcall!(session, 6), "GraphicsCaptureSession::StartCapture")?;
@@ -1780,6 +1904,218 @@ impl WgcSession {
             px[3] = 0xFF;
         }
         Ok(true)
+    }
+
+    /// Read the next frame at its live content dimensions into `bgra_out`, resizing `bgra_out`
+    /// only when the captured surface dimensions change. Preserves BGRA alpha transparency.
+    pub fn next_bgra_auto(&mut self, bgra_out: &mut Vec<u8>) -> R<Option<(u32, u32)>> {
+        let lease = match self.try_next_frame()? {
+            Some(l) => l,
+            None => return Ok(None),
+        };
+        let mut desc = D3D11Texture2DDesc::default();
+        vcall_void!(lease.texture, 10, *mut D3D11Texture2DDesc => &mut desc);
+        let tw = desc.width as usize;
+        let th = desc.height as usize;
+        let cw = ((lease.content_width as usize).min(tw).max(2)) & !1;
+        let ch = ((lease.content_height as usize).min(th).max(2)) & !1;
+
+        if self.staging.0.is_null() || self.width != tw || self.height != th {
+            let mut sdesc = desc;
+            sdesc.mip_levels = 1;
+            sdesc.array_size = 1;
+            sdesc.sample_count = 1;
+            sdesc.sample_quality = 0;
+            sdesc.usage = 3; // D3D11_USAGE_STAGING
+            sdesc.bind_flags = 0;
+            sdesc.cpu_access_flags = 0x20000; // D3D11_CPU_ACCESS_READ
+            sdesc.misc_flags = 0;
+            let mut st = Com::default();
+            let chr = vcall!(
+                self.dev,
+                5,
+                *const D3D11Texture2DDesc => &sdesc,
+                P => nil(),
+                *mut P => &mut st.0
+            );
+            if chr < 0 {
+                return ck(chr, "ID3D11Device::CreateTexture2D(staging)").map(|_| None);
+            }
+            self.staging = st;
+            self.width = tw;
+            self.height = th;
+        }
+
+        vcall_void!(self.ctx, 47, P => self.staging.0, P => lease.texture.0);
+
+        let mut mapped = D3D11MappedSubresource {
+            p_data: std::ptr::null(),
+            row_pitch: 0,
+            depth_pitch: 0,
+        };
+        let mhr = vcall!(
+            self.ctx,
+            14,
+            P => self.staging.0,
+            u32 => 0,
+            u32 => 1,
+            u32 => 0,
+            *mut D3D11MappedSubresource => &mut mapped
+        );
+        if mhr < 0 || mapped.p_data.is_null() {
+            return ck(mhr, "ID3D11DeviceContext::Map").map(|_| None);
+        }
+
+        let need = cw * ch * 4;
+        if bgra_out.len() != need {
+            bgra_out.resize(need, 0);
+        }
+        let pitch = mapped.row_pitch as usize;
+        // SAFETY: Map returned a readable staging surface of at least ch rows with
+        // row_pitch bytes of stride, and bgra_out holds cw * ch * 4 bytes.
+        unsafe {
+            for y in 0..ch {
+                let src_row = mapped.p_data.add(y * pitch);
+                let dst_row = bgra_out.as_mut_ptr().add(y * cw * 4);
+                std::ptr::copy_nonoverlapping(src_row, dst_row, cw * 4);
+            }
+        }
+        vcall_void!(self.ctx, 15, P => self.staging.0, u32 => 0);
+        drop(lease);
+        Ok(Some((cw as u32, ch as u32)))
+    }
+}
+
+enum DirectGameBackend {
+    WgcWindow(WgcSession),
+    WgcDisplay(WgcSession),
+    DxgiDisplay(DxgiDuplicator),
+}
+
+/// Direct GPU game-capture session (hook-free, zero DLL injection):
+/// - Window & executable targets open a direct Windows Graphics Capture (`WGC`) D3D11
+///   frame pool bound to the target `HWND` so occluded windows and per-pixel alpha
+///   transparency are captured cleanly straight from DWM/GPU textures.
+/// - Fullscreen display targets prefer direct `IDXGIOutputDuplication` (`DXGI`) on the
+///   target adapter/output with `WGC` display fallback.
+pub struct DirectGameCaptureSession {
+    backend: DirectGameBackend,
+    com_owned: bool,
+    last_size: (u32, u32),
+}
+
+impl DirectGameCaptureSession {
+    fn init_com_for_thread() -> bool {
+        // COINIT_MULTITHREADED = 0. Only call CoUninitialize on drop if we initialized it.
+        // SAFETY: CoInitializeEx initializes the COM apartment for the calling thread.
+        let hr = unsafe { CoInitializeEx(nil(), 0) };
+        hr >= 0
+    }
+
+    /// Open a direct GPU window capture session bound to `hwnd`.
+    pub fn open_window(hwnd: isize, capture_cursor: bool, border_required: bool) -> R<Self> {
+        if hwnd <= 0 {
+            return Err("direct game window capture requires a valid window handle".into());
+        }
+        let com_owned = Self::init_com_for_thread();
+        match WgcSession::open_with_options(hwnd, capture_cursor, border_required) {
+            Ok(wgc) => {
+                let last_size = (wgc.width() as u32, wgc.height() as u32);
+                Ok(Self {
+                    backend: DirectGameBackend::WgcWindow(wgc),
+                    com_owned,
+                    last_size,
+                })
+            }
+            Err(e) => {
+                if com_owned {
+                    // SAFETY: balances the matching CoInitializeEx above on failure.
+                    unsafe { CoUninitialize() };
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Open a direct GPU fullscreen capture session for `display_index` (0 = primary),
+    /// preferring `IDXGIOutputDuplication` and falling back to `WGC` monitor capture.
+    pub fn open_display(
+        display_index: usize,
+        capture_cursor: bool,
+        border_required: bool,
+    ) -> R<Self> {
+        let com_owned = Self::init_com_for_thread();
+        if let Ok(dup) = DxgiDuplicator::open_at(display_index).or_else(|_| {
+            if display_index == 0 {
+                DxgiDuplicator::open()
+            } else {
+                Err(String::new())
+            }
+        }) {
+            return Ok(Self {
+                backend: DirectGameBackend::DxgiDisplay(dup),
+                com_owned,
+                last_size: (0, 0),
+            });
+        }
+        let monitor_arg = -(display_index as H);
+        match WgcSession::open_with_options(monitor_arg, capture_cursor, border_required) {
+            Ok(wgc) => {
+                let last_size = (wgc.width() as u32, wgc.height() as u32);
+                Ok(Self {
+                    backend: DirectGameBackend::WgcDisplay(wgc),
+                    com_owned,
+                    last_size,
+                })
+            }
+            Err(e) => {
+                if com_owned {
+                    // SAFETY: balances the matching CoInitializeEx above on failure.
+                    unsafe { CoUninitialize() };
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub fn capture_method(&self) -> &'static str {
+        match self.backend {
+            DirectGameBackend::WgcWindow(_) => "wgc_window",
+            DirectGameBackend::WgcDisplay(_) => "wgc_display",
+            DirectGameBackend::DxgiDisplay(_) => "dxgi_duplication",
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.last_size
+    }
+
+    /// Acquire the next GPU-captured frame into `bgra_out` (`Ok(Some((w, h)))` when a new
+    /// frame arrived, `Ok(None)` when the target surface has not presented a new frame yet).
+    pub fn acquire_bgra(
+        &mut self,
+        timeout_ms: u32,
+        bgra_out: &mut Vec<u8>,
+    ) -> R<Option<(u32, u32)>> {
+        let res = match &mut self.backend {
+            DirectGameBackend::WgcWindow(wgc) | DirectGameBackend::WgcDisplay(wgc) => {
+                wgc.next_bgra_auto(bgra_out)?
+            }
+            DirectGameBackend::DxgiDisplay(dup) => dup.acquire_bgra_auto(timeout_ms, bgra_out)?,
+        };
+        if let Some(sz) = res {
+            self.last_size = sz;
+        }
+        Ok(res)
+    }
+}
+
+impl Drop for DirectGameCaptureSession {
+    fn drop(&mut self) {
+        if self.com_owned {
+            // SAFETY: balances the matching CoInitializeEx in open_window/open_display.
+            unsafe { CoUninitialize() };
+        }
     }
 }
 

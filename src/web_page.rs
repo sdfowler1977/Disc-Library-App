@@ -4325,9 +4325,11 @@ fn png_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
         3 => 1,
         4 => 2,
         6 => 4,
-        other => return Err(format!(
+        other => {
+            return Err(format!(
             "a PNG picture carries colour type {other} and this renderer carries 0, 2, 3, 4 and 6"
-        )),
+        ))
+        }
     };
     if compressed.is_empty() {
         return Err("a PNG picture carries no image data".to_string());

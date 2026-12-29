@@ -3228,7 +3228,7 @@ fn stream_source_frames(
             let (interlaced, top_first) = mp4_field_flags(video, profile.interlaced);
             let mut decoded = 0u64;
             if matches!(video.codec.as_str(), "avc1" | "avc3") {
-                crate::media_pipeline::analysis::stream_ordered_avc_frames(
+                crate::media_pipeline::video_track::stream_ordered_avc_frames(
                     file,
                     video,
                     |_idx, frame| {

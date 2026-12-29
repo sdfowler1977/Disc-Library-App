@@ -516,6 +516,7 @@ impl VideoDecoder {
                         u16_plane: picture.u16_plane,
                         v16_plane: picture.v16_plane,
                         field_order: H264FieldOrder::Progressive,
+                        high_bit_depth: None,
                     });
                 }
                 Err(hw_err) => {
@@ -948,6 +949,7 @@ impl Av1VideoDecoder {
                             u16_plane: p.u16_plane,
                             v16_plane: p.v16_plane,
                             field_order: H264FieldOrder::Progressive,
+                            high_bit_depth: None,
                         })
                         .collect();
                     return self.accept_or_fallback_hw_frames(temporal_unit, frames);

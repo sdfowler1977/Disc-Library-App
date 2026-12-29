@@ -1902,7 +1902,12 @@ mod collection_tests {
         let first_bytes = fs::read(&first).unwrap();
         let second_bytes = fs::read(&second).unwrap();
 
-        run(&root, "create_collection", json!({"name":"Journeys & Beyond"})).unwrap();
+        run(
+            &root,
+            "create_collection",
+            json!({"name":"Journeys & Beyond"}),
+        )
+        .unwrap();
         run(&root, "create_collection", json!({"name":"Archive"})).unwrap();
         let assigned = run(
             &root,
@@ -1913,11 +1918,25 @@ mod collection_tests {
         assert_eq!(assigned["assigned"], 2);
         assert_eq!(fs::read(&first).unwrap(), first_bytes);
         assert_eq!(fs::read(&second).unwrap(), second_bytes);
-        let assigned_nfo = crate::library_export::parse_xml(&fs::read(&first_nfo).unwrap()).unwrap();
-        assert_eq!(child_text(&assigned_nfo, "plot").as_deref(), Some("Keep this plot."));
-        assert_eq!(child_text(&assigned_nfo, "genre").as_deref(), Some("Adventure"));
-        let set = assigned_nfo.children.iter().find(|child| child.name == "set").unwrap();
-        assert_eq!(child_text(set, "name").as_deref(), Some("Journeys & Beyond"));
+        let assigned_nfo =
+            crate::library_export::parse_xml(&fs::read(&first_nfo).unwrap()).unwrap();
+        assert_eq!(
+            child_text(&assigned_nfo, "plot").as_deref(),
+            Some("Keep this plot.")
+        );
+        assert_eq!(
+            child_text(&assigned_nfo, "genre").as_deref(),
+            Some("Adventure")
+        );
+        let set = assigned_nfo
+            .children
+            .iter()
+            .find(|child| child.name == "set")
+            .unwrap();
+        assert_eq!(
+            child_text(set, "name").as_deref(),
+            Some("Journeys & Beyond")
+        );
 
         run(
             &root,
@@ -1939,7 +1958,10 @@ mod collection_tests {
         .unwrap();
         let listed = run(&root, "collections", json!({})).unwrap();
         assert_eq!(listed["collections"][0]["name"], "Archive");
-        assert_eq!(listed["collections"][1]["items"][0]["relative_path"], "Journey 3.mp4");
+        assert_eq!(
+            listed["collections"][1]["items"][0]["relative_path"],
+            "Journey 3.mp4"
+        );
 
         run(
             &root,
@@ -1947,12 +1969,30 @@ mod collection_tests {
             json!({"collection":"Journey Collection","items":[second]}),
         )
         .unwrap();
-        assert!(!second.with_extension("nfo").exists(), "a sidecar created for membership is removed");
-        run(&root, "delete_collection", json!({"collection":"Journey Collection"})).unwrap();
+        assert!(
+            !second.with_extension("nfo").exists(),
+            "a sidecar created for membership is removed"
+        );
+        run(
+            &root,
+            "delete_collection",
+            json!({"collection":"Journey Collection"}),
+        )
+        .unwrap();
         let restored = crate::library_export::parse_xml(&fs::read(&first_nfo).unwrap()).unwrap();
-        let restored_set = restored.children.iter().find(|child| child.name == "set").unwrap();
-        assert_eq!(child_text(restored_set, "name").as_deref(), Some("Previous & Set"));
-        assert_eq!(child_text(restored_set, "overview").as_deref(), Some("Keep overview."));
+        let restored_set = restored
+            .children
+            .iter()
+            .find(|child| child.name == "set")
+            .unwrap();
+        assert_eq!(
+            child_text(restored_set, "name").as_deref(),
+            Some("Previous & Set")
+        );
+        assert_eq!(
+            child_text(restored_set, "overview").as_deref(),
+            Some("Keep overview.")
+        );
         assert_eq!(fs::read(&first).unwrap(), first_bytes);
         assert_eq!(fs::read(&second).unwrap(), second_bytes);
     }
@@ -2004,7 +2044,13 @@ mod collection_tests {
         assert_eq!(fs::read(&state_path).unwrap(), state_before);
         assert_eq!(fs::read(movie).unwrap(), b"held playable bytes");
         assert!(!root.join("Held Movie.nfo").exists());
-        assert_eq!(run(&root, "collections", json!({})).unwrap()["collections"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            run(&root, "collections", json!({})).unwrap()["collections"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 

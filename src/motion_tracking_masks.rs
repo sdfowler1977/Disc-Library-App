@@ -2022,9 +2022,11 @@ fn parse_mask(value: &Value, index: usize) -> R<Mask> {
                         ));
                     }
                 }
-                Some(other) => return Err(format!(
+                Some(other) => {
+                    return Err(format!(
                     "The easing of mask {id} keyframe {keyframe_index} must be text, got {other}"
-                )),
+                ))
+                }
             };
             keyframes.push(MaskKeyframe {
                 frame,

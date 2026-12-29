@@ -1340,7 +1340,7 @@ impl Job {
             "Checking repaired picture and sound",
             0.84,
             0.16,
-            |_report| crate::media_pipeline::analysis::count_decoded_frames(&temp).map(|_| ()),
+            |_report| crate::media_pipeline::video_track::count_decoded_frames(&temp).map(|_| ()),
         )?;
         let info = crate::media_pipeline::source::probe(&temp)?;
         if (info.ticks / 10000).abs_diff(total) > 2500

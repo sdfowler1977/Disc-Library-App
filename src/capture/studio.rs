@@ -26,6 +26,8 @@
 //!                hardware: the display grab, the audio loopback, the
 //!                recording file and the streaming connection.
 
+#[path = "studio/browser_engine.rs"]
+pub mod browser_engine;
 #[path = "studio/filters.rs"]
 pub mod filters;
 #[path = "studio/scene.rs"]
