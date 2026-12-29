@@ -377,7 +377,7 @@ fn token(bytes: &[u8], at: &mut usize) -> R<String> {
     String::from_utf8(bytes[start..*at].to_vec()).map_err(|e| e.to_string())
 }
 fn read_ppm(path: &Path) -> R<(u32, u32, Vec<u8>)> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut at = 0;
     if token(&bytes, &mut at)? != "P6" {
         return Err("Only binary P6 PPM is supported".into());
@@ -557,8 +557,11 @@ fn read_ppm_token_stream<Rd: std::io::Read>(
 /// Open a binary P6 PPM file and parse only its header, verifying the exact
 /// remaining pixel payload length without loading the file into RAM.
 fn open_ppm_stream(path: &Path) -> R<(u32, u32, std::io::BufReader<fs::File>)> {
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
     let mut reader = std::io::BufReader::new(file);
     let mut offset = 0u64;
     if read_ppm_token_stream(&mut reader, &mut offset)? != "P6" {
@@ -1588,7 +1591,9 @@ fn oil_paint_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Valu
                 .map_err(|e| format!("Oil paint could not allocate PPM row buffer: {e}"))?;
             row_rgb.resize(row_bytes, 0);
             for y in 0..height {
-                reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+                reader
+                    .read_exact(&mut row_rgb)
+                    .map_err(|e| format!("{}: {e}", source.display()))?;
                 let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
                 for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
                     dst[0] = src[0];
@@ -1622,11 +1627,13 @@ fn oil_paint_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Valu
         // Non-PPM still (PNG, BMP, JPEG): reserve the raw file bytes before
         // the read, convert to 16-bit samples under a reserved lease, and drop
         // the source bytes and the decoded planes as soon as they are read.
-        let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
+        let file_len = fs::metadata(source)
+            .map_err(|e| format!("{}: {e}", source.display()))?
+            .len();
         let (w, h, source_depth, has_alpha, primaries, transfer, mut samples, samples_lease) = {
             let _file_lease =
                 reserve_picture_memory("Oil paint", &policy, file_len, "source picture file")?;
-            let bytes = fs::read(source).map_err(|e| e.to_string())?;
+            let bytes = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
             drop(_file_lease);
@@ -1811,7 +1818,15 @@ fn oil_paint_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Valu
             return Ok(result);
         }
     }
-    let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
+    let mut rgba_clip =
+        crate::footage::read_rgba(source, compressed_audio.is_none()).map_err(|e| {
+            let path_text = source.display().to_string();
+            if e.contains(&path_text) {
+                e
+            } else {
+                format!("{path_text}: {e}")
+            }
+        })?;
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
@@ -3607,5 +3622,60 @@ mod interchange_form_tests {
             "{ratio_err}"
         );
         assert!(!output.exists());
+    }
+}
+
+#[cfg(test)]
+mod oil_paint_missing_source_tests {
+    use super::*;
+
+    #[test]
+    fn read_ppm_and_open_ppm_stream_include_missing_path() {
+        let missing = Path::new("definitely-missing-oil-paint-source.ppm");
+        let read_err = read_ppm(missing).unwrap_err();
+        assert!(
+            read_err.contains("definitely-missing-oil-paint-source.ppm"),
+            "read_ppm error must include the failing source path: {read_err}"
+        );
+
+        let stream_err = open_ppm_stream(missing).unwrap_err();
+        assert!(
+            stream_err.contains("definitely-missing-oil-paint-source.ppm"),
+            "open_ppm_stream error must include the failing source path: {stream_err}"
+        );
+    }
+
+    #[test]
+    fn oil_paint_missing_sources_include_failing_path_across_media_kinds() {
+        for (source_name, output_name) in [
+            (
+                "definitely-missing-oil-paint.ppm",
+                "definitely-uncreated-oil-paint.ppm",
+            ),
+            (
+                "definitely-missing-oil-paint.png",
+                "definitely-uncreated-oil-paint.png",
+            ),
+            (
+                "definitely-missing-oil-paint.mp4",
+                "definitely-uncreated-oil-paint.mp4",
+            ),
+        ] {
+            let missing = Path::new(source_name);
+            let output = Path::new(output_name);
+            let err = operation(
+                crate::oil_paint::OPERATION,
+                &json!({"source": missing, "output": output}),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(source_name),
+                "missing-input error for {source_name} must include the source path: {err}"
+            );
+            assert!(
+                !output.exists(),
+                "missing-input refusal must not create {output_name}"
+            );
+        }
     }
 }

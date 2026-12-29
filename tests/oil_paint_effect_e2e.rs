@@ -1386,13 +1386,34 @@ fn the_painting_refuses_a_source_it_cannot_read() {
 
     let error = cli_err(&home, &request);
     assert!(
-        error.contains("not-here.ppm") || error.to_lowercase().contains("no such file"),
+        error.contains("not-here.ppm"),
         "the refusal must name the source it cannot read: {error}"
     );
     assert!(
         !output.exists(),
         "a refused painting must not leave an output behind"
     );
+}
+
+#[test]
+fn the_painting_names_missing_non_ppm_and_video_sources() {
+    let home = ScratchDir::new("missing-other-media");
+    for (source_name, output_name) in [
+        ("not-here.png", "painted.png"),
+        ("not-here.mp4", "painted.mp4"),
+    ] {
+        let missing = home.join(source_name);
+        let output = home.join(output_name);
+        let error = cli_err(&home, &json!({"source": missing, "output": output}));
+        assert!(
+            error.contains(source_name),
+            "the refusal for {source_name} must name the source it cannot read: {error}"
+        );
+        assert!(
+            !output.exists(),
+            "a refused painting for {source_name} must not leave an output behind"
+        );
+    }
 }
 
 #[test]
@@ -1440,8 +1461,12 @@ fn the_served_surface_refuses_the_same_request_the_command_line_refuses() {
     let harness = ServeHarness::start(&home);
     let error = harness.call_err(json!({"source": missing, "output": output}));
     assert!(
-        error.contains("not-here.ppm") || error.to_lowercase().contains("no such file"),
+        error.contains("not-here.ppm"),
         "the served refusal must name the source it cannot read: {error}"
+    );
+    assert!(
+        !output.exists(),
+        "a refused served painting must not leave an output behind"
     );
 }
 
