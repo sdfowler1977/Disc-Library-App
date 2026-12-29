@@ -7204,6 +7204,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
          --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --library-playlists JSON                     Local playlists, playback order and M3U8 import/export\n\
          --watch-state ACTION JSON                    Local anonymous Continue Watching and resume state\n\
          --studio CONNECTION_FILE watch_state JSON     Continue Watching and playback resume\n\
          --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\

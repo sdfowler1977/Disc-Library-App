@@ -16,6 +16,13 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "library_playlists" => {
+            props["items"] = json!({"type":"array","items":{"oneOf":[
+                {"type":"string","minLength":1},
+                {"type":"object","required":["path"],"additionalProperties":false,
+                 "properties":{"path":{"type":"string","minLength":1}}}
+            ]}});
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});

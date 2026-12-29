@@ -195,6 +195,36 @@ fn a_list_of_real_media_plays_exports_as_m3u8_and_imports_back() {
 }
 
 #[test]
+fn relative_input_keeps_audio_and_video_playable_from_a_different_directory() {
+    use disc_library::audio_codecs::{aiff, PcmTrack};
+    let scratch = Scratch::new("relative");
+    let data = scratch.data();
+    let root = scratch.path();
+    let audio = root.join("#intro.aiff");
+    let track = PcmTrack::new(44100, 1, (0..4410).map(|i| (i as f32 * 0.04).sin() * 0.2).collect());
+    fs::write(&audio, aiff::encode_aiff(&track, false).unwrap()).unwrap();
+    let video = root.join("feature.mp4");
+    write_movie(&video, 3);
+    fs::create_dir(root.join("lists")).unwrap();
+    fs::write(root.join("lists/show.m3u8"), "\u{feff}#EXTM3U\r\n../#intro.aiff\r\n../feature.mp4\r\n").unwrap();
+    cli_ok(&data, json!({"action":"create", "name":"Show"}));
+    for request in [
+        json!({"action":"import","name":"Show","file":"lists/show.m3u8"}),
+        json!({"action":"export","name":"Show","output":"show.m3u8"}),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &data).current_dir(root)
+            .args(["--library-playlists", &request.to_string()]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert!(fs::read_to_string(root.join("show.m3u8")).unwrap().contains("\n./#intro.aiff\n"));
+    let first = cli_ok(&data, json!({"action":"play","name":"Show"}));
+    assert_eq!(first["item"]["path"], json!(audio));
+    assert_eq!(aiff::decode_aiff(&fs::read(audio).unwrap()).unwrap().frames(), 4410);
+    assert_eq!(cli_ok(&data, json!({"action":"next"}))["item"]["path"], json!(video));
+}
+
+#[test]
 fn a_vanished_item_is_a_scoped_error_and_playback_continues() {
     let scratch = Scratch::new("scoped");
     let root = scratch.path();
@@ -421,6 +451,7 @@ fn the_served_surface_runs_the_same_playlist() {
         "rename",
         "delete",
         "duplicate",
+        "move_playlist",
         "add_item",
         "remove_item",
         "move_item",
@@ -444,6 +475,20 @@ fn the_served_surface_runs_the_same_playlist() {
     let played = tool_call(port, &key, "library_playlists", json!({"action": "play", "name": "Served"}));
     assert_eq!(played["playlist"], json!("Served"));
     assert_eq!(played["item"]["path"], json!(one.to_string_lossy()));
+
+    let two = root.join("two.mp4");
+    write_movie(&two, 2);
+    let gone = root.join("missing.mp4");
+    let call = |args| tool_call(port, &key, "library_playlists", args);
+    call(json!({"action":"add_item","name":"Served","items":[gone,{"path":two}]}));
+    let next = call(json!({"action":"next"}));
+    assert_eq!(next["item"]["path"], json!(two));
+    assert_eq!(next["skipped"][0]["path"], json!(gone));
+    call(json!({"action":"duplicate","name":"Served","new_name":"Earlier"}));
+    call(json!({"action":"move_playlist","name":"Earlier","to":0}));
+    let status = cli_ok(&data, json!({"action":"status"}));
+    assert_eq!(status["playlists"][0]["name"],"Earlier");
+    assert_eq!(status["active"]["item"]["path"], json!(two));
 
     // A field the action does not read is refused by the served surface too.
     let refused = rpc_reply(

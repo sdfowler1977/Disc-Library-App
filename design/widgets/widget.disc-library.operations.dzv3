@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:09ea5b97ee7c885c455f7f11aaeb9c1c0530a218ff75b8e838599f95ec0f1535",
+  "content_digest": "sha256:b7545cf51b8ea7bb8183e1adfe044288de31f798fba033aee0fd678a2a3d4202",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -781,6 +781,7 @@
         "rename",
         "delete",
         "duplicate",
+        "move_playlist",
         "add_item",
         "remove_item",
         "move_item",
@@ -796,7 +797,7 @@
         "name:text",
         "new_name:text",
         "path:text",
-        "items:list",
+        "items:list:path.path",
         "index:uint",
         "from:uint",
         "to:uint",

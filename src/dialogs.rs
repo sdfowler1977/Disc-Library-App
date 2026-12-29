@@ -52,6 +52,7 @@ impl App {
             if self.page == Page::Preview && self.viewing.is_some() { 222 } else { s - 66 },
             match self.page {
                 Page::Details => "Movie details",
+                Page::Preview if self.playlist_active => "Playlist",
                 Page::Preview => "Video preview",
                 Page::Quality => "Video quality",
                 _ => "Connections",
@@ -286,7 +287,9 @@ impl App {
             }
             self.preview_view.viewport.area =
                 crate::preview_viewport::Rect::new(x, t + 84, 640, 360);
-            self.preview_view.message = if self.prev_error.is_empty() {
+            self.preview_view.message = if self.playlist_active && self.playlist_item.is_none() {
+                "Playlist finished".into()
+            } else if self.prev_error.is_empty() {
                 "Opening video…".into()
             } else {
                 self.prev_error.clone()
@@ -372,7 +375,11 @@ impl App {
                 false,
                 MUTED,
             );
-            c.txt(x + 274, t + 564, 366, &display, 12, false, MUTED);
+            if self.playlist_active {
+                c.txt(x, t + 46, 400, &display, 12, false, MUTED);
+            } else {
+                c.txt(x + 274, t + 564, 366, &display, 12, false, MUTED);
+            }
             self.btn(
                 c,
                 x + 274,
@@ -388,7 +395,7 @@ impl App {
             if self.playlist_active {
                 c.txt(
                     x,
-                    t + 580,
+                    t + 564,
                     s - 268,
                     &self.playlist_status,
                     12,
@@ -399,20 +406,21 @@ impl App {
                         AMBER
                     },
                 );
-                if !self.playlist_missing.is_empty() {
+                if let Some(note) = self.playlist_missing.last() {
+                    let detail = note.rsplit(['/', '\\']).next().unwrap_or(note);
                     c.txt(
                         x,
-                        t + 596,
+                        t + 582,
                         s - 268,
-                        &format!("{} item(s) reported missing", self.playlist_missing.len()),
+                        &format!("Skipped {}  ·  {detail}", self.playlist_missing.len()),
                         11,
                         false,
                         AMBER,
                     );
                 }
-                self.btn(c, x + s - 262, t + 574, 82, 34, "pl:previous", "Prev", 0);
-                self.btn(c, x + s - 172, t + 574, 82, 34, "pl:next", "Next", 0);
-                self.btn(c, x + s - 82, t + 574, 82, 34, "pl:stop", "Stop list", 0);
+                self.btn(c, x + s - 262, t + 564, 82, 34, "pl:previous", "Prev", 0);
+                self.btn(c, x + s - 172, t + 564, 82, 34, "pl:next", "Next", 0);
+                self.btn(c, x + s - 82, t + 564, 82, 34, "pl:stop", "Stop", 0);
             }
             return;
         }
@@ -664,6 +672,12 @@ impl App {
     }
     fn close(&mut self) {
         if self.page == Page::Preview {
+            if self.playlist_active {
+                if let Err(e) = self.playlist_action("stop") {
+                    self.status = e;
+                    self.playlist_end();
+                }
+            }
             self.flush_watch();
             self.viewing = None;
         }
