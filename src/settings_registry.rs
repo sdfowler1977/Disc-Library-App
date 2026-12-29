@@ -914,6 +914,90 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate `audio.source_balance_sync_json` (empty disables per-source
+/// overrides; otherwise a JSON object mapping non-empty source keys such as
+/// `"desktop"`, `"mic"`, `"track:1"`, `"track:2"`, `"track:3"`, or a scene
+/// audio source ID to balance, pan law, mono downmix, sync offset, and
+/// transition smoothing controls).
+pub fn validate_source_balance_sync_json(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("audio.source_balance_sync_json is not valid JSON: {e}"))?;
+    let map = parsed.as_object().ok_or_else(|| {
+        "audio.source_balance_sync_json must be a JSON object keyed by source ID".to_owned()
+    })?;
+    for (source_key, entry_val) in map {
+        if source_key.trim().is_empty() || source_key.chars().any(char::is_control) {
+            return Err(
+                "audio.source_balance_sync_json contains an empty or invalid source key".to_owned(),
+            );
+        }
+        let obj = entry_val.as_object().ok_or_else(|| {
+            format!("source balance/sync {source_key:?} must be a JSON object")
+        })?;
+        for (field, val) in obj {
+            match field.as_str() {
+                "balance" => {
+                    let num = val.as_f64().ok_or_else(|| {
+                        format!("source balance/sync {source_key:?} field \"balance\" must be a number")
+                    })?;
+                    if !num.is_finite() || !(-1.0..=1.0).contains(&num) {
+                        return Err(format!(
+                            "source balance/sync {source_key:?} field \"balance\" value {num} must be between -1.0 and 1.0"
+                        ));
+                    }
+                }
+                "pan_law" => {
+                    let s = val.as_str().ok_or_else(|| {
+                        format!("source balance/sync {source_key:?} field \"pan_law\" must be a string")
+                    })?;
+                    if !matches!(s, "balance" | "constant_power" | "equal_power_balance") {
+                        return Err(format!(
+                            "source balance/sync {source_key:?} has unknown pan_law {s:?}; use one of: balance, constant_power, equal_power_balance"
+                        ));
+                    }
+                }
+                "mono_downmix" => {
+                    if !val.is_boolean() {
+                        return Err(format!(
+                            "source balance/sync {source_key:?} field \"mono_downmix\" must be a boolean"
+                        ));
+                    }
+                }
+                "sync_offset_ms" => {
+                    let num = val.as_f64().ok_or_else(|| {
+                        format!("source balance/sync {source_key:?} field \"sync_offset_ms\" must be a number")
+                    })?;
+                    if !num.is_finite() {
+                        return Err(format!(
+                            "source balance/sync {source_key:?} field \"sync_offset_ms\" must be finite"
+                        ));
+                    }
+                }
+                "smoothing_ms" => {
+                    let num = val.as_f64().ok_or_else(|| {
+                        format!("source balance/sync {source_key:?} field \"smoothing_ms\" must be a number")
+                    })?;
+                    if !num.is_finite() || num < 0.0 {
+                        return Err(format!(
+                            "source balance/sync {source_key:?} field \"smoothing_ms\" must be finite and non-negative"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "source balance/sync {source_key:?} contains unknown field {field:?}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Normalize an ISO 639-1 (2-letter) or ISO 639-2 (3-letter) language code into
 /// a lowercase 3-byte ASCII ISO 639-2 code.
 pub fn normalize_audio_language_code(tag: &str) -> Result<[u8; 3], String> {
@@ -1130,6 +1214,8 @@ pub enum Rule {
     HoldTimeMs,
     /// A signed audio stage gain adjustment in decibels ([-32.0, 32.0]).
     GainDb,
+    /// A finite signed unit control value in `[-1.0, 1.0]` (such as left/right balance or pan).
+    SignedUnit,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
     /// One of a fixed set of whole numbers.
@@ -1162,6 +1248,9 @@ pub enum Rule {
     EqBandsJson,
     /// Optional JSON object mapping source keys to per-source audio filter chains.
     SourceFiltersJson,
+    /// Optional JSON object mapping source keys to per-source balance, pan law,
+    /// mono downmix, sync offset, and smoothing controls.
+    SourceBalanceSyncJson,
     /// Optional JSON object mapping source keys to per-source render delays.
     RenderDelaySourcesJson,
     /// Optional JSON object or array mapping Cineon timeline reel names to media paths.
@@ -1401,6 +1490,12 @@ impl Rule {
                 }
                 _ => Ok(()),
             },
+            Rule::SignedUnit => match value {
+                SettingValue::Float(v) if !v.is_finite() || !(-1.0..=1.0).contains(v) => {
+                    Err("value must be finite and between -1.0 and 1.0".to_owned())
+                }
+                _ => Ok(()),
+            },
             Rule::Choice(names) => match value.as_text() {
                 Some(text) if names.contains(&text) => Ok(()),
                 Some(_) => Err(format!("use one of: {}", names.join(", "))),
@@ -1502,6 +1597,10 @@ impl Rule {
             Rule::SourceFiltersJson => match value.as_text() {
                 Some(text) => validate_source_filters_json(text),
                 None => Err("audio.source_filters_json must be JSON text".to_owned()),
+            },
+            Rule::SourceBalanceSyncJson => match value.as_text() {
+                Some(text) => validate_source_balance_sync_json(text),
+                None => Err("audio.source_balance_sync_json must be JSON text".to_owned()),
             },
             Rule::RenderDelaySourcesJson => match value.as_text() {
                 Some(text) => crate::render_delay_filter::validate_sources_json(text),
@@ -11717,6 +11816,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["mono", "stereo", "surround_2_1", "surround_4_0", "surround_5_1", "surround_7_1"],
         ),
         (
+            "audio.pan_law",
+            "Audio balance and panning law",
+            "balance",
+            &["balance", "constant_power", "equal_power_balance"],
+        ),
+        (
             "audio.noise_suppression_method",
             "Audio noise suppression algorithm",
             "adaptive",
@@ -12149,6 +12254,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("audio.mono_downmix", "Stereo and multichannel to mono downmix", false),
         ("audio.app_capture_enabled", "Isolate audio from a specific application process", false),
         ("audio.auto_sync_enabled", "Waveform auto-sync against reference file", false),
         ("capture.auto_grab", "Find the playing window or game", false),
@@ -12323,6 +12429,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 
     let studio_floats: &[(&str, &str, f64, Unit, Rule)] = &[
         ("audio.noise_suppression_level_db", "Noise suppression level", -30.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.balance", "Master left/right audio balance (-1.0 left to +1.0 right)", 0.0, Unit::None, Rule::SignedUnit),
+        ("audio.transition_smoothing_ms", "Live mixer parameter transition smoothing time", 10.0, Unit::Milliseconds, Rule::NonNegative),
         ("audio.noise_gate_close_db", "Noise gate close threshold", -45.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.noise_gate_open_db", "Noise gate open threshold", -32.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.noise_gate_attack_ms", "Noise gate attack time", 25.0, Unit::Milliseconds, Rule::LimiterAttackMs),
@@ -12489,6 +12597,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Text(String::new()),
         Rule::SourceFiltersJson,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "audio.source_balance_sync_json",
+        "Per-source audio balance, pan law, mono downmix, and sync offset JSON (keyed by desktop, mic, track:N, or source ID)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::SourceBalanceSyncJson,
         BOTH_MODES,
         2,
     ));

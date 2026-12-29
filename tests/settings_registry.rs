@@ -1942,6 +1942,77 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
 }
 
 #[test]
+fn audio_balance_pan_law_mono_and_source_balance_sync_settings_validate_and_round_trip() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_float("audio.balance").unwrap(), 0.0);
+    assert_eq!(reg.get_text("audio.pan_law").unwrap(), "balance");
+    assert!(!reg.get_bool("audio.mono_downmix").unwrap());
+    assert_eq!(reg.get_float("audio.transition_smoothing_ms").unwrap(), 10.0);
+    assert_eq!(reg.get_text("audio.source_balance_sync_json").unwrap(), "");
+    assert_eq!(settings_registry::setting_category("audio.balance"), "audio_video");
+    assert_eq!(settings_registry::setting_category("audio.pan_law"), "audio_video");
+    assert_eq!(settings_registry::setting_category("audio.mono_downmix"), "audio_video");
+    assert_eq!(
+        settings_registry::setting_category("audio.source_balance_sync_json"),
+        "audio_video"
+    );
+
+    // Valid updates including uncapped positive/negative sync offsets.
+    reg.set_user("audio.balance", SettingValue::Float(-0.65)).unwrap();
+    reg.set_user("audio.pan_law", SettingValue::Text("constant_power".into()))
+        .unwrap();
+    reg.set_user("audio.mono_downmix", SettingValue::Bool(true)).unwrap();
+    reg.set_user("audio.transition_smoothing_ms", SettingValue::Float(15.0))
+        .unwrap();
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(-75_000))
+        .unwrap();
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(
+            r#"{"desktop":{"balance":0.5,"pan_law":"constant_power","mono_downmix":true,"sync_offset_ms":125.5,"smoothing_ms":12.0},"mic":{"balance":-0.25,"sync_offset_ms":-45000.0}}"#
+                .into(),
+        ),
+    )
+    .unwrap();
+
+    let saved = reg.to_json();
+    let loaded = SettingsRegistry::from_json_value(&saved).unwrap();
+    assert_eq!(loaded.get_float("audio.balance").unwrap(), -0.65);
+    assert_eq!(loaded.get_text("audio.pan_law").unwrap(), "constant_power");
+    assert!(loaded.get_bool("audio.mono_downmix").unwrap());
+    assert_eq!(loaded.get_float("audio.transition_smoothing_ms").unwrap(), 15.0);
+    assert_eq!(loaded.get_int("audio.sync_offset_ms").unwrap(), -75_000);
+
+    // Invalid values are refused without disturbing valid settings.
+    assert!(reg.set_user("audio.balance", SettingValue::Float(1.5)).is_err());
+    assert!(reg.set_user("audio.balance", SettingValue::Float(-1.1)).is_err());
+    assert!(reg
+        .set_user("audio.pan_law", SettingValue::Text("bogus".into()))
+        .is_err());
+    assert!(reg
+        .set_user("audio.transition_smoothing_ms", SettingValue::Float(-1.0))
+        .is_err());
+    for bad in [
+        "not json",
+        "[]",
+        r#"{"":{"balance":0.0}}"#,
+        r#"{"mic":{"balance":2.0}}"#,
+        r#"{"mic":{"pan_law":"invalid"}}"#,
+        r#"{"mic":{"mono_downmix":"yes"}}"#,
+        r#"{"mic":{"smoothing_ms":-2.0}}"#,
+        r#"{"mic":{"unknown_key":1}}"#,
+    ] {
+        assert!(
+            reg.set_user("audio.source_balance_sync_json", SettingValue::Text(bad.into()))
+                .is_err(),
+            "audio.source_balance_sync_json must reject {bad}"
+        );
+    }
+    assert_eq!(reg.get_float("audio.balance").unwrap(), -0.65);
+    assert_eq!(reg.get_text("audio.pan_law").unwrap(), "constant_power");
+}
+
+#[test]
 fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
     let mut reg = SettingsRegistry::new();
     assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);

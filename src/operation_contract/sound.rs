@@ -33,6 +33,15 @@ pub(super) fn properties(name: &str, props: &mut Value) {
             for (key, schema) in [
                 ("gain_db", json!({"type":"number"})),
                 ("pan", json!({"type":"number"})),
+                ("balance", json!({"type":"number"})),
+                (
+                    "pan_law",
+                    json!({"type":"string","enum":["balance","constant_power","equal_power_balance"]}),
+                ),
+                ("mono_downmix", json!({"type":"boolean"})),
+                ("sync_offset_ms", json!({"type":"number"})),
+                ("smoothing_ms", json!({"type":"number"})),
+                ("output_channels", json!({"type":"integer","minimum":1})),
                 ("mute", json!({"type":"boolean"})),
                 ("solo", json!({"type":"boolean"})),
                 ("offset_seconds", json!({"type":"number"})),
@@ -53,7 +62,12 @@ pub(super) fn properties(name: &str, props: &mut Value) {
                     json!({"type":"array","items":{
                         "type":"object","properties":{
                             "source":{"type":"string"},"gain_db":{"type":"number"},
-                            "pan":{"type":"number"},"mute":{"type":"boolean"},
+                            "pan":{"type":"number"},"balance":{"type":"number"},
+                            "pan_law":{"type":"string","enum":["balance","constant_power","equal_power_balance"]},
+                            "mono_downmix":{"type":"boolean"},
+                            "sync_offset_ms":{"type":"number"},
+                            "smoothing_ms":{"type":"number"},
+                            "mute":{"type":"boolean"},
                             "solo":{"type":"boolean"},"offset_seconds":{"type":"number"}
                         },"required":["source"],"additionalProperties":false
                     }}),

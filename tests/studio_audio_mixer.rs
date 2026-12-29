@@ -738,3 +738,284 @@ fn equalizer_accepts_more_than_three_bands() {
     let report = mixer.mix(&[source.clone()]).expect("mix");
     assert!(level_db(report.output.samples()) > level_db(source.samples()) + 7.0);
 }
+
+#[test]
+fn balance_and_constant_power_panning_shape_left_and_right_gains() {
+    assert_eq!(PanLaw::ALL.len(), 3);
+    assert_eq!(PanLaw::parse("constant_power"), Some(PanLaw::ConstantPower));
+    assert_eq!(PanLaw::ConstantPower.as_str(), "constant_power");
+
+    // Linear balance keeps unity at center and attenuates the opposite side.
+    assert_eq!(pan_gains(0.0, PanLaw::Balance), (1.0, 1.0));
+    assert_eq!(pan_gains(0.5, PanLaw::Balance), (0.5, 1.0));
+    assert_eq!(pan_gains(-1.0, PanLaw::Balance), (1.0, 0.0));
+
+    // Constant-power panning satisfies left^2 + right^2 == 1.0 across the sweep.
+    for pan in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+        let (l, r) = pan_gains(pan, PanLaw::ConstantPower);
+        let power = l * l + r * r;
+        assert!(
+            (power - 1.0).abs() < 1e-12,
+            "constant-power pan at {pan} must preserve unit power, got {power}"
+        );
+    }
+
+    // Unity-centered cosine balance is 0 dB at center and 0 at extremes.
+    let (cl, cr) = pan_gains(0.0, PanLaw::EqualPowerBalance);
+    assert!((cl - 1.0).abs() < 1e-12 && (cr - 1.0).abs() < 1e-12);
+    let (rl, rr) = pan_gains(1.0, PanLaw::EqualPowerBalance);
+    assert!(rl.abs() < 1e-12 && (rr - 1.0).abs() < 1e-12);
+
+    // Mixer applies PanLaw::ConstantPower across stereo tracks.
+    let frames = 256;
+    let source = stereo_of(&vec![0.5; frames]);
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.pan = 0.0;
+    settings.pan_law = PanLaw::ConstantPower;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    mixer.add_track(settings).expect("track");
+    let report = mixer.mix(&[source]).expect("mix");
+    let expected = 0.5 * std::f64::consts::FRAC_1_SQRT_2;
+    for &sample in report.output.samples() {
+        assert!(
+            (f64::from(sample) - expected).abs() < 1e-5,
+            "constant-power center expected {expected}, found {sample}"
+        );
+    }
+}
+
+#[test]
+fn stereo_to_mono_downmix_and_panning_on_mono_fold() {
+    let frames = 256;
+    let mut interleaved = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let l = 0.8 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / RATE as f64).sin();
+        let r = 0.4 * (2.0 * std::f64::consts::PI * 880.0 * i as f64 / RATE as f64).sin();
+        interleaved.push(l as f32);
+        interleaved.push(r as f32);
+    }
+    let source = Block::new(2, interleaved.clone()).expect("stereo block");
+
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.mono_downmix = true;
+    settings.pan = 0.0;
+    settings.pan_law = PanLaw::Balance;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    let track = mixer.add_track(settings.clone()).expect("track");
+
+    let report = mixer.mix(&[source.clone()]).expect("mono downmix");
+    for frame in 0..frames {
+        let expected = 0.5 * (f64::from(interleaved[frame * 2]) + f64::from(interleaved[frame * 2 + 1]));
+        let out_l = f64::from(report.output.samples()[frame * 2]);
+        let out_r = f64::from(report.output.samples()[frame * 2 + 1]);
+        assert!((out_l - expected).abs() < 1e-5);
+        assert!((out_r - expected).abs() < 1e-5);
+    }
+
+    // Panning the mono-downmixed track hard right with constant power routes
+    // the full mono sum to the right channel and silences the left channel.
+    settings.pan = 1.0;
+    settings.pan_law = PanLaw::ConstantPower;
+    mixer.set_track_settings(track, settings).expect("update");
+    let panned = mixer.mix(&[source]).expect("panned mono downmix");
+    for frame in 0..frames {
+        let expected = 0.5 * (f64::from(interleaved[frame * 2]) + f64::from(interleaved[frame * 2 + 1]));
+        let out_l = f64::from(panned.output.samples()[frame * 2]);
+        let out_r = f64::from(panned.output.samples()[frame * 2 + 1]);
+        assert!(out_l.abs() < 1e-5, "left channel must be silent at pan=+1, got {out_l}");
+        assert!((out_r - expected).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn multichannel_5_1_and_7_1_balance_preserves_center_and_lfe() {
+    let frames = 128;
+    // 5.1 layout: FL, FR, FC, LFE, BL, BR
+    let mut samples_51 = Vec::with_capacity(frames * 6);
+    for _ in 0..frames {
+        samples_51.extend_from_slice(&[0.6f32, 0.4, 0.8, 0.5, 0.3, 0.2]);
+    }
+    let block_51 = Block::new(6, samples_51).expect("5.1 block");
+
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer
+        .add_bus(BusSettings {
+            channels: 6,
+            ..Default::default()
+        })
+        .expect("5.1 bus");
+    let mut settings = TrackSettings::default();
+    settings.channels = 6;
+    settings.pan = 0.5;
+    settings.pan_law = PanLaw::Balance;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    mixer.add_track(settings).expect("5.1 track");
+
+    let report = mixer.mix(&[block_51.clone()]).expect("5.1 balance mix");
+    let out = report.output.samples();
+    // FL and BL attenuate by 0.5; FR and BR stay 1.0; FC and LFE stay untouched at 1.0.
+    assert!((f64::from(out[0]) - 0.30).abs() < 1e-5, "FL={}", out[0]);
+    assert!((f64::from(out[1]) - 0.40).abs() < 1e-5, "FR={}", out[1]);
+    assert!((f64::from(out[2]) - 0.80).abs() < 1e-5, "FC={}", out[2]);
+    assert!((f64::from(out[3]) - 0.50).abs() < 1e-5, "LFE={}", out[3]);
+    assert!((f64::from(out[4]) - 0.15).abs() < 1e-5, "BL={}", out[4]);
+    assert!((f64::from(out[5]) - 0.20).abs() < 1e-5, "BR={}", out[5]);
+
+    // 7.1 layout: FL, FR, FC, LFE, BL, BR, SL, SR
+    let mut samples_71 = Vec::with_capacity(frames * 8);
+    for _ in 0..frames {
+        samples_71.extend_from_slice(&[0.6f32, 0.4, 0.8, 0.5, 0.3, 0.2, 0.7, 0.9]);
+    }
+    let block_71 = Block::new(8, samples_71).expect("7.1 block");
+    let mut mixer71 = Mixer::new(RATE);
+    let bus71 = mixer71
+        .add_bus(BusSettings {
+            channels: 8,
+            ..Default::default()
+        })
+        .expect("7.1 bus");
+    let mut s71 = TrackSettings::default();
+    s71.channels = 8;
+    s71.pan = -0.5;
+    s71.pan_law = PanLaw::Balance;
+    s71.routes = vec![Route::post_fader(bus71, 0.0)];
+    mixer71.add_track(s71).expect("7.1 track");
+    let r71 = mixer71.mix(&[block_71]).expect("7.1 balance mix");
+    let o71 = r71.output.samples();
+    assert!((f64::from(o71[0]) - 0.60).abs() < 1e-5);
+    assert!((f64::from(o71[1]) - 0.20).abs() < 1e-5);
+    assert!((f64::from(o71[2]) - 0.80).abs() < 1e-5, "FC preserved");
+    assert!((f64::from(o71[3]) - 0.50).abs() < 1e-5, "LFE preserved");
+    assert!((f64::from(o71[4]) - 0.30).abs() < 1e-5);
+    assert!((f64::from(o71[5]) - 0.10).abs() < 1e-5);
+    assert!((f64::from(o71[6]) - 0.70).abs() < 1e-5);
+    assert!((f64::from(o71[7]) - 0.45).abs() < 1e-5);
+
+    // ITU-R BS.775 5.1 mono downmix excludes LFE while preserving front/center/surrounds.
+    let mono_from_51 = downmix_frame_to_mono(&[0.6, 0.4, 0.8, 10.0, 0.3, 0.2]);
+    let expected_mono =
+        0.5 * (0.6 + 0.4) + std::f64::consts::FRAC_1_SQRT_2 * 0.8 + 0.5 * std::f64::consts::FRAC_1_SQRT_2 * (0.3 + 0.2);
+    assert!((mono_from_51 - expected_mono).abs() < 1e-9);
+}
+
+#[test]
+fn smooth_runtime_transitions_eliminate_clicks_for_balance_mono_and_sync() {
+    let block_frames = 960; // 20 ms at 48 kHz
+    let mut proc = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            balance: -1.0,
+            pan_law: PanLaw::Balance,
+            mono_downmix: false,
+            sync_offset_ms: 0.0,
+            smoothing_ms: 10.0,
+        },
+    );
+    let make_block = |start: usize| -> Vec<f64> {
+        let mut out = Vec::with_capacity(block_frames * 2);
+        for i in 0..block_frames {
+            let n = (start + i) as f64;
+            let l = 0.7 * (2.0 * std::f64::consts::PI * 220.0 * n / RATE as f64).sin();
+            let r = 0.7 * (2.0 * std::f64::consts::PI * 220.0 * n / RATE as f64).cos();
+            out.push(l);
+            out.push(r);
+        }
+        out
+    };
+    let mut b0 = make_block(0);
+    let init_cfg = SourceBalanceSyncConfig {
+        balance: -1.0,
+        pan_law: PanLaw::Balance,
+        mono_downmix: false,
+        sync_offset_ms: 0.0,
+        smoothing_ms: 10.0,
+    };
+    proc.process_interleaved_f64(&mut b0, 2, RATE, init_cfg, 0.0);
+
+    // Mid-stream jump: hard left -> hard right, constant-power, mono downmix on, +12 ms delay.
+    let mut b1 = make_block(block_frames);
+    let next_cfg = SourceBalanceSyncConfig {
+        balance: 1.0,
+        pan_law: PanLaw::ConstantPower,
+        mono_downmix: true,
+        sync_offset_ms: 12.0,
+        smoothing_ms: 10.0,
+    };
+    proc.process_interleaved_f64(&mut b1, 2, RATE, next_cfg, 12.0);
+    assert!(proc.held_delay_frames() > 500);
+    let drained = proc.drain_interleaved_f64(64, next_cfg, 12.0);
+    assert_eq!(drained.len(), 128);
+
+    // Check continuity across the block boundary and throughout the transition window.
+    let mut max_step_l = (b1[0] - b0[(block_frames - 1) * 2]).abs();
+    let mut max_step_r = (b1[1] - b0[(block_frames - 1) * 2 + 1]).abs();
+    for f in 1..block_frames {
+        max_step_l = max_step_l.max((b1[f * 2] - b1[(f - 1) * 2]).abs());
+        max_step_r = max_step_r.max((b1[f * 2 + 1] - b1[(f - 1) * 2 + 1]).abs());
+    }
+    // An unsmoothed hard step at 0.7 amplitude creates a ~0.7 discontinuity; smooth
+    // 10 ms ramping keeps the maximum per-sample derivative tiny (< 0.05).
+    assert!(
+        max_step_l < 0.05 && max_step_r < 0.05,
+        "smooth runtime transition must not click: max_step_l={max_step_l}, max_step_r={max_step_r}"
+    );
+}
+
+#[test]
+fn group_sync_delays_and_application_inputs_validate_cleanly() {
+    let (master_align, delays) = compute_group_sync_delays(&[0.0, -30.0, 25.0], 10.0);
+    assert!((master_align - (-20.0)).abs() < 1e-9);
+    assert_eq!(delays, vec![30.0, 0.0, 55.0]);
+    for (i, &orig) in [0.0, -30.0, 25.0].iter().enumerate() {
+        assert!(((master_align + delays[i]) - (10.0 + orig)).abs() < 1e-9);
+    }
+
+    let valid_cfg = SourceBalanceSyncConfig {
+        balance: -0.25,
+        pan_law: PanLaw::ConstantPower,
+        mono_downmix: true,
+        sync_offset_ms: -45.0,
+        smoothing_ms: 15.0,
+    };
+    assert!(valid_cfg.validate().is_ok());
+    assert!(!valid_cfg.is_identity());
+    assert!(SourceBalanceSyncConfig::default().is_identity());
+    assert!(SourceBalanceSyncConfig { balance: 1.5, ..Default::default() }.validate().is_err());
+
+    let parsed = application_inputs(
+        r#"[{"label":"Game","executable":"game.exe","balance":-0.4,"pan_law":"constant_power","mono_downmix":true,"sync_offset_ms":-25.0}]"#,
+    )
+    .expect("valid application input with balance and sync");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].balance, -0.4);
+    assert_eq!(parsed[0].pan_law, PanLaw::ConstantPower);
+    assert!(parsed[0].mono_downmix);
+    assert_eq!(parsed[0].sync_offset_ms, -25.0);
+    assert_eq!(parsed[0].target()["executable"], "game.exe");
+
+    assert!(application_inputs(
+        r#"[{"label":"Bad","executable":"bad.exe","balance":2.0}]"#
+    )
+    .is_err());
+
+    // Verify mix_buses with runtime smoothing produces smooth output across blocks.
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.smoothing_ms = 5.0;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    let t = mixer.add_track(settings.clone()).expect("track");
+    let block = stereo_of(&vec![0.5; 256]);
+    let b0 = mixer.mix_buses(&[block.clone()]).expect("first bus mix");
+    settings.pan = 1.0;
+    settings.pan_law = PanLaw::ConstantPower;
+    mixer.set_track_settings(t, settings).expect("update track");
+    let b1 = mixer.mix_buses(&[block]).expect("second bus mix");
+    let step = (b1[0].samples()[0] - b0[0].samples()[510]).abs();
+    assert!(step < 0.05, "mixer bus smoothing must avoid click, got {step}");
+}

@@ -461,6 +461,23 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             props["output"] = json!({"type":"string"});
         }
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
+        if name == "audio_balance" {
+            props["balance"] = json!({"type":["number","string"]});
+            props["pan"] = json!({"type":["number","string"]});
+            props["smoothing_ms"] = json!({"type":["number","string"]});
+        }
+        if name == "audio_mono_downmix" {
+            props["smoothing_ms"] = json!({"type":["number","string"]});
+        }
+        if name == "audio_sync_offset" {
+            props["sync_offset_ms"] = json!({"type":["number","string"]});
+            props["smoothing_ms"] = json!({"type":["number","string"]});
+        }
+        if name == "audio_source_mix" {
+            for k in ["gain_db", "balance", "pan", "sync_offset_ms", "smoothing_ms"] {
+                props[k] = json!({"type":["number","string"]});
+            }
+        }
         if matches!(
             name.as_str(),
             "network_delivery"
