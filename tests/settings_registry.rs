@@ -3260,3 +3260,30 @@ fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
         );
     }
 }
+
+#[test]
+fn audio_tremolo_preferences_survive_reload_without_request_fields() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_tremolo";
+    let mut prefs: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(prefs["mode"], "tremolo");
+    assert_eq!(prefs["workers"], 0);
+    prefs["mode"] = json!("auto_pan");
+    prefs["waveform"] = json!("smoothed_square");
+    prefs["phase_deg"] = json!(-450.5);
+    prefs["workers"] = json!(100_000);
+    prefs["resource_mode"] = json!("yolo");
+    let value = SettingValue::Text(prefs.to_string());
+    registry.set_user(key, value.clone()).unwrap();
+    let mut loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(loaded.get(key).unwrap(), value);
+    for invalid in [
+        json!({"output":"previous.wav"}), json!({"overwrite":true}), json!({"track":1}),
+        json!({"workers":-1}), json!({"mix":2}), json!({"square_smoothing":0}),
+        json!({"rate_hz":"zero"}), json!({"waveform":"unknown"}), json!([]),
+    ] {
+        assert!(loaded.set_user(key, SettingValue::Text(invalid.to_string())).is_err());
+        assert_eq!(loaded.get(key).unwrap(), value);
+    }
+    assert!(loaded.audit().iter().all(|f| f.key != key));
+}
