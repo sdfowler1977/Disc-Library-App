@@ -2,7 +2,7 @@
 //! real recordings across Basic and Professional modes, all selectable
 //! containers (standard MP4, crash-safe Hybrid MP4 with mid-recording kill
 //! survivability, MKV, MOV, MPEG-TS, FLV, fMP4), real HEVC/FLAC/PCM/AC-3/AAC
-//! codecs, ffprobe/ffmpeg oracle checks, mode labels, --serve global mode
+//! codecs, container and payload checks, mode labels, --serve global mode
 //! switching, solo audio gating, transitions, idle meters, and relocated binary.
 
 #[path = "../src/media_pipeline/mpeg2.rs"]
@@ -220,89 +220,8 @@ fn write_stereo_wav(path: &Path, seconds: u32, freq_l: f64, freq_r: f64) {
     fs::write(path, wav).unwrap();
 }
 
-fn ffprobe_json(path: &Path) -> Value {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_format",
-            "-show_streams",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-        .expect("ffprobe must be installed in test environment");
-    assert!(
-        out.status.success(),
-        "ffprobe failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
-fn assert_ffmpeg_decodes_cleanly(path: &Path) {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-f", "null", "-"])
-        .output()
-        .expect("ffmpeg must be installed in test environment");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success() && stderr.trim().is_empty(),
-        "ffmpeg decode reported errors on {}: status={} stderr={stderr}",
-        path.display(),
-        out.status
-    );
-}
-
-#[cfg(target_os = "linux")]
-struct XvfbSession {
-    child: Child,
-    display: String,
-}
-
-#[cfg(target_os = "linux")]
-impl XvfbSession {
-    fn start(screen_spec: &str) -> Self {
-        let mut child = Command::new("Xvfb")
-            .args(["-displayfd", "1", "-noreset", "-screen", "0", screen_spec, "-nolisten", "tcp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("Xvfb must be installed in test environment");
-        let mut line = String::new();
-        let read = BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap_or(0);
-        let num = line.trim();
-        if read == 0 || num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
-            let mut err_buf = String::new();
-            if let Some(mut se) = child.stderr.take() {
-                let _ = se.read_to_string(&mut err_buf);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "Xvfb failed to report a ready display (stdout={line:?}, stderr={err_buf})"
-            );
-        }
-        Self {
-            child,
-            display: format!(":{num}"),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for XvfbSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+#[path = "support/media_oracle.rs"]
+mod media_oracle;
 
 fn is_etxtbsy(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
@@ -372,14 +291,9 @@ fn capture_window(work: &Work, cmd: &mut Command) -> std::process::Output {
 
 fn run_cli_screen_capture(work: &Work, out_path: &Path, extra_args: &[&str]) -> String {
     let bin = env!("CARGO_BIN_EXE_disc-library");
-    #[cfg(target_os = "linux")]
-    let xvfb = XvfbSession::start("640x360x24");
     let mut cmd = Command::new(bin);
     cmd.env("DISC_LIBRARY_DATA", &work.0);
     cmd.env("CUDA_VISIBLE_DEVICES", "");
-    #[cfg(target_os = "linux")]
-    cmd.env("DISPLAY", &xvfb.display);
-    cmd.env_remove("XAUTHORITY");
     cmd.args(extra_args);
     cmd.args(["--capture-test", out_path.to_str().unwrap(), "1"]);
     #[cfg(windows)]
@@ -403,8 +317,10 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         let dir = Path::new(start["output_directory"].as_str().unwrap());
         let files: Vec<_> = fs::read_dir(dir).unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "mp4")
-                && p.file_stem().unwrap().to_string_lossy().starts_with(title))
+            .filter(|p| {
+                p.extension().is_some_and(|ext| ext == "mp4")
+                    && p.file_stem().unwrap().to_string_lossy().starts_with(title)
+            })
             .collect();
         assert_eq!(files.len(), 1, "expected one live {title} recording in {dir:?}");
         files.into_iter().next().unwrap()
@@ -424,7 +340,7 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         !basic_bytes.windows(4).any(|w| w == b"moof"),
         "Basic Mode standard MP4 must not contain moof fragments"
     );
-    let probe_basic = ffprobe_json(&saved_basic);
+    let probe_basic = media_oracle::describe(&saved_basic);
     let fmt_basic = probe_basic["format"]["format_name"].as_str().unwrap();
     assert!(fmt_basic.contains("mp4"), "unexpected basic format: {fmt_basic}");
     assert_eq!(probe_basic["streams"][0]["codec_name"], "h264");
@@ -433,8 +349,11 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         .unwrap()
         .parse()
         .unwrap();
-    assert!(dur_basic > 0.2, "basic recording duration too short: {dur_basic}");
-    assert_ffmpeg_decodes_cleanly(&saved_basic);
+    assert!(
+        dur_basic > 0.2,
+        "basic recording duration too short: {dur_basic}"
+    );
+    media_oracle::verify(&saved_basic);
 
     // 2. Professional Mode default -> Hybrid MP4 (fragmented during recording, standard MP4 on stop).
     let pro_work = Work::new("pro-hybrid");
@@ -482,11 +401,17 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         !final_bytes.windows(4).any(|w| w == b"moof"),
         "Hybrid MP4 must finalize to a standard indexed MP4 with no moof fragments on clean stop"
     );
-    let probe_hybrid = ffprobe_json(&final_path);
+    let probe_hybrid = media_oracle::describe(&final_path);
     let streams = probe_hybrid["streams"].as_array().unwrap();
-    assert!(streams.iter().any(|s| s["codec_name"] == "h264"), "{probe_hybrid}");
-    assert!(streams.iter().any(|s| s["codec_name"] == "aac"), "{probe_hybrid}");
-    assert_ffmpeg_decodes_cleanly(&final_path);
+    assert!(
+        streams.iter().any(|s| s["codec_name"] == "h264"),
+        "{probe_hybrid}"
+    );
+    assert!(
+        streams.iter().any(|s| s["codec_name"] == "aac"),
+        "{probe_hybrid}"
+    );
+    media_oracle::verify(&final_path);
     drop(server);
 
     // 3. Kill mid-recording: partial Hybrid MP4 must remain playable up to the last flushed fragment!
@@ -519,7 +444,7 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
 
     let killed_bytes = fs::read(&killed_file).unwrap();
     assert!(killed_bytes.windows(4).any(|w| w == b"moof"));
-    let probe_killed = ffprobe_json(&killed_file);
+    let probe_killed = media_oracle::describe(&killed_file);
     let k_streams = probe_killed["streams"].as_array().unwrap();
     assert!(
         k_streams.iter().any(|s| s["codec_name"] == "h264"),
@@ -529,7 +454,7 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         k_streams.iter().any(|s| s["codec_name"] == "aac"),
         "killed Hybrid MP4 missing playable AAC stream: {probe_killed}"
     );
-    assert_ffmpeg_decodes_cleanly(&killed_file);
+    media_oracle::verify(&killed_file);
 }
 
 #[test]
@@ -607,7 +532,7 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             _ => unreachable!(),
         }
 
-        let probe = ffprobe_json(&out_path);
+        let probe = media_oracle::describe(&out_path);
         let fmt_name = probe["format"]["format_name"].as_str().unwrap();
         assert!(
             fmt_name.contains(expected_fmt),
@@ -622,7 +547,7 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             streams.iter().any(|s| s["codec_name"] == expected_a),
             "container {container}: expected audio codec {expected_a}, got {streams:?}"
         );
-        assert_ffmpeg_decodes_cleanly(&out_path);
+        media_oracle::verify(&out_path);
     }
 
     // Also verify CLI --capture-container writes real MKV, MOV, TS, and Hybrid MP4!
@@ -651,9 +576,9 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             }
             _ => unreachable!(),
         }
-        let probe = ffprobe_json(&out_path);
+        let probe = media_oracle::describe(&out_path);
         assert_eq!(probe["streams"][0]["codec_name"], "h264");
-        assert_ffmpeg_decodes_cleanly(&out_path);
+        media_oracle::verify(&out_path);
     }
 }
 
@@ -723,27 +648,17 @@ fn serve_mode_switch_persists_global_product_mode_reversibly() {
 }
 
 fn decode_stereo_pcm_rms(path: &Path) -> (f64, f64) {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-vn", "-ac", "2", "-f", "f32le", "-"])
-        .output()
-        .expect("ffmpeg decode stereo f32le");
+    let samples = media_oracle::decoded(path).audio.remove(0);
+    let pcm: Vec<_> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert!(
-        out.status.success(),
-        "ffmpeg pcm decode failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        out.stdout.len() >= 8 * 1024,
+        pcm.len() >= 8 * 1024,
         "decoded PCM unexpectedly short ({} bytes)",
-        out.stdout.len()
+        pcm.len()
     );
     let mut sum_l = 0.0_f64;
     let mut sum_r = 0.0_f64;
     let mut count = 0usize;
-    for frame in out.stdout.chunks_exact(8) {
+    for frame in pcm.chunks_exact(8) {
         let l = f32::from_le_bytes(frame[0..4].try_into().unwrap()) as f64;
         let r = f32::from_le_bytes(frame[4..8].try_into().unwrap()) as f64;
         sum_l += l * l;
@@ -865,23 +780,21 @@ fn scene_transition_renders_real_intermediate_blended_frames_in_recorded_video()
     std::thread::sleep(Duration::from_millis(1150));
     let stopped = server.call("capture_stop", json!({}));
     let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
-    assert_ffmpeg_decodes_cleanly(&out_path);
+    media_oracle::verify(&out_path);
 
-    let raw = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(&out_path)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-        .output()
-        .expect("ffmpeg rawvideo rgb24");
-    assert!(raw.status.success());
+    let raw: Vec<_> = media_oracle::decoded(&out_path)
+        .video
+        .iter()
+        .flat_map(media_oracle::rgb)
+        .collect();
     let frame_bytes = 96 * 64 * 3;
-    assert!(raw.stdout.len() >= frame_bytes * 10);
+    assert!(raw.len() >= frame_bytes * 10);
 
     let mut blue_frames = 0usize;
     let mut blended_frames = 0usize;
     let mut red_frames = 0usize;
     let mut means = Vec::new();
-    for frame in raw.stdout.chunks_exact(frame_bytes) {
+    for frame in raw.chunks_exact(frame_bytes) {
         let mut r_sum = 0u64;
         let mut b_sum = 0u64;
         let px_count = (96 * 64) as u64;
@@ -980,7 +893,7 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
     }
     let stopped = server.call("capture_stop", json!({}));
     let main_out = PathBuf::from(stopped["output"].as_str().unwrap());
-    let probe = ffprobe_json(&main_out);
+    let probe = media_oracle::describe(&main_out);
     let streams = probe["streams"].as_array().unwrap();
     let v_stream = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
     let a_stream = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
@@ -1010,7 +923,7 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
             .expect("proxy_output deliverable"),
     );
     assert!(proxy_path.is_file());
-    assert_ffmpeg_decodes_cleanly(&proxy_path);
+    media_oracle::verify(&proxy_path);
 }
 
 #[test]
@@ -1116,13 +1029,9 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
 
     // 2c. Relocated GUI --snapshot succeeds without design/ on disk,
     //     and renders real distinct Preview (Amber) and Program (Blue) monitor pictures.
-    #[cfg(target_os = "linux")]
-    let xvfb = XvfbSession::start("1600x1000x24");
     for screen in ["settings", "studio", "capture"] {
         let png = snap_dir.join(format!("{screen}.png"));
         let mut snap_cmd = Command::new(&reloc_bin);
-        #[cfg(target_os = "linux")]
-        snap_cmd.env("DISPLAY", &xvfb.display);
         snap_cmd
             .current_dir(&run_cwd)
             .env("DISC_LIBRARY_DATA", &data_dir)
@@ -1148,22 +1057,14 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
     }
 
     let studio_png = snap_dir.join("studio.png");
-    let probe_png = ffprobe_json(&studio_png);
-    let png_w = probe_png["streams"][0]["width"].as_u64().unwrap() as usize;
-    let png_h = probe_png["streams"][0]["height"].as_u64().unwrap() as usize;
-    let raw_png = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(&studio_png)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-        .output()
-        .unwrap();
-    assert!(raw_png.status.success() && raw_png.stdout.len() == png_w * png_h * 3);
+    let (png_w, png_h, raw_png) = media_oracle::png(&studio_png);
+    assert_eq!(raw_png.len(), png_w * png_h * 3);
     // Sample Preview monitor center (~18% x, ~25% y) and Program monitor center (~53% x, ~25% y).
     let sample_rgb = |nx: f64, ny: f64| -> [u8; 3] {
         let px = ((png_w as f64 * nx) as usize).min(png_w - 1);
         let py = ((png_h as f64 * ny) as usize).min(png_h - 1);
         let off = (py * png_w + px) * 3;
-        [raw_png.stdout[off], raw_png.stdout[off + 1], raw_png.stdout[off + 2]]
+        [raw_png[off], raw_png[off + 1], raw_png[off + 2]]
     };
     let pvw_px = sample_rgb(0.18, 0.25);
     let pgm_px = sample_rgb(0.53, 0.25);
@@ -1185,7 +1086,7 @@ fn basic_capture_preserves_wall_clock_duration_for_cfr_and_vfr() {
         let receipt = run_cli_screen_capture(&work, &target, extra);
         assert!(target.is_file(), "{timing} capture missing: {receipt}");
 
-        let probe = ffprobe_json(&target);
+        let probe = media_oracle::describe(&target);
         let dur: f64 = probe["format"]["duration"]
             .as_str()
             .unwrap()
@@ -1213,7 +1114,7 @@ fn basic_capture_preserves_wall_clock_duration_for_cfr_and_vfr() {
                 "CFR 1s capture at 30fps must emit held frames to cover wall time, got {nb_frames} frames (dur={dur}s)"
             );
         }
-        assert_ffmpeg_decodes_cleanly(&target);
+        media_oracle::verify(&target);
     }
 }
 

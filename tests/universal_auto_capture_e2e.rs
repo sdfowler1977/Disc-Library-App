@@ -14,9 +14,9 @@
 
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
-use disc_library::media_pipeline::profile::Colour;
 use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
 use disc_library::media_pipeline::mp4::Mp4Writer;
+use disc_library::media_pipeline::profile::Colour;
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
 use serde_json::{json, Value};
 
@@ -817,10 +817,18 @@ fn the_widget_declaration_carries_the_typed_control() {
 #[test]
 fn the_live_desktop_locks_a_target_and_measures_it() {
     let scratch = Scratch::new("live");
-    // Wake the screen so the grab sees the desktop, not the blanker.
-    let _ = Command::new("xset")
-        .args(["dpms", "force", "on"])
-        .output();
+    let wake = || {
+        #[cfg(target_os = "linux")]
+        {
+            use disc_os_ffi::platform_linux as x;
+            let d = x::safe_XOpenDisplay(std::ptr::null_mut());
+            if !d.is_null() {
+                x::reset_screen_saver(d);
+                x::safe_XCloseDisplay(d);
+            }
+        }
+    };
+    wake();
 
     let mut receipt: Option<Value> = None;
     let mut last_error = String::new();
@@ -836,9 +844,7 @@ fn the_live_desktop_locks_a_target_and_measures_it() {
         last_error = String::from_utf8_lossy(&output.stderr).into_owned();
         if attempt < 2 {
             std::thread::sleep(Duration::from_millis(300));
-            let _ = Command::new("xset")
-                .args(["dpms", "force", "on"])
-                .output();
+            wake();
         }
     }
     let receipt = receipt.unwrap_or_else(|| {

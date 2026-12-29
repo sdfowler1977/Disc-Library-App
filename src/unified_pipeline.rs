@@ -334,6 +334,13 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
             Err(error) => return Err(error),
         }
     } else { None };
+    let can_copy_aac = |track: &mp4::Mp4Track| {
+        track.codec == "mp4a" && track.sample_rate != 0 && track.sample_rate == track.timescale
+            && crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config()).is_ok()
+            && !track.sample_durations.contains(&0)
+            && track.sample_durations.len() == track.sizes.len()
+            && track.media_start < track.sample_durations.iter().map(|&n| u64::from(n)).sum()
+    };
     let mut preserved = Vec::new();
     let mut soundtracks = match (&request.soundtrack, &clip) {
         (SoundtrackSource::None, _) => Vec::new(),
@@ -352,12 +359,7 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
                 && error.contains("Unsupported AAC ") => {
                 preserved = mp4::read_tracks(&request.source)?.into_iter()
                     .filter(|track| track.handler == *b"soun").collect();
-                if preserved.is_empty() || preserved.iter().any(|track| track.codec != "mp4a"
-                    || track.sample_rate == 0 || track.sample_rate != track.timescale
-                    || crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config()).is_err()
-                    || track.sample_durations.contains(&0)
-                    || track.sample_durations.len() != track.sizes.len()
-                    || track.media_start >= track.sample_durations.iter().map(|&n| u64::from(n)).sum()) {
+                if preserved.is_empty() || !preserved.iter().all(can_copy_aac) {
                     return Err(error);
                 }
                 preserved.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
@@ -394,6 +396,41 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
             .unwrap_or(true)
         {
             soundtracks.truncate(1);
+        }
+    }
+    // Preserve the original coding on automatic archival deliveries. Read
+    // and validate the source normally first. A spoken-language decision,
+    // requested mastering or an unrepresentable edit keeps the PCM path.
+    if allow_encoded && request.profile == PlaybackProfile::ArchivalMaster
+        && spoken.is_none() && !soundtracks.is_empty()
+    {
+        let count = soundtracks.len();
+        match kind {
+            SourceKind::Mp4 => {
+                let mut tracks: Vec<_> = mp4::read_tracks(&request.source)?.into_iter()
+                    .filter(|track| track.handler == *b"soun").collect();
+                tracks.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
+                tracks.truncate(count);
+                if tracks.len() == count && tracks.iter().all(can_copy_aac)
+                    && tracks.iter().zip(&soundtracks).all(|(a,b)| a.language == b.language)
+                {
+                    preserved = tracks;
+                    soundtracks.clear();
+                }
+            }
+            SourceKind::Matroska => {
+                if let Ok(Some(mut tracks)) = crate::legacy_footage::matroska_compressed_audio(&request.source) {
+                    tracks.sort_by_key(|track| language_rank(&track.spec.language_iso639_2, &preferred_langs));
+                    tracks.truncate(count);
+                    if tracks.len() == count && tracks.iter().zip(&soundtracks)
+                        .all(|(a,b)| a.spec.language_iso639_2 == b.language)
+                    {
+                        preserved_matroska = tracks;
+                        soundtracks.clear();
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let channels = soundtracks.first().map(|t| t.channels as u32)

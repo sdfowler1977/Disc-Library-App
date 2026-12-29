@@ -18,15 +18,11 @@ fn studio_records_labeled_applications_and_microphone() {
     let signal = |name: &str, hz: f32, mic: bool| {
         let path = scratch.root.join(format!("{name}.wav"));
         write_tone(&path, hz, 30.0);
-        let mut cmd = Command::new(pw_cat_path().unwrap());
-        cmd.args(["-p", "--latency=256", "--target=0"]);
+        let mut cmd = player_command(&path);
         if mic {
-            cmd.arg("-P").arg(format!(
-                "{{ media.class = Audio/Source node.virtual = true priority.session = 0 node.name = {mic_name} }}"
-            ));
+            cmd.env("PLAYBACK_INPUT_NAME", &mic_name);
         }
         let child = cmd
-            .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

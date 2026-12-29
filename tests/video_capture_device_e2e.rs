@@ -175,10 +175,14 @@ fn deliverable_selection(work: &Work, path: &str) -> (u64, u64, String) {
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["path"].as_str() == Some(path))
+        .find(|d| d[if cfg!(windows) { "name" } else { "path" }].as_str() == Some(path))
         .expect("the attached device is listed");
     for format in device["formats"].as_array().unwrap() {
-        if let Some(size) = format["sizes"].as_array().and_then(|sizes| sizes.first()) {
+        if let Some(size) = format["sizes"].as_array().and_then(|sizes| {
+            sizes
+                .iter()
+                .min_by_key(|s| s["width"].as_u64().unwrap() * s["height"].as_u64().unwrap())
+        }) {
             return (
                 size["width"].as_u64().unwrap(),
                 size["height"].as_u64().unwrap(),
@@ -202,7 +206,13 @@ fn deliverable_selection(work: &Work, path: &str) -> (u64, u64, String) {
 /// output writer before the first picture goes out, and paces itself to the
 /// frame rate instead of burning a core.
 fn ensure_writer(device: &Value) -> String {
-    let path = device["path"].as_str().expect("a device names a path").to_owned();
+    if cfg!(windows) {
+        return device["name"].as_str().unwrap().to_owned();
+    }
+    let path = device["path"]
+        .as_str()
+        .expect("a device names a path")
+        .to_owned();
     let cell = WRITER.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.is_none() {
@@ -340,6 +350,14 @@ fn the_cli_lists_a_device_with_formats_or_reports_unavailable() {
         assert!(!devices.is_empty());
         assert_eq!(report["device_count"].as_u64(), Some(devices.len() as u64));
         let device = &devices[0];
+        #[cfg(windows)]
+        assert!(
+            device["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty()),
+            "{device}"
+        );
+        #[cfg(target_os = "linux")]
         assert!(
             device["path"].as_str().is_some_and(|p| p.starts_with("/dev/")),
             "a Linux capture device names a /dev path: {device}"
@@ -417,7 +435,9 @@ fn controls_report_the_camera_controls_a_device_exposes() {
         eprintln!("skipping: no capture device present");
         return;
     };
-    let report = work.vcam(json!({"action": "controls"}));
+    let path = ensure_writer(&_device);
+    let (width, height, pixel_format) = deliverable_selection(&work, &path);
+    let report = work.vcam(json!({"action": "controls","device":path,"width":width,"height":height,"pixel_format":pixel_format,"frame_rate":"30/1"}));
     assert_eq!(report["status"], "reported", "{report}");
     assert_eq!(report["available"], true, "{report}");
     let controls = report["controls"].as_array().expect("controls is an array");

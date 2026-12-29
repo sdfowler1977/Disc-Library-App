@@ -1,11 +1,7 @@
 //! The in-house media oracle shared by the end-to-end test suite.
 //!
-//! Every helper here replaces an external media program (the `ffmpeg` and
-//! `ffprobe` binaries the tests used to run) with the product's own encoders,
-//! writers, parsers, and decoders, or with a small independent Rust reader
-//! written in this file. Fixtures are generated with the product's own
-//! writers, and output is verified by decoding it again with the product's
-//! own decoders or by parsing the container bytes directly.
+//! Fixtures and verification use product codecs and independent container readers.
+#![allow(dead_code, unused_imports)]
 //!
 //! This module only references `disc_library::` paths so any integration
 //! test can pull it in with `#[path = "support/media_oracle.rs"]`.
@@ -22,12 +18,18 @@ use disc_library::media_pipeline::h264::{
     compute_psnr_db, BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder,
 };
 use disc_library::media_pipeline::mkv::{
-    MkvTrackKind, MkvTrackSpec, MkvWriter, MkvDemuxResult, MkvDemuxTrack,
+    MkvDemuxResult, MkvDemuxTrack, MkvTrackKind, MkvTrackSpec, MkvWriter,
 };
 use disc_library::media_pipeline::mp4::{AudioTrackSpec, Mp4Brand, Mp4Track, Mp4Writer};
 use disc_library::media_pipeline::transport::{self, Codec};
 use disc_library::media_pipeline::types::{MarkerSpan, MediaTags, MemoryPolicy};
-
+#[path = "field_video.rs"]
+pub mod fields;
+#[path = "media_fixtures.rs"]
+pub mod fixture;
+#[path = "media_inspection.rs"]
+mod inspection;
+pub use inspection::*;
 // ---------------------------------------------------------------------------
 // Scratch directories
 // ---------------------------------------------------------------------------
@@ -472,6 +474,7 @@ pub fn read_wav(path: &Path) -> (u32, u16, Vec<f32>) {
 /// coded sample in decode order.
 pub struct H264Encode {
     pub avcc_record: Vec<u8>,
+    pub offsets: Vec<i32>,
     pub samples: Vec<Vec<u8>>,
     pub keyframes: Vec<bool>,
     pub width: usize,
@@ -510,13 +513,14 @@ pub fn encode_h264(
 ) -> H264Encode {
     let topo = compute_topology();
     let mut encoder = RealH264Encoder::with_config(config.clone());
+    let mut offsets = Vec::new();
     let mut samples = Vec::with_capacity(frames.len());
     let mut keyframes = Vec::with_capacity(frames.len());
     let mut coded: Vec<(disc_library::media_pipeline::h264::CompressedFrame, _)> = Vec::new();
     let frame_us: u64 = if let Some((num, den)) = config.frame_rate {
         (1_000_000u64 * u64::from(den)) / u64::from(num.max(1))
     } else {
-        33_333
+        1_000_000 / u64::from(config.fps)
     };
     for (idx, frame) in frames.iter().enumerate() {
         coded.extend(encoder.encode_picture(
@@ -530,10 +534,12 @@ pub fn encode_h264(
     }
     coded.extend(encoder.flush_pictures(&topo));
     for (frame, _receipt) in coded {
+        offsets.push(frame.composition_offset_frames);
         samples.push(frame.avcc_sample);
         keyframes.push(frame.keyframe);
     }
     H264Encode {
+        offsets,
         avcc_record: encoder.avcc_record(),
         samples,
         keyframes,
@@ -717,7 +723,7 @@ pub fn write_mp4(
     writer.set_video_config(video.avcc_record.clone());
     for (idx, sample) in video.samples.iter().enumerate() {
         writer
-            .write_video_sample(sample, video.keyframes[idx])
+            .write_video_sample_at(sample, video.keyframes[idx], video.offsets[idx])
             .unwrap_or_else(|err| panic!("write video sample {idx}: {err}"));
     }
     for fixture in audio {
@@ -899,9 +905,27 @@ pub fn write_mkv_streaming(
             .write_block(block.track_number, block.pts_ms, block.keyframe, &block.data)
             .unwrap_or_else(|err| panic!("write streaming MKV block: {err}"));
     }
-    writer
-        .finish(duration_ms)
-        .unwrap_or_else(|err| panic!("finish streaming MKV: {err}"));
+    // A live sender cannot seek back to patch Segment and Cluster sizes.
+    writer.flush().unwrap();
+    drop(writer);
+    let mut bytes = fs::read(path).unwrap();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let (id, l) = read_vint_id(&bytes, pos).unwrap();
+        let (n, k) = read_vint_size(&bytes, pos + l).unwrap();
+        pos += l + k;
+        match id {
+            0x18538067 => continue,
+            0x1f43b675 => {
+                bytes[pos - k..pos].fill(255);
+                bytes[pos - k] = 255 >> (k - 1);
+            }
+            _ => (),
+        }
+        pos += n;
+    }
+    let _ = duration_ms;
+    fs::write(path, bytes).unwrap();
 }
 
 /// Reads a Matroska file with the product's demuxer.
@@ -928,11 +952,15 @@ pub fn mkv_default_flags(path: &Path) -> Vec<(u64, bool)> {
             None => break,
         };
         let body_start = pos + id_len + size_len;
-        let body_end = body_start + size;
+        let body_end = if size == usize::MAX {
+            bytes.len()
+        } else {
+            body_start + size
+        };
         if body_end > bytes.len() {
             break;
         }
-        if id == 0x18538067 {
+        if matches!(id, 0x18538067 | 0x1654ae6b) {
             // Segment: recurse into its children.
             pos = body_start;
             continue;
@@ -941,7 +969,7 @@ pub fn mkv_default_flags(path: &Path) -> Vec<(u64, bool)> {
             // TrackEntry.
             let mut inner = body_start;
             let mut track_number: Option<u64> = None;
-            let mut flag_default = false;
+            let mut flag_default = true;
             while inner < body_end {
                 let (child_id, child_id_len) = match read_vint_id(&bytes, inner) {
                     Some(pair) => pair,
@@ -962,11 +990,8 @@ pub fn mkv_default_flags(path: &Path) -> Vec<(u64, bool)> {
                         // TrackNumber.
                         track_number = Some(read_vint_size_value(&bytes[child_body..child_end]));
                     }
-                    0xB4 => {
-                        // TrackFlag; the default flag is bit 0x88 of the
-                        // unsigned integer value.
-                        let value = read_vint_size_value(&bytes[child_body..child_end]);
-                        flag_default = value & 0x88 != 0;
+                    0x88 => {
+                        flag_default = read_vint_size_value(&bytes[child_body..child_end]) != 0;
                     }
                     _ => {}
                 }
@@ -1007,13 +1032,13 @@ fn read_vint_size(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
         return None;
     }
     let mut value = 0u64;
-    let mask = (1u64 << (7 - (length as u32))) - 1;
+    let mask = (1u64 << (8 - (length as u32))) - 1;
     for offset in 0..length {
         let byte = u64::from(bytes[pos + offset]);
         value = (value << 8) | (byte & if offset == 0 { mask } else { 0xFF });
     }
     // Unknown-size elements carry the all-ones value in every data byte.
-    if bytes[pos..pos + length].iter().all(|byte| *byte == 0xFF) {
+    if value == (1u64 << (7 * length)) - 1 {
         return Some((usize::MAX, length));
     }
     Some((value as usize, length))
@@ -1078,42 +1103,36 @@ pub fn mux_ts(streams: &[TsStream], pcr_pid: u16, m2ts: bool) -> Vec<u8> {
     let pmt_pid = 0x1000u16;
     let mut pat_body = Vec::new();
     pat_body.extend_from_slice(&0x0001u16.to_be_bytes()); // program number
-    pat_body.extend_from_slice(&0xC100u16.to_be_bytes()); // reserved + PCR pid
-    pat_body.push(0); // program info length
+    pat_body.extend_from_slice(&(0xe000 | pmt_pid).to_be_bytes());
     let mut pat = vec![0x00];
-    pat.push(0xB0 | (((pat_body.len() + 5) >> 8) as u8 & 0x0F));
-    pat.push((pat_body.len() + 5) as u8);
+    pat.extend([0xb0, (pat_body.len() + 9) as u8]);
     pat.extend_from_slice(&0x0001u16.to_be_bytes()); // transport stream id
     pat.extend_from_slice(&0xC100u16.to_be_bytes()); // version 0, current next
-    pat.push(0); // section number
     pat.push(0); // last section
     pat.extend_from_slice(&pat_body);
     finish_section(&mut pat);
 
     // PMT describing every stream.
     let mut pmt_body = Vec::new();
-    pmt_body.extend_from_slice(&0xC100u16.to_be_bytes()); // PCR pid
-    pmt_body.push(0); // program info length
+    pmt_body.extend_from_slice(&(0xe000 | pcr_pid).to_be_bytes());
+    pmt_body.extend([0xf0, 0]);
     for stream in streams {
         pmt_body.push(stream.stream_type);
-        pmt_body.push((stream.pid >> 8) as u8 & 0x1F);
+        pmt_body.push(0xe0 | (stream.pid >> 8) as u8);
         pmt_body.push(stream.pid as u8);
         match stream.language {
             Some(language) => {
-                pmt_body.push(0x0F); // descriptor length five bytes below
-                pmt_body.push(0x0A); // ISO 639 language descriptor
-                pmt_body.push(5);
-                pmt_body.extend_from_slice(&language);
+                pmt_body.extend([0xf0, 6, 10, 4]);
+                pmt_body.extend(language);
+                pmt_body.push(0);
             }
-            None => pmt_body.push(0),
+            None => pmt_body.extend([0xf0, 0]),
         }
     }
     let mut pmt = vec![0x02];
-    pmt.push(0xB0 | (((pmt_body.len() + 5) >> 8) as u8 & 0x0F));
-    pmt.push((pmt_body.len() + 5) as u8);
+    pmt.extend([0xb0, (pmt_body.len() + 9) as u8]);
     pmt.extend_from_slice(&0x0001u16.to_be_bytes());
     pmt.extend_from_slice(&0xC100u16.to_be_bytes());
-    pmt.push(0);
     pmt.push(0);
     pmt.extend_from_slice(&pmt_body);
     finish_section(&mut pmt);
@@ -1168,15 +1187,7 @@ fn emit_section_packets(
 ) {
     let mut payload = vec![0x00u8]; // pointer field
     payload.extend_from_slice(section);
-    // Pad the last packet of the section with an adaptation field.
-    let remainder = payload.len() % payload_size;
-    if remainder != 0 {
-        let pad = payload_size - remainder;
-        // Mark an adaptation field carrying no extra data.
-        let mut last = vec![0x00u8; pad];
-        last[0] = 0; // adaptation field length zero
-        payload.extend_from_slice(&last);
-    }
+    payload.resize(payload.len().next_multiple_of(payload_size), 0xff);
     let mut offset = 0usize;
     let mut first = true;
     while offset < payload.len() {
@@ -1219,7 +1230,7 @@ fn emit_payload_packet(
             ts.extend_from_slice(payload);
         }
         Some(clock) => {
-            ts.push(0x50 | (*cc & 0x0F));
+            ts.push(0x30 | (*cc & 0x0F));
             let adapt_len = 183 - payload.len();
             ts.push(adapt_len as u8);
             // PCR field present: flags byte, then the six-byte PCR.
@@ -1248,46 +1259,9 @@ fn emit_payload_packet(
     }
 }
 
-fn build_pes(stream_pid: u16, pes: &TsPes, is_video: bool) -> Vec<u8> {
-    let mut payload = Vec::new();
-    if let Some(pts) = pes.pts {
-        let mut pts_field = 0x21u8; // '0010' + PTS only
-        pts_field |= ((pts >> 30) as u8 & 0x06) | 0x01;
-        let mut bytes = vec![pts_field];
-        bytes.push(((pts >> 15) as u8 & 0xFE) | 0x01);
-        bytes.push((pts >> 7) as u8);
-        bytes.push(((pts << 1) as u8 & 0xFE) | 0x01);
-        payload.extend_from_slice(&bytes);
-    }
-    if let Some(dts) = pes.dts {
-        if pes.pts.is_none() {
-            let mut dts_field = 0x31u8;
-            dts_field |= ((dts >> 30) as u8 & 0x06) | 0x01;
-            let mut bytes = vec![dts_field];
-            bytes.push(((dts >> 15) as u8 & 0xFE) | 0x01);
-            bytes.push((dts >> 7) as u8);
-            bytes.push(((dts << 1) as u8 & 0xFE) | 0x01);
-            payload.extend_from_slice(&bytes);
-        }
-    }
-    payload.extend_from_slice(&pes.data);
-    let stream_id = if is_video { 0xE0 } else { 0xC0 };
-    let mut out = vec![0x00, 0x00, 0x01, stream_id];
-    let pes_len = if is_video && payload.len() > 65_535 {
-        0 // video may exceed the 16-bit PES length
-    } else {
-        payload.len().min(65_535)
-    };
-    if pes_len == 0 {
-        out.extend_from_slice(&0u16.to_be_bytes());
-    } else {
-        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    }
-    out.push(0x80); // '10' marker
-    out.push(0x80); // no scrambling, no priority
-    out.push(0x00); // no stuff
-    out.extend_from_slice(&payload);
-    let _ = stream_pid;
+fn build_pes(_pid: u16, pes: &TsPes, is_video: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_ps_pes(&mut out, if is_video { 0xe0 } else { 0xc0 }, pes);
     out
 }
 
@@ -1298,9 +1272,9 @@ fn build_pes(stream_pid: u16, pes: &TsPes, is_video: bool) -> Vec<u8> {
 fn pts_to_bytes(pts: u64) -> [u8; 5] {
     let mut out = [0u8; 5];
     out[0] = 0x21 | ((pts >> 29) as u8 & 0x0E) | 0x01;
-    out[1] = ((pts >> 22) as u8 & 0xFE) | 0x01;
-    out[2] = ((pts >> 15) as u8 & 0xFE) | 0x01;
-    out[3] = ((pts >> 8) as u8 & 0xFE) | 0x01;
+    out[1] = (pts >> 22) as u8;
+    out[2] = ((pts >> 14) as u8 & 0xfe) | 1;
+    out[3] = (pts >> 7) as u8;
     out[4] = ((pts << 1) as u8 & 0xFE) | 0x01;
     out
 }
@@ -1313,30 +1287,7 @@ pub fn mux_ps(
     audio_pes: &[TsPes],
 ) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    // Pack header with a plausible system clock rate bound.
-    out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
-    let mut marker = [0x44u8, 0x00, 0x04, 0x00];
-    //SCR base 33 bits, marker bits, reserved, system clock rate 11 bits.
-    let rate = 10_080u32; // 9000 * 1.12 for DVD-ish plausible bound
-    marker[0] = 0x44 | ((rate >> 27) as u8 & 0x03);
-    marker[1] = ((rate >> 19) as u8 & 0xFE) | 0x01;
-    marker[2] = ((rate >> 11) as u8 & 0xFE) | 0x01;
-    marker[3] = ((rate >> 3) as u8 & 0xF8) | 0x01;
-    out.extend_from_slice(&marker);
-    out.extend_from_slice(&[0xF8, 0x04, 0x00]); // SCR extension + stuff length
-    out.extend_from_slice(&[0x00, 0x00, 0x01, 0xF8, 0x05, 0x01]); // stretch DCV etc. minimal
-    // System header.
-    let mut header = Vec::new();
-    header.extend_from_slice(&0xA380u16.to_be_bytes()); // rate bound 10_080 + bound scale
-    header.push(0x05); // fixed audio flag off etc.
-    header.push(0xE6); // video/cell limit defaults
-    header.push(0x01); // audio stream 0xC0 present
-    header.push(0x00);
-    header.push(0xFF);
-    out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBB]);
-    out.extend_from_slice(&(header.len() as u16).to_be_bytes());
-    out.extend_from_slice(&header);
-    let _ = pts_to_bytes(0);
+    out.extend(PS_PACK);
 
     for pes in video_pes {
         write_ps_pes(&mut out, 0xE0, pes);
@@ -1345,30 +1296,35 @@ pub fn mux_ps(
         write_ps_pes(&mut out, 0xC0, pes);
     }
     // Pack trailer.
-    out.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9, 0x00, 0x00, 0x00, 0x00]);
+    out.extend([0, 0, 1, 0xb9]);
     out
 }
 
-fn write_ps_pes(out: &mut Vec<u8>, stream_id: u8, pes: &TsPes) {
-    let mut payload = Vec::new();
+pub const PS_PACK: [u8; 14] = [0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xf8];
+pub fn write_ps_pes(out: &mut Vec<u8>, id: u8, pes: &TsPes) {
+    let mut header = vec![0x80, 0, 0];
     if let Some(pts) = pes.pts {
-        payload.extend_from_slice(&pts_to_bytes(pts));
+        header[1] = 0x80;
+        header.extend(pts_to_bytes(pts));
+        if let Some(dts) = pes.dts {
+            header[1] = 0xc0;
+            header[3] |= 0x10;
+            let mut stamp = pts_to_bytes(dts);
+            stamp[0] ^= 0x30;
+            header.extend(stamp);
+        }
+        header[2] = (header.len() - 3) as u8;
     }
-    payload.extend_from_slice(&pes.data);
-    out.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
-    if payload.len() >= 65_535 {
-        out.extend_from_slice(&0u16.to_be_bytes());
-    } else {
-        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    }
-    out.push(0x80);
-    out.push(0x80);
-    out.push(0x00);
-    out.extend_from_slice(&payload);
+    out.extend([0, 0, 1, id]);
+    let len = header.len() + pes.data.len();
+    assert!(len <= 65535 || id == 0xe0);
+    out.extend(u16::try_from(len).unwrap_or(0).to_be_bytes());
+    out.extend(header);
+    out.extend(&pes.data);
 }
 
 // ---------------------------------------------------------------------------
-// Normalized probing (the ffprobe replacement)
+// Normalized probing (the media replacement)
 // ---------------------------------------------------------------------------
 
 /// What kind of stream a probed track carries.
@@ -1442,7 +1398,9 @@ pub fn probe(path: &Path) -> Probe {
         "mkv" | "webm" => probe_mkv(path),
         "ts" | "m2ts" | "mts" => probe_ts(path),
         "mpg" | "vob" | "m2p" | "mpe" | "ps" => probe_ps(path),
-        "wav" | "flac" | "ogg" | "oga" | "mp3" | "mp2" | "m2a" | "aac" => probe_audio(path, &extension),
+        "wav" | "flac" | "ogg" | "oga" | "mp3" | "mp2" | "m2a" | "aac" => {
+            probe_audio(path, &extension)
+        }
         other => panic!("unsupported probe extension {other}"),
     }
 }
@@ -1524,8 +1482,8 @@ fn probe_ts(path: &Path) -> Probe {
             codec: codec_label(track.codec),
             width: 0,
             height: 0,
-            sample_rate: 0,
-            channels: 0,
+            sample_rate: ts_audio(track.codec, &track.bytes).0,
+            channels: ts_audio(track.codec, &track.bytes).1,
             language: Some(language_name(track.language)),
             frames: track.packets.len(),
         })
@@ -1621,14 +1579,12 @@ fn probe_audio(path: &Path, extension: &str) -> Probe {
                 .unwrap_or_else(|err| panic!("decode OGG: {err}"));
             tracks.pop().expect("OGG carries at least one track")
         }
-        "mp3" | "mp2" | "m2a" => {
-            disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)
-                .unwrap_or_else(|err| panic!("decode MPEG audio: {err}"))
-        }
+        "mp3" | "mp2" | "m2a" => disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)
+            .unwrap_or_else(|err| panic!("decode MPEG audio: {err}")),
         "aac" => {
             let packets = split_adts(&bytes);
             assert!(!packets.is_empty(), "ADTS stream carries no frames");
-            let (rate, channels) = aac_lc::validate_aac_lc_config(&adts_config(&packets[0]))
+            let (rate, channels) = aac_lc::validate_aac_lc_config(&adts_config(&bytes))
                 .unwrap_or_else(|err| panic!("validate AAC config: {err}"));
             let samples = aac_lc::decode_audio_with_rate(&packets, usize::from(channels), rate)
                 .unwrap_or_else(|err| panic!("decode AAC: {err}"));
@@ -1754,12 +1710,21 @@ fn decode_mp4_video_track(path: &Path, track: &Mp4Track) -> Vec<DecodedPicture> 
             timed.sort_by_key(|(tick, idx, _)| (*tick, *idx));
             timed.into_iter().map(|(_, _, picture)| picture).collect()
         }
+        "hvc1" | "hev1" => hevc_frames(
+            &track.avcc_record,
+            &(0..track.sizes.len())
+                .map(|i| mp4_read_sample(path, track, i))
+                .collect::<Vec<_>>(),
+        ),
         other => panic!("no in-house MP4 video decode for codec {other}"),
     }
 }
 
 fn decode_mp4_audio_track(path: &Path, track: &Mp4Track) -> Vec<f32> {
     let mut file = fs::File::open(path).expect("open MP4");
+    if track.pcm.is_some() {
+        return track.read_pcm_samples(&mut file).unwrap();
+    }
     let packets: Vec<Vec<u8>> = (0..track.sizes.len())
         .map(|idx| {
             disc_library::media_pipeline::mp4::read_sample(&mut file, track, idx)
@@ -1815,27 +1780,35 @@ fn decode_mkv_cleanly(path: &Path) -> DecodedMedia {
     video_tracks.sort_by_key(|track| track.track_number);
     let mut video = Vec::new();
     if let Some(track) = video_tracks.first() {
-        assert_eq!(track.codec_id, "V_MPEG4/ISO/AVC", "unsupported MKV video codec {}", track.codec_id);
-        let mut decoder = BaselineH264Decoder::from_avcc(&track.codec_private)
-            .unwrap_or_else(|err| panic!("MKV avcc record: {err}"));
-        let mut blocks: Vec<&disc_library::media_pipeline::mkv::MkvBlock> = demuxed
+        let blocks: Vec<_> = demuxed
             .blocks
             .iter()
-            .filter(|block| block.track_number == track.track_number)
+            .filter(|b| b.track_number == track.track_number)
             .collect();
-        blocks.sort_by_key(|block| block.pts_ms);
-        for block in blocks {
-            let frame = decoder
-                .decode_avcc_sample(&block.data)
-                .unwrap_or_else(|err| panic!("decode MKV sample: {err}"));
-            video.push(DecodedPicture {
-                width: frame.width,
-                height: frame.height,
-                y: frame.y,
-                u: frame.u,
-                v: frame.v,
-            });
-        }
+        let packets: Vec<_> = blocks.iter().map(|b| b.data.clone()).collect();
+        video = match track.codec_id.as_str() {
+            "V_MPEG4/ISO/AVC" => decode_h264_samples(&track.codec_private, &packets),
+            "V_MPEGH/ISO/HEVC" => hevc_frames(&track.codec_private, &packets),
+            "V_VP8" => packets
+                .iter()
+                .map(|p| {
+                    let (width, height, y, u, v) =
+                        disc_library::media_pipeline::vp8::decode_vp8_keyframe(p).unwrap();
+                    DecodedPicture {
+                        width,
+                        height,
+                        y,
+                        u,
+                        v,
+                    }
+                })
+                .collect(),
+            other => panic!("unsupported video {other}"),
+        };
+        assert_eq!(video.len(), blocks.len());
+        let mut timed: Vec<_> = blocks.iter().map(|b| b.pts_ms).zip(video).collect();
+        timed.sort_by_key(|x| x.0);
+        video = timed.into_iter().map(|x| x.1).collect();
     }
     let mut audio = Vec::new();
     let mut audio_tracks: Vec<&MkvDemuxTrack> = demuxed
@@ -1860,22 +1833,32 @@ fn decode_mkv_cleanly(path: &Path) -> DecodedMedia {
                         .unwrap_or_else(|err| panic!("decode MKV AAC: {err}")),
                 );
             }
-            "A_VORBIS" => {
-                // Vorbis blocks arrive as logical-bitstream fragments; the
-                // product's Ogg decoder covers the standalone case, and the
-                // MKV path only needs the demuxed track to decode when the
-                // test muxed Vorbis directly.
-                let mut page_stream: Vec<u8> = Vec::new();
-                for block in blocks {
-                    page_stream.extend_from_slice(&block.data);
-                }
-                let decoded = disc_library::audio_codecs::ogg::decode_ogg(&page_stream)
-                    .unwrap_or_else(|err| panic!("decode MKV Vorbis: {err}"));
-                audio.push(
-                    decoded
-                        .first()
-                        .map_or_else(Vec::new, |track_pcm| track_pcm.samples.clone()),
-                );
+            "A_VORBIS" | "A_FLAC" | "A_MPEG/L2" | "A_AC3" => {
+                let packets: Vec<_> = blocks.iter().map(|b| b.data.clone()).collect();
+                use disc_library::audio_codecs::{flac, ogg};
+                audio.push(match track.codec_id.as_str() {
+                    "A_VORBIS" => {
+                        let [id, comment, setup] =
+                            disc_library::media_pipeline::mkv::unlace_vorbis_headers(
+                                &track.codec_private,
+                            )
+                            .unwrap();
+                        ogg::decode_vorbis_packets(&id, &comment, &setup, &packets, None)
+                            .unwrap()
+                            .samples
+                    }
+                    "A_FLAC" => {
+                        flac::decode_flac_packets(&track.codec_private, &packets)
+                            .unwrap()
+                            .samples
+                    }
+                    "A_AC3" => ac3_pcm(&packets.concat()).samples,
+                    _ => {
+                        disc_library::media_pipeline::mp2::decode_pcm(&packets.concat())
+                            .unwrap()
+                            .samples
+                    }
+                });
             }
             other => panic!("no in-house MKV audio decode for codec {other}"),
         }
@@ -1889,11 +1872,7 @@ fn decode_ts_cleanly(path: &Path) -> DecodedMedia {
     let mut video = Vec::new();
     let mut audio = Vec::new();
     for track in &tracks {
-        let payloads: Vec<Vec<u8>> = track
-            .packets
-            .iter()
-            .map(|packet| strip_pes_header(&bytes, packet))
-            .collect();
+        let payloads = [track.bytes.clone()];
         match track.codec {
             Codec::H264 => {
                 let mut annexb = Vec::new();
@@ -1918,7 +1897,7 @@ fn decode_ts_cleanly(path: &Path) -> DecodedMedia {
             }
             Codec::Aac => {
                 let frames = split_adts(&payloads.concat());
-                let (rate, channels) = aac_lc::validate_aac_lc_config(&adts_config(&frames[0]))
+                let (rate, channels) = aac_lc::validate_aac_lc_config(&adts_config(&track.bytes))
                     .unwrap_or_else(|err| panic!("TS AAC config: {err}"));
                 audio.push(
                     aac_lc::decode_audio_with_rate(&frames, usize::from(channels), rate)
@@ -1931,33 +1910,30 @@ fn decode_ts_cleanly(path: &Path) -> DecodedMedia {
                     .unwrap_or_else(|err| panic!("decode TS MP2: {err}"));
                 audio.push(decoded.samples);
             }
+            Codec::Ac3 => audio.push(ac3_pcm(&track.bytes).samples),
+            Codec::Lpcm => audio.push(
+                payloads
+                    .iter()
+                    .flat_map(|p| {
+                        assert_eq!(u16::from_be_bytes([p[0], p[1]]) as usize, p.len() - 4);
+                        p[4..]
+                            .chunks_exact(2)
+                            .map(|s| f32::from(i16::from_be_bytes([s[0], s[1]])) / 32768.)
+                    })
+                    .collect(),
+            ),
             other => panic!("no in-house TS decode for codec {}", codec_label(other)),
         }
     }
     DecodedMedia { video, audio }
 }
 
-fn strip_pes_header(bytes: &[u8], packet: &transport::PesPacket) -> Vec<u8> {
-    let start = packet.offset as usize;
-    let end = start + packet.size as usize;
-    assert!(end <= bytes.len(), "PES packet beyond file end");
-    let mut payload = &bytes[start..end];
-    // Skip the six byte PES start when present.
-    if payload.len() > 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 0x01 {
-        let marker = payload[7] & 0xC0;
-        let header_data_length = usize::from(payload[8]) + 9;
-        if marker == 0x80 && header_data_length <= payload.len() {
-            payload = &payload[header_data_length..];
-        }
-    }
-    payload.to_vec()
-}
-
 fn decode_ps_cleanly(path: &Path) -> DecodedMedia {
     let mut decoder = disc_library::media_pipeline::ps::PsDemuxer::open(path)
         .unwrap_or_else(|err| panic!("open PS {}: {err}", path.display()));
+    let mut decoder = decoder.all_audio();
     let mut video_stream: Vec<u8> = Vec::new();
-    let mut audio_stream: Vec<u8> = Vec::new();
+    let mut streams = std::collections::BTreeMap::<u8, Vec<u8>>::new();
     while let Some(chunk) = decoder
         .next_chunk()
         .unwrap_or_else(|err| panic!("read PS chunk: {err}"))
@@ -1965,10 +1941,13 @@ fn decode_ps_cleanly(path: &Path) -> DecodedMedia {
         use disc_library::media_pipeline::ps::EsKind;
         match chunk.kind {
             EsKind::Video => video_stream.extend_from_slice(&chunk.data),
-            EsKind::Audio => audio_stream.extend_from_slice(&chunk.data),
+            EsKind::Audio => streams
+                .entry(chunk.substream_id.unwrap_or(chunk.stream_id))
+                .or_default()
+                .extend(chunk.data),
         }
     }
-    assert!(!video_stream.is_empty() || !audio_stream.is_empty(), "PS file carries no media");
+    assert!(!video_stream.is_empty() || !streams.is_empty());
     let mut video = Vec::new();
     let mut audio = Vec::new();
     if !video_stream.is_empty() {
@@ -1984,10 +1963,25 @@ fn decode_ps_cleanly(path: &Path) -> DecodedMedia {
             });
         }
     }
-    if !audio_stream.is_empty() {
-        let decoded = disc_library::media_pipeline::mp2::decode_pcm(&audio_stream)
-            .unwrap_or_else(|err| panic!("decode PS MP2: {err}"));
-        audio.push(decoded.samples);
+    for (id, audio_stream) in streams {
+        if (0xa0..=0xaf).contains(&id) {
+            audio.push(
+                audio_stream
+                    .chunks_exact(2)
+                    .map(|s| f32::from(i16::from_be_bytes([s[0], s[1]])) / 32768.)
+                    .collect(),
+            );
+            continue;
+        }
+        if audio_stream.starts_with(&[11, 119]) {
+            audio.push(ac3_pcm(&audio_stream).samples);
+        } else {
+            audio.push(
+                disc_library::media_pipeline::mp2::decode_pcm(&audio_stream)
+                    .unwrap()
+                    .samples,
+            );
+        }
     }
     DecodedMedia { video, audio }
 }
@@ -1999,9 +1993,11 @@ fn decode_audio_cleanly(path: &Path, extension: &str) -> Vec<f32> {
             let (_, _, samples) = read_wav(path);
             samples
         }
-        "flac" => disc_library::audio_codecs::flac::decode_flac(&bytes)
-            .unwrap_or_else(|err| panic!("decode FLAC: {err}"))
-            .samples,
+        "flac" => {
+            disc_library::audio_codecs::flac::decode_flac(&bytes)
+                .unwrap_or_else(|err| panic!("decode FLAC: {err}"))
+                .samples
+        }
         "ogg" | "oga" => {
             let tracks = disc_library::audio_codecs::ogg::decode_ogg(&bytes)
                 .unwrap_or_else(|err| panic!("decode OGG: {err}"));
@@ -2014,7 +2010,7 @@ fn decode_audio_cleanly(path: &Path, extension: &str) -> Vec<f32> {
         }
         "aac" => {
             let packets = split_adts(&bytes);
-            let (rate, channels) = aac_lc::validate_aac_lc_config(&adts_config(&packets[0]))
+            let (rate, channels) = aac_lc::validate_aac_lc_config(&adts_config(&bytes))
                 .unwrap_or_else(|err| panic!("validate AAC: {err}"));
             aac_lc::decode_audio_with_rate(&packets, usize::from(channels), rate)
                 .unwrap_or_else(|err| panic!("decode AAC: {err}"))

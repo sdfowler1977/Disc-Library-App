@@ -10,8 +10,6 @@ fn record(p: &Path) -> R<Record> {
 }
 fn dvd_child(cmd: &str, job: &Path, log: &str) -> R<Command> {
     let binary=std::env::current_exe().msg()?;
-    #[cfg(test)]
-    let binary=std::env::var_os("DISC_TEST_BINARY").map(PathBuf::from).unwrap_or(binary);
     let mut c = Command::new(binary);
     #[cfg(windows)]
     c.creation_flags(0x08000000);

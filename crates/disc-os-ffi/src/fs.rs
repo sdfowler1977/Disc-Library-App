@@ -369,25 +369,29 @@ pub fn mapped_network_share(letter: u8) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
 }
 
-/// Open a folder in Windows Explorer via ShellExecuteW.
+/// Open only directories through the desktop's folder API.
 #[cfg(windows)]
-pub fn shell_open_folder(hwnd: isize, path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
+pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
     #[link(name = "shell32")]
     extern "system" {
-        fn ShellExecuteW(
-            w: isize,
-            op: isize,
-            file: *const u16,
-            p: isize,
-            dir: isize,
-            how: i32,
-        ) -> isize;
+        fn ILCreateFromPathW(path: *const u16) -> *mut c_void;
+        fn ILFree(item: *mut c_void);
+        fn SHOpenFolderAndSelectItems(folder: *const c_void, count: u32,
+            children: *const *const c_void, flags: u32) -> i32;
     }
-    let w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: w is a NUL-terminated UTF-16 path; null verb/params/dir and SW_SHOWNORMAL (1) are valid.
-    if unsafe { ShellExecuteW(hwnd, 0, w.as_ptr(), 0, 0, 1) } <= 32 {
-        return Err("Cannot open folder".into());
+    if !path.is_dir() {
+        return Err("Expected a directory".into());
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is terminated and the absolute item list remains alive
+    // throughout the synchronous call. Zero children opens the folder itself.
+    unsafe {
+        let item = ILCreateFromPathW(wide.as_ptr());
+        if item.is_null() { return Err("Cannot resolve folder".into()); }
+        let result = SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0);
+        ILFree(item);
+        if result < 0 { return Err(format!("Cannot open folder ({result:#x})")); }
     }
     Ok(())
 }

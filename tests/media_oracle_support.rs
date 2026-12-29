@@ -213,10 +213,10 @@ fn ts_mux_probes_and_decodes_in_house() {
                 .samples
                 .iter()
                 .enumerate()
-                .map(|(idx, sample)| TsPes {
+                .map(|(idx, _sample)| TsPes {
                     pts: Some(idx as u64 * 3600),
                     dts: None,
-                    data: sample.clone(),
+                    data: fixture::annex(&video, idx),
                 })
                 .collect(),
         },
@@ -228,7 +228,7 @@ fn ts_mux_probes_and_decodes_in_house() {
                 .iter()
                 .enumerate()
                 .map(|(idx, frame)| TsPes {
-                    pts: Some(idx as u64 * 960),
+                    pts: Some(idx as u64 * 1920),
                     dts: None,
                     data: frame.clone(),
                 })
