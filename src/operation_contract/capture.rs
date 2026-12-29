@@ -147,6 +147,21 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
                 .push(json!("widget"));
             result.push(forwarded);
         }
+        for name in ["pause_recording", "split_recording"] {
+            result.push(command(widget, name, None, json!({}), &[]));
+        }
+        for name in ["add_chapter_marker", "push_to_talk"] {
+            result.push(command(widget, name, Some(text.clone()), json!({}), &[]));
+        }
+        for name in ["switch_scene", "mute_source", "unmute_source", "run_macro"] {
+            result.push(command(
+                widget,
+                name,
+                Some(text.clone()),
+                json!({}),
+                &["parameter"],
+            ));
+        }
         result.push(command(
             widget,
             "set_mode",
@@ -326,5 +341,76 @@ mod tests {
             .any(|v| v["properties"]["command"]["const"] == "press_key"
                 && v["properties"]["widget"]["const"] == MACRO_PAD_WIDGET));
         assert_eq!(props["state"]["anyOf"][0]["type"], "null");
+    }
+
+    #[test]
+    fn capture_schema_validates_all_eight_pad_studio_commands() {
+        for widget in [MACRO_PAD_WIDGET, LEGACY_PAD] {
+            for name in ["pause_recording", "split_recording"] {
+                super::super::check(
+                    "capture_studio_widgets",
+                    &json!({"commands": [{"widget": widget, "command": name}]}),
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{widget} {name} should pass schema: {e}"));
+                assert!(
+                    super::super::check(
+                        "capture_studio_widgets",
+                        &json!({"commands": [{"widget": widget, "command": name, "parameter": "extra"}]}),
+                        false,
+                    )
+                    .is_err(),
+                    "{widget} {name} must reject unexpected parameter"
+                );
+            }
+            for (name, param) in [
+                ("add_chapter_marker", "Chapter One"),
+                ("push_to_talk", "1"),
+            ] {
+                super::super::check(
+                    "capture_studio_widgets",
+                    &json!({"commands": [{"widget": widget, "command": name}]}),
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{widget} {name} without parameter should pass: {e}"));
+                super::super::check(
+                    "capture_studio_widgets",
+                    &json!({"commands": [{"widget": widget, "command": name, "parameter": param}]}),
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{widget} {name} with parameter should pass: {e}"));
+                assert!(
+                    super::super::check(
+                        "capture_studio_widgets",
+                        &json!({"commands": [{"widget": widget, "command": name, "parameter": 1}]}),
+                        false,
+                    )
+                    .is_err(),
+                    "{widget} {name} must reject non-string parameter"
+                );
+            }
+            for (name, param) in [
+                ("switch_scene", "Intro"),
+                ("mute_source", "1"),
+                ("unmute_source", "1"),
+                ("run_macro", "e2e-macro"),
+            ] {
+                super::super::check(
+                    "capture_studio_widgets",
+                    &json!({"commands": [{"widget": widget, "command": name, "parameter": param}]}),
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{widget} {name} with parameter should pass: {e}"));
+                assert!(
+                    super::super::check(
+                        "capture_studio_widgets",
+                        &json!({"commands": [{"widget": widget, "command": name}]}),
+                        false,
+                    )
+                    .is_err(),
+                    "{widget} {name} must require parameter"
+                );
+            }
+        }
     }
 }

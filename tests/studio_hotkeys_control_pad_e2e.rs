@@ -1647,3 +1647,211 @@ fn push_to_talk_release_bypasses_focus_policy_and_restores_mute_when_unfocused()
     assert_eq!(released["results"][0]["muted"], json!(true));
     assert!(track_muted(&server, 1));
 }
+
+#[test]
+fn direct_pad_commands_pass_mcp_schema_and_drive_live_studio() {
+    let scratch = Scratch::new("direct-pad-commands");
+    let media_path = write_real_media_mp4(&scratch);
+    let media_str = media_path.to_str().unwrap();
+    let profile = write_profile(&scratch);
+    let server = LiveServer::start(scratch.path());
+
+    // Register real media, load the hotkey profile, and create a scene so
+    // direct macro-pad widget commands execute against real studio state.
+    let switched = server.ok(
+        "source_switch",
+        json!({"kind": "media", "id": media_str, "layer": "direct_pad_media"}),
+    );
+    assert!(
+        switched["layers"].as_array().is_some_and(|l| !l.is_empty()),
+        "source_switch did not register media layer: {switched}"
+    );
+    let loaded = server.ok(
+        "hotkey_profile_load",
+        json!({"path": profile.to_str().unwrap(), "persist": false}),
+    );
+    assert_eq!(loaded["loaded"], json!(true));
+    let created = server.ok("scene_new", json!({"name": "Intro"}));
+    assert_eq!(created["name"], json!("Intro"));
+
+    // Direct mute_source and unmute_source pad commands pass MCP schema and reach the studio.
+    let muted = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "mute_source",
+                    "parameter": "1"
+                },
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "mute_source",
+                    "parameter": "2"
+                }
+            ]
+        }),
+    );
+    let bound = muted["studio_sync"]["bound"].as_array().unwrap();
+    assert_eq!(bound.len(), 2);
+    assert_eq!(bound[0]["studio"]["applied"], json!(true));
+    assert_eq!(bound[0]["studio"]["result"]["track"], json!(1));
+    assert_eq!(bound[0]["studio"]["result"]["muted"], json!(true));
+    assert_eq!(bound[1]["studio"]["applied"], json!(true));
+    assert_eq!(bound[1]["studio"]["result"]["track"], json!(2));
+    assert_eq!(bound[1]["studio"]["result"]["muted"], json!(true));
+
+    // Direct push_to_talk works both with an explicit parameter and with its default track 1.
+    let ptt_on = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "push_to_talk",
+                "parameter": "2"
+            }]
+        }),
+    );
+    assert_eq!(ptt_on["studio_sync"]["bound"][0]["studio"]["result"]["track"], json!(2));
+    assert_eq!(ptt_on["studio_sync"]["bound"][0]["studio"]["result"]["muted"], json!(false));
+
+    let ptt_off = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "push_to_talk",
+                "parameter": "2"
+            }]
+        }),
+    );
+    assert_eq!(ptt_off["studio_sync"]["bound"][0]["studio"]["result"]["muted"], json!(true));
+
+    let ptt_default_on = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "push_to_talk"
+            }]
+        }),
+    );
+    assert_eq!(ptt_default_on["studio_sync"]["bound"][0]["studio"]["result"]["track"], json!(1));
+    assert_eq!(ptt_default_on["studio_sync"]["bound"][0]["studio"]["result"]["muted"], json!(false));
+
+    let ptt_default_off = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "push_to_talk"
+            }]
+        }),
+    );
+    assert_eq!(ptt_default_off["studio_sync"]["bound"][0]["studio"]["result"]["muted"], json!(true));
+
+    // Direct unmute_source, switch_scene, and run_macro commands execute against the live studio.
+    let unmuted = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "unmute_source",
+                "parameter": "1"
+            }]
+        }),
+    );
+    assert_eq!(unmuted["studio_sync"]["bound"][0]["studio"]["result"]["muted"], json!(false));
+
+    let scene = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "switch_scene",
+                "parameter": "Intro"
+            }]
+        }),
+    );
+    assert_eq!(scene["studio_sync"]["bound"][0]["studio"]["applied"], json!(true));
+
+    let macro_run = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "run_macro",
+                "parameter": "e2e-macro"
+            }]
+        }),
+    );
+    assert_eq!(macro_run["studio_sync"]["bound"][0]["studio"]["applied"], json!(true));
+    assert_eq!(macro_run["studio_sync"]["bound"][0]["studio"]["result"]["macro"], json!("e2e-macro"));
+    assert_eq!(macro_run["studio_sync"]["bound"][0]["studio"]["result"]["actions_run"], json!(2));
+
+    // Recording-dependent direct pad commands (pause_recording, split_recording,
+    // add_chapter_marker with and without parameter) pass MCP schema validation
+    // and reach the live studio router (not rejected by schema).
+    for cmd in [
+        json!({"widget": "widget.disc-library.macro-pad", "command": "pause_recording"}),
+        json!({"widget": "widget.disc-library.macro-pad", "command": "split_recording"}),
+        json!({"widget": "widget.disc-library.macro-pad", "command": "add_chapter_marker"}),
+        json!({"widget": "widget.disc-library.macro-pad", "command": "add_chapter_marker", "parameter": "Direct Marker"}),
+    ] {
+        let res = server.call("capture_studio_widgets", json!({"commands": [cmd]}));
+        if res["isError"] == json!(true) {
+            let msg = res["content"][0]["text"].as_str().unwrap_or_default();
+            assert!(
+                !msg.contains("Invalid commands[0].command"),
+                "direct pad command {cmd} was rejected by MCP schema: {msg}"
+            );
+            assert!(
+                msg.contains("command_forwarded"),
+                "expected runtime forwarding result for {cmd}, got: {msg}"
+            );
+        }
+    }
+
+    // Scoped failure: unknown named source passes schema and fails locally in the
+    // studio without disturbing subsequent valid commands or studio readiness.
+    let bad_source = server.refuse(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "mute_source",
+                "parameter": "no-such-source-direct"
+            }]
+        }),
+    );
+    assert!(
+        bad_source.contains("no audio source named"),
+        "expected scoped audio-source refusal, got: {bad_source}"
+    );
+    let schema_missing_param = server.refuse(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "mute_source"
+            }]
+        }),
+    );
+    assert!(
+        schema_missing_param.contains("parameter"),
+        "expected schema refusal for missing parameter, got: {schema_missing_param}"
+    );
+    let status = server.ok("studio_status", json!({}));
+    assert!(status.is_object(), "studio remained healthy after scoped failures: {status}");
+    let still_works = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [{
+                "widget": "widget.disc-library.macro-pad",
+                "command": "unmute_source",
+                "parameter": "2"
+            }]
+        }),
+    );
+    assert_eq!(still_works["studio_sync"]["bound"][0]["studio"]["result"]["muted"], json!(false));
+}
