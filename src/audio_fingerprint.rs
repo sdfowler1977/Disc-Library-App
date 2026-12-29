@@ -58,6 +58,45 @@ pub const DEFAULT_MAX_TIMES_PER_HASH: i64 = 8;
 /// time buckets.
 pub const ANALYSIS_SAMPLE_RATE: u32 = 16_000;
 
+/// The lowest frequency in Hz the peak picker listens to unless the user sets
+/// another: rumble and DC leakage carry no identity.
+pub const DEFAULT_MIN_FREQ_HZ: f64 = 70.0;
+/// The highest frequency the peak picker listens to, as a fraction of the
+/// Nyquist rate, unless the user sets another.
+pub const DEFAULT_MAX_FREQ_FRACTION: f64 = 0.92;
+/// How far a peak must stand above the local average magnitude to count unless
+/// the user sets another. The floor is relative, which keeps the fingerprint
+/// gain-invariant.
+pub const DEFAULT_RELATIVE_FLOOR: f64 = 0.30;
+/// The dynamic floor relative to each frame's strongest spectral bin unless the
+/// user sets another (default 1e-3 = -60 dB; 0 disables the frame dynamic
+/// floor while still skipping silent frames).
+pub const DEFAULT_FRAME_DYNAMIC_FLOOR: f64 = 1e-3;
+/// The half-width in bins of the local-maximum neighbourhood unless the user
+/// sets another.
+pub const DEFAULT_PEAK_NEIGHBOURS: usize = 2;
+/// The half-width in bins of the local average magnitude window unless the
+/// user sets another.
+pub const DEFAULT_FLOOR_WINDOW_BINS: usize = 16;
+/// The frame distances ahead each peak is paired with unless the user sets
+/// another non-empty list of positive distances.
+pub const DEFAULT_PAIR_FRAME_DISTANCES: &[usize] = &[1, 2, 4];
+/// The text form of the default pair frame distances for settings storage.
+pub const DEFAULT_PAIR_FRAME_DISTANCES_TEXT: &str = "1,2,4";
+/// The maximum frame distance ahead a peak is paired unless the user sets
+/// another (0 lifts the cap and derives the lookahead from
+/// `pair_frame_distances`).
+pub const DEFAULT_MAX_PAIR_FRAME_DISTANCE: usize = 4;
+/// How many spectral bins one frequency bucket spans unless the user sets
+/// another.
+pub const DEFAULT_FREQUENCY_BINS_PER_BUCKET: usize = 32;
+/// The time-distance quantization grid inside a hash in Hz unless the user
+/// sets another (default 16.0 = one step per 1/16 of a second).
+pub const DEFAULT_HASH_DT_HZ: f64 = 16.0;
+/// The offset grid alignment votes on in Hz unless the user sets another
+/// (default 64.0 = one step per 1/64 of a second).
+pub const DEFAULT_OFFSET_HZ: f64 = 64.0;
+
 /// The fields a saved operation default may carry. The request-specific
 /// fields (the action, the sources and the query) travel with the request.
 pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
@@ -69,6 +108,17 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "hop_samples",
     "max_peaks_per_frame",
     "max_times_per_hash",
+    "min_freq_hz",
+    "max_freq_fraction",
+    "relative_floor",
+    "frame_dynamic_floor",
+    "peak_neighbours",
+    "floor_window_bins",
+    "pair_frame_distances",
+    "max_pair_frame_distance",
+    "frequency_bins_per_bucket",
+    "hash_dt_hz",
+    "offset_hz",
     "workers",
     "recursive",
 ];
@@ -80,53 +130,144 @@ const INPUT_EXTENSIONS: &[&str] = &[
     "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
 ];
 
-/// The lowest frequency the peak picker listens to: rumble and DC leakage
-/// carry no identity.
-const MIN_FREQ_HZ: f64 = 70.0;
-/// The highest frequency the peak picker listens to, as a fraction of the
-/// Nyquist rate, so the top octave of anti-alias rolloff is skipped.
-const MAX_FREQ_FRACTION: f64 = 0.92;
-/// A peak must stand this far above the local average magnitude to count.
-/// The floor is relative, which is what makes the fingerprint gain-invariant.
-const RELATIVE_FLOOR: f64 = 0.30;
-/// A peak must also stand above -60 dB relative to the frame's strongest
-/// spectral bin so 16-bit PCM quantization noise never fills peak slots at
-/// higher analysis sample rates while preserving full gain invariance.
-const FRAME_DYNAMIC_FLOOR: f64 = 1e-3;
-/// The half-width of the local-maximum neighbourhood and of the local
-/// average, in bins.
-const PEAK_NEIGHBOURS: usize = 2;
-const FLOOR_WINDOW_BINS: usize = 16;
-/// How many frames ahead each peak is paired, and the frame distances the
-/// pairing uses. A constant frame distance keeps the time distance in the
-/// hash stable across copies.
-const PAIR_FRAME_DISTANCES: [usize; 3] = [1, 2, 4];
-const MAX_PAIR_FRAME_DISTANCE: usize = 4;
-/// How many spectral bins one frequency bucket spans. A lossy re-encode or a
-/// second resampling can land the same peak a bin or two away from where the
-/// source placed it; a bucket wide enough to absorb that keeps the hash
-/// stable, while the pitches that must be told apart sit many buckets apart,
-/// so distinct tones never share one.
-const FREQUENCY_BINS_PER_BUCKET: usize = 32;
-/// The time-distance grid inside a hash: one step per 1/16 of a second.
-const HASH_DT_HZ: f64 = 16.0;
-/// The offset grid matching votes on: one step per 1/64 of a second.
-const OFFSET_HZ: f64 = 64.0;
-
 // ---------------------------------------------------------------------------
 // The operation settings
 // ---------------------------------------------------------------------------
 
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// Parse a non-empty list of positive pair frame distances from either a JSON
+/// array of positive integers or a comma/semicolon/whitespace-separated text
+/// list, returning the distances sorted ascending and deduplicated.
+pub fn parse_pair_frame_distances(raw: &Value) -> Result<Vec<usize>, String> {
+    let mut distances = Vec::new();
+    match raw {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(
+                    "The pair frame distances list must contain at least one positive whole number"
+                        .into(),
+                );
+            }
+            for item in items {
+                let Some(val) = item.as_i64() else {
+                    return Err(
+                        "Every pair frame distance must be a positive whole number".into(),
+                    );
+                };
+                if val < 1 {
+                    return Err("Every pair frame distance must be at least one frame".into());
+                }
+                let dist = usize::try_from(val)
+                    .map_err(|_| "A pair frame distance exceeds the supported range".to_owned())?;
+                distances.push(dist);
+            }
+        }
+        Value::String(text) => {
+            for token in text.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let val = trimmed.parse::<i64>().map_err(|_| {
+                    format!("Invalid pair frame distance {trimmed:?}: expected a positive whole number")
+                })?;
+                if val < 1 {
+                    return Err("Every pair frame distance must be at least one frame".into());
+                }
+                let dist = usize::try_from(val)
+                    .map_err(|_| "A pair frame distance exceeds the supported range".to_owned())?;
+                distances.push(dist);
+            }
+            if distances.is_empty() {
+                return Err(
+                    "The pair frame distances list must contain at least one positive whole number"
+                        .into(),
+                );
+            }
+        }
+        _ => {
+            return Err(
+                "The pair frame distances must be a non-empty list of positive whole numbers"
+                    .into(),
+            );
+        }
+    }
+    distances.sort_unstable();
+    distances.dedup();
+    Ok(distances)
+}
+
 /// The analysis parameters that determine the hashes stored inside an index
 /// record. Two fingerprints are only comparable when they share the same
 /// analysis configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct AnalysisConfig {
     pub analysis_sample_rate: u32,
     pub fft_size: usize,
     pub hop_samples: usize,
     pub max_peaks_per_frame: usize,
+    pub min_freq_hz: f64,
+    pub max_freq_fraction: f64,
+    pub relative_floor: f64,
+    pub frame_dynamic_floor: f64,
+    pub peak_neighbours: usize,
+    pub floor_window_bins: usize,
+    pub pair_frame_distances: Vec<usize>,
+    pub max_pair_frame_distance: usize,
+    pub frequency_bins_per_bucket: usize,
+    pub hash_dt_hz: f64,
 }
+
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        Self {
+            analysis_sample_rate: ANALYSIS_SAMPLE_RATE,
+            fft_size: DEFAULT_FFT_SIZE as usize,
+            hop_samples: DEFAULT_HOP_SAMPLES as usize,
+            max_peaks_per_frame: DEFAULT_MAX_PEAKS_PER_FRAME as usize,
+            min_freq_hz: DEFAULT_MIN_FREQ_HZ,
+            max_freq_fraction: DEFAULT_MAX_FREQ_FRACTION,
+            relative_floor: DEFAULT_RELATIVE_FLOOR,
+            frame_dynamic_floor: DEFAULT_FRAME_DYNAMIC_FLOOR,
+            peak_neighbours: DEFAULT_PEAK_NEIGHBOURS,
+            floor_window_bins: DEFAULT_FLOOR_WINDOW_BINS,
+            pair_frame_distances: DEFAULT_PAIR_FRAME_DISTANCES.to_vec(),
+            max_pair_frame_distance: DEFAULT_MAX_PAIR_FRAME_DISTANCE,
+            frequency_bins_per_bucket: DEFAULT_FREQUENCY_BINS_PER_BUCKET,
+            hash_dt_hz: DEFAULT_HASH_DT_HZ,
+        }
+    }
+}
+
+impl PartialEq for AnalysisConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.analysis_sample_rate == other.analysis_sample_rate
+            && self.fft_size == other.fft_size
+            && self.hop_samples == other.hop_samples
+            && self.max_peaks_per_frame == other.max_peaks_per_frame
+            && canonical_f64_bits(self.min_freq_hz) == canonical_f64_bits(other.min_freq_hz)
+            && canonical_f64_bits(self.max_freq_fraction)
+                == canonical_f64_bits(other.max_freq_fraction)
+            && canonical_f64_bits(self.relative_floor) == canonical_f64_bits(other.relative_floor)
+            && canonical_f64_bits(self.frame_dynamic_floor)
+                == canonical_f64_bits(other.frame_dynamic_floor)
+            && self.peak_neighbours == other.peak_neighbours
+            && self.floor_window_bins == other.floor_window_bins
+            && self.pair_frame_distances == other.pair_frame_distances
+            && self.max_pair_frame_distance == other.max_pair_frame_distance
+            && self.frequency_bins_per_bucket == other.frequency_bins_per_bucket
+            && canonical_f64_bits(self.hash_dt_hz) == canonical_f64_bits(other.hash_dt_hz)
+    }
+}
+
+impl Eq for AnalysisConfig {}
 
 impl AnalysisConfig {
     pub fn from_settings(settings: &MatchSettings) -> Self {
@@ -135,15 +276,47 @@ impl AnalysisConfig {
             fft_size: settings.fft_size,
             hop_samples: settings.hop_samples,
             max_peaks_per_frame: settings.max_peaks_per_frame,
+            min_freq_hz: settings.min_freq_hz,
+            max_freq_fraction: settings.max_freq_fraction,
+            relative_floor: settings.relative_floor,
+            frame_dynamic_floor: settings.frame_dynamic_floor,
+            peak_neighbours: settings.peak_neighbours,
+            floor_window_bins: settings.floor_window_bins,
+            pair_frame_distances: settings.pair_frame_distances.clone(),
+            max_pair_frame_distance: settings.max_pair_frame_distance,
+            frequency_bins_per_bucket: settings.frequency_bins_per_bucket,
+            hash_dt_hz: settings.hash_dt_hz,
         }
     }
 
-    fn to_json(self) -> Value {
+    pub fn effective_pair_frame_distances(&self) -> Vec<usize> {
+        if self.max_pair_frame_distance == 0 {
+            self.pair_frame_distances.clone()
+        } else {
+            self.pair_frame_distances
+                .iter()
+                .copied()
+                .filter(|&d| d <= self.max_pair_frame_distance)
+                .collect()
+        }
+    }
+
+    fn to_json(&self) -> Value {
         json!({
             "analysis_sample_rate": self.analysis_sample_rate,
             "fft_size": self.fft_size,
             "hop_samples": self.hop_samples,
             "max_peaks_per_frame": self.max_peaks_per_frame,
+            "min_freq_hz": self.min_freq_hz,
+            "max_freq_fraction": self.max_freq_fraction,
+            "relative_floor": self.relative_floor,
+            "frame_dynamic_floor": self.frame_dynamic_floor,
+            "peak_neighbours": self.peak_neighbours,
+            "floor_window_bins": self.floor_window_bins,
+            "pair_frame_distances": self.pair_frame_distances,
+            "max_pair_frame_distance": self.max_pair_frame_distance,
+            "frequency_bins_per_bucket": self.frequency_bins_per_bucket,
+            "hash_dt_hz": self.hash_dt_hz,
         })
     }
 
@@ -177,23 +350,179 @@ impl AnalysisConfig {
         if peaks_raw < 0 {
             return Err("the record max_peaks_per_frame must be zero or more".into());
         }
-        Ok(Self {
+        let min_freq_hz = match obj.get("min_freq_hz").filter(|v| !v.is_null()) {
+            None => DEFAULT_MIN_FREQ_HZ,
+            Some(raw) => {
+                let v = raw
+                    .as_f64()
+                    .ok_or("the record min_freq_hz must be a non-negative number")?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("the record min_freq_hz must be a non-negative number".into());
+                }
+                v
+            }
+        };
+        let max_freq_fraction = match obj.get("max_freq_fraction").filter(|v| !v.is_null()) {
+            None => DEFAULT_MAX_FREQ_FRACTION,
+            Some(raw) => {
+                let v = raw
+                    .as_f64()
+                    .ok_or("the record max_freq_fraction must be between 0 and 1")?;
+                if !v.is_finite() || v <= 0.0 || v > 1.0 {
+                    return Err("the record max_freq_fraction must be greater than 0 and at most 1".into());
+                }
+                v
+            }
+        };
+        let relative_floor = match obj.get("relative_floor").filter(|v| !v.is_null()) {
+            None => DEFAULT_RELATIVE_FLOOR,
+            Some(raw) => {
+                let v = raw
+                    .as_f64()
+                    .ok_or("the record relative_floor must be a non-negative number")?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("the record relative_floor must be a non-negative number".into());
+                }
+                v
+            }
+        };
+        let frame_dynamic_floor = match obj.get("frame_dynamic_floor").filter(|v| !v.is_null()) {
+            None => DEFAULT_FRAME_DYNAMIC_FLOOR,
+            Some(raw) => {
+                let v = raw
+                    .as_f64()
+                    .ok_or("the record frame_dynamic_floor must be between 0 and 1")?;
+                if !v.is_finite() || v < 0.0 || v > 1.0 {
+                    return Err("the record frame_dynamic_floor must be between 0 and 1".into());
+                }
+                v
+            }
+        };
+        let peak_neighbours = match obj.get("peak_neighbours").filter(|v| !v.is_null()) {
+            None => DEFAULT_PEAK_NEIGHBOURS,
+            Some(raw) => {
+                let v = raw
+                    .as_i64()
+                    .ok_or("the record peak_neighbours must be a positive integer")?;
+                if v < 1 {
+                    return Err("the record peak_neighbours must be at least one".into());
+                }
+                v as usize
+            }
+        };
+        let floor_window_bins = match obj.get("floor_window_bins").filter(|v| !v.is_null()) {
+            None => DEFAULT_FLOOR_WINDOW_BINS,
+            Some(raw) => {
+                let v = raw
+                    .as_i64()
+                    .ok_or("the record floor_window_bins must be a positive integer")?;
+                if v < 1 {
+                    return Err("the record floor_window_bins must be at least one".into());
+                }
+                v as usize
+            }
+        };
+        let pair_frame_distances = match obj.get("pair_frame_distances").filter(|v| !v.is_null()) {
+            None => DEFAULT_PAIR_FRAME_DISTANCES.to_vec(),
+            Some(raw) => parse_pair_frame_distances(raw)?,
+        };
+        let max_pair_frame_distance =
+            match obj.get("max_pair_frame_distance").filter(|v| !v.is_null()) {
+                None => DEFAULT_MAX_PAIR_FRAME_DISTANCE,
+                Some(raw) => {
+                    let v = raw
+                        .as_i64()
+                        .ok_or("the record max_pair_frame_distance must be zero or more")?;
+                    if v < 0 {
+                        return Err("the record max_pair_frame_distance must be zero or more".into());
+                    }
+                    v as usize
+                }
+            };
+        let frequency_bins_per_bucket =
+            match obj.get("frequency_bins_per_bucket").filter(|v| !v.is_null()) {
+                None => DEFAULT_FREQUENCY_BINS_PER_BUCKET,
+                Some(raw) => {
+                    let v = raw
+                        .as_i64()
+                        .ok_or("the record frequency_bins_per_bucket must be a positive integer")?;
+                    if v < 1 {
+                        return Err(
+                            "the record frequency_bins_per_bucket must be at least one".into(),
+                        );
+                    }
+                    v as usize
+                }
+            };
+        let hash_dt_hz = match obj.get("hash_dt_hz").filter(|v| !v.is_null()) {
+            None => DEFAULT_HASH_DT_HZ,
+            Some(raw) => {
+                let v = raw
+                    .as_f64()
+                    .ok_or("the record hash_dt_hz must be a positive number")?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("the record hash_dt_hz must be a positive number".into());
+                }
+                v
+            }
+        };
+        let cfg = Self {
             analysis_sample_rate: sample_rate_raw as u32,
             fft_size,
             hop_samples: hop_raw as usize,
             max_peaks_per_frame: peaks_raw as usize,
-        })
+            min_freq_hz,
+            max_freq_fraction,
+            relative_floor,
+            frame_dynamic_floor,
+            peak_neighbours,
+            floor_window_bins,
+            pair_frame_distances,
+            max_pair_frame_distance,
+            frequency_bins_per_bucket,
+            hash_dt_hz,
+        };
+        if cfg.effective_pair_frame_distances().is_empty() {
+            return Err(
+                "the record pair_frame_distances has no entry within max_pair_frame_distance"
+                    .into(),
+            );
+        }
+        Ok(cfg)
     }
 
-    fn describe(self) -> String {
+    fn describe(&self) -> String {
         let peaks = if self.max_peaks_per_frame == 0 {
             "unlimited".to_owned()
         } else {
             self.max_peaks_per_frame.to_string()
         };
+        let max_pair = if self.max_pair_frame_distance == 0 {
+            "unlimited".to_owned()
+        } else {
+            self.max_pair_frame_distance.to_string()
+        };
+        let distances: Vec<String> = self
+            .pair_frame_distances
+            .iter()
+            .map(usize::to_string)
+            .collect();
         format!(
-            "analysis_sample_rate={}, fft_size={}, hop_samples={}, max_peaks_per_frame={}",
-            self.analysis_sample_rate, self.fft_size, self.hop_samples, peaks
+            "analysis_sample_rate={}, fft_size={}, hop_samples={}, max_peaks_per_frame={}, min_freq_hz={}, max_freq_fraction={}, relative_floor={}, frame_dynamic_floor={}, peak_neighbours={}, floor_window_bins={}, pair_frame_distances=[{}], max_pair_frame_distance={}, frequency_bins_per_bucket={}, hash_dt_hz={}",
+            self.analysis_sample_rate,
+            self.fft_size,
+            self.hop_samples,
+            peaks,
+            self.min_freq_hz,
+            self.max_freq_fraction,
+            self.relative_floor,
+            self.frame_dynamic_floor,
+            self.peak_neighbours,
+            self.floor_window_bins,
+            distances.join(","),
+            max_pair,
+            self.frequency_bins_per_bucket,
+            self.hash_dt_hz,
         )
     }
 }
@@ -211,6 +540,17 @@ pub struct MatchSettings {
     pub hop_samples: usize,
     pub max_peaks_per_frame: usize,
     pub max_times_per_hash: usize,
+    pub min_freq_hz: f64,
+    pub max_freq_fraction: f64,
+    pub relative_floor: f64,
+    pub frame_dynamic_floor: f64,
+    pub peak_neighbours: usize,
+    pub floor_window_bins: usize,
+    pub pair_frame_distances: Vec<usize>,
+    pub max_pair_frame_distance: usize,
+    pub frequency_bins_per_bucket: usize,
+    pub hash_dt_hz: f64,
+    pub offset_hz: f64,
     pub workers: usize,
     pub recursive: bool,
 }
@@ -226,6 +566,17 @@ impl Default for MatchSettings {
             hop_samples: DEFAULT_HOP_SAMPLES as usize,
             max_peaks_per_frame: DEFAULT_MAX_PEAKS_PER_FRAME as usize,
             max_times_per_hash: DEFAULT_MAX_TIMES_PER_HASH as usize,
+            min_freq_hz: DEFAULT_MIN_FREQ_HZ,
+            max_freq_fraction: DEFAULT_MAX_FREQ_FRACTION,
+            relative_floor: DEFAULT_RELATIVE_FLOOR,
+            frame_dynamic_floor: DEFAULT_FRAME_DYNAMIC_FLOOR,
+            peak_neighbours: DEFAULT_PEAK_NEIGHBOURS,
+            floor_window_bins: DEFAULT_FLOOR_WINDOW_BINS,
+            pair_frame_distances: DEFAULT_PAIR_FRAME_DISTANCES.to_vec(),
+            max_pair_frame_distance: DEFAULT_MAX_PAIR_FRAME_DISTANCE,
+            frequency_bins_per_bucket: DEFAULT_FREQUENCY_BINS_PER_BUCKET,
+            hash_dt_hz: DEFAULT_HASH_DT_HZ,
+            offset_hz: DEFAULT_OFFSET_HZ,
             workers: 0,
             recursive: true,
         }
@@ -315,6 +666,102 @@ fn settings_from_request(fields: &Map<String, Value>) -> Result<MatchSettings, S
         }
         settings.max_times_per_hash = value as usize;
     }
+    if let Some(raw) = fields.get("min_freq_hz").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_f64()
+            .ok_or("The minimum frequency must be zero or more Hz")?;
+        if !value.is_finite() || value < 0.0 {
+            return Err("The minimum frequency must be zero or more Hz".into());
+        }
+        settings.min_freq_hz = value;
+    }
+    if let Some(raw) = fields.get("max_freq_fraction").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_f64()
+            .ok_or("The maximum Nyquist frequency fraction must be greater than 0 and at most 1")?;
+        if !value.is_finite() || value <= 0.0 || value > 1.0 {
+            return Err(
+                "The maximum Nyquist frequency fraction must be greater than 0 and at most 1"
+                    .into(),
+            );
+        }
+        settings.max_freq_fraction = value;
+    }
+    if let Some(raw) = fields.get("relative_floor").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_f64()
+            .ok_or("The relative peak floor must be a finite number of zero or more")?;
+        if !value.is_finite() || value < 0.0 {
+            return Err("The relative peak floor must be a finite number of zero or more".into());
+        }
+        settings.relative_floor = value;
+    }
+    if let Some(raw) = fields.get("frame_dynamic_floor").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_f64()
+            .ok_or("The frame dynamic floor must be a fraction between 0 and 1")?;
+        if !value.is_finite() || value < 0.0 || value > 1.0 {
+            return Err("The frame dynamic floor must be a fraction between 0 and 1".into());
+        }
+        settings.frame_dynamic_floor = value;
+    }
+    if let Some(raw) = fields.get("peak_neighbours").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The peak neighbourhood width must be a positive whole number of bins")?;
+        if value < 1 {
+            return Err("The peak neighbourhood width must be at least one bin".into());
+        }
+        settings.peak_neighbours = value as usize;
+    }
+    if let Some(raw) = fields.get("floor_window_bins").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The floor window width must be a positive whole number of bins")?;
+        if value < 1 {
+            return Err("The floor window width must be at least one bin".into());
+        }
+        settings.floor_window_bins = value as usize;
+    }
+    if let Some(raw) = fields.get("pair_frame_distances").filter(|v| !v.is_null()) {
+        settings.pair_frame_distances = parse_pair_frame_distances(raw)?;
+    }
+    if let Some(raw) = fields.get("max_pair_frame_distance").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The maximum pair frame distance must be zero or more")?;
+        if value < 0 {
+            return Err("The maximum pair frame distance must be zero or more".into());
+        }
+        settings.max_pair_frame_distance = value as usize;
+    }
+    if let Some(raw) = fields.get("frequency_bins_per_bucket").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The frequency bins per bucket must be a positive whole number")?;
+        if value < 1 {
+            return Err("The frequency bins per bucket must be at least one".into());
+        }
+        settings.frequency_bins_per_bucket = value as usize;
+    }
+    if let Some(raw) = fields.get("hash_dt_hz").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_f64()
+            .ok_or("The hash time-distance grid must be a positive number of Hz")?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err("The hash time-distance grid must be a positive number of Hz".into());
+        }
+        settings.hash_dt_hz = value;
+    }
+    if let Some(raw) = fields.get("offset_hz").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_f64()
+            .ok_or("The offset voting grid must be a positive number of Hz")?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err("The offset voting grid must be a positive number of Hz".into());
+        }
+        settings.offset_hz = value;
+    }
     if let Some(raw) = fields.get("workers").filter(|v| !v.is_null()) {
         let value = raw
             .as_i64()
@@ -328,6 +775,15 @@ fn settings_from_request(fields: &Map<String, Value>) -> Result<MatchSettings, S
         settings.recursive = raw
             .as_bool()
             .ok_or("The recursive switch must be true or false")?;
+    }
+    if AnalysisConfig::from_settings(&settings)
+        .effective_pair_frame_distances()
+        .is_empty()
+    {
+        return Err(
+            "At least one pair_frame_distances value must not exceed max_pair_frame_distance (or set max_pair_frame_distance to 0 for unlimited)"
+                .into(),
+        );
     }
     Ok(settings)
 }
@@ -348,9 +804,18 @@ fn valid_fft_size(value: i64) -> Result<usize, String> {
 /// One field of a saved default, refused exactly where the operation would
 /// refuse it at run time.
 pub fn validate_default_field(field: &str, value: Value) -> Result<(), String> {
-    let mut fields = Map::new();
-    fields.insert(field.to_owned(), value.clone());
     match field {
+        "pair_frame_distances" => {
+            parse_pair_frame_distances(&value)?;
+        }
+        "max_pair_frame_distance" => {
+            let v = value
+                .as_i64()
+                .ok_or("The maximum pair frame distance must be zero or more")?;
+            if v < 0 {
+                return Err("The maximum pair frame distance must be zero or more".into());
+            }
+        }
         "threshold_percent"
         | "min_match_seconds"
         | "analysis_sample_rate"
@@ -358,7 +823,18 @@ pub fn validate_default_field(field: &str, value: Value) -> Result<(), String> {
         | "hop_samples"
         | "max_peaks_per_frame"
         | "max_times_per_hash"
+        | "min_freq_hz"
+        | "max_freq_fraction"
+        | "relative_floor"
+        | "frame_dynamic_floor"
+        | "peak_neighbours"
+        | "floor_window_bins"
+        | "frequency_bins_per_bucket"
+        | "hash_dt_hz"
+        | "offset_hz"
         | "workers" => {
+            let mut fields = Map::new();
+            fields.insert(field.to_owned(), value);
             settings_from_request(&fields)?;
         }
         "recursive" => {
@@ -385,6 +861,10 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
         }
         validate_default_field(key, values[key].clone())?;
     }
+    if values.contains_key("pair_frame_distances") && values.contains_key("max_pair_frame_distance")
+    {
+        settings_from_request(values)?;
+    }
     Ok(())
 }
 
@@ -406,6 +886,17 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<String>, String> {
         "hop_samples".to_owned(),
         "max_peaks_per_frame".to_owned(),
         "max_times_per_hash".to_owned(),
+        "min_freq_hz".to_owned(),
+        "max_freq_fraction".to_owned(),
+        "relative_floor".to_owned(),
+        "frame_dynamic_floor".to_owned(),
+        "peak_neighbours".to_owned(),
+        "floor_window_bins".to_owned(),
+        "pair_frame_distances".to_owned(),
+        "max_pair_frame_distance".to_owned(),
+        "frequency_bins_per_bucket".to_owned(),
+        "hash_dt_hz".to_owned(),
+        "offset_hz".to_owned(),
         "workers".to_owned(),
         "recursive".to_owned(),
     ];
@@ -1061,12 +1552,13 @@ fn resample_chunk_into(
 
 /// Normalize one spectral bin onto a fixed 0..65535 grid against the Nyquist
 /// rate, so the same pitch lands in the same bucket at any sample rate. The
-/// bin is first grouped into buckets of FREQUENCY_BINS_PER_BUCKET bins, so a
+/// bin is first grouped into buckets of `frequency_bins_per_bucket` bins, so a
 /// peak that a re-encode or a resample lands a bin or two off still hashes
 /// to the same value.
-fn normalized_bin(bin: usize, half_bins: usize) -> u64 {
-    let buckets = (half_bins / FREQUENCY_BINS_PER_BUCKET).max(1);
-    let bucket = (bin / FREQUENCY_BINS_PER_BUCKET).min(buckets.saturating_sub(1));
+fn normalized_bin(bin: usize, half_bins: usize, frequency_bins_per_bucket: usize) -> u64 {
+    let bins_per_bucket = frequency_bins_per_bucket.max(1);
+    let buckets = (half_bins / bins_per_bucket).max(1);
+    let bucket = (bin / bins_per_bucket).min(buckets.saturating_sub(1));
     let value = (bucket as u64) * 65_535 / buckets as u64;
     value.min(65_535)
 }
@@ -1078,51 +1570,60 @@ fn pack_hash(f1: u64, f2: u64, dt_bucket: u64) -> u64 {
 }
 
 /// The spectral peaks of one magnitude spectrum: local maxima that stand
-/// above a relative floor, strongest first. When `max_peaks_per_frame` is
-/// zero, every qualifying peak is retained without truncation.
-fn frame_peaks(
-    mag: &[f64],
-    sample_rate: u32,
-    fft_size: usize,
-    max_peaks_per_frame: usize,
-) -> Vec<(usize, f64)> {
+/// above the configured relative and frame-dynamic floors, strongest first.
+/// When `config.max_peaks_per_frame` is zero, every qualifying peak is
+/// retained without truncation.
+fn frame_peaks(mag: &[f64], config: &AnalysisConfig) -> Vec<(usize, f64)> {
     let half = mag.len() / 2;
-    let hz_per_bin = sample_rate as f64 / fft_size as f64;
-    let lo = ((MIN_FREQ_HZ / hz_per_bin).ceil() as usize).clamp(2, half.saturating_sub(4));
-    let hi = ((sample_rate as f64 * MAX_FREQ_FRACTION / hz_per_bin).floor() as usize)
-        .clamp(lo + 1, half - 2);
-    let frame_max = mag[lo..=hi]
-        .iter()
-        .copied()
-        .fold(0.0f64, f64::max);
-    let dynamic_floor = frame_max * FRAME_DYNAMIC_FLOOR;
-    if dynamic_floor <= 0.0 {
+    let hz_per_bin = config.analysis_sample_rate as f64 / config.fft_size as f64;
+    let lo = ((config.min_freq_hz / hz_per_bin).ceil() as usize).clamp(2, half.saturating_sub(4));
+    let hi = ((half as f64 * config.max_freq_fraction).floor() as usize).min(half.saturating_sub(2));
+    if hi < lo {
         return Vec::new();
     }
+    let frame_max = mag[lo..=hi].iter().copied().fold(0.0f64, f64::max);
+    if frame_max <= 0.0 {
+        return Vec::new();
+    }
+    let dynamic_floor = frame_max * config.frame_dynamic_floor;
     let mut peaks: Vec<(usize, f64)> = Vec::new();
     for bin in lo..=hi {
         let value = mag[bin];
-        if value <= dynamic_floor {
+        if value <= 0.0 || (dynamic_floor > 0.0 && value <= dynamic_floor) {
             continue;
         }
-        let from = bin.saturating_sub(PEAK_NEIGHBOURS);
-        let to = (bin + PEAK_NEIGHBOURS).min(mag.len() - 1);
+        let from = bin.saturating_sub(config.peak_neighbours);
+        let to = (bin + config.peak_neighbours).min(mag.len() - 1);
         if mag[from..=to].iter().any(|&other| other > value) {
             continue;
         }
-        let floor_from = bin.saturating_sub(FLOOR_WINDOW_BINS);
-        let floor_to = (bin + FLOOR_WINDOW_BINS).min(mag.len() - 1);
+        let floor_from = bin.saturating_sub(config.floor_window_bins);
+        let floor_to = (bin + config.floor_window_bins).min(mag.len() - 1);
         let floor: f64 = mag[floor_from..=floor_to].iter().sum::<f64>()
             / (floor_to - floor_from + 1) as f64;
-        if value > RELATIVE_FLOOR * floor {
+        if value > config.relative_floor * floor {
             peaks.push((bin, value));
         }
     }
     peaks.sort_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(&right.0)));
-    if max_peaks_per_frame > 0 {
-        peaks.truncate(max_peaks_per_frame);
+    if config.max_peaks_per_frame > 0 {
+        peaks.truncate(config.max_peaks_per_frame);
     }
     peaks
+}
+
+/// Compute the fingerprint of one mono channel at its input sample rate using
+/// an explicit `AnalysisConfig`.
+#[allow(dead_code)]
+pub fn fingerprint_sound_with_config(samples: &[f32], config: &AnalysisConfig) -> Fingerprint {
+    let policy = active_policy();
+    let workers = effective_worker_count(0, &policy);
+    let mut source = SliceMonoSource {
+        samples,
+        sample_rate: config.analysis_sample_rate,
+    };
+    fingerprint_stream_budgeted(&mut source, config, workers, false, &policy)
+        .expect("in-memory fingerprint fits within active memory budget")
 }
 
 /// Compute the fingerprint of one mono channel at its input sample rate,
@@ -1136,19 +1637,12 @@ pub fn fingerprint_sound(
     hop: usize,
     max_peaks_per_frame: usize,
 ) -> Fingerprint {
-    let policy = active_policy();
-    let workers = effective_worker_count(0, &policy);
-    fingerprint_sound_budgeted(
-        samples,
-        sample_rate,
-        fft_size,
-        hop,
-        max_peaks_per_frame,
-        workers,
-        false,
-        &policy,
-    )
-    .expect("in-memory fingerprint fits within active memory budget")
+    let mut config = AnalysisConfig::default();
+    config.analysis_sample_rate = sample_rate;
+    config.fft_size = fft_size;
+    config.hop_samples = hop;
+    config.max_peaks_per_frame = max_peaks_per_frame;
+    fingerprint_sound_with_config(samples, &config)
 }
 
 /// Budgeted, streaming, multicore fingerprint extraction over an in-memory
@@ -1157,9 +1651,7 @@ pub fn fingerprint_sound(
 fn fingerprint_sound_budgeted(
     samples: &[f32],
     sample_rate: u32,
-    fft_size: usize,
-    hop: usize,
-    max_peaks_per_frame: usize,
+    config: &AnalysisConfig,
     workers: usize,
     explicit_workers: bool,
     policy: &BudgetPolicy,
@@ -1168,32 +1660,30 @@ fn fingerprint_sound_budgeted(
         samples,
         sample_rate,
     };
-    fingerprint_stream_budgeted(
-        &mut source,
-        sample_rate,
-        fft_size,
-        hop,
-        max_peaks_per_frame,
-        workers,
-        explicit_workers,
-        policy,
-    )
+    fingerprint_stream_budgeted(&mut source, config, workers, explicit_workers, policy)
 }
 
 /// Stream mono samples from `source`, resample bounded chunks to
-/// `target_sample_rate` when needed, process independent FFT frames across
-/// `workers` threads, pair peaks over a bounded 4-frame sliding window, and
-/// account every buffer against the active R16 memory budget.
+/// `config.analysis_sample_rate` when needed, process independent FFT frames
+/// across `workers` threads, pair peaks over a bounded sliding window sized by
+/// the effective pair frame distances, and account every buffer against the
+/// active R16 memory budget.
 fn fingerprint_stream_budgeted<S: MonoSampleSource>(
     source: &mut S,
-    target_sample_rate: u32,
-    fft_size: usize,
-    hop: usize,
-    max_peaks_per_frame: usize,
+    config: &AnalysisConfig,
     workers: usize,
     explicit_workers: bool,
     policy: &BudgetPolicy,
 ) -> Result<Fingerprint, String> {
+    let target_sample_rate = config.analysis_sample_rate;
+    let fft_size = config.fft_size;
+    let hop = config.hop_samples;
+    let max_peaks_per_frame = config.max_peaks_per_frame;
+    let active_distances = config.effective_pair_frame_distances();
+    let max_pair_distance = active_distances.iter().copied().max().unwrap_or(0);
+    let bins_per_bucket = config.frequency_bins_per_bucket;
+    let hash_dt_hz = config.hash_dt_hz;
+
     let src_rate = source.sample_rate();
     let src_frames = source.total_frames();
     let duration = if src_rate == 0 {
@@ -1201,7 +1691,7 @@ fn fingerprint_stream_budgeted<S: MonoSampleSource>(
     } else {
         src_frames as f64 / src_rate as f64
     };
-    if src_frames == 0 || src_rate == 0 || target_sample_rate == 0 {
+    if src_frames == 0 || src_rate == 0 || target_sample_rate == 0 || active_distances.is_empty() {
         return Ok(Fingerprint {
             sample_rate: target_sample_rate,
             duration_seconds: duration,
@@ -1266,18 +1756,18 @@ fn fingerprint_stream_budgeted<S: MonoSampleSource>(
         for local_idx in 0..emit_count {
             let anchor_time = (base_frame + local_idx) as f64 * frame_time;
             for &(bin1, _) in &frames_window[local_idx] {
-                for distance in PAIR_FRAME_DISTANCES {
+                for &distance in &active_distances {
                     let Some(partner_frame) = frames_window.get(local_idx + distance) else {
                         continue;
                     };
                     let Some(&(bin2, _)) = partner_frame.first() else {
                         continue;
                     };
-                    let dt_bucket = (distance as f64 * frame_time * HASH_DT_HZ).round() as u64;
+                    let dt_bucket = (distance as f64 * frame_time * hash_dt_hz).round() as u64;
                     anchors.push((
                         pack_hash(
-                            normalized_bin(bin1, half_bins),
-                            normalized_bin(bin2, half_bins),
+                            normalized_bin(bin1, half_bins, bins_per_bucket),
+                            normalized_bin(bin2, half_bins, bins_per_bucket),
                             dt_bucket,
                         ),
                         anchor_time,
@@ -1355,12 +1845,7 @@ fn fingerprint_stream_budgeted<S: MonoSampleSource>(
                 for slot in 0..fft_size {
                     mag[slot] = (re[slot] * re[slot] + im[slot] * im[slot]).sqrt();
                 }
-                out.push(frame_peaks(
-                    &mag,
-                    target_sample_rate,
-                    fft_size,
-                    max_peaks_per_frame,
-                ));
+                out.push(frame_peaks(&mag, config));
             }
             out
         } else {
@@ -1395,12 +1880,7 @@ fn fingerprint_stream_budgeted<S: MonoSampleSource>(
                             for slot in 0..fft_size {
                                 mag[slot] = (re[slot] * re[slot] + im[slot] * im[slot]).sqrt();
                             }
-                            local_out.push(frame_peaks(
-                                &mag,
-                                target_sample_rate,
-                                fft_size,
-                                max_peaks_per_frame,
-                            ));
+                            local_out.push(frame_peaks(&mag, config));
                         }
                         local_out
                     }));
@@ -1434,7 +1914,7 @@ fn fingerprint_stream_budgeted<S: MonoSampleSource>(
             .sum::<usize>() as u64;
         peaks_lease.resize("audio_fingerprint.frame_peaks", peak_bytes, yolo)?;
 
-        let emit_count = sliding_peaks.len().saturating_sub(MAX_PAIR_FRAME_DISTANCE);
+        let emit_count = sliding_peaks.len().saturating_sub(max_pair_distance);
         if emit_count > 0 {
             emit_pairs(&sliding_peaks, window_base_frame, emit_count, &mut anchors)?;
             sliding_peaks.drain(0..emit_count);
@@ -1536,14 +2016,12 @@ fn fingerprint_file_with_workers(
     policy: &BudgetPolicy,
 ) -> Result<(Fingerprint, PathBuf), String> {
     let explicit_workers = settings.workers > 0;
+    let config = AnalysisConfig::from_settings(settings);
     let (mut fingerprint, sample_rate) = if let Some(mut wav_stream) = WavMonoStream::try_open(path)? {
         let sr = wav_stream.sample_rate();
         let fp = fingerprint_stream_budgeted(
             &mut wav_stream,
-            settings.analysis_sample_rate,
-            settings.fft_size,
-            settings.hop_samples,
-            settings.max_peaks_per_frame,
+            &config,
             workers,
             explicit_workers,
             policy,
@@ -1560,10 +2038,7 @@ fn fingerprint_file_with_workers(
         };
         let fp = fingerprint_stream_budgeted(
             &mut slice_source,
-            settings.analysis_sample_rate,
-            settings.fft_size,
-            settings.hop_samples,
-            settings.max_peaks_per_frame,
+            &config,
             workers,
             explicit_workers,
             policy,
@@ -1611,7 +2086,7 @@ impl IndexRecord {
                 .map(|(hash, time)| json!([hash, time]))
                 .collect::<Vec<Value>>(),
         });
-        if let Some(config) = self.analysis_config {
+        if let Some(ref config) = self.analysis_config {
             entry["analysis"] = config.to_json();
         }
         entry
@@ -1674,10 +2149,13 @@ impl IndexRecord {
 /// Summarize the analysis configuration shared by every record in an index,
 /// or `Null` when the index is empty, legacy, or mixed.
 fn index_analysis_summary(records: &[IndexRecord]) -> Value {
-    let Some(first) = records.first().and_then(|record| record.analysis_config) else {
+    let Some(first) = records.first().and_then(|record| record.analysis_config.as_ref()) else {
         return Value::Null;
     };
-    if records.iter().all(|record| record.analysis_config == Some(first)) {
+    if records
+        .iter()
+        .all(|record| record.analysis_config.as_ref() == Some(first))
+    {
         first.to_json()
     } else {
         Value::Null
@@ -1689,12 +2167,12 @@ fn index_analysis_summary(records: &[IndexRecord]) -> Value {
 fn index_incompatibility_error(
     index_path: &Path,
     records: &[IndexRecord],
-    expected: AnalysisConfig,
+    expected: &AnalysisConfig,
 ) -> Option<String> {
-    let incompatible: Vec<Option<AnalysisConfig>> = records
+    let incompatible: Vec<Option<&AnalysisConfig>> = records
         .iter()
-        .filter(|record| record.analysis_config != Some(expected))
-        .map(|record| record.analysis_config)
+        .filter(|record| record.analysis_config.as_ref() != Some(expected))
+        .map(|record| record.analysis_config.as_ref())
         .collect();
     if incompatible.is_empty() {
         return None;
@@ -1885,6 +2363,7 @@ fn align_with_query_index(
     query_duration_seconds: f64,
     reference: &Fingerprint,
     max_times_per_hash: usize,
+    offset_hz: f64,
     yolo: bool,
 ) -> Result<Alignment, String> {
     let (reference_by_hash, _ref_lease) = build_hash_index(
@@ -1909,7 +2388,7 @@ fn align_with_query_index(
         if let Some(reference_times) = reference_by_hash.get(hash) {
             for &query_time in times {
                 for &reference_time in reference_times {
-                    let bin = ((query_time - reference_time) * OFFSET_HZ).round() as i64;
+                    let bin = ((query_time - reference_time) * offset_hz).round() as i64;
                     *votes.entry(bin).or_default() += 1;
                 }
             }
@@ -1950,7 +2429,7 @@ fn align_with_query_index(
         if let Some(reference_times) = reference_by_hash.get(hash) {
             if times.iter().any(|&query_time| {
                 reference_times.iter().any(|&reference_time| {
-                    ((query_time - reference_time) * OFFSET_HZ).round() as i64 == best_bin
+                    ((query_time - reference_time) * offset_hz).round() as i64 == best_bin
                 })
             }) {
                 agreeing_hashes += 1;
@@ -1962,7 +2441,7 @@ fn align_with_query_index(
     } else {
         (100.0 * agreeing_hashes as f64 / query_hashes as f64).min(100.0)
     };
-    let offset_seconds = best_bin as f64 / OFFSET_HZ as f64;
+    let offset_seconds = best_bin as f64 / offset_hz;
     let overlap_seconds =
         (query_duration_seconds.min(reference.duration_seconds) - offset_seconds.abs()).max(0.0);
     let _ = agreements;
@@ -1978,7 +2457,12 @@ fn align_with_query_index(
 }
 
 #[allow(dead_code)]
-fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize) -> Alignment {
+fn align_with_offset_hz(
+    query: &Fingerprint,
+    reference: &Fingerprint,
+    max_times_per_hash: usize,
+    offset_hz: f64,
+) -> Alignment {
     let yolo = active_policy().mode.is_yolo();
     let (query_by_hash, _query_lease) = build_hash_index(
         query,
@@ -1992,9 +2476,15 @@ fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize
         query.duration_seconds,
         reference,
         max_times_per_hash,
+        offset_hz,
         yolo,
     )
     .expect("in-memory alignment fits within active memory budget")
+}
+
+#[allow(dead_code)]
+fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize) -> Alignment {
+    align_with_offset_hz(query, reference, max_times_per_hash, DEFAULT_OFFSET_HZ)
 }
 
 /// Align every candidate against `query` across the configured worker pool,
@@ -2026,6 +2516,7 @@ fn align_candidates_parallel(
                 query.duration_seconds,
                 reference,
                 settings.max_times_per_hash,
+                settings.offset_hz,
                 yolo,
             )?;
             alignment.path = path.clone();
@@ -2040,6 +2531,7 @@ fn align_candidates_parallel(
         let query_ref = &query_by_hash;
         let query_dur = query.duration_seconds;
         let max_times = settings.max_times_per_hash;
+        let offset_hz = settings.offset_hz;
         let threshold = settings.threshold_percent;
         let min_match = settings.min_match_seconds;
         let worker_batches: Vec<Vec<(usize, Result<Alignment, String>)>> =
@@ -2061,6 +2553,7 @@ fn align_candidates_parallel(
                                 query_dur,
                                 reference,
                                 max_times,
+                                offset_hz,
                                 yolo,
                             )
                             .map(|mut alignment| {
@@ -2227,7 +2720,7 @@ fn status_report(settings: &MatchSettings) -> Result<Value, String> {
     let expected = AnalysisConfig::from_settings(settings);
     let incompatible = records
         .iter()
-        .filter(|record| record.analysis_config != Some(expected))
+        .filter(|record| record.analysis_config.as_ref() != Some(&expected))
         .count();
     let index_analysis = index_analysis_summary(&records);
     Ok(json!({
@@ -2245,6 +2738,17 @@ fn status_report(settings: &MatchSettings) -> Result<Value, String> {
         "hop_samples": settings.hop_samples,
         "max_peaks_per_frame": settings.max_peaks_per_frame,
         "max_times_per_hash": settings.max_times_per_hash,
+        "min_freq_hz": settings.min_freq_hz,
+        "max_freq_fraction": settings.max_freq_fraction,
+        "relative_floor": settings.relative_floor,
+        "frame_dynamic_floor": settings.frame_dynamic_floor,
+        "peak_neighbours": settings.peak_neighbours,
+        "floor_window_bins": settings.floor_window_bins,
+        "pair_frame_distances": settings.pair_frame_distances,
+        "max_pair_frame_distance": settings.max_pair_frame_distance,
+        "frequency_bins_per_bucket": settings.frequency_bins_per_bucket,
+        "hash_dt_hz": settings.hash_dt_hz,
+        "offset_hz": settings.offset_hz,
         "workers": settings.workers,
         "recursive": settings.recursive,
         "format": FORMAT_MARKER,
@@ -2299,7 +2803,7 @@ where
                     sample_rate: fingerprint.sample_rate,
                     duration_seconds: fingerprint.duration_seconds,
                     peak_count: fingerprint.peak_count,
-                    analysis_config: Some(expected),
+                    analysis_config: Some(expected.clone()),
                     fingerprint: fingerprint.clone(),
                 });
                 results.push(json!({
@@ -2330,7 +2834,7 @@ where
     let stale_indices: Vec<usize> = records
         .iter()
         .enumerate()
-        .filter(|(_, record)| record.analysis_config != Some(expected))
+        .filter(|(_, record)| record.analysis_config.as_ref() != Some(&expected))
         .map(|(idx, _)| idx)
         .collect();
     let mut reindexed = 0usize;
@@ -2348,7 +2852,7 @@ where
                         sample_rate: fingerprint.sample_rate,
                         duration_seconds: fingerprint.duration_seconds,
                         peak_count: fingerprint.peak_count,
-                        analysis_config: Some(expected),
+                        analysis_config: Some(expected.clone()),
                         fingerprint,
                     };
                     reindexed += 1;
@@ -2564,7 +3068,9 @@ where
         let (records, skipped) = read_index(&settings.index_path)?;
         skipped_records = skipped;
         let expected = AnalysisConfig::from_settings(settings);
-        if let Some(incompat) = index_incompatibility_error(&settings.index_path, &records, expected) {
+        if let Some(incompat) =
+            index_incompatibility_error(&settings.index_path, &records, &expected)
+        {
             return Err(incompat);
         }
         records
@@ -2617,6 +3123,7 @@ where
         "min_match_seconds": settings.min_match_seconds,
         "max_peaks_per_frame": settings.max_peaks_per_frame,
         "max_times_per_hash": settings.max_times_per_hash,
+        "offset_hz": settings.offset_hz,
         "analysis": AnalysisConfig::from_settings(settings).to_json(),
     }))
 }
@@ -2637,7 +3144,7 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
         let stale_indices: Vec<usize> = records
             .iter()
             .enumerate()
-            .filter(|(_, record)| record.analysis_config != Some(expected))
+            .filter(|(_, record)| record.analysis_config.as_ref() != Some(&expected))
             .map(|(idx, _)| idx)
             .collect();
         if !stale_indices.is_empty() {
@@ -2654,7 +3161,7 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
                             sample_rate: fingerprint.sample_rate,
                             duration_seconds: fingerprint.duration_seconds,
                             peak_count: fingerprint.peak_count,
-                            analysis_config: Some(expected),
+                            analysis_config: Some(expected.clone()),
                             fingerprint,
                         };
                         reindexed += 1;
@@ -2674,7 +3181,7 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
     }
     let incompatible = records
         .iter()
-        .filter(|record| record.analysis_config != Some(expected))
+        .filter(|record| record.analysis_config.as_ref() != Some(&expected))
         .count();
     let entries: Vec<Value> = records
         .iter()
@@ -2684,8 +3191,8 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
                 "sample_rate": record.sample_rate,
                 "duration_seconds": record.duration_seconds,
                 "hash_count": record.fingerprint.anchors.len(),
-                "analysis": record.analysis_config.map(AnalysisConfig::to_json).unwrap_or(Value::Null),
-                "compatible": record.analysis_config == Some(expected),
+                "analysis": record.analysis_config.as_ref().map(AnalysisConfig::to_json).unwrap_or(Value::Null),
+                "compatible": record.analysis_config.as_ref() == Some(&expected),
             })
         })
         .collect();
@@ -2699,6 +3206,155 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
         "removed": removed,
         "reindexed": reindexed,
     }))
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_junction_target_names(target_path: &str) -> (String, String) {
+    let normalized = target_path.replace('/', "\\");
+    if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
+        (format!(r"\??\UNC\{rest}"), format!(r"\\{rest}"))
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        (format!(r"\??\{rest}"), rest.to_owned())
+    } else if let Some(rest) = normalized.strip_prefix(r"\??\") {
+        let print = if let Some(unc) = rest.strip_prefix(r"UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            rest.to_owned()
+        };
+        (normalized, print)
+    } else if let Some(rest) = normalized.strip_prefix(r"\\") {
+        (format!(r"\??\UNC\{rest}"), normalized)
+    } else {
+        (format!(r"\??\{normalized}"), normalized)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn build_mount_point_reparse_buffer(target_path: &str) -> Vec<u8> {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let (substitute_name, print_name) = normalize_junction_target_names(target_path);
+    let sub_u16: Vec<u16> = substitute_name.encode_utf16().collect();
+    let print_u16: Vec<u16> = print_name.encode_utf16().collect();
+    let sub_bytes = (sub_u16.len() * 2) as u16;
+    let print_bytes = (print_u16.len() * 2) as u16;
+    let sub_offset = 0u16;
+    let print_offset = sub_bytes + 2;
+    let reparse_data_length = 8u16 + sub_bytes + 2 + print_bytes + 2;
+    let mut buf = Vec::with_capacity(8 + reparse_data_length as usize);
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend_from_slice(&reparse_data_length.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&sub_offset.to_le_bytes());
+    buf.extend_from_slice(&sub_bytes.to_le_bytes());
+    buf.extend_from_slice(&print_offset.to_le_bytes());
+    buf.extend_from_slice(&print_bytes.to_le_bytes());
+    for unit in &sub_u16 {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    for unit in &print_u16 {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn create_windows_junction(junction: &Path, target: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn DeviceIoControl(
+            h_device: *mut c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let resolved_target = std::fs::canonicalize(target)
+        .map_err(|e| format!("canonicalize junction target {}: {e}", target.display()))?;
+    let target_text = resolved_target.to_string_lossy();
+    let reparse_buf = build_mount_point_reparse_buffer(&target_text);
+
+    std::fs::create_dir(junction)
+        .map_err(|e| format!("create junction directory {}: {e}", junction.display()))?;
+
+    let wide_junction: Vec<u16> = junction
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide_junction.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(junction);
+        return Err(format!("open junction directory {}: {err}", junction.display()));
+    }
+
+    let mut bytes_returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            reparse_buf.as_ptr() as *const c_void,
+            reparse_buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(junction);
+        return Err(format!(
+            "FSCTL_SET_REPARSE_POINT on {} -> {}: {err}",
+            junction.display(),
+            resolved_target.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2815,7 +3471,7 @@ mod tests {
     fn pack_hash_and_normalized_bin_fit_in_48_bits() {
         let half = DEFAULT_FFT_SIZE as usize / 2;
         for bin in [0, 1, 31, 32, 512, half - 1, half * 2] {
-            let norm = normalized_bin(bin, half);
+            let norm = normalized_bin(bin, half, DEFAULT_FREQUENCY_BINS_PER_BUCKET);
             assert!(norm <= 65_535);
             let hash = pack_hash(norm, norm, 70_000);
             assert!(hash < (1u64 << 48));
@@ -2939,7 +3595,7 @@ mod tests {
             sample_rate: 44_100,
             duration_seconds: 5.0,
             peak_count: 12,
-            analysis_config: Some(default_cfg),
+            analysis_config: Some(default_cfg.clone()),
             fingerprint: sample_fp,
         };
         write_index(&valid_index, &[record]).expect("write index");
@@ -3310,13 +3966,8 @@ mod tests {
             let doomed_target = dir.join("doomed-junction-target");
             std::fs::create_dir_all(&doomed_target).expect("create junction target");
             let broken_junction = library_dir.join("dangling-junction");
-            let status = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&broken_junction)
-                .arg(&doomed_target)
-                .status()
-                .expect("mklink /J launches");
-            assert!(status.success(), "mklink /J failed: {status}");
+            create_windows_junction(&broken_junction, &doomed_target)
+                .expect("create native NTFS directory junction");
             std::fs::remove_dir(&doomed_target).expect("remove junction target");
 
             let real_scan_err = operation(&json!({
@@ -3715,12 +4366,11 @@ mod tests {
             sr_full,
             16_000,
         );
+        let ref_config = AnalysisConfig::from_settings(&settings_1);
         let fp_ref = fingerprint_sound_budgeted(
             &resampled_full,
             16_000,
-            settings_1.fft_size,
-            settings_1.hop_samples,
-            settings_1.max_peaks_per_frame,
+            &ref_config,
             1,
             true,
             &policy,
@@ -3939,6 +4589,394 @@ mod tests {
                 "YOLO with workers=0 uses all available cores"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_junction_reparse_buffer_encodes_native_mount_point() {
+        assert_eq!(
+            normalize_junction_target_names("C:/Users/test/doomed-target"),
+            (
+                r"\??\C:\Users\test\doomed-target".to_owned(),
+                r"C:\Users\test\doomed-target".to_owned(),
+            )
+        );
+        assert_eq!(
+            normalize_junction_target_names(r"\\?\C:\Users\test\doomed-target"),
+            (
+                r"\??\C:\Users\test\doomed-target".to_owned(),
+                r"C:\Users\test\doomed-target".to_owned(),
+            )
+        );
+        assert_eq!(
+            normalize_junction_target_names(r"\\?\UNC\server\share\dir"),
+            (
+                r"\??\UNC\server\share\dir".to_owned(),
+                r"\\server\share\dir".to_owned(),
+            )
+        );
+
+        let buf = build_mount_point_reparse_buffer("C:/tmp/doomed");
+        let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let data_len = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+        let reserved = u16::from_le_bytes([buf[6], buf[7]]);
+        let sub_off = u16::from_le_bytes([buf[8], buf[9]]) as usize;
+        let sub_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+        let print_off = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+        let print_len = u16::from_le_bytes([buf[14], buf[15]]) as usize;
+
+        assert_eq!(tag, 0xA000_0003);
+        assert_eq!(reserved, 0);
+        assert_eq!(buf.len(), 8 + data_len);
+        assert_eq!(sub_off, 0);
+        assert_eq!(print_off, sub_len + 2);
+        assert_eq!(data_len, 8 + sub_len + 2 + print_len + 2);
+
+        let path_buf = &buf[16..];
+        let decode_u16 = |slice: &[u8]| -> String {
+            let units: Vec<u16> = slice
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+        assert_eq!(
+            decode_u16(&path_buf[sub_off..sub_off + sub_len]),
+            r"\??\C:\tmp\doomed"
+        );
+        assert_eq!(&path_buf[sub_off + sub_len..sub_off + sub_len + 2], &[0, 0]);
+        assert_eq!(
+            decode_u16(&path_buf[print_off..print_off + print_len]),
+            r"C:\tmp\doomed"
+        );
+        assert_eq!(
+            &path_buf[print_off + print_len..print_off + print_len + 2],
+            &[0, 0]
+        );
+    }
+
+    #[test]
+    fn all_eleven_exposed_parameters_validate_and_govern_runtime_behavior() {
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
+
+        // 1. Standalone default validation for all 11 newly exposed parameters.
+        for (field, valid, invalid) in [
+            ("min_freq_hz", json!(120.0), json!(-1.0)),
+            ("max_freq_fraction", json!(0.75), json!(0.0)),
+            ("max_freq_fraction", json!(1.0), json!(1.05)),
+            ("relative_floor", json!(0.0), json!(-0.1)),
+            ("frame_dynamic_floor", json!(0.0), json!(-0.01)),
+            ("frame_dynamic_floor", json!(0.05), json!(1.2)),
+            ("peak_neighbours", json!(4), json!(0)),
+            ("floor_window_bins", json!(8), json!(0)),
+            ("pair_frame_distances", json!([1, 3, 6]), json!([])),
+            ("pair_frame_distances", json!("1, 3, 6"), json!("0,2")),
+            ("max_pair_frame_distance", json!(0), json!(-1)),
+            ("frequency_bins_per_bucket", json!(16), json!(0)),
+            ("hash_dt_hz", json!(32.0), json!(0.0)),
+            ("offset_hz", json!(32.0), json!(0.0)),
+        ] {
+            assert!(
+                validate_default_field(field, valid.clone()).is_ok(),
+                "{field}={valid} must be accepted"
+            );
+            assert!(
+                validate_default_field(field, invalid.clone()).is_err(),
+                "{field}={invalid} must be rejected"
+            );
+        }
+
+        // Cross-field policy check: pair_frame_distances with no entry <= max_pair_frame_distance fails.
+        let incompatible_pair_err = validate_policy(&json!({
+            "action": "status",
+            "pair_frame_distances": [6, 8],
+            "max_pair_frame_distance": 4,
+        }))
+        .expect_err("distances all above max_pair_frame_distance must be refused");
+        assert!(incompatible_pair_err.contains("max_pair_frame_distance"));
+        assert!(validate_policy(&json!({
+            "action": "status",
+            "pair_frame_distances": [6, 8],
+            "max_pair_frame_distance": 0,
+        }))
+        .is_ok());
+
+        // 2. Build a controlled multi-tone signal with low, mid, close-spaced, quiet,
+        //    and high-frequency tones plus gentle broadband noise so each parameter
+        //    measurably governs peak selection, hashing, or alignment.
+        let sr = ANALYSIS_SAMPLE_RATE;
+        let len = sr as usize * 6;
+        let mut signal = vec![0.0f32; len];
+        let noise = noise_signal(len);
+        // 120 Hz (low), 500 Hz + 516 Hz (4 bins apart at 16k/4096 = 3.90625 Hz/bin),
+        // 1200 Hz (strong), 2400 Hz (quiet: 0.015), 5500 Hz (high: 0.6875 * Nyquist).
+        let tones: [(f64, f64); 6] = [
+            (120.0, 0.35),
+            (500.0, 0.45),
+            (516.0, 0.38),
+            (1200.0, 0.55),
+            (2400.0, 0.015),
+            (5500.0, 0.40),
+        ];
+        for (i, slot) in signal.iter_mut().enumerate() {
+            let t = i as f64 / sr as f64;
+            let mut acc = f64::from(noise[i]) * 0.004;
+            for &(hz, amp) in &tones {
+                acc += (std::f64::consts::TAU * hz * t).sin() * amp;
+            }
+            *slot = acc as f32;
+        }
+
+        let mut base_cfg = AnalysisConfig::default();
+        base_cfg.max_peaks_per_frame = 0;
+        let fp_base = fingerprint_sound_with_config(&signal, &base_cfg);
+        assert!(fp_base.peak_count > 0 && !fp_base.anchors.is_empty());
+
+        // min_freq_hz: raising above 600 Hz removes 120/500/516 Hz peaks.
+        let mut cfg_min_freq = base_cfg.clone();
+        cfg_min_freq.min_freq_hz = 600.0;
+        let fp_min_freq = fingerprint_sound_with_config(&signal, &cfg_min_freq);
+        assert!(
+            fp_min_freq.peak_count < fp_base.peak_count,
+            "raising min_freq_hz must drop low-frequency peaks: {} vs {}",
+            fp_min_freq.peak_count,
+            fp_base.peak_count
+        );
+        assert_ne!(fp_min_freq.anchors, fp_base.anchors);
+
+        // max_freq_fraction: lowering to 0.50 (4000 Hz at 16 kHz) drops the 5500 Hz peak.
+        let mut cfg_max_frac = base_cfg.clone();
+        cfg_max_frac.max_freq_fraction = 0.50;
+        let fp_max_frac = fingerprint_sound_with_config(&signal, &cfg_max_frac);
+        assert!(
+            fp_max_frac.peak_count < fp_base.peak_count,
+            "lowering max_freq_fraction must drop high-frequency peaks: {} vs {}",
+            fp_max_frac.peak_count,
+            fp_base.peak_count
+        );
+        assert_ne!(fp_max_frac.anchors, fp_base.anchors);
+
+        // relative_floor: raising sharply removes weaker peaks near the local floor.
+        let mut cfg_rel_floor = base_cfg.clone();
+        cfg_rel_floor.relative_floor = 8.0;
+        let fp_rel_floor = fingerprint_sound_with_config(&signal, &cfg_rel_floor);
+        assert!(
+            fp_rel_floor.peak_count < fp_base.peak_count,
+            "raising relative_floor must prune weaker peaks: {} vs {}",
+            fp_rel_floor.peak_count,
+            fp_base.peak_count
+        );
+
+        // frame_dynamic_floor: 0.0 retains faint peaks while 0.5 retains only the loudest tone.
+        let mut cfg_dyn_zero = base_cfg.clone();
+        cfg_dyn_zero.frame_dynamic_floor = 0.0;
+        cfg_dyn_zero.max_peaks_per_frame = 0;
+        let mut cfg_dyn_strict = cfg_dyn_zero.clone();
+        cfg_dyn_strict.frame_dynamic_floor = 0.5;
+        let fp_dyn_zero = fingerprint_sound_with_config(&signal, &cfg_dyn_zero);
+        let fp_dyn_strict = fingerprint_sound_with_config(&signal, &cfg_dyn_strict);
+        assert!(
+            fp_dyn_strict.peak_count < fp_dyn_zero.peak_count,
+            "higher frame_dynamic_floor must retain fewer peaks: {} vs {}",
+            fp_dyn_strict.peak_count,
+            fp_dyn_zero.peak_count
+        );
+
+        // peak_neighbours: increasing from 1 to 10 suppresses the adjacent 516 Hz peak (4 bins from 500 Hz).
+        let mut cfg_nb_small = base_cfg.clone();
+        cfg_nb_small.peak_neighbours = 1;
+        cfg_nb_small.max_peaks_per_frame = 0;
+        let mut cfg_nb_wide = cfg_nb_small.clone();
+        cfg_nb_wide.peak_neighbours = 10;
+        let fp_nb_small = fingerprint_sound_with_config(&signal, &cfg_nb_small);
+        let fp_nb_wide = fingerprint_sound_with_config(&signal, &cfg_nb_wide);
+        assert!(
+            fp_nb_wide.peak_count < fp_nb_small.peak_count,
+            "wider peak_neighbours must suppress close peaks: {} vs {}",
+            fp_nb_wide.peak_count,
+            fp_nb_small.peak_count
+        );
+
+        // floor_window_bins: a narrow window around the 500/516 Hz pair raises its local floor
+        // relative to a wide window, changing peak selection under a moderate relative_floor.
+        let mut cfg_fw_narrow = base_cfg.clone();
+        cfg_fw_narrow.relative_floor = 2.2;
+        cfg_fw_narrow.floor_window_bins = 2;
+        cfg_fw_narrow.max_peaks_per_frame = 0;
+        let mut cfg_fw_wide = cfg_fw_narrow.clone();
+        cfg_fw_wide.floor_window_bins = 64;
+        let fp_fw_narrow = fingerprint_sound_with_config(&signal, &cfg_fw_narrow);
+        let fp_fw_wide = fingerprint_sound_with_config(&signal, &cfg_fw_wide);
+        assert_ne!(
+            fp_fw_narrow.peak_count, fp_fw_wide.peak_count,
+            "changing floor_window_bins must change peak selection"
+        );
+
+        // pair_frame_distances and max_pair_frame_distance:
+        // - Lowering max_pair_frame_distance from 4 to 1 leaves only distance 1 (~1/3 the anchors).
+        let mut cfg_max_pair_1 = base_cfg.clone();
+        cfg_max_pair_1.max_pair_frame_distance = 1;
+        let fp_max_pair_1 = fingerprint_sound_with_config(&signal, &cfg_max_pair_1);
+        assert!(
+            fp_max_pair_1.anchors.len() < fp_base.anchors.len() / 2,
+            "max_pair_frame_distance=1 must drop distances > 1: {} vs {}",
+            fp_max_pair_1.anchors.len(),
+            fp_base.anchors.len()
+        );
+        // - Adding distances [1, 2, 4, 6] with max_pair_frame_distance=0 increases anchor count.
+        let mut cfg_more_pairs = base_cfg.clone();
+        cfg_more_pairs.pair_frame_distances = vec![1, 2, 4, 6];
+        cfg_more_pairs.max_pair_frame_distance = 0;
+        let fp_more_pairs = fingerprint_sound_with_config(&signal, &cfg_more_pairs);
+        assert!(
+            fp_more_pairs.anchors.len() > fp_base.anchors.len(),
+            "adding pair distance 6 with unlimited max_pair_frame_distance must emit more anchors: {} vs {}",
+            fp_more_pairs.anchors.len(),
+            fp_base.anchors.len()
+        );
+
+        // frequency_bins_per_bucket: finer bucketing (4 vs 32) changes packed frequency hashes.
+        let mut cfg_fine_bucket = base_cfg.clone();
+        cfg_fine_bucket.frequency_bins_per_bucket = 4;
+        let fp_fine_bucket = fingerprint_sound_with_config(&signal, &cfg_fine_bucket);
+        assert_ne!(
+            fp_fine_bucket.anchors, fp_base.anchors,
+            "changing frequency_bins_per_bucket must change anchor hashes"
+        );
+
+        // hash_dt_hz: finer time-distance grid (64 Hz vs 16 Hz) changes packed dt_bucket bits.
+        let mut cfg_dt = base_cfg.clone();
+        cfg_dt.hash_dt_hz = 64.0;
+        let fp_dt = fingerprint_sound_with_config(&signal, &cfg_dt);
+        assert_ne!(
+            fp_dt.anchors, fp_base.anchors,
+            "changing hash_dt_hz must change packed dt buckets"
+        );
+
+        // offset_hz: coarse voting grid (2 Hz -> 0.5s steps) quantizes a 0.30s shift to 0.5s,
+        // while fine voting grid (100 Hz -> 0.01s steps) recovers 0.30s exactly.
+        let ref_fp = Fingerprint {
+            sample_rate: sr,
+            duration_seconds: 10.0,
+            peak_count: 5,
+            anchors: (0..5).map(|i| (100 + i as u64, 1.0 + i as f64)).collect(),
+            anchor_lease: None,
+        };
+        let qry_fp = Fingerprint {
+            sample_rate: sr,
+            duration_seconds: 10.0,
+            peak_count: 5,
+            anchors: (0..5).map(|i| (100 + i as u64, 1.30 + i as f64)).collect(),
+            anchor_lease: None,
+        };
+        let coarse_align = align_with_offset_hz(&qry_fp, &ref_fp, 8, 2.0);
+        let fine_align = align_with_offset_hz(&qry_fp, &ref_fp, 8, 100.0);
+        assert!((coarse_align.offset_seconds - 0.5).abs() < 1e-6);
+        assert!((fine_align.offset_seconds - 0.30).abs() < 1e-6);
+
+        // 3. Index compatibility check for every one of the 10 analysis-affecting
+        //    parameters, while offset_hz stays freely adjustable at match time.
+        let dir = test_dir("all-11-params");
+        let match_signal = tone_signal(sr, 10);
+        let orig_wav = dir.join("orig.wav");
+        let copy_wav = dir.join("copy.wav");
+        let index = dir.join("index.jsonl");
+        write_pcm16_wav(&orig_wav, sr, &match_signal);
+        let scaled: Vec<f32> = match_signal.iter().map(|s| s * 0.4).collect();
+        write_pcm16_wav(&copy_wav, sr, &scaled);
+
+        let scanned = operation(&json!({
+            "action": "scan",
+            "sources": [orig_wav.to_string_lossy()],
+            "index_path": index.to_string_lossy(),
+        }))
+        .expect("default scan succeeds");
+        assert_eq!(scanned["indexed"], json!(1));
+
+        // Varying offset_hz alone does NOT invalidate the index.
+        let matched_offset = operation(&json!({
+            "action": "match",
+            "source": copy_wav.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+            "offset_hz": 32.0,
+        }))
+        .expect("offset_hz change remains compatible with existing index");
+        assert_eq!(matched_offset["matched"], json!(1));
+        assert_eq!(matched_offset["offset_hz"], json!(32.0));
+
+        // Varying ANY of the 10 analysis parameters triggers an incompatibility refusal.
+        for change in [
+            json!({"min_freq_hz": 120.0}),
+            json!({"max_freq_fraction": 0.75}),
+            json!({"relative_floor": 0.5}),
+            json!({"frame_dynamic_floor": 0.005}),
+            json!({"peak_neighbours": 3}),
+            json!({"floor_window_bins": 12}),
+            json!({"pair_frame_distances": "1,3"}),
+            json!({"max_pair_frame_distance": 2}),
+            json!({"frequency_bins_per_bucket": 16}),
+            json!({"hash_dt_hz": 32.0}),
+        ] {
+            let mut req = json!({
+                "action": "match",
+                "source": copy_wav.to_string_lossy(),
+                "index_path": index.to_string_lossy(),
+            });
+            for (k, v) in change.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            let err = operation(&req)
+                .expect_err(&format!("changing {change} must detect index incompatibility"));
+            assert!(
+                err.contains("incompatible") && err.contains("reindex"),
+                "incompatibility error for {change}: {err}"
+            );
+        }
+
+        // Reindexing under custom values of all 10 analysis parameters succeeds and matches.
+        let reindexed = operation(&json!({
+            "action": "index",
+            "index_path": index.to_string_lossy(),
+            "reindex": true,
+            "min_freq_hz": 100.0,
+            "max_freq_fraction": 0.85,
+            "relative_floor": 0.25,
+            "frame_dynamic_floor": 0.002,
+            "peak_neighbours": 3,
+            "floor_window_bins": 12,
+            "pair_frame_distances": "1, 2, 5",
+            "max_pair_frame_distance": 0,
+            "frequency_bins_per_bucket": 16,
+            "hash_dt_hz": 32.0,
+        }))
+        .expect("reindex with custom parameters succeeds");
+        assert_eq!(reindexed["reindexed"], json!(1));
+        assert_eq!(reindexed["compatible"], json!(true));
+
+        let matched_custom = operation(&json!({
+            "action": "match",
+            "source": copy_wav.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+            "min_freq_hz": 100.0,
+            "max_freq_fraction": 0.85,
+            "relative_floor": 0.25,
+            "frame_dynamic_floor": 0.002,
+            "peak_neighbours": 3,
+            "floor_window_bins": 12,
+            "pair_frame_distances": [1, 2, 5],
+            "max_pair_frame_distance": 0,
+            "frequency_bins_per_bucket": 16,
+            "hash_dt_hz": 32.0,
+            "offset_hz": 128.0,
+        }))
+        .expect("match with matching custom parameters succeeds");
+        assert_eq!(matched_custom["matched"], json!(1));
+        assert_eq!(matched_custom["offset_hz"], json!(128.0));
+        assert_eq!(
+            matched_custom["analysis"]["pair_frame_distances"],
+            json!([1, 2, 5])
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

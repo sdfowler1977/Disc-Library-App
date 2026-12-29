@@ -10345,6 +10345,29 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "hop_samples": {"type": "integer", "minimum": 1},
                     "max_peaks_per_frame": {"type": "integer", "minimum": 0},
                     "max_times_per_hash": {"type": "integer", "minimum": 0},
+                    "min_freq_hz": {"type": "number", "minimum": 0},
+                    "max_freq_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                    "relative_floor": {"type": "number", "minimum": 0},
+                    "frame_dynamic_floor": {"type": "number", "minimum": 0, "maximum": 1},
+                    "peak_neighbours": {"type": "integer", "minimum": 1},
+                    "floor_window_bins": {"type": "integer", "minimum": 1},
+                    "pair_frame_distances": {
+                        "oneOf": [
+                            {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {"type": "integer", "minimum": 1}
+                            },
+                            {
+                                "type": "string",
+                                "minLength": 1
+                            }
+                        ]
+                    },
+                    "max_pair_frame_distance": {"type": "integer", "minimum": 0},
+                    "frequency_bins_per_bucket": {"type": "integer", "minimum": 1},
+                    "hash_dt_hz": {"type": "number", "exclusiveMinimum": 0},
+                    "offset_hz": {"type": "number", "exclusiveMinimum": 0},
                     "workers": {"type": "integer", "minimum": 0},
                     "recursive": {"type": "boolean"},
                     "prune": {"type": "boolean"},

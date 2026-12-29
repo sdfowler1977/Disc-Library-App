@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:57a16fd3efda69ba79b18ae428312177ee206368c12549782ea981df63979a95",
+  "content_digest": "sha256:41150ec5dfcebe90a7a221a93ffc673f2f2e5c3134f8dd5ffc291db5d8fec4a2",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3425,7 +3425,7 @@
       "label": "Acoustic fingerprint",
       "description": "Find matching recordings across files and folders after re-encoding, gain change or trimming.",
       "actions": ["status", "fingerprint", "scan", "match", "index"],
-      "fields": ["source:path", "sources:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
+      "fields": ["source:path", "sources:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "min_freq_hz:float", "max_freq_fraction:float", "relative_floor:float", "frame_dynamic_floor:float", "peak_neighbours:uint", "floor_window_bins:uint", "pair_frame_distances:text", "max_pair_frame_distance:uint", "frequency_bins_per_bucket:uint", "hash_dt_hz:float", "offset_hz:float", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
     },
     "autopilot": {
       "label": "Autopilot",

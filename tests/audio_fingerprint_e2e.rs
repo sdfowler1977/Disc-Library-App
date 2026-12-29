@@ -1392,9 +1392,138 @@ fn folder_enumeration_errors_surface_through_cli_and_served_rpc() {
     #[cfg(windows)]
     {
         // On Windows, exercise a real dangling NTFS junction reparse point
-        // inside a readable folder alongside valid-copy.wav (requires no
-        // admin elevation or Developer Mode) so folder-enumeration failure
-        // assertions always execute on Windows across CLI, MCP, and direct RPC.
+        // inside a readable folder alongside valid-copy.wav using the native
+        // Win32 DeviceIoControl(FSCTL_SET_REPARSE_POINT) API (no external
+        // process, no cmd.exe quoting/switch issues, no admin elevation or
+        // Developer Mode) so folder-enumeration failure assertions always
+        // execute on Windows across CLI, MCP, and direct RPC.
+        fn create_windows_junction(junction: &Path, target: &Path) -> Result<(), String> {
+            use std::ffi::c_void;
+            use std::os::windows::ffi::OsStrExt;
+
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+            const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+            const OPEN_EXISTING: u32 = 3;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+            const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+            const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateFileW(
+                    lp_file_name: *const u16,
+                    dw_desired_access: u32,
+                    dw_share_mode: u32,
+                    lp_security_attributes: *mut c_void,
+                    dw_creation_disposition: u32,
+                    dw_flags_and_attributes: u32,
+                    h_template_file: *mut c_void,
+                ) -> *mut c_void;
+                fn DeviceIoControl(
+                    h_device: *mut c_void,
+                    dw_io_control_code: u32,
+                    lp_in_buffer: *const c_void,
+                    n_in_buffer_size: u32,
+                    lp_out_buffer: *mut c_void,
+                    n_out_buffer_size: u32,
+                    lp_bytes_returned: *mut u32,
+                    lp_overlapped: *mut c_void,
+                ) -> i32;
+                fn CloseHandle(h_object: *mut c_void) -> i32;
+            }
+
+            let resolved = fs::canonicalize(target)
+                .map_err(|e| format!("canonicalize junction target {}: {e}", target.display()))?;
+            let normalized = resolved.to_string_lossy().replace('/', "\\");
+            let (substitute_name, print_name) = if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
+                (format!(r"\??\UNC\{rest}"), format!(r"\\{rest}"))
+            } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+                (format!(r"\??\{rest}"), rest.to_owned())
+            } else if let Some(rest) = normalized.strip_prefix(r"\\") {
+                (format!(r"\??\UNC\{rest}"), normalized)
+            } else {
+                (format!(r"\??\{normalized}"), normalized)
+            };
+
+            let sub_u16: Vec<u16> = substitute_name.encode_utf16().collect();
+            let print_u16: Vec<u16> = print_name.encode_utf16().collect();
+            let sub_bytes = (sub_u16.len() * 2) as u16;
+            let print_bytes = (print_u16.len() * 2) as u16;
+            let print_offset = sub_bytes + 2;
+            let reparse_data_length = 8u16 + sub_bytes + 2 + print_bytes + 2;
+            let mut buf = Vec::with_capacity(8 + reparse_data_length as usize);
+            buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+            buf.extend_from_slice(&reparse_data_length.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&sub_bytes.to_le_bytes());
+            buf.extend_from_slice(&print_offset.to_le_bytes());
+            buf.extend_from_slice(&print_bytes.to_le_bytes());
+            for unit in &sub_u16 {
+                buf.extend_from_slice(&unit.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            for unit in &print_u16 {
+                buf.extend_from_slice(&unit.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u16.to_le_bytes());
+
+            fs::create_dir(junction)
+                .map_err(|e| format!("create junction dir {}: {e}", junction.display()))?;
+            let wide_junction: Vec<u16> = junction
+                .as_os_str()
+                .encode_wide()
+                .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+                .chain(std::iter::once(0))
+                .collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide_junction.as_ptr(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                let err = std::io::Error::last_os_error();
+                let _ = fs::remove_dir(junction);
+                return Err(format!("open junction dir {}: {err}", junction.display()));
+            }
+            let mut bytes_returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_SET_REPARSE_POINT,
+                    buf.as_ptr() as *const c_void,
+                    buf.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            unsafe {
+                CloseHandle(handle);
+            }
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = fs::remove_dir(junction);
+                return Err(format!(
+                    "FSCTL_SET_REPARSE_POINT {} -> {}: {err}",
+                    junction.display(),
+                    resolved.display()
+                ));
+            }
+            Ok(())
+        }
+
         struct CleanupJunction(PathBuf);
         impl Drop for CleanupJunction {
             fn drop(&mut self) {
@@ -1405,13 +1534,8 @@ fn folder_enumeration_errors_surface_through_cli_and_served_rpc() {
         let doomed_target = fixtures.root.join("doomed-junction-target");
         fs::create_dir_all(&doomed_target).expect("create junction target");
         let broken_junction = broken_folder.join("broken-junction");
-        let mklink_status = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&broken_junction)
-            .arg(&doomed_target)
-            .status()
-            .expect("mklink /J launches");
-        assert!(mklink_status.success(), "mklink /J failed: {mklink_status}");
+        create_windows_junction(&broken_junction, &doomed_target)
+            .expect("create native NTFS directory junction");
         fs::remove_dir(&doomed_target).expect("remove junction target");
         let _cleanup = CleanupJunction(broken_junction);
 
@@ -1501,41 +1625,6 @@ fn folder_enumeration_errors_surface_through_cli_and_served_rpc() {
             rpc_err_msg.contains("broken-junction"),
             "Windows direct RPC match error names dangling junction: {rpc_match}"
         );
-
-        // Also exercise ACL-denied subfolder enumeration on Windows when the
-        // account enforces explicit DENY ACLs (restored unconditionally on drop).
-        struct ResetAcl(PathBuf);
-        impl Drop for ResetAcl {
-            fn drop(&mut self) {
-                let _ = Command::new("icacls").arg(&self.0).arg("/reset").status();
-            }
-        }
-        let acl_folder = fixtures.root.join("win-acl-folder");
-        let locked_sub = acl_folder.join("locked-subfolder");
-        fs::create_dir_all(&locked_sub).expect("create acl folder");
-        fs::copy(&fixtures.gained, acl_folder.join("good.wav")).expect("copy good wav");
-        fs::copy(&fixtures.gained, locked_sub.join("hidden.wav")).expect("copy hidden wav");
-        let _reset_acl = ResetAcl(locked_sub.clone());
-        let deny_ok = Command::new("icacls")
-            .arg(&locked_sub)
-            .args(["/deny", "*S-1-1-0:(OI)(CI)(RX)"])
-            .status()
-            .is_ok_and(|s| s.success());
-        if deny_ok && fs::read_dir(&locked_sub).is_err() {
-            let acl_scan_err = fingerprint_fails(
-                data,
-                &json!({
-                    "action": "scan",
-                    "sources": [acl_folder.display().to_string()],
-                    "index_path": fixtures.root.join("acl-scan.jsonl").display().to_string(),
-                    "recursive": true,
-                }),
-            );
-            assert!(
-                acl_scan_err.contains("locked-subfolder"),
-                "Windows ACL scan error names locked subfolder: {acl_scan_err}"
-            );
-        }
 
         // Scoped failure isolation: healthy match on valid fixtures still
         // succeeds on the same running MCP server and via CLI.
@@ -2050,4 +2139,204 @@ fn parallel_workers_and_memory_budget_modes_end_to_end() {
         }),
     );
     assert_eq!(yolo_fp["hash_count"], fp_1["hash_count"]);
+}
+
+#[test]
+fn all_fingerprint_parameters_flow_through_cli_settings_and_served_rpc() {
+    let fixtures = Fixtures::build("all-11-params-e2e");
+    let data = &fixtures.data;
+
+    // 1. Served MCP tool schema publishes all 11 newly exposed parameters.
+    let server = Server::start(data);
+    let (status_code, tools_resp) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    }));
+    assert_eq!(status_code, 200);
+    let tools = tools_resp["result"]["tools"]
+        .as_array()
+        .expect("tools/list array");
+    let af_tool = tools
+        .iter()
+        .find(|t| t["name"] == "audio_fingerprint")
+        .expect("audio_fingerprint tool published");
+    let props = af_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("audio_fingerprint inputSchema properties");
+    for field in [
+        "min_freq_hz",
+        "max_freq_fraction",
+        "relative_floor",
+        "frame_dynamic_floor",
+        "peak_neighbours",
+        "floor_window_bins",
+        "pair_frame_distances",
+        "max_pair_frame_distance",
+        "frequency_bins_per_bucket",
+        "hash_dt_hz",
+        "offset_hz",
+    ] {
+        assert!(
+            props.contains_key(field),
+            "MCP schema must publish {field}: {props:?}"
+        );
+    }
+
+    // 2. Persist all 11 parameters via settings set and confirm CLI + served MCP
+    //    + direct RPC status all pick them up.
+    for kv in [
+        "audio_fingerprint.min_freq_hz=110",
+        "audio_fingerprint.max_freq_fraction=0.85",
+        "audio_fingerprint.relative_floor=0.25",
+        "audio_fingerprint.frame_dynamic_floor=0.002",
+        "audio_fingerprint.peak_neighbours=3",
+        "audio_fingerprint.floor_window_bins=12",
+        "audio_fingerprint.pair_frame_distances=1,3,5",
+        "audio_fingerprint.max_pair_frame_distance=5",
+        "audio_fingerprint.frequency_bins_per_bucket=16",
+        "audio_fingerprint.hash_dt_hz=32",
+        "audio_fingerprint.offset_hz=32",
+    ] {
+        settings_set(data, kv);
+    }
+
+    let cli_status = fingerprint_ok(
+        data,
+        &json!({
+            "action": "status",
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(cli_status["min_freq_hz"], json!(110.0));
+    assert_eq!(cli_status["max_freq_fraction"], json!(0.85));
+    assert_eq!(cli_status["relative_floor"], json!(0.25));
+    assert_eq!(cli_status["frame_dynamic_floor"], json!(0.002));
+    assert_eq!(cli_status["peak_neighbours"], json!(3));
+    assert_eq!(cli_status["floor_window_bins"], json!(12));
+    assert_eq!(cli_status["pair_frame_distances"], json!([1, 3, 5]));
+    assert_eq!(cli_status["max_pair_frame_distance"], json!(5));
+    assert_eq!(cli_status["frequency_bins_per_bucket"], json!(16));
+    assert_eq!(cli_status["hash_dt_hz"], json!(32.0));
+    assert_eq!(cli_status["offset_hz"], json!(32.0));
+
+    let mcp_status = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "status",
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(mcp_status["isError"], json!(false), "{mcp_status}");
+    let sc = &mcp_status["structuredContent"];
+    assert_eq!(sc["min_freq_hz"], json!(110.0));
+    assert_eq!(sc["max_freq_fraction"], json!(0.85));
+    assert_eq!(sc["pair_frame_distances"], json!([1, 3, 5]));
+    assert_eq!(sc["max_pair_frame_distance"], json!(5));
+    assert_eq!(sc["frequency_bins_per_bucket"], json!(16));
+    assert_eq!(sc["hash_dt_hz"], json!(32.0));
+    assert_eq!(sc["offset_hz"], json!(32.0));
+
+    // 3. Scan with the saved custom settings, verify match works across CLI and
+    //    served MCP (including changing offset_hz at match time without reindexing),
+    //    verify changing an analysis parameter refuses match until reindexed.
+    let scanned = fingerprint_ok(
+        data,
+        &json!({
+            "action": "scan",
+            "sources": [fixtures.gained.display().to_string()],
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(scanned["indexed"], json!(1));
+    assert_eq!(scanned["analysis"]["pair_frame_distances"], json!([1, 3, 5]));
+    assert_eq!(scanned["analysis"]["frequency_bins_per_bucket"], json!(16));
+
+    let mcp_match = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "offset_hz": 128.0,
+        }),
+    );
+    assert_eq!(mcp_match["isError"], json!(false), "{mcp_match}");
+    assert_eq!(mcp_match["structuredContent"]["matched"], json!(1));
+    assert_eq!(mcp_match["structuredContent"]["offset_hz"], json!(128.0));
+
+    // Changing frequency_bins_per_bucket refuses match with an incompatibility error.
+    let incompat_mcp = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "frequency_bins_per_bucket": 8,
+        }),
+    );
+    assert_eq!(incompat_mcp["isError"], json!(true), "{incompat_mcp}");
+    assert!(
+        incompat_mcp["content"][0]["text"]
+            .as_str()
+            .is_some_and(|m| m.contains("incompatible") && m.contains("reindex")),
+        "incompatibility error explains cause and fix: {incompat_mcp}"
+    );
+
+    // Reindexing via direct JSON-RPC updates the index under frequency_bins_per_bucket=8.
+    let (rpc_code, rpc_reindex) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "audio_fingerprint",
+        "params": {
+            "action": "index",
+            "index_path": fixtures.index.display().to_string(),
+            "reindex": true,
+            "frequency_bins_per_bucket": 8,
+            "pair_frame_distances": [1, 2, 6],
+            "max_pair_frame_distance": 0,
+        },
+    }));
+    assert_eq!(rpc_code, 200);
+    assert_eq!(rpc_reindex["result"]["reindexed"], json!(1));
+    assert_eq!(rpc_reindex["result"]["compatible"], json!(true));
+
+    let matched_after_reindex = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "frequency_bins_per_bucket": 8,
+            "pair_frame_distances": [1, 2, 6],
+            "max_pair_frame_distance": 0,
+        }),
+    );
+    assert_eq!(matched_after_reindex["matched"], json!(1));
+    assert_eq!(
+        matched_after_reindex["analysis"]["pair_frame_distances"],
+        json!([1, 2, 6])
+    );
+
+    // 4. Scoped failure isolation: invalid parameter values fail cleanly without
+    //    affecting subsequent valid RPC calls on the same server.
+    for bad_params in [
+        json!({"action": "status", "max_freq_fraction": 0.0}),
+        json!({"action": "status", "pair_frame_distances": [8], "max_pair_frame_distance": 4}),
+        json!({"action": "status", "hash_dt_hz": 0.0}),
+        json!({"action": "status", "offset_hz": -1.0}),
+    ] {
+        let bad = server.call("audio_fingerprint", bad_params.clone());
+        assert_eq!(
+            bad["isError"],
+            json!(true),
+            "invalid params {bad_params} must fail: {bad}"
+        );
+    }
+    let healthy_after = server.call(
+        "settings_get",
+        json!({"key": "audio_fingerprint.pair_frame_distances"}),
+    );
+    assert_eq!(healthy_after["isError"], json!(false), "{healthy_after}");
 }

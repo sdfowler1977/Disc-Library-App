@@ -3843,6 +3843,34 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     if response["recursive"].as_bool().unwrap_or(true) { "on" } else { "off" },
                 ),
             );
+            let pair_distances = response["pair_frame_distances"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::audio_fingerprint::DEFAULT_PAIR_FRAME_DISTANCES_TEXT.to_owned());
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Band {:.1} Hz..{:.2}xNyquist  ·  floors rel {:.2} / dyn {:.4}  ·  neighbours {} / window {} bins  ·  pairs [{}] (max {})  ·  bucket {} bins  ·  dt {:.1} Hz / offset {:.1} Hz",
+                    response["min_freq_hz"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_MIN_FREQ_HZ),
+                    response["max_freq_fraction"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_MAX_FREQ_FRACTION),
+                    response["relative_floor"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_RELATIVE_FLOOR),
+                    response["frame_dynamic_floor"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_FRAME_DYNAMIC_FLOOR),
+                    response["peak_neighbours"].as_u64().unwrap_or(crate::audio_fingerprint::DEFAULT_PEAK_NEIGHBOURS as u64),
+                    response["floor_window_bins"].as_u64().unwrap_or(crate::audio_fingerprint::DEFAULT_FLOOR_WINDOW_BINS as u64),
+                    pair_distances,
+                    limit_text(response["max_pair_frame_distance"].as_u64().unwrap_or(crate::audio_fingerprint::DEFAULT_MAX_PAIR_FRAME_DISTANCE as u64)),
+                    response["frequency_bins_per_bucket"].as_u64().unwrap_or(crate::audio_fingerprint::DEFAULT_FREQUENCY_BINS_PER_BUCKET as u64),
+                    response["hash_dt_hz"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_HASH_DT_HZ),
+                    response["offset_hz"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_OFFSET_HZ),
+                ),
+            );
         }
         "fingerprint" => {
             push_wrapped(
@@ -13446,6 +13474,17 @@ impl OperationPanel {
                     }
                     OperationValue::Array(inputs)
                 }
+                "text" if self.kind == "audio_fingerprint" && key == "pair_frame_distances" => {
+                    let parsed = crate::audio_fingerprint::parse_pair_frame_distances(
+                        &OperationValue::String(raw.to_owned()),
+                    )?;
+                    OperationValue::Array(
+                        parsed
+                            .into_iter()
+                            .map(|d| OperationValue::from(d as u64))
+                            .collect(),
+                    )
+                }
                 "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
                 ),
@@ -19358,6 +19397,17 @@ impl App {
                         "hop_samples" => "Frame hop (samples)",
                         "max_peaks_per_frame" => "Max peaks/frame (0 for unlimited)",
                         "max_times_per_hash" => "Max times/hash (0 for unlimited)",
+                        "min_freq_hz" => "Min frequency (Hz)",
+                        "max_freq_fraction" => "Max Nyquist fraction",
+                        "relative_floor" => "Relative peak floor",
+                        "frame_dynamic_floor" => "Frame dynamic floor",
+                        "peak_neighbours" => "Peak neighbours (bins)",
+                        "floor_window_bins" => "Floor window (bins)",
+                        "pair_frame_distances" => "Pair distances (comma-separated)",
+                        "max_pair_frame_distance" => "Max pair distance (0 for unlimited)",
+                        "frequency_bins_per_bucket" => "Frequency bins/bucket",
+                        "hash_dt_hz" => "Hash dt grid (Hz)",
+                        "offset_hz" => "Offset vote grid (Hz)",
                         "workers" => "Workers (0 for all cores)",
                         _ => key,
                     }.replace('_', " ")
@@ -36606,13 +36656,8 @@ mod operation_tests {
             fs::write(folder.join("top.wav"), &wav).unwrap();
 
             let broken_junction = folder.join("broken-junction");
-            let status = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&broken_junction)
-                .arg(&doomed_target)
-                .status()
-                .expect("mklink /J launches");
-            assert!(status.success(), "mklink /J failed: {status}");
+            crate::audio_fingerprint::create_windows_junction(&broken_junction, &doomed_target)
+                .expect("create native NTFS directory junction");
             fs::remove_dir(&doomed_target).unwrap();
 
             struct CleanupJunction(std::path::PathBuf);
@@ -36694,6 +36739,17 @@ mod operation_tests {
             "analysis_sample_rate:uint",
             "max_peaks_per_frame:uint",
             "max_times_per_hash:uint",
+            "min_freq_hz:float",
+            "max_freq_fraction:float",
+            "relative_floor:float",
+            "frame_dynamic_floor:float",
+            "peak_neighbours:uint",
+            "floor_window_bins:uint",
+            "pair_frame_distances:text",
+            "max_pair_frame_distance:uint",
+            "frequency_bins_per_bucket:uint",
+            "hash_dt_hz:float",
+            "offset_hz:float",
             "reindex:bool",
         ] {
             assert!(
@@ -36873,6 +36929,83 @@ mod operation_tests {
         let rate_match = app.operation.last_response.clone().expect("GUI match at 8000 Hz succeeds");
         assert_eq!(rate_match["matched"], serde_json::json!(1));
         assert_eq!(rate_match["analysis"]["analysis_sample_rate"], serde_json::json!(8000));
+
+        // 5. All 11 newly exposed fingerprint parameters flow through the GUI panel
+        //    (including comma-separated pair_frame_distances), trigger index
+        //    incompatibility when analysis parameters change, reindex, and match.
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert("min_freq_hz".into(), "100".into());
+        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
+        app.operation.fields.insert("relative_floor".into(), "0.25".into());
+        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation.fields.insert("peak_neighbours".into(), "3".into());
+        app.operation.fields.insert("floor_window_bins".into(), "12".into());
+        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
+        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.operation.fields.insert("offset_hz".into(), "32".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("incompatible"),
+            "GUI match with changed analysis parameters must report incompatibility, got {:?}",
+            app.operation.result
+        );
+
+        app.action("op:action:index").unwrap();
+        app.operation.source.clear();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert("min_freq_hz".into(), "100".into());
+        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
+        app.operation.fields.insert("relative_floor".into(), "0.25".into());
+        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation.fields.insert("peak_neighbours".into(), "3".into());
+        app.operation.fields.insert("floor_window_bins".into(), "12".into());
+        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
+        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.action("op:toggle:reindex").unwrap();
+        execute(&mut app, &mut canvas);
+        let custom_reindex = app.operation.last_response.clone().expect("GUI reindex with custom params succeeds");
+        assert_eq!(custom_reindex["reindexed"], serde_json::json!(1));
+        assert_eq!(custom_reindex["compatible"], serde_json::json!(true));
+
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert("min_freq_hz".into(), "100".into());
+        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
+        app.operation.fields.insert("relative_floor".into(), "0.25".into());
+        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation.fields.insert("peak_neighbours".into(), "3".into());
+        app.operation.fields.insert("floor_window_bins".into(), "12".into());
+        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
+        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.operation.fields.insert("offset_hz".into(), "32".into());
+        execute(&mut app, &mut canvas);
+        let custom_match = app.operation.last_response.clone().expect("GUI match with all 11 custom params succeeds");
+        assert_eq!(custom_match["matched"], serde_json::json!(1));
+        assert_eq!(custom_match["offset_hz"], serde_json::json!(32.0));
+        assert_eq!(custom_match["analysis"]["min_freq_hz"], serde_json::json!(100.0));
+        assert_eq!(custom_match["analysis"]["max_freq_fraction"], serde_json::json!(0.85));
+        assert_eq!(custom_match["analysis"]["pair_frame_distances"], serde_json::json!([1, 3]));
+        assert_eq!(custom_match["analysis"]["frequency_bins_per_bucket"], serde_json::json!(16));
+        assert_eq!(custom_match["analysis"]["hash_dt_hz"], serde_json::json!(32.0));
     }
 
     #[test]

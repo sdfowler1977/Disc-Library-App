@@ -1112,6 +1112,10 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
+    /// A fraction strictly greater than zero and at most one.
+    PositiveFraction,
+    /// A non-empty comma-separated list of positive whole numbers.
+    PositiveIntList,
     /// A percentage between 0 and 100 inclusive.
     Percentage,
     /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
@@ -1338,6 +1342,36 @@ impl Rule {
                     Err("the fraction must be between zero and one".to_owned())
                 }
                 _ => Ok(()),
+            },
+            Rule::PositiveFraction => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 1.0 => {
+                    Err("the fraction must be greater than zero and at most one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::PositiveIntList => match value.as_text() {
+                Some(text) => {
+                    let mut count = 0usize;
+                    for token in text.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+                        let trimmed = token.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed = trimmed.parse::<i64>().map_err(|_| {
+                            format!("invalid whole number {trimmed:?} in positive integer list")
+                        })?;
+                        if parsed < 1 {
+                            return Err("every value in the list must be at least 1".to_owned());
+                        }
+                        count += 1;
+                    }
+                    if count == 0 {
+                        Err("the list must contain at least one positive whole number".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Err("the value must be a comma-separated list of positive whole numbers".to_owned()),
             },
             Rule::Percentage => match value {
                 SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 100.0 => {
@@ -2007,7 +2041,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Int(65535),
             protocol: "the transport's port range",
         },
-        Rule::Fraction => UpperBound::PhysicalMaximum {
+        Rule::Fraction | Rule::PositiveFraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
         },
@@ -6590,8 +6624,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "audio_fingerprint",
-        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, index_path, threshold_percent, min_match_seconds, analysis_sample_rate, fft_size, hop_samples, max_peaks_per_frame, max_times_per_hash, workers, recursive, prune, reindex)",
-        r#"{"threshold_percent":40.0,"min_match_seconds":3.0,"analysis_sample_rate":16000,"fft_size":4096,"hop_samples":1024,"max_peaks_per_frame":8,"max_times_per_hash":8,"workers":0,"recursive":true}"#,
+        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, index_path, threshold_percent, min_match_seconds, analysis_sample_rate, fft_size, hop_samples, max_peaks_per_frame, max_times_per_hash, min_freq_hz, max_freq_fraction, relative_floor, frame_dynamic_floor, peak_neighbours, floor_window_bins, pair_frame_distances, max_pair_frame_distance, frequency_bins_per_bucket, hash_dt_hz, offset_hz, workers, recursive, prune, reindex)",
+        r#"{"threshold_percent":40.0,"min_match_seconds":3.0,"analysis_sample_rate":16000,"fft_size":4096,"hop_samples":1024,"max_peaks_per_frame":8,"max_times_per_hash":8,"min_freq_hz":70.0,"max_freq_fraction":0.92,"relative_floor":0.3,"frame_dynamic_floor":0.001,"peak_neighbours":2,"floor_window_bins":16,"pair_frame_distances":[1,2,4],"max_pair_frame_distance":4,"frequency_bins_per_bucket":32,"hash_dt_hz":16.0,"offset_hz":64.0,"workers":0,"recursive":true}"#,
     ),
     (
         "cd_rip",
@@ -9981,6 +10015,116 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Int(8),
         Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.min_freq_hz",
+        "Lowest frequency in Hz the fingerprint peak picker considers",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(70.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_freq_fraction",
+        "Highest frequency the fingerprint peak picker considers as a fraction of the Nyquist rate",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.92),
+        Rule::PositiveFraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.relative_floor",
+        "Relative floor multiplier above the local average magnitude required for a spectral peak",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.30),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.frame_dynamic_floor",
+        "Minimum peak magnitude as a fraction of each frame's strongest spectral bin",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.001),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.peak_neighbours",
+        "Half-width in spectral bins of the local-maximum peak neighbourhood",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(2),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.floor_window_bins",
+        "Half-width in spectral bins of the local average magnitude floor window",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.pair_frame_distances",
+        "Comma-separated positive frame lookahead distances used to pair spectral peaks",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("1,2,4".into()),
+        Rule::PositiveIntList,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_pair_frame_distance",
+        "Maximum frame distance ahead a peak is paired, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.frequency_bins_per_bucket",
+        "Spectral bins grouped into one normalized frequency bucket",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(32),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.hash_dt_hz",
+        "Time-distance quantization grid in Hz encoded inside each fingerprint hash",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(16.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.offset_hz",
+        "Time-offset histogram voting grid in Hz used during fingerprint alignment",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(64.0),
+        Rule::Positive,
         BOTH_MODES,
         1,
     ));
